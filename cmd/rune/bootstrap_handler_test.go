@@ -642,6 +642,16 @@ func TestConfigChangeHookAppliesThemes(t *testing.T) {
 	}
 }
 
+func TestConfigChangeHookAfterCloseAppliesNothing(t *testing.T) {
+	b := newConfiguredBootstrapForEnvTest(t, configFilename,
+		"editor:\n  mode: modal\n", t.TempDir())
+	require.NoError(t, b.Close())
+
+	result, err := b.configChangeHook(configChange(t, "gui:\n  quick_menu: []\n"))
+	require.NoError(t, err)
+	assert.Empty(t, result.LivePaths, "a closed IDE has no HUD to reload")
+}
+
 // reloadHUD runs the reload that runectl screenshot asks for, and waits
 // for the tick that applies it.
 func reloadHUD(t *testing.T, b *bootstrapHandler) {

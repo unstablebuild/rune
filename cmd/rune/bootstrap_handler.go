@@ -484,8 +484,9 @@ func (b *bootstrapHandler) applyGUIThemes(guiCfg config.Config) {
 // configChangeHook applies to this process what the IDE cannot of a
 // config change: the gui.env, which the extensions the IDE starts next
 // inherit, and the HUD, whose install also restyles the GUI and tells
-// the running extensions to fetch their config again. It runs off the
-// event loop.
+// the running extensions to fetch their config again. The HUD is left
+// alone once the IDE is closed or the event loop stops accepting ticks.
+// It must not run on the event loop.
 func (b *bootstrapHandler) configChangeHook(change ide.ConfigChange) (
 	ide.ConfigChangeResult, error,
 ) {
@@ -496,7 +497,16 @@ func (b *bootstrapHandler) configChangeHook(change ide.ConfigChange) (
 			result.LivePaths = append(result.LivePaths, []string{"gui", "env"})
 		}
 	}
-	i := b.currentIDE()
+	// The swap to the configured IDE and Close assign it off the locker,
+	// so only the event loop reads it safely.
+	current := make(chan *ide.IDE, 1)
+	if !b.scheduleNextTick(func() { current <- b.currentIDE() }) {
+		return result, err
+	}
+	i := <-current
+	if i == nil {
+		return result, err
+	}
 	hud, assets, loadErr := b.loadHUD(i)
 	if b.scheduleNextTick(func() { b.installHUD(i, hud, assets, loadErr) }) && loadErr == nil {
 		result.LivePaths = append(result.LivePaths, ide.HUDLivePaths...)
