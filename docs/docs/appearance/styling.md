@@ -89,8 +89,8 @@ one to see it at full size:
 <Shot link name="theme-mullen" alt="Go code, an agent chat and a colored git log graph in a terminal, under the mullen theme">`mullen`</Shot>
 </Gallery>
 
-`guitheme <name>` switches the theme for the current session, and `guitheme`
-with no name returns to the default. To start Rune with one, set
+`guithemecolors <name>` switches the theme for the current session, and
+`guithemecolors` with no name returns to the default. To start Rune with one, set
 `gui.default_theme`:
 
 ```yaml tab
@@ -1001,7 +1001,7 @@ on to your config to keep it:
 
 | Command | Changes |
 | --- | --- |
-| `guitheme <name>` | The theme. |
+| `guithemecolors <name>` | The theme. |
 | `guifont <family>` | The font family. |
 | `guifontsize increase\|decrease` | The font size. |
 | `guicellwidth increase\|decrease` | The width of each cell. |
@@ -1419,7 +1419,7 @@ A theme can name a focus background color of its own, its
 `ritchie` do. The window in focus takes it, with the image and `fg` of
 `background_graphics` and `background_attr`, while neither
 `focus_background_attr` nor `focus_background_graphics` is set. It follows
-`guitheme` as you switch themes. Set `focus_background_attr: {}` to turn it
+`guithemecolors` as you switch themes. Set `focus_background_attr: {}` to turn it
 off.
 
 ### Frame images over a background

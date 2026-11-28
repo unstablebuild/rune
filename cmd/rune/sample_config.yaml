@@ -15,7 +15,7 @@
 #  - ~/dotfiles/rune/theme.yaml
 
 #gui:
-#  # Pick a theme by name. See the `guitheme` command for the full list of commands.
+#  # Pick a theme by name. See the `guithemecolors` command for the full list.
 #  default_theme: romero
 #  #font_size: 13
 #  # Lines scrolled per unit of mouse-wheel movement (higher is faster).

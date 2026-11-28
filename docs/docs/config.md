@@ -211,7 +211,7 @@ startup and needs a restart:
 - the configuration of the home screen shown when no workspace is open
 
 Some `gui.*` values can be changed for the current session with commands such
-as `guitheme`, `guifont`, `guifontsize`, `guiopacity` and `guivolume`. Those
+as `guithemecolors`, `guifont`, `guifontsize`, `guiopacity` and `guivolume`. Those
 changes are transient: write the corresponding key to your config file to make
 them permanent.
 

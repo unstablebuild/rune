@@ -1011,7 +1011,7 @@ func TestPreviewThemeHandsTheThemeColorsOver(t *testing.T) {
 	before, err := b.g.SetTheme("liveb")
 	require.NoError(t, err)
 	b.realIDE.SetThemeColors(themeColors(before))
-	_, restore, ok := b.previewTheme(cmdSetTheme, "livea")
+	_, restore, ok := b.previewTheme(cmdThemeColors, "livea")
 	require.True(t, ok)
 	assert.Equal(t, "livea", b.g.Theme())
 	assert.Equal(t, themeColors(themes["livea"]).Default, b.realIDE.DefaultAttributes(),
@@ -1022,7 +1022,7 @@ func TestPreviewThemeHandsTheThemeColorsOver(t *testing.T) {
 	assert.Equal(t, themeColors(before).Default, b.realIDE.DefaultAttributes(),
 		"the end of the preview hands the colours before back")
 
-	_, _, ok = b.previewTheme(cmdSetTheme, "missing")
+	_, _, ok = b.previewTheme(cmdThemeColors, "missing")
 	assert.False(t, ok, "a theme the GUI doesn't have previews nothing")
 }
 

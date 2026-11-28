@@ -6,7 +6,7 @@
 # Rune ships a catalog of themes. Set `default_theme` to any of:
 #   furman, romero, carmack, reynolds, brevik, thompson, pike, hopper,
 #   kernighan, wozniak, auge, ritchie, kelleher, sanfilippo, greig, mullen
-# Run `:guitheme` to preview live.
+# The guithemecolors command previews them live.
 # ---------------------------------------------------------------------------
 gui:
   default_theme: romero

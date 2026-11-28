@@ -934,7 +934,7 @@ To apply it, do all of the following:
    - **Check the theme first.** When the active theme has a
      `focus_background` (see Colour continuity), it already colours the
      focused window: leave `focus_background_attr` unset, so the colour
-     follows the theme when the user switches with `guitheme`. Set
+     follows the theme when the user switches with `guithemecolors`. Set
      `focus_background_attr` only to override it; the theme's is then
      ignored, and `{}` turns it off. When the theme has none and is defined
      in the user's config (`gui.themes.<name>`), add `focus_background` to

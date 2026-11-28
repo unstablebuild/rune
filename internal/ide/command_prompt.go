@@ -120,7 +120,7 @@ type promptStitcher struct {
 	// inside returns the colour inside the frame, which the side of the
 	// frame's lines facing it takes, while the other side shows what is
 	// under the prompt. It follows the theme while the prompt is open,
-	// as a guitheme preview changes it.
+	// as a guithemecolors preview changes it.
 	inside func() term.Color
 	masks  tcomponent.FrameMasks
 	width  int

@@ -418,7 +418,7 @@ config = {
         # values scroll faster; fractional deltas from high-resolution devices
         # such as trackpads are accumulated so smooth scrolling is scaled too.
         "scroll_multiplier":    3,
-        # Pick a theme by name; see the `guitheme` command for the full list.
+        # Pick a theme by name; see the `guithemecolors` command for the full list.
         "default_theme":        "romero",
         # Enables or disables transparent-window rendering, effectively
         # enabling or disabling the guiopacity command.
@@ -439,7 +439,7 @@ config = {
         # expand. A save applies it; `configreload` and `runectl screenshot`
         # also read the file again.
         # "app_icon":           "~/.config/rune/icon.png",
-        # Themes available to `default_theme` and the `guitheme` command.
+        # Themes available to `default_theme` and the `guithemecolors` command.
         "themes":               GUI_THEMES,
         # Remap physical keys before they reach the editor (GUI only). Both
         # sides use the same syntax as command key bindings (see the

@@ -1,4 +1,4 @@
-# Themes available to the `guitheme` command and the `gui.default_theme`
+# Themes available to the `guithemecolors` command and the `gui.default_theme`
 # property. A theme consists of color-name overrides for Rune's GUI.
 #
 # There are four special keys: `foreground`, `background`, `cursor`, and

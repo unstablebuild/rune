@@ -43,13 +43,13 @@ colors, see [Syntax Highlighting](./syntax-highlighting.md).
 
 ## Switching themes
 
-Change the active theme at any time with the `guitheme` command:
+Change the active theme at any time with the `guithemecolors` command:
 
 ```
-guitheme carmack
+guithemecolors carmack
 ```
 
-Run `guitheme` with no argument to return to the default. To preview the
+Run `guithemecolors` with no argument to return to the default. To preview the
 named colors live, use the `colorPalette` command.
 
 ## What a theme overrides
@@ -126,9 +126,9 @@ You do not have to set every color. Any name you leave out keeps its
 current value, so a theme can be as small as a couple of overrides.
 
 Rune applies the themes in your config when you save it, and repaints if you
-edited the active theme. Then activate one with `guitheme mytheme`, or set
+edited the active theme. Then activate one with `guithemecolors mytheme`, or set
 `default_theme` to it. A changed `default_theme` switches to its theme at
-once; otherwise the theme you picked with `guitheme` stays.
+once; otherwise the theme you picked with `guithemecolors` stays.
 
 ## Share your theme
 
@@ -168,12 +168,12 @@ the [Rune console](../learn/console.md):
 
 ```
 pkg install github.com/ernestrc/rune-theme-redmond95
-guitheme redmond95
+guithemecolors redmond95
 ```
 
 Installing merges the theme into `gui.themes` and makes it available to
-`guitheme` immediately, with no restart. It does not change the active theme
-or `gui.default_theme`. Users can select it with `guitheme` or set
+`guithemecolors` immediately, with no restart. It does not change the active theme
+or `gui.default_theme`. Users can select it with `guithemecolors` or set
 `gui.default_theme: redmond95` in their own config to use it at startup.
 
 A theme package can also ship the images of a HUD: window frames, tabs,

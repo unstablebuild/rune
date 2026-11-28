@@ -280,7 +280,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithTrustedWorkspaceConfig(docsConfigYAML),
 		ide.WithTabsClickCallback(b.handleTabsClick),
 		ide.WithConfigChangeHook(b.configChangeHook),
-		ide.WithDispatchOnPreview(cmdSetTheme, b.previewTheme),
+		ide.WithDispatchOnPreview(cmdThemeColors, b.previewTheme),
 	}
 	opts = append(opts, embeddedTutorialOptions()...)
 	if startingTutorial {
@@ -337,12 +337,12 @@ func (b *bootstrapHandler) wallpaperTheme() string {
 	return b.g.Theme()
 }
 
-// previewTheme shows the theme the guitheme command cmd names while the
-// command prompt previews it, and returns the func that restores the
+// previewTheme shows the theme the guithemecolors command cmd names while
+// the command prompt previews it, and returns the func that restores the
 // theme shown before. It previews nothing, returning false, without a
 // GUI or for a theme the GUI doesn't have.
 func (b *bootstrapHandler) previewTheme(cmd string, args ...string) (component.Responsive, func(), bool) {
-	if cmd != cmdSetTheme || b.g == nil || len(args) == 0 {
+	if cmd != cmdThemeColors || b.g == nil || len(args) == 0 {
 		return nil, nil, false
 	}
 	prev := b.g.Theme()
@@ -351,7 +351,7 @@ func (b *bootstrapHandler) previewTheme(cmd string, args ...string) (component.R
 		return nil, nil, false
 	}
 	// The window manager draws the theme's focus background, so the
-	// preview hands the theme's colours over as guitheme does.
+	// preview hands the theme's colours over as guithemecolors does.
 	if b.realIDE != nil {
 		b.realIDE.SetThemeColors(themeColors(theme))
 	}
