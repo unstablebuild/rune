@@ -1775,28 +1775,15 @@ func (h *workspaceManagerHandler) applyConfigChange(source string) (
 }
 
 // notifyConfigChange tells the user which of the paths change touched
-// are in effect and which need a restart.
+// are in effect and which take workspacereload or a restart.
 func notifyConfigChange(
 	notifications browserapi.Notifications, change ConfigChange,
 	result ConfigChangeResult,
 ) {
-	inEffect, pending := change.summarize(result.LivePaths)
-	switch {
-	case len(inEffect) == 0 && len(pending) == 0:
-		return
-	case len(pending) == 0:
-		_, _ = notifications.Notify(browserapi.LevelSuccess,
-			"Config changed (%s). All changes are in effect now: %s.",
-			change.Source, strings.Join(inEffect, ", "))
-	case len(inEffect) == 0:
-		_, _ = notifications.Notify(browserapi.LevelInfo,
-			"Config changed (%s). None of the changes are in effect yet; "+
-				"restart the program to load: %s.",
-			change.Source, strings.Join(pending, ", "))
-	default:
-		_, _ = notifications.Notify(browserapi.LevelInfo,
-			"Config changed (%s). In effect now: %s. Restart the program to load: %s.",
-			change.Source, strings.Join(inEffect, ", "), strings.Join(pending, ", "))
+	level, msg, ok := change.summarize(result.LivePaths).
+		notice(fmt.Sprintf("Config changed (%s)", change.Source))
+	if ok {
+		_, _ = notifications.Notify(level, "%s", msg)
 	}
 }
 

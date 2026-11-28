@@ -568,9 +568,8 @@ func TestApplyConfigChange(t *testing.T) {
 		change, result, err := h.applyConfigChange("test")
 		require.NoError(t, err)
 		assert.Equal(t, 1, hookCalls)
-		inEffect, pending := change.summarize(result.LivePaths)
-		assert.Equal(t, []string{"workspace.wallpaper_shader"}, inEffect)
-		assert.Empty(t, pending)
+		assert.Equal(t, configChangeSummary{inEffect: []string{"workspace.wallpaper_shader"}},
+			change.summarize(result.LivePaths))
 
 		change, _, err = h.applyConfigChange("test")
 		require.NoError(t, err)
@@ -643,14 +642,14 @@ func TestNotifyConfigChange(t *testing.T) {
 				"extensions.rune-agent, gui.env.",
 		},
 		{
-			name:  "none live",
+			name:  "workspacereload loads the rest",
 			new:   map[string]any{"editor": map[string]any{"mode": "emacs", "tabspaces": 2}},
 			level: browserapi.LevelInfo,
-			msg: "Config changed (package pkg). None of the changes are in effect yet; " +
-				"restart the program to load: editor.mode, editor.tabspaces.",
+			msg: "Config changed (package pkg). None of the changes are in effect yet. " +
+				"Run workspacereload to load: editor.mode, editor.tabspaces.",
 		},
 		{
-			name: "some live",
+			name: "live and workspacereload",
 			new: map[string]any{
 				"editor": map[string]any{"mode": "vim"},
 				"sounds": map[string]any{"ding": "ding.wav"},
@@ -661,7 +660,59 @@ func TestNotifyConfigChange(t *testing.T) {
 			live:  [][]string{{"sounds"}},
 			level: browserapi.LevelInfo,
 			msg: "Config changed (package pkg). In effect now: sounds.ding. " +
-				"Restart the program to load: extensions.rune-agent.",
+				"Run workspacereload to load: extensions.rune-agent.",
+		},
+		{
+			name:  "a restart loads the rest",
+			new:   map[string]any{"editor": map[string]any{"mode": "vim"}, "log_level": "debug"},
+			level: browserapi.LevelInfo,
+			msg: "Config changed (package pkg). None of the changes are in effect yet. " +
+				"Restart Rune to load: log_level.",
+		},
+		{
+			name: "live and a restart",
+			new: map[string]any{
+				"editor":    map[string]any{"mode": "vim"},
+				"sounds":    map[string]any{"ding": "ding.wav"},
+				"log_level": "debug",
+			},
+			live:  [][]string{{"sounds"}},
+			level: browserapi.LevelInfo,
+			msg: "Config changed (package pkg). In effect now: sounds.ding. " +
+				"Restart Rune to load: log_level.",
+		},
+		{
+			name:  "workspacereload and a restart",
+			new:   map[string]any{"editor": map[string]any{"mode": "emacs"}, "log_level": "debug"},
+			level: browserapi.LevelInfo,
+			msg: "Config changed (package pkg). None of the changes are in effect yet. " +
+				"Run workspacereload to load: editor.mode. Restart Rune to load: log_level.",
+		},
+		{
+			name: "every group",
+			new: map[string]any{
+				"editor":    map[string]any{"mode": "emacs"},
+				"sounds":    map[string]any{"ding": "ding.wav"},
+				"log_level": "debug",
+			},
+			live:  [][]string{{"sounds"}},
+			level: browserapi.LevelInfo,
+			msg: "Config changed (package pkg). In effect now: sounds.ding. " +
+				"Run workspacereload to load: editor.mode. Restart Rune to load: log_level.",
+		},
+		{
+			name: "a section with keys in two groups",
+			new: map[string]any{
+				"editor": map[string]any{"mode": "vim"},
+				"browser": map[string]any{"window_manager": map[string]any{
+					"frame_attr": map[string]any{"fg": "blue"},
+					"dim":        true,
+				}},
+			},
+			live:  HUDLivePaths,
+			level: browserapi.LevelInfo,
+			msg: "Config changed (package pkg). In effect now: browser.window_manager.frame_attr. " +
+				"Run workspacereload to load: browser.window_manager.dim.",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -833,7 +884,7 @@ func TestPkgInstallExtensionConfigWithoutPath(t *testing.T) {
 
 	install(e, "themepkg")
 	assert.Contains(t, flatScreen(e.screen()), "Config changed (package themepkg). None of the "+
-		"changes are in effect yet; restart the program to load: extensions.pkgext.")
+		"changes are in effect yet. Run workspacereload to load: extensions.pkgext.")
 	assert.Equal(t, map[string]any{
 		"config": map[string]any{"status_bar": map[string]any{"enabled": false}},
 	}, pkgext(e))

@@ -835,7 +835,7 @@ func TestEditorReloadsWhenAnIncludedFileChanges(t *testing.T) {
 	assert.Equal(t, "file saved", changes[0].Source)
 	assert.True(t, changes[0].TouchesPath("editor", "tabspaces"))
 	assert.Contains(t, flatScreen(e.screen()), "Config changed (file saved). None of the changes "+
-		"are in effect yet; restart the program to load: editor.tabspaces.")
+		"are in effect yet. Run workspacereload to load: editor.tabspaces.")
 
 	require.NoError(t, os.WriteFile(etc, installed, 0o644))
 	require.Eventually(t, func() bool { return len(h.takeChanges()) > 0 },

@@ -17,10 +17,13 @@
 package ide
 
 import (
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
 	"strings"
+
+	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 )
 
 // ConfigChange describes a reload of the user config: Old is the tree
@@ -39,32 +42,119 @@ type ConfigChange struct {
 type ConfigChangeResult struct {
 	// LivePaths lists the config key paths whose new values the running
 	// process picked up. Each entry covers the whole subtree under it;
-	// changes not covered by any entry need a restart to take effect.
-	// Paths are segment slices rather than dotted strings because ids
-	// and names may contain dots.
+	// changes not covered by any entry take workspacereload or a restart
+	// to take effect. Paths are segment slices rather than dotted strings
+	// because ids and names may contain dots.
 	LivePaths [][]string
 }
 
-// HUDLivePaths are the config paths a HUD reload (IDE.LoadHUD, then
-// IDE.ApplyHUD) puts into effect, for a config change hook that reloads
-// the HUD to report live.
+// HUDLivePaths are the config paths a HUD reload puts into effect, for a
+// config change hook that reloads the HUD to report live: those
+// IDE.LoadHUD then IDE.ApplyHUD apply, and the gui keys of HUD.Config the
+// host applies. The other keys of their sections take workspacereload or
+// a restart.
 var HUDLivePaths = [][]string{
-	{"browser"},
-	{"command", "frame"},
-	{"command", "separator"},
+	{"browser", "focus_tab_attr"},
+	{"browser", "focus_tab_highlight_attr"},
+	{"browser", "focus_tab_highlight_char"},
+	{"browser", "focus_tab_highlight_graphics"},
+	{"browser", "focus_tab_icon_attr"},
+	{"browser", "frameunion_charset"},
+	{"browser", "hover_tab_attr"},
+	{"browser", "non_focus_tab_attr"},
+	{"browser", "non_focus_tab_icon_attr"},
+	{"browser", "prompt", "background_attr"},
+	{"browser", "prompt", "clicked_attr"},
+	{"browser", "prompt", "field_attr"},
+	{"browser", "prompt", "focus_field_attr"},
+	{"browser", "prompt", "highlight_attr"},
+	{"browser", "prompt", "hover_attr"},
+	{"browser", "prompt", "images"},
+	{"browser", "prompt", "placeholder_attr"},
+	{"browser", "prompt", "text_attr"},
+	{"browser", "tab_images"},
+	{"browser", "tab_sounds"},
+	{"browser", "window_manager", "background_attr"},
+	{"browser", "window_manager", "background_graphics"},
+	{"browser", "window_manager", "close_icon"},
+	{"browser", "window_manager", "close_icon_attr"},
+	{"browser", "window_manager", "floating_frame_charset"},
+	{"browser", "window_manager", "focus_background_attr"},
+	{"browser", "window_manager", "focus_background_graphics"},
+	{"browser", "window_manager", "focus_floating_frame_charset"},
+	{"browser", "window_manager", "focus_frame_attr"},
+	{"browser", "window_manager", "focus_frame_charset"},
+	{"browser", "window_manager", "focus_scroll_bar_charset"},
+	{"browser", "window_manager", "focus_window_bar_charset"},
+	{"browser", "window_manager", "frame_attr"},
+	{"browser", "window_manager", "frame_charset"},
+	{"browser", "window_manager", "scroll_bar_attr"},
+	{"browser", "window_manager", "scroll_bar_char"},
+	{"browser", "window_manager", "scroll_bar_charset"},
+	{"browser", "window_manager", "scroll_bar_hover_char"},
+	{"browser", "window_manager", "window_bar"},
+	{"browser", "window_manager", "window_bar_charset"},
+	{"command", "frame_charset"},
+	{"command", "separator_charset"},
 	{"command", "show_manual"},
+	{"editor", "status_bar", "background_attr"},
+	{"editor", "status_bar", "focus"},
+	{"editor", "status_bar", "foreground_error_attr"},
+	{"editor", "status_bar", "layout"},
 	{"gui", "app_icon"},
 	{"gui", "default_theme"},
 	{"gui", "quick_menu"},
 	{"gui", "quick_menu_sounds"},
+	{"gui", "sound_volume"},
 	{"gui", "themes"},
-	{"gui", "volume"},
-	{"notifications"},
+	{"notifications", "attr"},
+	{"notifications", "background_attr"},
+	{"notifications", "frame_charset"},
+	{"notifications", "padding"},
+	{"notifications", "progress_bar"},
+	{"notifications", "progress_format"},
 	{"program_status"},
-	{"status"},
-	{"status_bar"},
 	{"terminal", "bell"},
-	{"workspace"},
+	{"terminal", "status", "notify"},
+	{"terminal", "status", "notify_interval"},
+	{"workspace", "focus_tab_highlight_char"},
+	{"workspace", "focus_tab_highlight_graphics"},
+	{"workspace", "focus_wallpaper_ascii"},
+	{"workspace", "focus_wallpaper_attr"},
+	{"workspace", "focus_wallpaper_background_attr"},
+	{"workspace", "focus_wallpaper_density_characters"},
+	{"workspace", "focus_wallpaper_image"},
+	{"workspace", "focus_wallpaper_image_ascii"},
+	{"workspace", "focus_wallpaper_shader"},
+	{"workspace", "tab_images"},
+	{"workspace", "tab_sounds"},
+	{"workspace", "wallpaper"},
+	{"workspace", "wallpaper_ascii"},
+	{"workspace", "wallpaper_attr"},
+	{"workspace", "wallpaper_background_attr"},
+	{"workspace", "wallpaper_density_characters"},
+	{"workspace", "wallpaper_image"},
+	{"workspace", "wallpaper_image_ascii"},
+	{"workspace", "wallpaper_shader"},
+}
+
+// workspaceReloadPaths are the config paths that opening a workspace
+// reads, which workspacereload puts into effect in the workspace it
+// opens again.
+var workspaceReloadPaths = [][]string{
+	{"authorizer", "auto_authorize_commands"},
+	{"authorizer", "auto_authorize_extensions"},
+	{"authorizer", "auto_authorize_verified"},
+	{"browser"},
+	{"command"},
+	{"console"},
+	{"debugger"},
+	{"editor"},
+	{"extensions"},
+	{"lsp"},
+	{"meta_open_url"},
+	{"search"},
+	{"terminal"},
 }
 
 // TouchesPath reports whether the subtree at path differs between Old
@@ -134,11 +224,12 @@ func (c ConfigChange) addedKeys(key string) []string {
 	return added
 }
 
-// ChangedPaths lists where Old and New differ and the keys in Files,
-// sorted and at most two segments deep (extensions.<id>, gui.env), so a
-// notice can name them.
+// ChangedPaths lists, sorted, the paths of the values that differ
+// between Old and New, down into the tables either has, and the keys in
+// Files that are not on, above or under one of those paths. No path it
+// lists is the prefix of another.
 func (c ConfigChange) ChangedPaths() [][]string {
-	changed := make(map[string][]string)
+	var paths [][]string
 	var walk func(oldVal, newVal any, path []string)
 	walk = func(oldVal, newVal any, path []string) {
 		if reflect.DeepEqual(oldVal, newVal) {
@@ -146,7 +237,7 @@ func (c ConfigChange) ChangedPaths() [][]string {
 		}
 		oldMap, oldIsMap := oldVal.(map[string]any)
 		newMap, newIsMap := newVal.(map[string]any)
-		if len(path) < 2 && (oldIsMap || oldVal == nil) && (newIsMap || newVal == nil) {
+		if (oldIsMap || oldVal == nil) && (newIsMap || newVal == nil) {
 			keys := slices.Collect(maps.Keys(oldMap))
 			for k := range newMap {
 				if _, ok := oldMap[k]; !ok {
@@ -158,32 +249,132 @@ func (c ConfigChange) ChangedPaths() [][]string {
 			}
 			return
 		}
-		changed[strings.Join(path, "\x00")] = path
+		paths = append(paths, path)
 	}
 	walk(c.Old, c.New, nil)
 	for _, file := range c.Files {
-		file = file[:min(len(file), 2)]
-		changed[strings.Join(file, "\x00")] = file
+		if !slices.ContainsFunc(paths, func(path []string) bool {
+			return isPathPrefix(path, file) || isPathPrefix(file, path)
+		}) {
+			paths = append(paths, file)
+		}
 	}
-	paths := slices.Collect(maps.Values(changed))
 	slices.SortFunc(paths, slices.Compare)
 	return paths
 }
 
-// summarize splits the changed paths into the ones live covers and the
-// rest, each as dotted names.
-func (c ConfigChange) summarize(live [][]string) (inEffect, pending []string) {
-	for _, path := range c.ChangedPaths() {
-		name := strings.Join(path, ".")
-		if slices.ContainsFunc(live, func(prefix []string) bool {
-			return len(prefix) <= len(path) && slices.Equal(path[:len(prefix)], prefix)
-		}) {
-			inEffect = append(inEffect, name)
-		} else {
-			pending = append(pending, name)
+// configChangeGroup is what puts a changed config key into effect.
+type configChangeGroup int
+
+const (
+	// changeInEffect is in effect already.
+	changeInEffect configChangeGroup = iota
+	// changeWorkspaceReload takes workspacereload.
+	changeWorkspaceReload
+	// changeRestart takes a restart.
+	changeRestart
+)
+
+// changeGroupOf is the group of the changed key at path when live lists
+// the paths the change put into effect.
+func changeGroupOf(path []string, live [][]string) configChangeGroup {
+	switch {
+	case hasPathPrefix(path, live):
+		return changeInEffect
+	case hasPathPrefix(path, workspaceReloadPaths):
+		return changeWorkspaceReload
+	}
+	return changeRestart
+}
+
+func hasPathPrefix(path []string, prefixes [][]string) bool {
+	return slices.ContainsFunc(prefixes, func(prefix []string) bool {
+		return isPathPrefix(prefix, path)
+	})
+}
+
+func isPathPrefix(prefix, path []string) bool {
+	return len(prefix) <= len(path) && slices.Equal(path[:len(prefix)], prefix)
+}
+
+// configChangeSummary names, as dotted key paths and sorted, the changes
+// of a ConfigChange by what puts them into effect.
+type configChangeSummary struct {
+	inEffect, workspaceReload, restart []string
+}
+
+// changedKey is a changed config key and its group.
+type changedKey struct {
+	path  []string
+	group configChangeGroup
+}
+
+// summarize names the changes of c two keys deep, as extensions.<id> or
+// gui.env, by what puts them into effect when live lists the paths the
+// change put into effect. A table whose changed keys are in more than one
+// group is named by those keys, a level deeper, until each name is in one.
+func (c ConfigChange) summarize(live [][]string) configChangeSummary {
+	paths := c.ChangedPaths()
+	keys := make([]changedKey, len(paths))
+	for i, path := range paths {
+		keys[i] = changedKey{path: path, group: changeGroupOf(path, live)}
+	}
+	var s configChangeSummary
+	s.add(keys, 2)
+	return s
+}
+
+// add names keys, sorted by path, by the first depth keys of their path.
+func (s *configChangeSummary) add(keys []changedKey, depth int) {
+	for len(keys) > 0 {
+		prefix := keys[0].path[:min(depth, len(keys[0].path))]
+		n := 1
+		for n < len(keys) && isPathPrefix(prefix, keys[n].path) {
+			n++
+		}
+		table := keys[:n]
+		keys = keys[n:]
+		if slices.ContainsFunc(table, func(k changedKey) bool { return k.group != table[0].group }) {
+			s.add(table, depth+1)
+			continue
+		}
+		name := strings.Join(prefix, ".")
+		switch table[0].group {
+		case changeInEffect:
+			s.inEffect = append(s.inEffect, name)
+		case changeWorkspaceReload:
+			s.workspaceReload = append(s.workspaceReload, name)
+		case changeRestart:
+			s.restart = append(s.restart, name)
 		}
 	}
-	return inEffect, pending
+}
+
+// notice is the notification that tells the user, after prefix, which
+// changes of s are in effect and what puts the others into effect, and
+// false when s names no change.
+func (s configChangeSummary) notice(prefix string) (browserapi.NotificationLevel, string, bool) {
+	switch {
+	case len(s.inEffect) == 0 && len(s.workspaceReload) == 0 && len(s.restart) == 0:
+		return 0, "", false
+	case len(s.workspaceReload) == 0 && len(s.restart) == 0:
+		return browserapi.LevelSuccess, fmt.Sprintf("%s. All changes are in effect now: %s.",
+			prefix, strings.Join(s.inEffect, ", ")), true
+	}
+	sentences := []string{prefix}
+	if len(s.inEffect) == 0 {
+		sentences = append(sentences, "None of the changes are in effect yet")
+	} else {
+		sentences = append(sentences, "In effect now: "+strings.Join(s.inEffect, ", "))
+	}
+	if len(s.workspaceReload) > 0 {
+		sentences = append(sentences,
+			"Run workspacereload to load: "+strings.Join(s.workspaceReload, ", "))
+	}
+	if len(s.restart) > 0 {
+		sentences = append(sentences, "Restart Rune to load: "+strings.Join(s.restart, ", "))
+	}
+	return browserapi.LevelInfo, strings.Join(sentences, ". ") + ".", true
 }
 
 func configAt(cfg map[string]any, path []string) any {
