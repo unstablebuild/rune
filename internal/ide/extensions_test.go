@@ -545,6 +545,43 @@ func TestApplyConfigChange(t *testing.T) {
 		assert.Empty(t, result.LivePaths)
 		assert.Equal(t, [][]string{{"editor", "mode"}}, change.ChangedPaths())
 	})
+
+	t.Run("a shader file that changed reloads although the config did not", func(t *testing.T) {
+		t.Parallel()
+		shader := filepath.Join(t.TempDir(), "wall.kage")
+		require.NoError(t, os.WriteFile(shader, []byte("old"), 0o644))
+		cfg := ideConfig{cfg: map[string]any{"workspace": map[string]any{
+			"wallpaper_shader": shader,
+		}}, errors: map[string]error{}}
+		var hookCalls int
+		h, _ := newHandler(t, cfg, cfg, func(ConfigChange) (ConfigChangeResult, error) {
+			hookCalls++
+			return ConfigChangeResult{LivePaths: HUDLivePaths}, nil
+		})
+		h.configChange.lastShaders = readShaderSources(cfg.shaderFiles())
+
+		change, _, err := h.applyConfigChange("test")
+		require.NoError(t, err)
+		assert.Nil(t, change.New, "the shader in effect is the one on disk")
+
+		require.NoError(t, os.WriteFile(shader, []byte("new"), 0o644))
+		change, result, err := h.applyConfigChange("test")
+		require.NoError(t, err)
+		assert.Equal(t, 1, hookCalls)
+		inEffect, pending := change.summarize(result.LivePaths)
+		assert.Equal(t, []string{"workspace.wallpaper_shader"}, inEffect)
+		assert.Empty(t, pending)
+
+		change, _, err = h.applyConfigChange("test")
+		require.NoError(t, err)
+		assert.Nil(t, change.New, "the new source is in effect")
+
+		require.NoError(t, os.Remove(shader))
+		change, _, err = h.applyConfigChange("test")
+		require.NoError(t, err)
+		assert.Equal(t, 2, hookCalls, "the HUD reports the missing shader")
+		assert.Equal(t, [][]string{{"workspace", "wallpaper_shader"}}, change.Files)
+	})
 }
 
 func TestConfigChangedCoalescesConcurrentCalls(t *testing.T) {

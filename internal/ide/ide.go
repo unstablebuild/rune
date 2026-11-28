@@ -743,6 +743,7 @@ func (i *IDE) init(
 	commandObserver := newCommandObserverRegistry()
 	i.workspaceHandler.configChangeHook = op.configChangeHook
 	i.workspaceHandler.configChange.lastApplied = i.ideConfig.cfg
+	i.workspaceHandler.configChange.lastShaders = readShaderSources(i.ideConfig.shaderFiles())
 	i.workspaceHandler.watchedFilesChangeHook = op.watchedFilesChangeHook
 	i.workspaceHandler.workspaceOpenCompleters = op.workspaceOpenCompleters
 	i.workspaceHandler.trustedWorkspaceConfigs = op.trustedWorkspaceConfigs

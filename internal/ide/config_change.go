@@ -28,7 +28,11 @@ import (
 // applied. Source names what caused the reload, for notices.
 type ConfigChange struct {
 	Old, New map[string]any
-	Source   string
+	// Files lists the paths of the keys naming a file, such as a shader,
+	// whose contents differ from the ones in effect, even when the key
+	// itself did not change.
+	Files  [][]string
+	Source string
 }
 
 // ConfigChangeResult is what a config change hook reports back.
@@ -64,8 +68,14 @@ var HUDLivePaths = [][]string{
 }
 
 // TouchesPath reports whether the subtree at path differs between Old
-// and New.
+// and New, or holds a key in Files or is held by one.
 func (c ConfigChange) TouchesPath(path ...string) bool {
+	if slices.ContainsFunc(c.Files, func(file []string) bool {
+		n := min(len(file), len(path))
+		return slices.Equal(file[:n], path[:n])
+	}) {
+		return true
+	}
 	return !reflect.DeepEqual(configAt(c.Old, path), configAt(c.New, path))
 }
 
@@ -124,8 +134,9 @@ func (c ConfigChange) addedKeys(key string) []string {
 	return added
 }
 
-// ChangedPaths lists where Old and New differ, sorted and at most two
-// segments deep (extensions.<id>, gui.env), so a notice can name them.
+// ChangedPaths lists where Old and New differ and the keys in Files,
+// sorted and at most two segments deep (extensions.<id>, gui.env), so a
+// notice can name them.
 func (c ConfigChange) ChangedPaths() [][]string {
 	changed := make(map[string][]string)
 	var walk func(oldVal, newVal any, path []string)
@@ -150,6 +161,10 @@ func (c ConfigChange) ChangedPaths() [][]string {
 		changed[strings.Join(path, "\x00")] = path
 	}
 	walk(c.Old, c.New, nil)
+	for _, file := range c.Files {
+		file = file[:min(len(file), 2)]
+		changed[strings.Join(file, "\x00")] = file
+	}
 	paths := slices.Collect(maps.Values(changed))
 	slices.SortFunc(paths, slices.Compare)
 	return paths

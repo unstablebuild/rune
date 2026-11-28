@@ -858,6 +858,28 @@ func TestEditorAppliesNothingWhenItsConfigIsReadAgainUnchanged(t *testing.T) {
 	assert.Nil(t, change.New, "starting leaves the config in effect as the file has it")
 }
 
+func TestEditorReloadsWhenItsWallpaperShaderChanges(t *testing.T) {
+	still, err := os.ReadFile("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	animation, err := os.ReadFile("testdata/wallpaper_animation.kage")
+	require.NoError(t, err)
+	shader := filepath.Join(t.TempDir(), "wall.kage")
+	require.NoError(t, os.WriteFile(shader, still, 0o644))
+	h := newRestartHostWithConfig(t, "workspace:\n  wallpaper_shader: "+shader+"\n")
+	e := h.start(t, launch{})
+
+	require.NoError(t, os.WriteFile(shader, animation, 0o644))
+	var changes []ConfigChange
+	require.Eventually(t, func() bool {
+		changes = append(changes, h.takeChanges()...)
+		return len(changes) > 0
+	}, 10*time.Second, 20*time.Millisecond, "saving the shader reloads it")
+	e.drain()
+	require.Len(t, changes, 1)
+	assert.Equal(t, "file saved", changes[0].Source)
+	assert.Equal(t, [][]string{{"workspace", "wallpaper_shader"}}, changes[0].ChangedPaths())
+}
+
 type launch struct {
 	name string
 	// inWorkspace launches as `rune <dir>` does.

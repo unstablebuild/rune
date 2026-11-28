@@ -5700,6 +5700,64 @@ func TestConfigFocusWallpaperShader(t *testing.T) {
 	}
 }
 
+func TestConfigShaderFiles(t *testing.T) {
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	shader := func(key, path string) shaderFile {
+		return shaderFile{key: []string{"workspace", key}, path: path}
+	}
+	tests := []struct {
+		name      string
+		workspace map[string]any
+		want      []shaderFile
+	}{
+		{name: "no shader", workspace: map[string]any{}},
+		{name: "a built-in", workspace: map[string]any{"wallpaper_shader": "gradient"}},
+		{name: "turned off", workspace: map[string]any{"wallpaper_shader": ""}},
+		{
+			name:      "a path",
+			workspace: map[string]any{"wallpaper_shader": "/etc/wall.kage"},
+			want:      []shaderFile{shader("wallpaper_shader", "/etc/wall.kage")},
+		},
+		{
+			name: "a section and a focus shader",
+			workspace: map[string]any{
+				"wallpaper_shader":       map[string]any{"shader": "~/wall.kage", "fps": 12},
+				"focus_wallpaper_shader": "/etc/focus.kage",
+			},
+			want: []shaderFile{
+				shader("wallpaper_shader", filepath.Join(home, "wall.kage")),
+				shader("focus_wallpaper_shader", "/etc/focus.kage"),
+			},
+		},
+		{
+			name:      "a section without a shader",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{"fps": 12}},
+		},
+		{name: "not a shader", workspace: map[string]any{"wallpaper_shader": 42}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := ideConfig{cfg: map[string]any{"workspace": tt.workspace}, errors: map[string]error{}}
+			assert.Equal(t, tt.want, cfg.shaderFiles())
+			assert.Empty(t, cfg.errors, "the HUD reports them")
+		})
+	}
+}
+
+func TestConfigWatchedFiles(t *testing.T) {
+	included := []string{"/etc/rune.yaml", "/etc/hud.yaml"}
+	cfg := ideConfig{
+		cfg: map[string]any{"workspace": map[string]any{
+			"wallpaper_shader": "/etc/wall.kage", "focus_wallpaper_shader": "gradient",
+		}},
+		errors:        map[string]error{},
+		includedFiles: slices.Clip(included),
+	}
+	assert.Equal(t, []string{"/etc/rune.yaml", "/etc/hud.yaml", "/etc/wall.kage"}, cfg.watchedFiles())
+	assert.Equal(t, []string{"/etc/rune.yaml", "/etc/hud.yaml"}, cfg.includedFiles)
+}
+
 func TestTickInterrupter(t *testing.T) {
 	var scheduled int
 	i := tickInterrupter(func(fn func()) bool { scheduled++; fn(); return true })

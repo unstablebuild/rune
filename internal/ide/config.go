@@ -5433,22 +5433,10 @@ func (c ideConfig) wallpaperShader(
 ) (browser.Wallpaper, bool) {
 	key := prefix + "wallpaper_shader"
 	errKey := "workspace." + key
-	section := config.MapConfig(map[string]any{})
-	name, err := cfg.GetString(key)
-	if err == config.ErrInvalidType {
-		if section, err = cfg.GetConfig(key); err != nil {
-			c.errors[errKey] = errors.New("must name a built-in shader or a .kage file, or be a section with its shader")
-			return browser.Wallpaper{}, false
-		}
-		if name, err = section.GetString("shader"); err != nil {
-			if err != config.ErrNotFound {
-				c.errors[errKey+".shader"] = err
-			}
-			return browser.Wallpaper{}, false
-		}
-	} else if err != nil {
+	name, section, subKey, err := wallpaperShaderName(cfg, key)
+	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors[errKey] = err
+			c.errors[errKey+subKey] = err
 		}
 		return browser.Wallpaper{}, false
 	}
@@ -5475,12 +5463,109 @@ func (c ideConfig) wallpaperShader(
 	}, true
 }
 
-// wallpaperShaderProgram returns the program of the built-in shader name,
-// or of the .kage file at the path name, and the uniforms it starts with. A
-// name with no dot or path separator is a built-in.
-func wallpaperShaderProgram(name string) (*gshader.Program, gshader.Uniforms, error) {
+// wallpaperShaderName returns the shader the workspace key names, and the
+// section with how it runs, empty when the key is only the name. subKey
+// is where under the key err is.
+func wallpaperShaderName(cfg config.Config, key string) (
+	name string, section config.Config, subKey string, err error,
+) {
+	name, err = cfg.GetString(key)
+	if err != config.ErrInvalidType {
+		return name, config.MapConfig(map[string]any{}), "", err
+	}
+	if section, err = cfg.GetConfig(key); err != nil {
+		return "", nil, "", errors.New("must name a built-in shader or a .kage file, or be a section with its shader")
+	}
+	name, err = section.GetString("shader")
+	return name, section, ".shader", err
+}
+
+// shaderFile is a .kage file the config names.
+type shaderFile struct {
+	// key is the path of the key naming the file.
+	key  []string
+	path string
+}
+
+// shaderFiles lists the .kage files workspace.wallpaper_shader and
+// workspace.focus_wallpaper_shader name, which the HUD reads each time it
+// loads. It leaves the errors of those keys to the HUD to report.
+func (c ideConfig) shaderFiles() []shaderFile {
+	cfg := c.workspace()
+	var files []shaderFile
+	for _, key := range []string{"wallpaper_shader", "focus_wallpaper_shader"} {
+		name, _, _, err := wallpaperShaderName(cfg, key)
+		if err != nil || name == "" {
+			continue
+		}
+		if path, isFile, err := wallpaperShaderFile(name); err == nil && isFile {
+			files = append(files, shaderFile{key: []string{"workspace", key}, path: path})
+		}
+	}
+	return files
+}
+
+// watchedFiles lists the files whose changes on disk change what the
+// config puts into effect: the config files and the shader files they
+// name.
+func (c ideConfig) watchedFiles() []string {
+	files := slices.Clone(c.includedFiles)
+	for _, f := range c.shaderFiles() {
+		files = append(files, f.path)
+	}
+	return files
+}
+
+// readShaderSources maps the path of each of files to its contents. It
+// leaves out the files it cannot read: the HUD reports why when it loads
+// them.
+func readShaderSources(files []shaderFile) map[string][]byte {
+	sources := make(map[string][]byte, len(files))
+	for _, f := range files {
+		if src, err := os.ReadFile(f.path); err == nil {
+			sources[f.path] = src
+		}
+	}
+	return sources
+}
+
+// changedShaderKeys lists the keys of files whose contents differ between
+// old and cur, which readShaderSources returned.
+func changedShaderKeys(files []shaderFile, old, cur map[string][]byte) [][]string {
+	var keys [][]string
+	for _, f := range files {
+		oldSrc, hadOld := old[f.path]
+		curSrc, hasCur := cur[f.path]
+		if hadOld != hasCur || !bytes.Equal(oldSrc, curSrc) {
+			keys = append(keys, f.key)
+		}
+	}
+	return keys
+}
+
+// wallpaperShaderFile returns the path of the .kage file name names, or
+// false and the built-in shader it names: one with no dot or path
+// separator once its environment variables are expanded.
+func wallpaperShaderFile(name string) (string, bool, error) {
 	path := os.ExpandEnv(name)
 	if !strings.ContainsAny(path, `./\~`) {
+		return path, false, nil
+	}
+	uri, err := workspaceapi.CurrentUserHostURI(path)
+	if err != nil {
+		return "", true, fmt.Errorf("expand shader %q: %w", name, err)
+	}
+	return uri.Path(), true, nil
+}
+
+// wallpaperShaderProgram returns the program of the built-in shader name,
+// or of the .kage file at the path name, and the uniforms it starts with.
+func wallpaperShaderProgram(name string) (*gshader.Program, gshader.Uniforms, error) {
+	path, isFile, err := wallpaperShaderFile(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !isFile {
 		b, ok := kageshader.Lookup(path)
 		if !ok {
 			names := kageshader.Names()
@@ -5489,15 +5574,11 @@ func wallpaperShaderProgram(name string) (*gshader.Program, gshader.Uniforms, er
 		}
 		return b.Program, b.Uniforms, nil
 	}
-	uri, err := workspaceapi.CurrentUserHostURI(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("expand shader %q: %w", name, err)
-	}
-	src, err := os.ReadFile(uri.Path())
+	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read shader: %w", err)
 	}
-	program, err := gshader.NewProgram(filepath.Base(uri.Path()), src)
+	program, err := gshader.NewProgram(filepath.Base(path), src)
 	if err != nil {
 		return nil, nil, err
 	}

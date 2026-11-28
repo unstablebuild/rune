@@ -816,7 +816,7 @@ func (h *workspaceManagerHandler) init(
 	h.configWatcher = newConfigWatcher(homeWorkspace, func() {
 		h.configChanged("file saved")
 	})
-	h.configWatcher.set(cfg.includedFiles)
+	h.configWatcher.set(cfg.watchedFiles())
 	h.setReleaseManager(releaseManager)
 	// Construct the llama-server pools, search service and router here,
 	// after setReleaseManager has installed h.pkgmanager and
@@ -1653,6 +1653,9 @@ type configChangeState struct {
 	rerun string
 	// lastApplied is the config tree the process runs with.
 	lastApplied map[string]any
+	// lastShaders is the source of each shader file lastApplied names, by
+	// path, as readShaderSources reads them.
+	lastShaders map[string][]byte
 }
 
 // packageInstalled has the symbol index of every open workspace scan
@@ -1719,13 +1722,16 @@ func (h *workspaceManagerHandler) applyConfigChange(source string) (
 		return ConfigChange{}, ConfigChangeResult{}, fmt.Errorf("load config: %w", err)
 	}
 	if h.configWatcher != nil {
-		h.configWatcher.set(cfg.includedFiles)
+		h.configWatcher.set(cfg.watchedFiles())
 	}
+	shaderFiles := cfg.shaderFiles()
+	shaders := readShaderSources(shaderFiles)
 	s := &h.configChange
 	s.mu.Lock()
-	change := ConfigChange{Old: s.lastApplied, New: cfg.cfg, Source: source}
+	change := ConfigChange{Old: s.lastApplied, New: cfg.cfg, Source: source,
+		Files: changedShaderKeys(shaderFiles, s.lastShaders, shaders)}
 	s.mu.Unlock()
-	if reflect.DeepEqual(change.Old, change.New) {
+	if len(change.Files) == 0 && reflect.DeepEqual(change.Old, change.New) {
 		return ConfigChange{}, ConfigChangeResult{}, nil
 	}
 
@@ -1763,6 +1769,7 @@ func (h *workspaceManagerHandler) applyConfigChange(source string) (
 
 	s.mu.Lock()
 	s.lastApplied = cfg.cfg
+	s.lastShaders = shaders
 	s.mu.Unlock()
 	return change, result, errs
 }

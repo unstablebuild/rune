@@ -157,4 +157,19 @@ acp:
 		assert.Contains(t, fromNothing.ChangedPaths(), []string{"sounds", "ding"})
 		assert.Empty(t, ConfigChange{}.ChangedPaths())
 	})
+
+	t.Run("a file that changed under the same key", func(t *testing.T) {
+		t.Parallel()
+		same := parse(t, old)
+		change := ConfigChange{Old: same, New: same,
+			Files: [][]string{{"workspace", "wallpaper_shader"}}}
+		assert.True(t, change.TouchesPath("workspace"))
+		assert.True(t, change.TouchesPath("workspace", "wallpaper_shader"))
+		assert.False(t, change.TouchesPath("workspace", "wallpaper_ascii"))
+		assert.False(t, change.TouchesPath("editor"))
+		assert.Equal(t, [][]string{{"workspace", "wallpaper_shader"}}, change.ChangedPaths())
+		inEffect, pending := change.summarize([][]string{{"workspace"}})
+		assert.Equal(t, []string{"workspace.wallpaper_shader"}, inEffect)
+		assert.Empty(t, pending)
+	})
 }
