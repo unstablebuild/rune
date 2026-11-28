@@ -799,27 +799,50 @@ func TestQuickMenuCommandWorksOnceAReloadAddsSprites(t *testing.T) {
 	assert.Zero(t, b.realIDE.RightInset())
 }
 
-func TestThemeReloadCommandAppliesHUD(t *testing.T) {
+func TestConfigReloadCommandAppliesHUD(t *testing.T) {
 	b := newConfiguredBootstrapForEnvTest(t, configFilename,
 		"editor:\n  mode: modal\ngui:\n  quick_menu: []\n", t.TempDir())
-	require.NoError(t, b.subscribeThemeReloadCommand(b.realIDE))
+	require.NoError(t, b.subscribeConfigReloadCommand(b.realIDE))
 	const sprite = "file:///nonexistent/open.png"
 	require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
 		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
 		"sprite: {idle: "+sprite+"}}\n"), 0o644))
+	reload := func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NoError(t, b.realIDE.DispatchCommand(cmdConfigReload))
+	}
+	bar := func() any {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.quickMenuBar
+	}
 
-	b.mu.Lock()
-	require.NoError(t, b.realIDE.DispatchCommand(cmdThemeReload))
-	b.mu.Unlock()
-
+	reload()
 	require.Eventually(t, func() bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		return len(b.quickMenu) == 1 && b.quickMenu[0].Sprite.Idle == sprite
-	}, 10*time.Second, 10*time.Millisecond, "themereload must apply the config's HUD")
+	}, 10*time.Second, 10*time.Millisecond, "configreload must apply the config's HUD")
+	b.mu.Lock()
+	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	b.mu.Unlock()
+
+	// The watcher saw the save too, and its reload may still be applying.
+	var before any
+	require.Eventually(t, func() bool {
+		prev := before
+		before = bar()
+		return before == prev
+	}, 10*time.Second, 500*time.Millisecond)
+	reload()
+	require.Eventually(t, func() bool { return bar() != before },
+		10*time.Second, 10*time.Millisecond,
+		"configreload must apply the HUD again, rebuilding the bar, when nothing changed")
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	require.Len(t, b.quickMenu, 1)
+	assert.Equal(t, sprite, b.quickMenu[0].Sprite.Idle)
 }
 
 func TestScreenshotCommand(t *testing.T) {

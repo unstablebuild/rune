@@ -120,11 +120,15 @@ changes.
 ## Applying config changes
 
 Rune watches your config file and the files it includes. When you save one,
-Rune reads the configuration again and applies what it can without a reload:
-`gui.env` variables, the appearance keys `themereload` covers, `sounds`, `acp`
-agents, newly added extensions and newly added tutorials. A notification then
-lists which of your changes are in effect and which are not yet. The rest
-takes a reload or a restart.
+or install a package that changes it, Rune reads the configuration again and
+applies the [appearance keys](#appearance-keys) in every open workspace, plus
+`gui.env` variables, `sounds`, `acp` agents, and newly added extensions and
+tutorials. A notification then lists the changes in effect now, those that
+take `workspacereload`, and those that take a restart.
+
+`configreload` does the same on demand, and also when nothing changed: it
+reads again every image your config names, so run it after you overwrite an
+image at the same path.
 
 `workspacereload` closes the focused workspace and opens it again. The open
 buffers, cursor positions, window layout and the extension tabs shown in it,
@@ -134,30 +138,74 @@ rebuilt from a fresh read of your config file and the workspace's
 the fastest way to try out a change and covers most of the configuration
 surface:
 
-- `editor.*`: mode, auto-save, tabspaces, comments, syntax size limits
+- `editor.*`: mode, auto-save, tabspaces, comments, syntax highlights and size
+  limits
 - `command.*`: prompt key, aliases, key bindings, history key, overlay
-- `syntax.*`, icons, frame and tab attributes, wallpaper
+- `browser.*`: icons, window dimming and the other window settings
 - `terminal.*`, including the plugin bar and `terminal.clipboard`
-- `sounds`
 - `extensions`: every extension process is stopped and started again
-- `debugger.*` adapters and language-server settings
-- `workspace.symbol_db` and extension auto-authorize settings
+- `debugger.*` adapters, `lsp.*` language-server settings and `console.*`
+- `search.*` indexing and the `authorizer` auto-authorize settings
 - `meta_open_url`
 
 Only the focused workspace is reloaded; other workspace tabs keep running with
 the configuration they were opened with.
+
+### Appearance keys
+
+Saving the config, `configreload` and [`runectl
+screenshot`](./develop/runectl.md#screenshots) apply these keys to every open
+workspace without reopening it, and read again every image they name:
+
+- `browser.window_manager`: `frame_attr`, `focus_frame_attr`,
+  `frame_charset`, `focus_frame_charset`, `floating_frame_charset`,
+  `focus_floating_frame_charset`, `focus_window_bar_charset`, `scroll_bar_attr`,
+  `scroll_bar_charset`, `focus_scroll_bar_charset`, `scroll_bar_char`,
+  `scroll_bar_hover_char`, `background_attr`, `focus_background_attr`,
+  `background_graphics`, `focus_background_graphics`, `window_bar`,
+  `window_bar_charset`, `close_icon` and `close_icon_attr`;
+- `browser.frameunion_charset`;
+- `browser`: `focus_tab_attr`, `non_focus_tab_attr`, `focus_tab_icon_attr`,
+  `non_focus_tab_icon_attr`, `focus_tab_highlight_attr`, `hover_tab_attr`,
+  `focus_tab_highlight_char`, `tab_images`,
+  `focus_tab_highlight_graphics` and `tab_sounds`;
+- `browser.prompt`: `text_attr`, `highlight_attr`, `hover_attr`,
+  `clicked_attr`, `background_attr`, `field_attr`, `focus_field_attr`,
+  `placeholder_attr` and `images`;
+- `command.frame_charset`, `command.separator_charset` and
+  `command.show_manual`;
+- `editor.status_bar`: `layout`, `background_attr`,
+  `foreground_error_attr` and `focus`;
+- `gui`: `quick_menu`, `quick_menu_sounds`, `themes`, `default_theme`,
+  `sound_volume` and [`app_icon`](#choose-the-apps-icon);
+- `notifications`: `attr`, `background_attr`, `frame_charset`, `padding`,
+  `progress_bar` and `progress_format`;
+- `program_status`, every key;
+- `terminal.bell`, `terminal.status.notify` and
+  `terminal.status.notify_interval`;
+- `workspace`: `wallpaper_shader`, `wallpaper_image`,
+  `wallpaper_image_ascii`, `wallpaper_ascii`, `wallpaper`, `wallpaper_attr`,
+  `wallpaper_background_attr`, `wallpaper_density_characters`, their
+  `focus_` versions such as `focus_wallpaper_image`,
+  `focus_tab_highlight_char`, `tab_images`,
+  `focus_tab_highlight_graphics` and `tab_sounds`;
+- `sounds`.
+
+`gui.default_theme` and `gui.sound_volume` apply only when they differ
+from the values Rune read last, so a theme or volume picked since then
+stays. Prompts already open keep their style until reopened. Notifications
+and the program status inbox already open take the new style at once.
+Running extensions are told to fetch their config again; see [Reloading
+configuration](./develop/sdk/go.md#reloading-configuration).
 
 ### Restart
 
 Everything that belongs to the process or to the GUI window is built once at
 startup and needs a restart:
 
-- all `gui.*` settings: fonts, themes, ligatures, opacity, blur,
-  scroll multiplier, sound volume, key mapping, quick menu, app icon,
-  `gui.env`. `runectl screenshot` applies the themes, sound volume, quick menu
-  and app icon without one, and themes and `gui.env` variables added by a
-  package install are available right away (see below).
-- `log.output_path` and `log.level`
+- the `gui.*` settings other than the [appearance keys](#appearance-keys) and
+  `gui.env`: fonts, ligatures, opacity, blur, scroll multiplier, key mapping
+- `log_path` and `log_level`
 - `models.*` (the LLM router), `notifications.auto_close`, `telemetry.*`
 - `animations.*`, `workspace.home`, clipboard and macro settings
 - the configuration of the home screen shown when no workspace is open
@@ -173,11 +221,6 @@ file from scratch. The new window comes up with your edited `gui.*` settings
 while the current one keeps running, which makes it a convenient way to test
 fonts, themes and window settings. Everything else in the restart list is
 per-process too, so the new window picks those up as well.
-
-Installing a package applies its config the same way a save does: `gui.env`
-variables, the keys `themereload` covers, `sounds`, `acp` agents, newly added
-extensions and newly added tutorials take effect live, and a notification
-lists which keys are in effect now and which need a restart.
 
 ## Editor Modes
 

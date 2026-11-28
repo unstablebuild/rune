@@ -436,7 +436,8 @@ config = {
         # Image shown as the window icon on Linux and as the Dock and
         # Cmd-Tab icon on macOS while Rune runs: a GIF, JPEG, PNG or WebP
         # file, ideally square and at least 256 pixels wide. ~ and $VARS
-        # expand. `runectl screenshot` reloads it.
+        # expand. A save applies it; `configreload` and `runectl screenshot`
+        # also read the file again.
         # "app_icon":           "~/.config/rune/icon.png",
         # Themes available to `default_theme` and the `guitheme` command.
         "themes":               GUI_THEMES,

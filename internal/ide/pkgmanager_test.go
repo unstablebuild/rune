@@ -853,7 +853,7 @@ func TestEditorAppliesNothingWhenItsConfigIsReadAgainUnchanged(t *testing.T) {
 	h := newRestartHostWithConfig(t, "browser:\n  icons:\n    default: d\n"+
 		"    terminal: t\n    directory: D\n    open_directory: O\n")
 	e := h.start(t, launch{})
-	change, _, err := e.workspaceHandler.applyConfigChange("test")
+	change, _, err := e.workspaceHandler.applyConfigChange(configChangeRequest{source: "test"})
 	require.NoError(t, err)
 	assert.Nil(t, change.New, "starting leaves the config in effect as the file has it")
 }

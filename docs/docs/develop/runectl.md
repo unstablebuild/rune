@@ -77,41 +77,9 @@ image=$(runectl screenshot)
 a newline. It waits up to five seconds for a new complete image. Errors go
 to stderr with a nonzero exit status and no path on stdout.
 
-Before the capture, Rune reads its config file again and applies these
-keys to every open workspace, as `themereload` does:
-
-- `browser.window_manager`: `frame_attr`, `focus_frame_attr`,
-  `frame_charset`, `focus_frame_charset`, `floating_frame_charset`,
-  `focus_floating_frame_charset`, `focus_window_bar_charset`, `scroll_bar_attr`,
-  `scroll_bar_charset`, `focus_scroll_bar_charset`, `scroll_bar_char`,
-  `scroll_bar_hover_char`, `background_attr`, `focus_background_attr`,
-  `background_graphics`, `focus_background_graphics`, `window_bar`,
-  `window_bar_charset`, `close_icon` and `close_icon_attr`;
-- `browser.frameunion_charset`;
-- `browser`: `focus_tab_attr`, `non_focus_tab_attr`, `focus_tab_icon_attr`,
-  `non_focus_tab_icon_attr`, `focus_tab_highlight_attr`, `hover_tab_attr`,
-  `focus_tab_highlight_char`, `tab_images`,
-  `focus_tab_highlight_graphics` and `tab_sounds`;
-- `browser.prompt`: `text_attr`, `highlight_attr`, `hover_attr`,
-  `clicked_attr`, `background_attr`, `field_attr`, `focus_field_attr`,
-  `placeholder_attr` and `images`;
-- `command.frame_charset`, `command.separator_charset` and
-  `command.show_manual`;
-- `editor.status_bar`: `layout`, `background_attr`,
-  `foreground_error_attr` and `focus`;
-- `gui`: `quick_menu`, `quick_menu_sounds`, `themes`, `default_theme`,
-  `sound_volume` and [`app_icon`](../config.md#gui);
-- `notifications`: `attr`, `background_attr`, `frame_charset`, `padding`,
-  `progress_bar` and `progress_format`;
-- `program_status`, every key;
-- `terminal.bell`;
-- `workspace`: `wallpaper_shader`, `wallpaper_image`, `wallpaper_image_ascii`,
-  `wallpaper_ascii`, `wallpaper`, `wallpaper_attr`,
-  `wallpaper_background_attr`, `wallpaper_density_characters`, their
-  `focus_` versions such as `focus_wallpaper_image`,
-  `focus_tab_highlight_char`, `tab_images`,
-  `focus_tab_highlight_graphics` and `tab_sounds`;
-- `sounds`.
+Before the capture, Rune reads its config file again and applies the
+[appearance keys](../config.md#appearance-keys) to every open workspace,
+even when the config did not change.
 
 The capture cannot show `gui.app_icon`: the desktop draws the icon outside
 Rune's output, so look for it in the taskbar, the window title or the Dock.
@@ -125,11 +93,7 @@ charsets. Remove an optional key and capture again to restore its shared
 fallback on existing floating windows; `{}` instead keeps an explicit
 override with inherited slots. Set a graphics slot to `""` to clear its image.
 Check both focused and unfocused floats and confirm tiled frames stay unchanged.
-`gui.default_theme` and `gui.sound_volume` apply only when they differ
-from the values Rune read last, so a theme or volume picked since then
-stays. Prompts already open keep their style until reopened. Other keys
-still take `workspacereload` or a restart. Notifications and the program
-status inbox already open take the new style at once.
+Other keys still take `workspacereload` or a restart.
 
 Rune also serves the new config to its extensions and, on macOS and
 Linux, sends each running extension process `SIGUSR2`. When it signalled

@@ -222,7 +222,7 @@ frame_charset:
   Rune expands `$RUNE_DATADIR` and no other variable. The wallpaper and the
   app icon take plain paths instead. A URI Rune cannot parse rejects its whole
   `graphics` table.
-- Rune caches images by URI. `themereload` and `runectl screenshot` read them
+- Rune caches images by URI. `configreload` and `runectl screenshot` read them
   again, so you can edit an image in place while you iterate.
 - In a terminal, and wherever an image fails to load, Rune draws the
   characters. Violet Ledger keeps rounded box-drawing characters under its
@@ -651,7 +651,7 @@ present override resolved from those defaults. A graphics slot set to `""`
 explicitly clears its inherited image; it is not merged back at draw time.
 Invalid optional tables report config errors and fall back to the shared style.
 
-Run `runectl screenshot` or `themereload` after edits. Both refresh these image
+Run `runectl screenshot` or `configreload` after edits. Both refresh these image
 URIs, including files overwritten in place, and restyle existing floats.
 Inspect a focused and an unfocused float and the unchanged tiled frames.
 Remove the optional keys and capture again to restore shared styling; use
@@ -986,12 +986,12 @@ like under the active theme.
 
 ## Seeing your changes
 
-Rune does not watch your config file. After saving it, how you apply a change
-depends on the key:
+Rune watches your config file and the files it includes. When you save one,
+how a change applies depends on the key:
 
 | Keys | How they apply |
 | --- | --- |
-| Window frames, the scroll bar and window bar, tab bar colors and images, the command prompt frame, dialogs, the editor status bar, notifications, the program status inbox, the quick menu, the wallpaper, themes and sounds. Rune Agent's status bar and composer. | Run `themereload`, or [`runectl screenshot`](../develop/runectl.md#screenshots). Both update every open workspace in place. |
+| Window frames, the scroll bar and window bar, tab bar colors and images, the command prompt frame, dialogs, the editor status bar, notifications, the program status inbox, the quick menu, the wallpaper, themes and sounds. Rune Agent's status bar and composer. | Save the config, or run `configreload`, which also reads again an image you overwrote at the same path. Either updates every open workspace in place. See [Appearance keys](../config.md#appearance-keys). |
 | Code colors, the gutter, the end-of-file hatch, search matches, the command prompt list, dirty-tab colors, tab icons, dimming, `frame`, the terminal program bar, and Rune Agent's messages. | Run `workspacereload`. |
 | Fonts and cell spacing, the workspace bar, `notifications.auto_close`, and every animation. | Restart Rune, or open a fresh process with `guiwindownew`. |
 
@@ -1870,9 +1870,9 @@ command. Its keys live under `command`:
 | `element_attr` | The suggestions. | `workspacereload` |
 | `matched_text_attr` | The letters of each suggestion that match what you typed. | `workspacereload` |
 | `focus_element_attr` | The suggestion you moved to in the list. | `workspacereload` |
-| `frame_charset` | The prompt's frame, in place of the window frame. Slots you leave out keep the window's. | `themereload` |
-| `separator_charset` | The `left` and `right` ends of the separator above the manual, and optionally `horizontal_left` and `horizontal_right`. | `themereload` |
-| `show_manual` | `false` hides the manual. | `themereload` |
+| `frame_charset` | The prompt's frame, in place of the window frame. Slots you leave out keep the window's. | Saving the config |
+| `separator_charset` | The `left` and `right` ends of the separator above the manual, and optionally `horizontal_left` and `horizontal_right`. | Saving the config |
+| `show_manual` | `false` hides the manual. | Saving the config |
 
 The prompt's frame takes its color from `browser.window_manager.frame_attr`.
 
@@ -2230,7 +2230,7 @@ The composer's frame and the status bar also take images. See
 
 ### Applying agent styles
 
-`themereload` and `runectl screenshot` apply `status_bar`,
+Saving the config, `configreload` and `runectl screenshot` apply `status_bar`,
 `input_box_frame_charset` and its images, `input_box_attr`,
 `input_box_frame_attr` and `input_background_color` to the chats already
 open. The other keys apply after `workspacereload`.

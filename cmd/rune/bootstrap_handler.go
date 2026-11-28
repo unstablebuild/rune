@@ -63,8 +63,8 @@ import (
 )
 
 const (
-	cmdThemeReload = "themereload"
-	cmdScreenshot  = "screenshot"
+	cmdConfigReload = "configreload"
+	cmdScreenshot   = "screenshot"
 )
 
 type bootstrapPrompter interface {
@@ -548,8 +548,8 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 	if err := b.subscribeQuickMenuCommand(i); err != nil {
 		errs = append(errs, fmt.Errorf("subscribe quick menu command: %w", err))
 	}
-	if err := b.subscribeThemeReloadCommand(i); err != nil {
-		errs = append(errs, fmt.Errorf("subscribe theme reload command: %w", err))
+	if err := b.subscribeConfigReloadCommand(i); err != nil {
+		errs = append(errs, fmt.Errorf("subscribe config reload command: %w", err))
 	}
 	if err := b.subscribeScreenshotCommand(i); err != nil {
 		errs = append(errs, fmt.Errorf("subscribe screenshot command: %w", err))
@@ -665,30 +665,20 @@ func (b *bootstrapHandler) installHUD(
 	return b.applyHUD(i, hud, assets)
 }
 
-// subscribeThemeReloadCommand registers on i the command that applies the
-// HUD of the config file without a screenshot.
-func (b *bootstrapHandler) subscribeThemeReloadCommand(i *ide.IDE) error {
+// subscribeConfigReloadCommand registers on i the command that applies
+// the config file as saving it does, even when it did not change.
+func (b *bootstrapHandler) subscribeConfigReloadCommand(i *ide.IDE) error {
 	man := textapi.CommandManual{
-		Name: cmdThemeReload,
-		Summary: "Reads the config file again and restyles every open workspace " +
-			"without reopening it: window frames, scroll bars and window bars; " +
-			"frame unions; prompts and their buttons; the command prompt frame, " +
-			"separator and manual; the editor and extension status bars; the " +
-			"wallpaper; sounds, the terminal bell and program status sounds; and " +
-			"the GUI quick menu, themes and app icon, and its default theme and " +
-			"sound volume when they changed. Images those keys name are read " +
-			"again. Other settings need workspacereload or a restart.",
+		Name: cmdConfigReload,
+		Summary: "Reads the config file and the files it includes again and applies " +
+			"what changed that the running Rune can, as saving the config does: the " +
+			"appearance of every open workspace, `gui.env`, sounds, agents, and new " +
+			"extensions and tutorials. It reads again every image the config names, " +
+			"even when nothing changed. A notification lists the changes in effect " +
+			"and those that take workspacereload or a restart.",
 	}
 	handler := func(context.Context, textapi.Command) error {
-		go debug.CapturePanicReport(func() {
-			hud, assets, err := b.loadHUD(i)
-			ok := b.scheduleNextTick(func() {
-				b.installHUD(i, hud, assets, err)
-			})
-			if !ok {
-				log.Errorf("%s: could not queue UI event", cmdThemeReload)
-			}
-		})
+		go debug.CapturePanicReport(i.ReloadConfig)
 		return nil
 	}
 	return i.SubscribeCommand(man, text.FuncCommandHandler(handler, nil))
@@ -700,9 +690,10 @@ func (b *bootstrapHandler) subscribeScreenshotCommand(i *ide.IDE) error {
 	man := textapi.CommandManual{
 		Name: cmdScreenshot,
 		Summary: fmt.Sprintf("Takes a screenshot and saves it to %s. With --reload, it "+
-			"first reads the config file again and applies what themereload does, "+
-			"and a caller that waits on the command, such as an alias, waits for "+
-			"the screenshot.", filepath.Join(b.dataDir, "screenshots")),
+			"first reads the config file again and applies its appearance keys, "+
+			"reading again every image they name. A caller that waits on the "+
+			"command, such as an alias, waits for the screenshot.",
+			filepath.Join(b.dataDir, "screenshots")),
 		Synopsis: "[--reload]",
 	}
 	handler := func(ctx context.Context, cmd textapi.Command) error {

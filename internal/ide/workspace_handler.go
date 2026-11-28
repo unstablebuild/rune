@@ -814,7 +814,7 @@ func (h *workspaceManagerHandler) init(
 	h.homeURI = homeDirUri
 	h.homeWorkspace = homeWorkspace
 	h.configWatcher = newConfigWatcher(homeWorkspace, func() {
-		h.configChanged("file saved")
+		h.configChanged(configChangeRequest{source: "file saved"})
 	})
 	h.configWatcher.set(cfg.watchedFiles())
 	h.setReleaseManager(releaseManager)
@@ -1648,14 +1648,31 @@ func (h *workspaceManagerHandler) startInstalledExtensions(cfg ideConfig, ids []
 type configChangeState struct {
 	mu      sync.Mutex
 	running bool
-	// rerun is the source of the call that arrived during a run, "" for
+	// rerun is what the calls that arrived during a run ask for, zero for
 	// none.
-	rerun string
+	rerun configChangeRequest
 	// lastApplied is the config tree the process runs with.
 	lastApplied map[string]any
 	// lastShaders is the source of each shader file lastApplied names, by
 	// path, as readShaderSources reads them.
 	lastShaders map[string][]byte
+}
+
+// configChangeRequest asks configChanged to apply the user config.
+type configChangeRequest struct {
+	// source says what changed the config, for the notice. It is never
+	// empty.
+	source string
+	// force applies the config even when it did not change, which reads
+	// the images it names again, and notifies what that did either way.
+	force bool
+}
+
+// merge returns the request that asks for what r and then next do: the
+// source of next, forced when either is.
+func (r configChangeRequest) merge(next configChangeRequest) configChangeRequest {
+	next.force = next.force || r.force
+	return next
 }
 
 // packageInstalled has the symbol index of every open workspace scan
@@ -1673,24 +1690,24 @@ func (h *workspaceManagerHandler) packageInstalled() {
 
 // configChanged reads the user config again and puts what differs from
 // the one in effect into effect, as far as the running process can,
-// then tells the user what did and did not take. source says what
-// changed the config, for the notice. It must not run on the event
-// loop; it may run on any goroutine, and concurrent calls coalesce.
-func (h *workspaceManagerHandler) configChanged(source string) {
+// then tells the user what did and did not take, as req asks. It must
+// not run on the event loop; it may run on any goroutine, and concurrent
+// calls coalesce into one run that asks for what they all do.
+func (h *workspaceManagerHandler) configChanged(req configChangeRequest) {
 	s := &h.configChange
 	s.mu.Lock()
 	if s.running {
-		s.rerun = source
+		s.rerun = s.rerun.merge(req)
 		s.mu.Unlock()
 		return
 	}
 	s.running = true
 	s.mu.Unlock()
 	for {
-		h.runConfigChange(source)
+		h.runConfigChange(req)
 		s.mu.Lock()
-		source, s.rerun = s.rerun, ""
-		if source == "" {
+		req, s.rerun = s.rerun, configChangeRequest{}
+		if req == (configChangeRequest{}) {
 			s.running = false
 			s.mu.Unlock()
 			return
@@ -1699,27 +1716,22 @@ func (h *workspaceManagerHandler) configChanged(source string) {
 	}
 }
 
-func (h *workspaceManagerHandler) runConfigChange(source string) {
-	notifications := h.notifications.current()
-	change, result, err := h.applyConfigChange(source)
-	if err != nil {
-		_, _ = notifications.Notify(browserapi.LevelError, "Config changed (%s): %v", source, err)
-	}
-	if change.New != nil {
-		notifyConfigChange(notifications, change, result)
-	}
+func (h *workspaceManagerHandler) runConfigChange(req configChangeRequest) {
+	change, result, err := h.applyConfigChange(req)
+	notifyConfigChange(h.notifications.current(), req, change, result, err)
 }
 
 // applyConfigChange reads the config again and applies what differs from
-// the one in effect. It returns the change it applied, zero when the
-// config did not change or did not load, and what it made live.
-func (h *workspaceManagerHandler) applyConfigChange(source string) (
+// the one in effect, or all it applies of a change when req is forced.
+// It returns the change it applied, zero when the config did not load or
+// did not change and req is not forced, and what it made live.
+func (h *workspaceManagerHandler) applyConfigChange(req configChangeRequest) (
 	ConfigChange, ConfigChangeResult, error,
 ) {
 	cfg, err := h.reloadConfig()
 	if err != nil {
 		// The previous set of files stays watched, so the fix is seen.
-		return ConfigChange{}, ConfigChangeResult{}, fmt.Errorf("load config: %w", err)
+		return ConfigChange{}, ConfigChangeResult{}, err
 	}
 	if h.configWatcher != nil {
 		h.configWatcher.set(cfg.watchedFiles())
@@ -1728,10 +1740,10 @@ func (h *workspaceManagerHandler) applyConfigChange(source string) (
 	shaders := readShaderSources(shaderFiles)
 	s := &h.configChange
 	s.mu.Lock()
-	change := ConfigChange{Old: s.lastApplied, New: cfg.cfg, Source: source,
+	change := ConfigChange{Old: s.lastApplied, New: cfg.cfg, Source: req.source,
 		Files: changedShaderKeys(shaderFiles, s.lastShaders, shaders)}
 	s.mu.Unlock()
-	if len(change.Files) == 0 && reflect.DeepEqual(change.Old, change.New) {
+	if !req.force && len(change.Files) == 0 && reflect.DeepEqual(change.Old, change.New) {
 		return ConfigChange{}, ConfigChangeResult{}, nil
 	}
 
@@ -1774,14 +1786,36 @@ func (h *workspaceManagerHandler) applyConfigChange(source string) (
 	return change, result, errs
 }
 
-// notifyConfigChange tells the user which of the paths change touched
-// are in effect and which take workspacereload or a restart.
+// notifyConfigChange tells the user what applying the config as req
+// asks did, as applyConfigChange returned it: err, and which of the paths
+// change touched are in effect and which take workspacereload or a
+// restart. A forced req is notified even when nothing changed.
 func notifyConfigChange(
-	notifications browserapi.Notifications, change ConfigChange,
-	result ConfigChangeResult,
+	notifications browserapi.Notifications, req configChangeRequest,
+	change ConfigChange, result ConfigChangeResult, err error,
 ) {
-	level, msg, ok := change.summarize(result.LivePaths).
-		notice(fmt.Sprintf("Config changed (%s)", change.Source))
+	prefix := fmt.Sprintf("Config changed (%s)", req.source)
+	if req.force {
+		prefix = "Config reloaded"
+	}
+	loaded := change.New != nil
+	switch {
+	case err == nil:
+	case loaded:
+		_, _ = notifications.Notify(browserapi.LevelError, "%s: %v", prefix, err)
+	case req.force:
+		_, _ = notifications.Notify(browserapi.LevelError, "Could not reload the config: %v", err)
+	default:
+		_, _ = notifications.Notify(browserapi.LevelError, "%s: load config: %v", prefix, err)
+	}
+	if !loaded {
+		return
+	}
+	level, msg, ok := change.summarize(result.LivePaths).notice(prefix)
+	if !ok && req.force {
+		level, msg, ok = browserapi.LevelSuccess, prefix+". No changes since it was last "+
+			"applied; the images it names were read again.", true
+	}
 	if ok {
 		_, _ = notifications.Notify(level, "%s", msg)
 	}

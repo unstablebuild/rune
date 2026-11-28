@@ -732,7 +732,7 @@ browser:
 ```
 
 Create the assets and merge only the requested keys into the staged version's
-config. A screenshot and `themereload` refresh every optional image URI, even
+config. A screenshot and `configreload` refresh every optional image URI, even
 when overwritten at the same path. Removing an optional key restores its
 shared fallback on existing floats on the next capture; removing just a slot
 restores inheritance, while `""` explicitly clears it. Inspect focused and

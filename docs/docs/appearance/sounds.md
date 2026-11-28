@@ -102,8 +102,8 @@ terminal:
 config["terminal"]["bell"] = "ding"
 ```
 
-A change to `terminal.bell` applies after `workspacereload`, or to every open
-terminal on the next `runectl screenshot`.
+A change to `terminal.bell` applies to every open terminal when you save the
+config.
 
 ## Program status
 
@@ -134,7 +134,7 @@ config["gui"]["quick_menu_sounds"] = {"hover": "ding", "click": "success"}
   native macOS quick menu plays none.
 - Rune reports an unknown sound name as a config error, and that event plays
   nothing.
-- A change applies after restarting Rune, or on the next `runectl screenshot`.
+- A change applies when you save the config.
 
 ## Tabs
 
@@ -162,7 +162,7 @@ config["workspace"]["tab_sounds"] = {"click": "success"}
 - A tab is clicked when you release the button over the tab you pressed.
 - Rune reports an unknown sound name as a config error, and that event plays
   nothing.
-- A change applies after `themereload`, or on the next `runectl screenshot`.
+- A change applies when you save the config.
 
 ## Play a sound from an alias
 
@@ -224,9 +224,8 @@ To change the volume for the current session, use `guivolume`:
 | `guivolume decrease` | lowers the volume by 10% and unmutes |
 | `guivolume mute` | mutes, or unmutes at the previous volume |
 
-A change to `gui.sound_volume` applies after restarting Rune, or on the next
-`runectl screenshot`. The screenshot leaves a volume set with `guivolume`
-alone as long as `gui.sound_volume` itself is unchanged.
+A change to `gui.sound_volume` applies when you save the config. A volume set
+with `guivolume` stays as long as `gui.sound_volume` itself is unchanged.
 
 Sounds play in the Rune window. With `rune --tui`, every sound rings the
 bell of the terminal Rune runs in instead, and that terminal's settings

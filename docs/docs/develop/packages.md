@@ -308,8 +308,9 @@ The keys layer like any other: each included file adds to what the files
 before it set, and the user's own values stay on top. Rune does not start an
 extension that has no `path`, so if the extension isn't installed yet, its
 config waits until a package installs it and adds the `path`. An extension
-reads the new config when it starts, or sooner if it reloads its config on
-`themereload`, as Rune Agent does for its status bar and compose box frame.
+reads the new config when it starts, or sooner if it [reloads its
+config](./sdk/go.md#reloading-configuration) when Rune signals a config
+change, as Rune Agent does for its status bar and compose box frame.
 
 ### Registering a tutorial
 

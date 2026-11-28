@@ -133,7 +133,7 @@ func (m *localPkgManager) init(
 		idepkg.WithFrameCharSet(fcs),
 		idepkg.WithEditorMode(editorMode),
 		idepkg.WithAfterConfigWrite(func(pkgID string) {
-			wh.configChanged("package " + pkgID)
+			wh.configChanged(configChangeRequest{source: "package " + pkgID})
 		}),
 		idepkg.WithAfterInstall(func(string) { wh.packageInstalled() }),
 	}

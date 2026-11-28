@@ -243,6 +243,14 @@ func (i *IDE) ApplyHUD(hud *HUD) (applied bool, signalled int) {
 	return i.workspaceHandler.applyHUD(hud)
 }
 
+// ReloadConfig reads the config file and the files it includes again and
+// applies what the running process can of it, as saving the config does,
+// but even when nothing changed, which reads again the images it names.
+// It notifies what took effect. It must not run on the event loop.
+func (i *IDE) ReloadConfig() {
+	i.workspaceHandler.configChanged(configChangeRequest{source: "configreload", force: true})
+}
+
 // Sounds returns the player for the sounds defined in the `sounds`
 // section of the user config, the packages merged into it, and the
 // built-in sounds.
