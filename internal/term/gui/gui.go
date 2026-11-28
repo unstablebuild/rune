@@ -115,6 +115,13 @@ type GUI struct {
 	// outlive the renderer, which a resize replaces.
 	shaders     *shaderdevice.Device
 	shaderTheme shaderdevice.Theme
+	// shaderClock tells which frames are due of the animations shaders
+	// plays, shaderDue is when the next of them is, zero when it is not
+	// known, and shaderTimer wakes the loop for it, setting shaderWoken.
+	shaderClock func() time.Time
+	shaderDue   time.Time
+	shaderTimer *time.Timer
+	shaderWoken atomic.Bool
 
 	originalColorValues map[tcell.Color]int32
 	originalValuesColor map[int32]tcell.Color
@@ -314,6 +321,7 @@ func newGUI(handler tui.Handler, offscreen *offscreenSize, options []Option) (*G
 		setAppIcon:       showAppIcon,
 	}
 	ret.shaders = shaderdevice.New(ret.renderCells)
+	ret.shaderClock = time.Now
 	ret.input = newInput(ret.fontManager)
 	ret.mouse = newMouse(ret.fontManager)
 	ret.drag = newDragPoller(ret.mouse)
@@ -410,6 +418,9 @@ func (g *GUI) Close() error {
 		g.runAcceptedUserFuncs()
 		g.cancelCtx()
 		g.cursorEffect.close()
+		if g.shaderTimer != nil {
+			g.shaderTimer.Stop()
+		}
 		g.shaders.Close()
 		if g.renderer != nil {
 			g.renderer.deallocate()
@@ -630,6 +641,15 @@ func (g *GUI) Update() error {
 	g.pendingEvents = append(g.pendingEvents, g.mouse.processMouse()...)
 	g.pendingEvents = g.input.processEvents(g.pendingEvents)
 	g.pendingEvents = append(g.pendingEvents, g.processWindowClosed()...)
+	// A shader runs under the UI lock, as in the Draw that placed it. The
+	// loop also wakes between the frames of one that plays, and those
+	// ticks leave the lock to whoever waits for it.
+	if woken := g.shaderWoken.Swap(false); g.shaders.Playing() &&
+		(woken || !g.shaderClock().Before(g.shaderDue)) {
+		g.mu.Lock()
+		g.playShaders()
+		g.mu.Unlock()
+	}
 	needsDraw := g.needsDraw
 
 	// Underlines must appear and disappear on the modifier alone, with no
@@ -1019,6 +1039,40 @@ func (g *GUI) drawHandler(ctx context.Context) {
 	g.needsDraw = false
 	g.needsRender = true
 	g.links.invalidate()
+	g.playShaders()
+}
+
+// playShaders renders the frames now due of the animations the last draw
+// left the device playing, such as a wallpaper's, and wakes the loop when
+// the next is due. The window is rendered again with them, but nothing is
+// drawn: a frame costs no draw of the windows around it. A draw follows
+// only an animation that stopped, for its component to see that it did.
+func (g *GUI) playShaders() {
+	now := g.shaderClock()
+	changed, stopped, next := g.shaders.Advance(now)
+	g.needsRender = g.needsRender || changed
+	if stopped {
+		g.needsDraw = true
+		g.scheduleFrame()
+	}
+	g.shaderDue = next
+	if next.IsZero() {
+		return
+	}
+	wait := max(time.Millisecond, next.Sub(now))
+	if g.shaderTimer == nil {
+		g.shaderTimer = time.AfterFunc(wait, func() { debug.CapturePanicReport(g.wakeForShaders) })
+		return
+	}
+	g.shaderTimer.Reset(wait)
+}
+
+// wakeForShaders wakes the loop to play the shaders, whatever shaderClock
+// makes of the time by then: a clock that went back must not leave an
+// animation waiting for a wake that already came.
+func (g *GUI) wakeForShaders() {
+	g.shaderWoken.Store(true)
+	g.scheduleFrame()
 }
 
 func (g *GUI) resize(width, height int, deviceScale float64) {

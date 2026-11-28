@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/term"
 )
@@ -36,6 +37,18 @@ type Device interface {
 	// return the same Version. Frame.Src is valid until the next Render of
 	// key, the term.Image.Src contract.
 	Render(key term.ImageID, size image.Point, src *Snapshot, n Node) (Frame, error)
+}
+
+// Animator is a Device that plays the animations of generators by itself,
+// so that their frames cost no Draw of everything else on the screen.
+type Animator interface {
+	Device
+	// Animate renders the frame of a at now over size cells, as Render
+	// does over no src, and then renders the frames that follow into the
+	// same Frame.Src as they come due, with no Draw. It plays until a
+	// Draw goes by without an Animate of key at size, and asks for a Draw
+	// once a run that does not loop is over.
+	Animate(key term.ImageID, size image.Point, a Animation, now time.Time) (Frame, error)
 }
 
 // Snapshot is the rendering of a component, which a SourceNode stands for:

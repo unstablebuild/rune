@@ -25,6 +25,7 @@ import (
 	"image/draw"
 	"math"
 	"slices"
+	"time"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
 	"github.com/unstablebuild/rune-go-sdk/term"
@@ -101,6 +102,14 @@ type target struct {
 	cells     [][]term.Cell
 	images    []term.Image
 	used      bool
+	// area is the size in cells img was last rendered over.
+	area image.Point
+	// anim plays in img between draws while animated, which the last
+	// Animate of the target sets and a Render of it clears. played is
+	// the frame of anim that tree is.
+	anim     gshader.Animation
+	animated bool
+	played   int
 }
 
 type program struct {
@@ -122,7 +131,7 @@ type scratchTexture struct {
 	busy, used bool
 }
 
-var _ gshader.Device = (*Device)(nil)
+var _ gshader.Animator = (*Device)(nil)
 
 // New returns a Device with nothing allocated, that renders Snapshots with
 // cells. A nil cells renders none.
@@ -242,6 +251,9 @@ func (d *Device) Render(
 	d.markUsed(n)
 	k := targetKey{key: key, size: area}
 	t := d.targets[k]
+	if t != nil {
+		t.animated = false
+	}
 	if t != nil && t.tree != nil && t.gen == d.gen && gshader.Equal(t.tree, n) && t.renderedFrom(src) {
 		t.used = true
 		return t.frame(), nil
@@ -265,12 +277,78 @@ func (d *Device) Render(
 	if err := d.evalScaled(t.img, n, size); err != nil {
 		return gshader.Frame{}, err
 	}
-	t.tree, t.gen = n, d.gen
+	t.tree, t.gen, t.area = n, d.gen, size
 	t.keep(src)
 	t.version++
 	t.out.invalidate()
 	d.stats.renders++
 	return t.frame(), nil
+}
+
+// Animate satisfies gshader.Animator. Advance renders the frames that
+// follow.
+func (d *Device) Animate(
+	key term.ImageID, size image.Point, a gshader.Animation, now time.Time,
+) (gshader.Frame, error) {
+	frame, _, _ := a.At(now)
+	f, err := d.Render(key, size, nil, a.Shader.Shade(frame, a.Total, gshader.Source()))
+	if err != nil {
+		return gshader.Frame{}, err
+	}
+	t := d.targets[targetKey{key: key, size: d.pixels(size)}]
+	t.anim, t.animated, t.played = a, true, frame
+	return f, nil
+}
+
+// Playing reports whether the last draw left an animation for Advance to
+// play.
+func (d *Device) Playing() bool {
+	for _, t := range d.targets {
+		if t.animated {
+			return true
+		}
+	}
+	return false
+}
+
+// Advance renders, in place, the frame at now of each animation the last
+// draw left playing, outside a draw. It reports whether a rendering
+// changed, which the window must show; whether an animation stopped, by
+// its run ending or by failing, which a draw must see; and when the next
+// frame of those still playing is due, zero when none is.
+func (d *Device) Advance(now time.Time) (changed, stopped bool, next time.Time) {
+	for _, t := range d.targets {
+		// A rendering of another generation waits for the draw that
+		// follows what changed the theme or the cells' size.
+		if !t.animated || t.gen != d.gen {
+			continue
+		}
+		frame, due, over := t.anim.At(now)
+		if over {
+			t.animated, stopped = false, true
+			continue
+		}
+		if next.IsZero() || due.Before(next) {
+			next = due
+		}
+		if frame == t.played {
+			continue
+		}
+		t.played = frame
+		if n := t.anim.Shader.Shade(frame, t.anim.Total, gshader.Source()); !gshader.Equal(t.tree, n) {
+			if err := d.evalScaled(t.img, n, t.area); err != nil {
+				// The draw renders it again, and gets the error.
+				t.animated, t.tree, stopped = false, nil, true
+				continue
+			}
+			t.tree = n
+			t.version++
+			t.out.invalidate()
+			d.stats.renders++
+			changed = true
+		}
+	}
+	return changed, stopped, next
 }
 
 // readsSource reports whether evaluating n reads a SourceNode: one under

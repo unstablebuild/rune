@@ -410,6 +410,90 @@ func TestComponentDoesNotTickWithoutADraw(t *testing.T) {
 	assert.Empty(t, clk.timers, "nor when the device fails")
 }
 
+// animator is a device that plays animations, and records those it is
+// given to play.
+type animator struct {
+	gshadertest.Device
+	animations []gshader.Animation
+	at         []time.Time
+}
+
+func (a *animator) Animate(
+	key term.ImageID, size image.Point, anim gshader.Animation, now time.Time,
+) (gshader.Frame, error) {
+	a.animations = append(a.animations, anim)
+	a.at = append(a.at, now)
+	frame, _, _ := anim.At(now)
+	return a.Render(key, size, nil, anim.Shader.Shade(frame, anim.Total, gshader.Source()))
+}
+
+func TestComponentLeavesItsFramesToAnAnimator(t *testing.T) {
+	start := time.Unix(100, 0)
+	tests := []struct {
+		name string
+		root bool
+		cfg  gshader.Config
+		// later is how long after the first Draw the second one is.
+		later          time.Duration
+		wantAnimations int
+		wantTimers     int
+		wantProgress   float32
+	}{
+		{
+			name:           "a generator asks for no Draw",
+			cfg:            gshader.Config{FPS: 10, Duration: time.Second, Loop: true},
+			later:          300 * time.Millisecond,
+			wantAnimations: 2,
+			wantProgress:   0.3,
+		},
+		{
+			name:         "a component with a root asks for the Draw of each frame",
+			root:         true,
+			cfg:          gshader.Config{FPS: 10, Duration: time.Second, Loop: true},
+			later:        300 * time.Millisecond,
+			wantTimers:   1,
+			wantProgress: 0.3,
+		},
+		{name: "a still has none to play"},
+		{
+			name:           "a run that is over is rendered on its last frame",
+			cfg:            gshader.Config{FPS: 10, Duration: time.Second},
+			later:          2 * time.Second,
+			wantAnimations: 1,
+			wantProgress:   0.9,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clk := &clock{now: start}
+			dev := new(animator)
+			var root tui.Component
+			if tt.root {
+				root = component.NewString("hi")
+			}
+			sh := gshader.FromProgram(testProgram, nil)
+			tt.cfg.Interrupter = new(interrupter)
+			c := gshader.New(root, sh, tt.cfg)
+			clk.install(c)
+			c.Resize(4, 1)
+			w := &gshadertest.Writer{Ctx: gshader.ContextWithDevice(context.Background(), dev)}
+			c.Draw(w)
+			clk.now = start.Add(tt.later)
+			c.Draw(w)
+
+			require.Len(t, dev.animations, tt.wantAnimations)
+			for i, a := range dev.animations {
+				assert.Equal(t, gshader.Animation{Shader: sh, Start: start, FPS: 10, Total: 10, Loop: tt.cfg.Loop}, a)
+				assert.Equal(t, start.Add(time.Duration(i)*tt.later), dev.at[i])
+			}
+			assert.Len(t, clk.timers, tt.wantTimers)
+			require.Len(t, dev.Calls, 2, "every Draw has its frame rendered")
+			assert.InDelta(t, tt.wantProgress, progressOf(t, dev.Calls[1].Node), 1e-6)
+			require.Len(t, w.Images, 2)
+		})
+	}
+}
+
 func TestComponentClose(t *testing.T) {
 	clk := &clock{now: time.Unix(100, 0)}
 	intr := new(interrupter)

@@ -20,6 +20,7 @@ import (
 	"image"
 	"image/color"
 	"testing"
+	"time"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/benchdraw"
@@ -373,6 +374,142 @@ func TestDeviceEvaluatesEveryNode(t *testing.T) {
 				assert.Equal(t, image.Rect(0, 0, 80, 80), f.Src.Bounds(), "a root of another size is scaled to the area")
 			})
 			assert.Equal(t, tt.wantPasses, d.stats.passes)
+		})
+	}
+}
+
+// shaderFunc is a gshader.Shader of the frames a function makes.
+type shaderFunc func(frame, total int) gshader.Node
+
+func (f shaderFunc) Shade(frame, total int, _ gshader.Node) gshader.Node { return f(frame, total) }
+
+// advance runs d.Advance at now in a benchdraw frame, outside a draw of d.
+func advance(t *testing.T, d *Device, now time.Time) (changed, stopped bool, next time.Time) {
+	t.Helper()
+	benchdraw.BeginFrame(t)
+	defer benchdraw.EndFrame(t)
+	return d.Advance(now)
+}
+
+func TestDeviceAnimatePlaysBetweenDraws(t *testing.T) {
+	d := newDevice(t)
+	key := term.NewImageID()
+	start := time.Unix(100, 0)
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	var shaded []int
+	anim := gshader.Animation{
+		Shader: shaderFunc(func(frame, total int) gshader.Node {
+			shaded = append(shaded, frame)
+			return gshader.Run(gen, gshader.Uniforms{"Progress": gshader.Progress(frame, total)})
+		}),
+		Start: start, FPS: 10, Total: 10, Loop: true,
+	}
+	animate := func(now time.Time) (f gshader.Frame) {
+		frame(t, d, px, black, func() {
+			var err error
+			f, err = d.Animate(key, area, anim, now)
+			require.NoError(t, err)
+		})
+		return f
+	}
+
+	require.False(t, d.Playing())
+	first := animate(at(0))
+	assert.Equal(t, uint64(1), first.Version)
+	assert.True(t, d.Playing())
+	target := d.targets[targetKey{key: key, size: image.Pt(80, 80)}]
+
+	changed, stopped, next := advance(t, d, at(50))
+	assert.False(t, changed, "a frame that is not due yet")
+	assert.False(t, stopped)
+	assert.Equal(t, at(100), next)
+	assert.Equal(t, []int{0}, shaded, "is not asked for")
+
+	changed, _, next = advance(t, d, at(120))
+	assert.True(t, changed, "a frame that is due")
+	assert.Equal(t, at(200), next)
+	assert.Equal(t, []int{0, 1}, shaded)
+	assert.Equal(t, first, gshader.Frame{Src: target.out, ID: target.id, Version: 1}, "is rendered into the same picture")
+	assert.Equal(t, uint64(2), target.version)
+	assert.Equal(t, 2, d.stats.renders)
+
+	again := animate(at(130))
+	assert.Equal(t, uint64(2), again.Version, "a draw at the frame it plays renders nothing")
+	assert.Equal(t, 2, d.stats.renders)
+	changed, _, _ = advance(t, d, at(1010))
+	assert.True(t, changed, "and it keeps playing, around the loop")
+	assert.Equal(t, 0, shaded[len(shaded)-1])
+
+	frame(t, d, px, black, func() { render(t, d, key, area, gshader.Run(gen, tintRed)) })
+	assert.False(t, d.Playing(), "a draw that renders it stops it")
+	renders := d.stats.renders
+	changed, stopped, next = advance(t, d, at(2000))
+	assert.Equal(t, []any{false, false, time.Time{}}, []any{changed, stopped, next})
+	assert.Equal(t, renders, d.stats.renders)
+}
+
+func TestDeviceAnimateStops(t *testing.T) {
+	start := time.Unix(100, 0)
+	progress := func(frame, total int) gshader.Node {
+		return gshader.Run(gen, gshader.Uniforms{"Progress": gshader.Progress(frame, total)})
+	}
+	tests := []struct {
+		name string
+		loop bool
+		sh   shaderFunc
+		// between runs after the draw that animates, before Advance.
+		between     func(t *testing.T, d *Device)
+		wantChanged bool
+		wantStopped bool
+		wantPlaying bool
+		wantErr     string
+	}{
+		{name: "playing", loop: true, sh: progress, wantChanged: true, wantPlaying: true},
+		{name: "a run that is over asks for a draw", sh: progress, wantStopped: true},
+		{
+			name: "a draw that does not place it", loop: true, sh: progress,
+			between: func(t *testing.T, d *Device) { frame(t, d, px, black, func() {}) },
+		},
+		{
+			// The draw that follows renders it for the new theme.
+			name: "a theme that changed waits for a draw", loop: true, sh: progress,
+			between:     func(_ *testing.T, d *Device) { d.Invalidate() },
+			wantPlaying: true,
+		},
+		{
+			name: "a frame that fails asks for a draw, which gets the error", loop: true,
+			sh: func(frame, total int) gshader.Node {
+				if frame == 0 {
+					return progress(frame, total)
+				}
+				return gshader.Run(gen, gshader.Uniforms{"Tint": float32(1)})
+			},
+			wantStopped: true,
+			wantErr:     "generator.kage: uniform Tint",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newDevice(t)
+			anim := gshader.Animation{Shader: tt.sh, Start: start, FPS: 10, Total: 10, Loop: tt.loop}
+			frame(t, d, px, black, func() {
+				_, err := d.Animate(1, area, anim, start)
+				require.NoError(t, err)
+			})
+			if tt.between != nil {
+				tt.between(t, d)
+			}
+			later := start.Add(1500 * time.Millisecond)
+			changed, stopped, _ := advance(t, d, later)
+			assert.Equal(t, tt.wantChanged, changed, "changed")
+			assert.Equal(t, tt.wantStopped, stopped, "stopped")
+			assert.Equal(t, tt.wantPlaying, d.Playing(), "playing")
+			if tt.wantErr != "" {
+				frame(t, d, px, black, func() {
+					_, err := d.Animate(1, area, anim, later)
+					require.ErrorContains(t, err, tt.wantErr)
+				})
+			}
 		})
 	}
 }

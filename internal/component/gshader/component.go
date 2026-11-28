@@ -33,11 +33,12 @@ import (
 )
 
 // DefaultFPS is the frame rate of a Component whose Config sets none. At
-// 1920x1080, a frame of a full-window wallpaper costs the GUI about 80µs
-// on the CPU (gui's BenchmarkAnimatedWallpaper) and the built-in shaders
-// from 0.4 to 1.9ms on an Apple M-series GPU (kageshader's
-// BenchmarkBuiltins, under -tags e2e): at 30 frames a second, at most
-// about a sixteenth of each frame's time.
+// 1920x1080, a frame of a wallpaper costs the GUI about 35µs of its own
+// on the CPU (gui's BenchmarkWallpaperTile) and the built-in shaders from
+// 0.1 to 1.5ms on an Apple M-series GPU (kageshader's BenchmarkBuiltins,
+// under -tags e2e). Handing the frame to the GPU costs the CPU more than
+// either, about 1ms on Metal, which no benchmark here measures: at 30
+// frames a second, some 3% of a core.
 const DefaultFPS = 30
 
 // Config controls how a Component runs its shader.
@@ -84,8 +85,10 @@ type Config struct {
 //
 // An animation draws only when it is drawn: after each Draw it requests
 // the Draw of the next frame, once, so a component that is hidden stops
-// ticking until it is drawn again. Once a run that does not loop is over,
-// a Component with a root draws the root alone, and one without keeps
+// ticking until it is drawn again. A generator on a device that is an
+// Animator requests none: the device renders its frames for as long as
+// Draws keep placing it. Once a run that does not loop is over, a
+// Component with a root draws the root alone, and one without keeps
 // showing the last frame.
 type Component struct {
 	root          tui.Component
@@ -160,7 +163,22 @@ func (c *Component) Draw(w term.Writer) {
 		c.drawFallback(w, nil)
 		return
 	}
-	frame, total, next, over := c.frame()
+	var (
+		anim      Animation
+		now, next time.Time
+		frame     int
+		over      bool
+	)
+	total := 1
+	if c.cfg.Duration > 0 {
+		now = c.now()
+		anim = c.animation(now)
+		frame, next, over = anim.At(now)
+		total = anim.Total
+		if over {
+			c.finished.Store(true)
+		}
+	}
 	if over && c.root != nil {
 		c.root.Draw(w)
 		return
@@ -170,8 +188,18 @@ func (c *Component) Draw(w term.Writer) {
 	if c.cfg.Backdrop && c.root == nil && tcomponent.FrameBackdropFromContext(w.Context()) {
 		out = 1
 	}
-	f, err := device.Render(c.key, image.Pt(c.width+2*out, c.height+2*out), src,
-		c.shader.Shade(frame, total, Source()))
+	size := image.Pt(c.width+2*out, c.height+2*out)
+	animator, plays := device.(Animator)
+	plays = plays && c.root == nil && c.cfg.Duration > 0 && !over
+	var (
+		f   Frame
+		err error
+	)
+	if plays {
+		f, err = animator.Animate(c.key, size, anim, now)
+	} else {
+		f, err = device.Render(c.key, size, src, c.shader.Shade(frame, total, Source()))
+	}
 	if err != nil {
 		c.report(err)
 		c.drawFallback(w, src)
@@ -193,7 +221,7 @@ func (c *Component) Draw(w term.Writer) {
 	if out > 0 {
 		c.drawBackdrop(w, img)
 	}
-	if c.cfg.Duration > 0 && !over {
+	if c.cfg.Duration > 0 && !over && !plays {
 		c.arm(next)
 	}
 }
@@ -216,30 +244,18 @@ func (c *Component) drawBackdrop(w term.Writer, img term.Image) {
 	}
 }
 
-// frame returns the frame to show of total, when the next one is due and
-// whether a run that does not loop is over.
-func (c *Component) frame() (frame, total int, next time.Time, over bool) {
-	if c.cfg.Duration <= 0 {
-		return 0, 1, time.Time{}, false
-	}
-	now := c.now()
+// animation returns how c's shader plays, from now unless it started.
+func (c *Component) animation(now time.Time) Animation {
 	if c.start.IsZero() {
 		c.start = now
 	}
-	fps := float64(c.cfg.FPS)
-	total = max(1, int(c.cfg.Duration.Seconds()*fps))
-	played := int(max(0, now.Sub(c.start)).Seconds() * fps)
-	next = c.start.Add(time.Duration(float64(played+1) * float64(time.Second) / fps))
-	switch {
-	case c.cfg.Loop:
-		frame = played % total
-	case played >= total:
-		frame, over = total-1, true
-		c.finished.Store(true)
-	default:
-		frame = played
+	return Animation{
+		Shader: c.shader,
+		Start:  c.start,
+		FPS:    c.cfg.FPS,
+		Total:  max(1, int(c.cfg.Duration.Seconds()*float64(c.cfg.FPS))),
+		Loop:   c.cfg.Loop,
 	}
-	return frame, total, next, over
 }
 
 // drawRoot draws the root's cells to w and returns its rendering, nil
