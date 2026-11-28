@@ -5287,6 +5287,22 @@ func configErrs(errors map[string]error) map[string]string {
 	return errs
 }
 
+func TestConfigIconsLeavesTheConfigUntouched(t *testing.T) {
+	cfg := ideConfig{cfg: map[string]any{"browser": map[string]any{"icons": map[string]any{
+		"default": "d", "terminal": "t", "console": "c", "directory": "D",
+		"open_directory": "O", ".go": "g",
+	}}}, errors: map[string]error{}}
+	before := copyConfigValue(cfg.cfg)
+	want := text.IconSet{
+		Default: 'd', Terminal: 't', Shell: 'c', Directory: 'D', OpenDirectory: 'O',
+		Extensions: map[string]rune{".go": 'g'},
+	}
+	assert.Equal(t, want, cfg.icons())
+	assert.Equal(t, want, cfg.icons(), "a second read sees the same icons")
+	assert.Equal(t, before, cfg.cfg)
+	assert.Empty(t, cfg.errors)
+}
+
 func TestConfigWallpaperShader(t *testing.T) {
 	still, err := filepath.Abs("testdata/wallpaper_still.kage")
 	require.NoError(t, err)

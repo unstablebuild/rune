@@ -849,6 +849,15 @@ func TestEditorReloadsWhenAnIncludedFileChanges(t *testing.T) {
 	assert.Equal(t, state.lastApplied, cfg.cfg, "the config in effect follows the file")
 }
 
+func TestEditorAppliesNothingWhenItsConfigIsReadAgainUnchanged(t *testing.T) {
+	h := newRestartHostWithConfig(t, "browser:\n  icons:\n    default: d\n"+
+		"    terminal: t\n    directory: D\n    open_directory: O\n")
+	e := h.start(t, launch{})
+	change, _, err := e.workspaceHandler.applyConfigChange("test")
+	require.NoError(t, err)
+	assert.Nil(t, change.New, "starting leaves the config in effect as the file has it")
+}
+
 type launch struct {
 	name string
 	// inWorkspace launches as `rune <dir>` does.
@@ -900,6 +909,21 @@ func newRestartHost(t *testing.T) *restartHost {
 	e.drain()
 	e.stop(t)
 	h.takeChanges()
+	return h
+}
+
+// newRestartHostWithConfig returns a host with no packages whose user
+// config is config.
+func newRestartHostWithConfig(t *testing.T, config string) *restartHost {
+	t.Helper()
+	dir := t.TempDir()
+	h := &restartHost{
+		dir:        dir,
+		dataDir:    t.TempDir(),
+		configPath: filepath.Join(dir, "rune.yaml"),
+		rm:         idepkgtest.NewReleaseManager(idepkgtest.MakePackages(), idepkgtest.MakeBundles()),
+	}
+	h.writeConfig(t, config)
 	return h
 }
 

@@ -3038,6 +3038,10 @@ func (c ideConfig) icons() (ret text.IconSet) {
 	}
 
 	for k, v := range m {
+		switch k {
+		case "default", "directory", "open_directory", "terminal", "console":
+			continue
+		}
 		vstr, ok := v.(string)
 		if !ok {
 			c.errors[fmt.Sprintf("browser.icons.%s", k)] =
@@ -3082,7 +3086,6 @@ func (c ideConfig) getSpecialIcon(m map[string]any, key string) (ret rune) {
 	} else if iconStr != "" {
 		ret = []rune(iconStr)[0]
 	}
-	delete(m, key)
 	return
 }
 
