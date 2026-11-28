@@ -36,6 +36,71 @@ type ConfigChange struct {
 	// itself did not change.
 	Files  [][]string
 	Source string
+	// Progress shows the user how far applying the change got. It is
+	// never nil, and only to be used until the hook returns.
+	Progress Progress
+}
+
+// Progress is told how far some work got. Its methods may be called from
+// any goroutine, one at a time.
+type Progress interface {
+	// Report says that done of total units of work are, described by
+	// message. done is at most total; a zero total reports nothing.
+	Report(done, total int64, message string)
+}
+
+// configProgressMsg is the notice of a configProgress.
+const configProgressMsg = "Reloading the config"
+
+// configProgress shows in one notification how far a config reload got,
+// until it is done. What is reported to it lies between reading the
+// config and applying it, so the bar never fills before done.
+type configProgress struct {
+	notifications browserapi.Notifications
+	schedule      func(func()) bool
+	// id is the notification's, "" when it was not posted. Only the
+	// event loop uses it.
+	id string
+}
+
+// newConfigProgress posts the notification, which stays open until done.
+// It notifies through schedule, which runs a closure on the event loop.
+func newConfigProgress(
+	notifications browserapi.Notifications, schedule func(func()) bool,
+) *configProgress {
+	p := &configProgress{notifications: notifications, schedule: schedule}
+	p.schedule(func() {
+		id, err := p.notifications.Notify(browserapi.LevelInfo, configProgressMsg)
+		// Progress keeps it from closing by itself before the reload is
+		// done.
+		if err == nil && id != "" && p.notifications.UpdateNotificationProgress(id, "", 0, 1) == nil {
+			p.id = id
+		}
+	})
+	return p
+}
+
+// Report satisfies Progress.
+func (p *configProgress) Report(done, total int64, message string) {
+	if total == 0 {
+		return
+	}
+	// A step for reading the config and one for applying it keep the
+	// notification open when done reaches total.
+	p.update(configProgressMsg+": "+message, done+1, total+2)
+}
+
+// done closes the notification.
+func (p *configProgress) done() {
+	p.update("", 1, 1)
+}
+
+func (p *configProgress) update(msg string, progress, total int64) {
+	p.schedule(func() {
+		if p.id != "" {
+			_ = p.notifications.UpdateNotificationProgress(p.id, msg, progress, total)
+		}
+	})
 }
 
 // ConfigChangeResult is what a config change hook reports back.

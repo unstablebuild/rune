@@ -336,6 +336,7 @@ func TestApplyConfigChange(t *testing.T) {
 		ws.Extensions.Store(extension.Runner(wsRunner))
 		h := &workspaceManagerHandler{
 			mu:               new(sync.Mutex),
+			scheduleNextTick: func(fn func()) bool { fn(); return true },
 			homeRunner:       &recordingRunner{},
 			reloadConfig:     func() (ideConfig, error) { return cur, nil },
 			configChangeHook: hook,
@@ -344,6 +345,7 @@ func TestApplyConfigChange(t *testing.T) {
 				return nil, nil
 			},
 		}
+		h.notifications = newWorkspaceNotifications(nil, notificationsConfig(), h)
 		h.configChange.lastApplied = old.cfg
 		h.workspaces[0] = ws
 		h.workspaceCount = 1
@@ -643,7 +645,8 @@ func TestConfigChangedCoalescesConcurrentCalls(t *testing.T) {
 			var once sync.Once
 			var hooks []string
 			h := &workspaceManagerHandler{
-				mu: new(sync.Mutex),
+				mu:               new(sync.Mutex),
+				scheduleNextTick: func(fn func()) bool { fn(); return true },
 				reloadConfig: func() (ideConfig, error) {
 					reloads.Add(1)
 					once.Do(func() { <-gate })
@@ -674,6 +677,84 @@ func TestConfigChangedCoalescesConcurrentCalls(t *testing.T) {
 			assert.Equal(t, tt.wantHooks, hooks)
 			assert.Equal(t, cur.cfg, h.configChange.lastApplied)
 			assert.False(t, h.configChange.running)
+		})
+	}
+}
+
+func TestConfigChangedReportsProgress(t *testing.T) {
+	t.Parallel()
+	old := map[string]any{"editor": map[string]any{"mode": "vim"}}
+	cur := map[string]any{"editor": map[string]any{"mode": "emacs"}}
+	progress := []capturedUpdate{
+		{progress: 0, total: 1, ok: true},
+		{msg: "Reloading the config: halfway", progress: 2, total: 4, ok: true},
+		{progress: 1, total: 1, ok: true},
+	}
+	for _, tt := range []struct {
+		name        string
+		force       bool
+		cur         map[string]any
+		wantNotes   []capturedNote
+		wantUpdates []capturedUpdate
+	}{
+		{
+			name:  "a reload shows how far it got until it is done",
+			force: true,
+			cur:   cur,
+			wantNotes: []capturedNote{
+				{browserapi.LevelInfo, "Reloading the config"},
+				{browserapi.LevelInfo, "Config reloaded. None of the changes are in effect yet. " +
+					"Run workspacereload to load: editor.mode."},
+			},
+			wantUpdates: progress,
+		},
+		{
+			name: "a save shows how far it got until it is done",
+			cur:  cur,
+			wantNotes: []capturedNote{
+				{browserapi.LevelInfo, "Reloading the config"},
+				{browserapi.LevelInfo, "Config changed (test). None of the changes are in effect " +
+					"yet. Run workspacereload to load: editor.mode."},
+			},
+			wantUpdates: progress,
+		},
+		{
+			name: "a save that changes nothing shows nothing",
+			cur:  old,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			n := idepkgtest.NewNotifications(t)
+			rec := &recordingNotifications{inner: n}
+			h := &workspaceManagerHandler{
+				mu:               new(sync.Mutex),
+				scheduleNextTick: func(fn func()) bool { fn(); return true },
+				empty:            &ex{notifications: rec},
+				reloadConfig: func() (ideConfig, error) {
+					return ideConfig{cfg: tt.cur, errors: map[string]error{}}, nil
+				},
+				configChangeHook: func(change ConfigChange) (ConfigChangeResult, error) {
+					assert.NotNil(t, change.Progress)
+					change.Progress.Report(1, 2, "halfway")
+					return ConfigChangeResult{}, nil
+				},
+				tutorialsInstalled: func([]string) ([]string, error) { return nil, nil },
+			}
+			h.configChange.lastApplied = old
+			h.notifications = newWorkspaceNotifications(nil, notificationsConfig(), h)
+			h.configChanged(configChangeRequest{source: "test", force: tt.force})
+			if tt.wantNotes == nil {
+				assert.Empty(t, rec.snapshot())
+			} else {
+				assert.Equal(t, tt.wantNotes, rec.snapshot())
+			}
+			if tt.wantUpdates == nil {
+				assert.Empty(t, rec.updatesSnapshot())
+			} else {
+				assert.Equal(t, tt.wantUpdates, rec.updatesSnapshot())
+			}
+			assert.Len(t, n.Active(), min(len(tt.wantNotes), 1), "only what took effect is left")
 		})
 	}
 }

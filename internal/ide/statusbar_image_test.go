@@ -211,7 +211,7 @@ func TestStatusBarRestyleIntegration(t *testing.T) {
 
 	writeOrnament(color.NRGBA{R: 255, A: 255})
 	editor["status_bar"] = layout(`[{{ .Status }}]`)
-	hud, err := m.loadHUD(context.Background())
+	hud, err := m.loadHUD(context.Background(), nil)
 	require.NoError(t, err)
 	m.mu.Lock()
 	m.applyHUD(hud)

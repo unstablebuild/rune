@@ -13291,6 +13291,13 @@ func newHUDTestIDE(t *testing.T, cwd, configPath string, opts ...Option) (*IDE, 
 	return i, mu
 }
 
+// recordingProgress records each report as "done/total message".
+type recordingProgress []string
+
+func (r *recordingProgress) Report(done, total int64, message string) {
+	*r = append(*r, fmt.Sprintf("%d/%d %s", done, total, message))
+}
+
 func writeHUDTestPNG(t *testing.T, path string, c color.Color) {
 	t.Helper()
 	img := image.NewNRGBA(image.Rect(0, 0, 1, 1))
@@ -13330,20 +13337,20 @@ func TestLoadHUD(t *testing.T) {
 			return color.NRGBAModel.Convert(hud.images[uri].At(0, 0))
 		}
 
-		first, err := i.LoadHUD(ctx)
+		first, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, color.NRGBAModel.Convert(color.White), pixel(first))
 		assert.Empty(t, first.configErrs)
 
 		red := color.NRGBA{R: 255, A: 255}
 		writeHUDTestPNG(t, imgPath, red)
-		overwritten, err := i.LoadHUD(ctx)
+		overwritten, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, red, pixel(overwritten), "an image overwritten in place")
 		assert.Greater(t, overwritten.load, first.load)
 
 		require.NoError(t, os.Remove(imgPath))
-		missing, err := i.LoadHUD(ctx)
+		missing, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.NotContains(t, missing.images, uri)
 	})
@@ -13364,7 +13371,7 @@ func TestLoadHUD(t *testing.T) {
 			return color.NRGBAModel.Convert(hud.statusBarImages[uri].At(0, 0))
 		}
 
-		first, err := i.LoadHUD(ctx)
+		first, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Empty(t, first.configErrs)
 		assert.Equal(t, color.NRGBAModel.Convert(color.White), pixel(first))
@@ -13372,14 +13379,38 @@ func TestLoadHUD(t *testing.T) {
 
 		red := color.NRGBA{R: 255, A: 255}
 		writeHUDTestPNG(t, imgPath, red)
-		overwritten, err := i.LoadHUD(ctx)
+		overwritten, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, red, pixel(overwritten), "an image overwritten in place")
 
 		require.NoError(t, os.Remove(imgPath))
-		missing, err := i.LoadHUD(ctx)
+		missing, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.NotContains(t, missing.statusBarImages, uri)
+	})
+
+	t.Run("the images read are reported", func(t *testing.T) {
+		dir := tempDir(t)
+		frame, ornament := filepath.Join(dir, "tl.png"), filepath.Join(dir, "ornament.png")
+		writeHUDTestPNG(t, frame, color.White)
+		writeHUDTestPNG(t, ornament, color.White)
+		configPath := filepath.Join(dir, "rune.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte("clipboard: memory\n"+
+			"workspace:\n  home: "+dir+"\n"+
+			"browser:\n  window_manager:\n    frame_charset:\n      graphics:\n"+
+			"        topleft: file://"+frame+"\n"+
+			"editor:\n  status_bar:\n"+
+			"    layout: '{{ .Status }}{{ .Image | src \"file://"+ornament+"\" }}'\n"),
+			0o644))
+		i, _ := newHUDTestIDE(t, "", configPath)
+		var progress recordingProgress
+		_, err := i.LoadHUD(ctx, &progress)
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"0/2 0 of 2 images read",
+			"1/2 1 of 2 images read",
+			"2/2 2 of 2 images read",
+		}, []string(progress))
 	})
 
 	t.Run("config errors", func(t *testing.T) {
@@ -13390,12 +13421,12 @@ func TestLoadHUD(t *testing.T) {
 
 		writeConfig(t, configPath, dir,
 			"    frame_charset:\n      graphics:\n        topleft: ftp://example.com/tl.png\n")
-		hud, err := i.LoadHUD(ctx)
+		hud, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Contains(t, hud.configErrs, "window_manager.frame_charset")
 
 		require.NoError(t, os.WriteFile(configPath, []byte("browser: ["), 0o644))
-		hud, err = i.LoadHUD(ctx)
+		hud, err = i.LoadHUD(ctx, nil)
 		assert.Error(t, err)
 		assert.Nil(t, hud)
 	})
@@ -13416,7 +13447,7 @@ func TestLoadHUD(t *testing.T) {
 		uri := w.uri.String()
 
 		writeConfig(t, configPath, home, topLeft("╔"))
-		hud, err := i.LoadHUD(ctx)
+		hud, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		base := hud.base.browser.WindowManager
 		assert.Equal(t, '╔', base.FrameCharSet.TopLeft)
@@ -13430,7 +13461,7 @@ func TestLoadHUD(t *testing.T) {
 		mu.Lock()
 		w.configOverlay = []byte("browser: [")
 		mu.Unlock()
-		hud, err = i.LoadHUD(ctx)
+		hud, err = i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.NotContains(t, hud.workspaces, uri)
 		assert.Contains(t, hud.skip, uri, "an overlay that fails to decode")
@@ -13448,7 +13479,7 @@ func TestLoadHUD(t *testing.T) {
 		assert.Nil(t, w.configOverlay, "the old contents would undo edits")
 
 		writeConfig(t, configPath, dir, topLeft("╔"))
-		hud, err := i.LoadHUD(ctx)
+		hud, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, '╔', hud.base.browser.WindowManager.FrameCharSet.TopLeft)
 		assert.Empty(t, hud.workspaces)
@@ -13585,7 +13616,7 @@ func TestTabBarGraphicsIntegration(t *testing.T) {
 
 	writeHUDTestPNG(t, strings.TrimPrefix(focus, "file://"), color.Gray{Y: 40})
 	writeHUDTestPNG(t, strings.TrimPrefix(wsFocus, "file://"), color.Gray{Y: 230})
-	hud, err := i.LoadHUD(ctx)
+	hud, err := i.LoadHUD(ctx, nil)
 	require.NoError(t, err)
 	mu.Lock()
 	applied, _ := i.ApplyHUD(hud)
@@ -13781,7 +13812,7 @@ func TestStatusInboxGraphicsIntegration(t *testing.T) {
                          AAAAA`)
 
 	writeHUDTestPNG(t, selected, color.Gray{Y: 40})
-	hud, err := i.LoadHUD(ctx)
+	hud, err := i.LoadHUD(ctx, nil)
 	require.NoError(t, err)
 	mu.Lock()
 	applied, _ := i.ApplyHUD(hud)
@@ -13957,7 +13988,7 @@ func TestNotificationGraphicsIntegration(t *testing.T) {
 └─────━━━──────────────────────────────┘`)
 
 	current.Store(&reloadedCfg)
-	hud, err := m.loadHUD(context.Background())
+	hud, err := m.loadHUD(context.Background(), nil)
 	require.NoError(t, err)
 	m.locked(func() { m.applyHUD(hud) })
 	assert.Equal(t, `┌────────────────────────_______________
@@ -14485,7 +14516,7 @@ func TestACPChatsRestyleWhenTheConfigReloads(t *testing.T) {
 	require.Contains(t, c.screen(), "chat @@")
 
 	require.NoError(t, os.WriteFile(c.configPath, acpChatConfig(t, nil, chat("##", "╓")), 0o600))
-	hud, err := c.i.workspaceHandler.loadHUD(context.Background())
+	hud, err := c.i.workspaceHandler.loadHUD(context.Background(), nil)
 	require.NoError(t, err)
 	c.mu.Lock()
 	c.i.workspaceHandler.applyHUD(hud)

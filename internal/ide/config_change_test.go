@@ -34,11 +34,61 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"gopkg.in/yaml.v3"
 
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/ide/idepkg/idepkgtest"
 )
+
+func TestConfigProgress(t *testing.T) {
+	t.Parallel()
+	syncTick := func(fn func()) bool { fn(); return true }
+	for _, tt := range []struct {
+		name string
+		run  func(Progress)
+		want []capturedUpdate
+	}{
+		{
+			name: "work reported moves the bar between reading and applying the config",
+			run: func(p Progress) {
+				p.Report(0, 2, "starting")
+				p.Report(1, 2, "halfway")
+				p.Report(2, 2, "finished")
+			},
+			want: []capturedUpdate{
+				{progress: 0, total: 1, ok: true},
+				{msg: "Reloading the config: starting", progress: 1, total: 4, ok: true},
+				{msg: "Reloading the config: halfway", progress: 2, total: 4, ok: true},
+				{msg: "Reloading the config: finished", progress: 3, total: 4, ok: true},
+				{progress: 1, total: 1, ok: true},
+			},
+		},
+		{
+			name: "work without a total only closes",
+			run:  func(p Progress) { p.Report(0, 0, "nothing to do") },
+			want: []capturedUpdate{
+				{progress: 0, total: 1, ok: true},
+				{progress: 1, total: 1, ok: true},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			n := idepkgtest.NewNotifications(t)
+			rec := &recordingNotifications{inner: n}
+			p := newConfigProgress(rec, syncTick)
+			tt.run(p)
+			assert.Len(t, n.Active(), 1, "it stays open until done")
+			p.done()
+			assert.Equal(t, []capturedNote{{browserapi.LevelInfo, "Reloading the config"}},
+				rec.snapshot())
+			assert.Equal(t, tt.want, rec.updatesSnapshot())
+			assert.Empty(t, n.Active())
+		})
+	}
+}
 
 func TestConfigChange(t *testing.T) {
 	t.Parallel()

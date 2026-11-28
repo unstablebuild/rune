@@ -507,7 +507,7 @@ func (b *bootstrapHandler) configChangeHook(change ide.ConfigChange) (
 	if i == nil {
 		return result, err
 	}
-	hud, assets, loadErr := b.loadHUD(i)
+	hud, assets, loadErr := b.loadHUD(i, change.Progress)
 	if b.scheduleNextTick(func() { b.installHUD(i, hud, assets, loadErr) }) && loadErr == nil {
 		result.LivePaths = append(result.LivePaths, ide.HUDLivePaths...)
 	}
@@ -621,7 +621,7 @@ func (b *bootstrapHandler) takeScreenshot(reload bool, done func(path string, er
 // and reports it to done, as screenshot does. i is left as it is if it is
 // no longer the current IDE. It must not run on the event loop.
 func (b *bootstrapHandler) reloadHUDAndScreenshot(i *ide.IDE, done func(path string, err error)) {
-	hud, assets, err := b.loadHUD(i)
+	hud, assets, err := b.loadHUD(i, nil)
 	ok := b.scheduleNextTick(func() {
 		b.queueScreenshot(b.installHUD(i, hud, assets, err), done)
 	})
@@ -631,12 +631,14 @@ func (b *bootstrapHandler) reloadHUDAndScreenshot(i *ide.IDE, done func(path str
 }
 
 // loadHUD reads the HUD of the config file for i and the files its gui
-// section names, for installHUD to install. It must not run on the event
-// loop.
-func (b *bootstrapHandler) loadHUD(i *ide.IDE) (*ide.HUD, guiAssets, error) {
+// section names, for installHUD to install, reporting the images it read
+// to progress, which may be nil. It must not run on the event loop.
+func (b *bootstrapHandler) loadHUD(
+	i *ide.IDE, progress ide.Progress,
+) (*ide.HUD, guiAssets, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), hudLoadTimeout)
 	defer cancel()
-	hud, err := i.LoadHUD(ctx)
+	hud, err := i.LoadHUD(ctx, progress)
 	if err != nil {
 		log.Errorf("reload the HUD: %v", err)
 		return nil, guiAssets{}, err
@@ -674,8 +676,9 @@ func (b *bootstrapHandler) subscribeConfigReloadCommand(i *ide.IDE) error {
 			"what changed that the running Rune can, as saving the config does: the " +
 			"appearance of every open workspace, `gui.env`, sounds, agents, and new " +
 			"extensions and tutorials. It reads again every image the config names, " +
-			"even when nothing changed. A notification lists the changes in effect " +
-			"and those that take workspacereload or a restart.",
+			"even when nothing changed, and a notification shows how many it read " +
+			"until it is done. Another then lists the changes in effect and those " +
+			"that take workspacereload or a restart.",
 	}
 	handler := func(context.Context, textapi.Command) error {
 		go debug.CapturePanicReport(i.ReloadConfig)

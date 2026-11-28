@@ -227,10 +227,11 @@ func (i *IDE) Config() config.Config {
 }
 
 // LoadHUD reads the config file and the images its HUD names, dropping
-// their cached copies, for ApplyHUD to install. It fails when the config
-// does not load. It must not run on the event loop.
-func (i *IDE) LoadHUD(ctx context.Context) (*HUD, error) {
-	return i.workspaceHandler.loadHUD(ctx)
+// their cached copies, for ApplyHUD to install. It reports the images it
+// read to progress, which may be nil. It fails when the config does not
+// load. It must not run on the event loop.
+func (i *IDE) LoadHUD(ctx context.Context, progress Progress) (*HUD, error) {
+	return i.workspaceHandler.loadHUD(ctx, progress)
 }
 
 // ApplyHUD installs hud in every workspace, and in those still loading
@@ -246,7 +247,7 @@ func (i *IDE) ApplyHUD(hud *HUD) (applied bool, signalled int) {
 // ReloadConfig reads the config file and the files it includes again and
 // applies what the running process can of it, as saving the config does,
 // but even when nothing changed, which reads again the images it names.
-// It notifies what took effect. It must not run on the event loop.
+// It notifies as saving does. It must not run on the event loop.
 func (i *IDE) ReloadConfig() {
 	i.workspaceHandler.configChanged(configChangeRequest{source: "configreload", force: true})
 }

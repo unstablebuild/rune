@@ -123,8 +123,9 @@ Rune watches your config file and the files it includes. When you save one,
 or install a package that changes it, Rune reads the configuration again and
 applies the [appearance keys](#appearance-keys) in every open workspace, plus
 `gui.env` variables, `sounds`, `acp` agents, and newly added extensions and
-tutorials. A notification then lists the changes in effect now, those that
-take `workspacereload`, and those that take a restart.
+tutorials. Until it is done, a notification shows how many of the images your
+config names it has read. Another then lists the changes in effect now, those
+that take `workspacereload`, and those that take a restart.
 
 `configreload` does the same on demand, and also when nothing changed: it
 reads again every image your config names, so run it after you overwrite an

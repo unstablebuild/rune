@@ -1073,7 +1073,7 @@ func TestApplyHUDIgnoresTheGUIConfigOfAnOlderHUD(t *testing.T) {
 	load := func(volume string) *ide.HUD {
 		require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
 			"gui:\n  sound_volume: "+volume+"\n"), 0o644))
-		hud, err := b.realIDE.LoadHUD(ctx)
+		hud, err := b.realIDE.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		return hud
 	}

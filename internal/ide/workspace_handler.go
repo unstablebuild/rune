@@ -1724,7 +1724,8 @@ func (h *workspaceManagerHandler) runConfigChange(req configChangeRequest) {
 // applyConfigChange reads the config again and applies what differs from
 // the one in effect, or all it applies of a change when req is forced.
 // It returns the change it applied, zero when the config did not load or
-// did not change and req is not forced, and what it made live.
+// did not change and req is not forced, and what it made live. While it
+// applies a change, a notification shows how far it got.
 func (h *workspaceManagerHandler) applyConfigChange(req configChangeRequest) (
 	ConfigChange, ConfigChangeResult, error,
 ) {
@@ -1746,6 +1747,12 @@ func (h *workspaceManagerHandler) applyConfigChange(req configChangeRequest) (
 	if !req.force && len(change.Files) == 0 && reflect.DeepEqual(change.Old, change.New) {
 		return ConfigChange{}, ConfigChangeResult{}, nil
 	}
+	// Reading the images the config names again takes a while, with
+	// nothing to show for it until the change is applied. It is closed
+	// after what the hook scheduled, which installs the HUD.
+	progress := newConfigProgress(h.notifications.current(), h.scheduleNextTick)
+	defer progress.done()
+	change.Progress = progress
 
 	var result ConfigChangeResult
 	var errs error
@@ -3531,9 +3538,9 @@ func (h *workspaceManagerHandler) styleWorkspaceUnion(
 // loadHUD reads the config file and the images its HUD names, dropping
 // their cached copies. A workspace whose own config overlaid the user's
 // gets that overlay layered on the config read. It fails when the config
-// does not load. It must not run on the event loop: it takes the IDE
-// locker.
-func (h *workspaceManagerHandler) loadHUD(ctx context.Context) (*HUD, error) {
+// does not load. It reports the images it read to progress, which may be
+// nil. It must not run on the event loop: it takes the IDE locker.
+func (h *workspaceManagerHandler) loadHUD(ctx context.Context, progress Progress) (*HUD, error) {
 	load := h.hudLoads.Add(1)
 	cfg, err := h.reloadConfig()
 	if err != nil {
@@ -3582,11 +3589,27 @@ func (h *workspaceManagerHandler) loadHUD(ctx context.Context) (*HUD, error) {
 	}
 	slices.Sort(uris)
 	uris = slices.Compact(uris)
+	statusBarURIs := make([]string, 0, len(statusBarImages))
+	statusBarTTLs := make(map[string]time.Duration, len(statusBarImages))
+	for _, spec := range statusBarImages {
+		if _, ok := statusBarTTLs[spec.URI]; !ok {
+			statusBarURIs = append(statusBarURIs, spec.URI)
+			statusBarTTLs[spec.URI] = spec.TTL
+		}
+	}
+	total := len(uris) + len(statusBarURIs)
+	report := func(read int) {
+		if progress != nil {
+			progress.Report(int64(read), int64(total), fmt.Sprintf("%d of %d images read", read, total))
+		}
+	}
+	report(0)
 
 	storage := storageapi.WithPartition(h.ideStorage, frameImagesPartition)
 	defer storage.Close() //nolint:errcheck
-	for _, uri := range uris {
+	for read, uri := range uris {
 		img, err := imageuri.Refresh(ctx, uri, template.DefaultImageTTL, storage)
+		report(read + 1)
 		if err != nil {
 			log.Warnf("reload HUD image: %v", err)
 			continue
@@ -3596,18 +3619,14 @@ func (h *workspaceManagerHandler) loadHUD(ctx context.Context) (*HUD, error) {
 
 	statusBarStorage := storageapi.WithPartition(h.ideStorage, statusBarImagesPartition)
 	defer statusBarStorage.Close() //nolint:errcheck
-	refreshed := make(map[string]struct{}, len(statusBarImages))
-	for _, spec := range statusBarImages {
-		if _, ok := refreshed[spec.URI]; ok {
-			continue
-		}
-		refreshed[spec.URI] = struct{}{}
-		img, err := imageuri.Refresh(ctx, spec.URI, spec.TTL, statusBarStorage)
+	for read, uri := range statusBarURIs {
+		img, err := imageuri.Refresh(ctx, uri, statusBarTTLs[uri], statusBarStorage)
+		report(len(uris) + read + 1)
 		if err != nil {
 			log.Warnf("reload status bar image: %v", err)
 			continue
 		}
-		hud.statusBarImages[spec.URI] = img
+		hud.statusBarImages[uri] = img
 	}
 	return hud, nil
 }
