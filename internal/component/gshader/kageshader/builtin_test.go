@@ -136,15 +136,18 @@ func TestBuiltinSeedsDiffer(t *testing.T) {
 
 // BenchmarkBuiltins measures a frame of each built-in over a 1920x1088
 // window, which only counts under -tags e2e. Reading pixels back waits for
-// the GPU, once every batch of frames so that it adds little to each.
+// the GPU and for the game's next tick, once every batch of frames so that
+// it adds little to each. The frames alternate between two renderings: a
+// GPU that defers shading would shade only the last of the frames drawn
+// one over another.
 func BenchmarkBuiltins(b *testing.B) {
-	const batch = 30
+	const batch = 300
 	for _, name := range kageshader.Names() {
 		b.Run(name, func(b *testing.B) {
 			sh := builtin(b, name)
 			h := shaderdevicetest.New(b)
 			h.PixelSize = cell.PixelSize{Width: 8, Height: 16}
-			key := term.NewImageID()
+			keys := [2]term.ImageID{term.NewImageID(), term.NewImageID()}
 			frame := 0
 			for b.Loop() {
 				h.Draw(func() {
@@ -152,7 +155,7 @@ func BenchmarkBuiltins(b *testing.B) {
 					for range batch {
 						frame = (frame + 1) % 300
 						var err error
-						f, err = h.Device.Render(key, image.Pt(240, 68), nil, sh.Shade(frame, 300, gshader.Source()))
+						f, err = h.Device.Render(keys[frame%2], image.Pt(240, 68), nil, sh.Shade(frame, 300, gshader.Source()))
 						if err != nil {
 							b.Fatal(err)
 						}

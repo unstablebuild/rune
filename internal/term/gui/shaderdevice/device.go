@@ -273,15 +273,24 @@ func (d *Device) Render(
 	return t.frame(), nil
 }
 
-// readsSource reports whether n has a SourceNode.
+// readsSource reports whether evaluating n reads a SourceNode: one under
+// an input that its program does not read is never evaluated.
 func readsSource(n gshader.Node) bool {
-	reads := false
-	gshader.Walk(n, func(n gshader.Node) {
-		if _, ok := n.(gshader.SourceNode); ok {
-			reads = true
+	switch n := n.(type) {
+	case gshader.SourceNode:
+		return true
+	case gshader.RunNode:
+		for i, in := range n.Inputs {
+			if n.Program.Reads(i) && readsSource(in) {
+				return true
+			}
 		}
-	})
-	return reads
+	case gshader.CropNode:
+		return readsSource(n.Node)
+	case gshader.PlaceNode:
+		return readsSource(n.Over) || readsSource(n.Under)
+	}
+	return false
 }
 
 // renderedFrom reports whether t was rendered from src: the same cells and
@@ -422,6 +431,12 @@ func (d *Device) run(dst *ebiten.Image, n gshader.RunNode, area image.Point) err
 	}
 	opts := ebiten.DrawRectShaderOptions{Uniforms: values, Blend: ebiten.BlendCopy}
 	for i, in := range n.Inputs {
+		// An input the program cannot read, such as the source of a
+		// generator, gives the run its size alone: evaluating it would
+		// fill a texture as large as the run on every frame for nothing.
+		if !n.Program.Reads(i) {
+			continue
+		}
 		tmp := d.acquire(size)
 		defer d.release(tmp)
 		if err := d.evalScaled(tmp, in, area); err != nil {

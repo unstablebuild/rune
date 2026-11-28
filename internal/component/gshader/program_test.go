@@ -106,3 +106,52 @@ func TestMustProgramPanicsOnError(t *testing.T) {
 	assert.Panics(t, func() { gshader.MustProgram("bad", []byte("package main")) })
 	assert.NotPanics(t, func() { gshader.MustProgram("good", []byte(kage(""))) })
 }
+
+func TestProgramReads(t *testing.T) {
+	fragment := func(body string) string {
+		return "//kage:unit pixels\n\npackage main\n\n" + body
+	}
+	tests := []struct {
+		name string
+		src  string
+		want [gshader.MaxInputs]bool
+	}{
+		{name: "a generator", src: kage("var Progress float")},
+		{
+			name: "a comment that names an input",
+			src:  kage("// imageSrc0At is not read.\nvar Progress float"),
+		},
+		{
+			name: "the first input",
+			src: fragment("func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n" +
+				"\treturn imageSrc0At(srcPos)\n}\n"),
+			want: [gshader.MaxInputs]bool{true},
+		},
+		{
+			name: "inputs read in a helper, unsafely and by their size",
+			src: fragment("func sample(p vec2) vec4 {\n\treturn imageSrc1UnsafeAt(p)\n}\n\n" +
+				"func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n" +
+				"\treturn sample(srcPos) * imageSrc3Size().x\n}\n"),
+			want: [gshader.MaxInputs]bool{false, true, false, true},
+		},
+		{
+			name: "the texture every input shares",
+			src: fragment("func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n" +
+				"\treturn vec4(imageSrcTextureSize(), 0, 1)\n}\n"),
+			want: [gshader.MaxInputs]bool{true, true, true, true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := gshader.NewProgram("t.kage", []byte(tt.src))
+			require.NoError(t, err)
+			var got [gshader.MaxInputs]bool
+			for i := range got {
+				got[i] = p.Reads(i)
+			}
+			assert.Equal(t, tt.want, got)
+			assert.False(t, p.Reads(-1))
+			assert.False(t, p.Reads(gshader.MaxInputs))
+		})
+	}
+}

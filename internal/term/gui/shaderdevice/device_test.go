@@ -150,7 +150,7 @@ func TestDeviceRerenders(t *testing.T) {
 func TestDeviceEndFreesWhatADrawDidNotUse(t *testing.T) {
 	d := newDevice(t)
 	kept, dropped := term.NewImageID(), term.NewImageID()
-	other := gshader.MustProgram("other.kage", []byte(generatorSrc))
+	other := gshader.MustProgram("other.kage", []byte(blendSrc))
 	pic := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	var keptFrame, droppedFrame gshader.Frame
 	frame(t, d, px, black, func() {
@@ -254,6 +254,13 @@ func TestDeviceRendersSnapshots(t *testing.T) {
 		{
 			name:  "not rendered for a tree that does not read it",
 			steps: []step{{src: &gshader.Snapshot{Cells: cells('a')}, tree: gshader.Run(gen, tintRed), wantRenders: 1}},
+		},
+		{
+			name: "not rendered for a program that does not read the input it is",
+			steps: []step{
+				{src: &gshader.Snapshot{Cells: cells('a')}, tree: gshader.Run(gen, tintRed, gshader.Source()), wantRenders: 1},
+				{src: &gshader.Snapshot{Cells: cells('z')}, tree: gshader.Run(gen, tintRed, gshader.Source()), wantRenders: 1},
+			},
 		},
 		{
 			name: "equal cells and pictures reuse the rendering",
@@ -366,6 +373,51 @@ func TestDeviceEvaluatesEveryNode(t *testing.T) {
 				assert.Equal(t, image.Rect(0, 0, 80, 80), f.Src.Bounds(), "a root of another size is scaled to the area")
 			})
 			assert.Equal(t, tt.wantPasses, d.stats.passes)
+		})
+	}
+}
+
+func TestDeviceSkipsInputsAProgramDoesNotRead(t *testing.T) {
+	pic := image.NewRGBA(image.Rect(0, 0, 3, 5))
+	small := image.Rect(1, 1, 4, 3)
+	tests := []struct {
+		name        string
+		tree        gshader.Node
+		wantPasses  int
+		wantUploads int
+		wantScratch int
+	}{
+		{name: "the source of a generator", tree: gshader.Run(gen, tintRed, gshader.Source()), wantPasses: 1},
+		{name: "a run", tree: gshader.Run(gen, tintRed, gshader.Run(gen, tintRed)), wantPasses: 1},
+		{name: "a picture", tree: gshader.Run(gen, tintRed, gshader.Picture(pic, 1, 1, term.ImageFitFill)), wantPasses: 1},
+		{
+			name:       "an input that only gives the run its size",
+			tree:       gshader.Run(gen, tintRed, gshader.Crop(gshader.Source(), small)),
+			wantPasses: 1,
+			// The run is the size of the crop, and is scaled to the area.
+			wantScratch: 1,
+		},
+		{
+			name:        "an input it reads is still evaluated",
+			tree:        gshader.Run(blend, nil, gshader.Run(gen, tintRed), gshader.Picture(pic, 1, 1, term.ImageFitFill)),
+			wantPasses:  2,
+			wantUploads: 1,
+			wantScratch: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newDevice(t)
+			scratch := 0
+			frame(t, d, px, black, func() {
+				render(t, d, 1, area, tt.tree)
+				for _, free := range d.scratch {
+					scratch += len(free)
+				}
+			})
+			assert.Equal(t, tt.wantPasses, d.stats.passes, "passes")
+			assert.Equal(t, tt.wantUploads, d.stats.uploads, "uploads")
+			assert.Equal(t, tt.wantScratch, scratch, "textures inputs were evaluated into")
 		})
 	}
 }
