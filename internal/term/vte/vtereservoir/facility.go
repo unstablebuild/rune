@@ -200,9 +200,10 @@ func (f *Facility) WaitForInitialFill() {
 
 // Get selects an arbitrary vte from the [Facility], removes it from the
 // Facility, and returns it to the caller, who hands it back with
-// [Facility.Release].
+// [Facility.Release]. It starts a shell when the pool has none, or to
+// refill a pool it emptied, and returns once that shell started.
 func (f *Facility) Get() (vte.View, error) {
-	v, dead, err := f.get()
+	v, dead, last := f.take()
 	// Dispose dead VTEs off-lock: DeleteVTE against a dropped
 	// transport can block on RPC teardown.
 	for _, d := range dead {
@@ -210,16 +211,25 @@ func (f *Facility) Get() (vte.View, error) {
 			f.log(log.WarnLevel, "dispose dead pooled vte: %v", derr)
 		}
 	}
-	return v, err
+	// Shells start outside the lock, which the event loop takes to
+	// resize the pool: a spawn lasts as long as its transport lets it.
+	if v == nil {
+		return f.new()
+	}
+	if last {
+		f.refill()
+	}
+	return v, nil
 }
 
-// get pops the first live pooled VTE. Pooled VTEs whose pty run loop
+// take pops the first live pooled VTE, nil when the pool has none, and
+// reports whether it was the last one. Pooled VTEs whose pty run loop
 // already exited (IsComplete) are returned in dead for the caller to
 // dispose outside the lock: a remote transport drop kills every
 // pooled VTE in place, and OnDisconnect is a one-shot signal, so a
 // drop after the first reconnect leaves the pool full of dead VTEs
 // that would render as blank, unresponsive terminals.
-func (f *Facility) get() (v vte.View, dead []vte.View, err error) {
+func (f *Facility) take() (v vte.View, dead []vte.View, last bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -237,22 +247,32 @@ func (f *Facility) get() (v vte.View, dead []vte.View, err error) {
 			dead = append(dead, head)
 			continue
 		}
-		// ensure there's always at least one available. The refill
-		// is opportunistic: a failure must not cost the caller the
-		// warm VTE it already holds.
-		if len(f.pool) == 0 {
-			newvte, err := f.new()
-			if err != nil {
-				f.log(log.WarnLevel, "refill vte pool: %v", err)
-			} else {
-				f.pool = append(f.pool, newvte)
-			}
-		}
-		return head, dead, nil
+		return head, dead, len(f.pool) == 0
 	}
+	return nil, dead, false
+}
 
-	v, err = f.new()
-	return v, dead, err
+// refill starts a shell for the pool Get emptied, so that there is
+// always one warm. It is opportunistic: a failure must not cost the
+// caller the warm VTE it already holds.
+func (f *Facility) refill() {
+	v, err := f.new()
+	if err != nil {
+		f.log(log.WarnLevel, "refill vte pool: %v", err)
+		return
+	}
+	f.mu.Lock()
+	// A pool closed or reset meanwhile keeps no shell started before
+	// that, and one that releases filled meanwhile has no room for it.
+	pooled := !f.closed && f.pool != nil && len(f.pool) < f.initialCapacity
+	if pooled {
+		f.pool = append(f.pool, v)
+		f.cond.Broadcast()
+	}
+	f.mu.Unlock()
+	if !pooled {
+		f.disposeLogged(v)
+	}
 }
 
 // Pooled reports whether the terminal id is warm in the pool, which no
