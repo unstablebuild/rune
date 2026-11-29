@@ -3549,6 +3549,66 @@ func TestEditFileURIRedirectsToWorkspaceWithOpenFile(t *testing.T) {
 	assert.True(t, ok)
 }
 
+func TestOpenWorkspacePathAtExpandsWorkspaceVariables(t *testing.T) {
+	cases := []struct {
+		name       string
+		path       string
+		wantCursor term.Coordinates
+		wantErr    string
+	}{
+		{"a plain path is opened as written",
+			"data/etc/go.yaml", term.Coordinates{Y: 1}, ""},
+		{"$RUNE_DATADIR names the focused workspace's data directory",
+			"$RUNE_DATADIR/etc/go.yaml", term.Coordinates{Y: 1}, ""},
+		{"${RUNE_DATADIR} names it too",
+			"${RUNE_DATADIR}/etc/go.yaml", term.Coordinates{Y: 1}, ""},
+		{"$WORKSPACE_PATH names the workspace root",
+			"$WORKSPACE_PATH/data/etc/go.yaml", term.Coordinates{Y: 1}, ""},
+		{"a variable the workspace does not define stays literal",
+			"$HOME/data/etc/go.yaml", term.Coordinates{}, "open $HOME/data/etc/go.yaml"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			m := newTestWorkspaceManagerHandlerWithDir(t,
+				defaultConfigWithWrap(false), dir, nopShutdownShaderConfig())
+			t.Cleanup(func() { _ = m.Close() })
+			m.quiesce()
+
+			var err error
+			var wantURI workspaceapi.URI
+			m.locked(func() {
+				// An editor with no size refuses to move its cursor.
+				m.Resize(100, 30)
+				focused := m.workspaces[m.focus]
+				require.NotNil(t, focused)
+				ws := focused.ex.workspace
+				dataDir := ws.Join(ws.Root(), "data")
+				focused.installDir = dataDir
+				require.NoError(t, ws.MkdirAll(ws.Join(dataDir, "etc"), 0o755))
+				file := ws.Join(dataDir, "etc", "go.yaml")
+				writeTestFile(t, ws, file, "a: 1\nb: 2\n")
+				wantURI, err = ws.URI(file)
+				require.NoError(t, err)
+
+				err = m.openWorkspacePathAt(tc.path, 2, 0)
+			})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			m.locked(func() {
+				gotURI, h, ok := m.workspaces[m.focus].ex.handlerInFocus()
+				require.True(t, ok)
+				assert.Equal(t, wantURI.String(), gotURI.String())
+				assert.Equal(t, tc.wantCursor, h.CursorAtScroll())
+			})
+		})
+	}
+}
+
 // caseRuleWorkspace fixes the case rule of a workspace so tests do not
 // depend on the host filesystem.
 type caseRuleWorkspace struct {

@@ -73,6 +73,7 @@ import (
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/ide/console/ideconsole"
+	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/idehistory"
 	"unstable.build/rune/internal/ide/idenotice"
 	"unstable.build/rune/internal/ide/plugin"
@@ -461,6 +462,12 @@ func TestEditFileOnCursor(t *testing.T) {
 		{"a grep line only names a line",
 			"dir/sibling.go:2:lorem ipsum\n", 3,
 			"memory:///dir/sibling.go", &term.Coordinates{X: 0, Y: 1}, ""},
+		{"$RUNE_DATADIR names the workspace's data directory",
+			"include $RUNE_DATADIR/etc/go.yaml:2\n", 12,
+			"memory:///data/etc/go.yaml", &term.Coordinates{X: 0, Y: 1}, ""},
+		{"a variable the workspace does not define stays literal",
+			"open $HOME/root_only.go\n", 7,
+			"", nil, `can't find file "$HOME/root_only.go"`},
 		{"missing file errors",
 			"open missing.go\n", 5,
 			"", nil, `can't find file "missing.go"`},
@@ -478,6 +485,11 @@ func TestEditFileOnCursor(t *testing.T) {
 			writeTestFile(t, scheme, "/dir/sibling.go", "package dir\nlorem ipsum\n")
 			touchTestFile(t, scheme, "/sibling.go")
 			touchTestFile(t, scheme, "/root_only.go")
+			require.NoError(t, scheme.MkdirAll("/data/etc", 0o755))
+			writeTestFile(t, scheme, "/data/etc/go.yaml", "a: 1\nb: 2\n")
+			env := func(name string) (string, bool) {
+				return "/data", name == hostenv.DataDirVar
+			}
 
 			b := newExForTestingWithWorkspace(t,
 				workspace.NewSchemeWorkspace(uri, scheme, inlineSchedule),
@@ -485,7 +497,8 @@ func TestEditFileOnCursor(t *testing.T) {
 					uri, texttest.NopWorkspaceRegistry())),
 				vte.DefaultConfig(), nopPublishEvent,
 				clipboard.NewInMemory(), text.WithCommandKey(testCommandKey),
-				text.WithCommandOverlayConfig(testCommandOverlayConfig()))
+				text.WithCommandOverlayConfig(testCommandOverlayConfig()),
+				text.WithEnvSource(env))
 			defer b.Close()
 			b.Resize(100, 30)
 

@@ -5864,11 +5864,12 @@ func (h *workspaceManagerHandler) openURIAt(uri workspaceapi.URI, line, col int)
 
 func (h *workspaceManagerHandler) openWorkspacePathAt(path string, line, col int) error {
 	ex := h.exHandler(h.focusHandler())
-	uri, err := ex.workspace.URI(path)
+	expanded := ex.expandPathVars(path)
+	uri, err := ex.workspace.URI(expanded)
 	if err != nil {
 		return err
 	}
-	if _, err := ex.workspace.Stat(path); err != nil {
+	if _, err := ex.workspace.Stat(expanded); err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}
 	return ex.openFileAt(uri, line, col)

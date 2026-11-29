@@ -66,6 +66,7 @@ import (
 	hmarkdown "unstable.build/rune/internal/handler/markdown"
 	"unstable.build/rune/internal/ide/console/ideconsole"
 	"unstable.build/rune/internal/ide/console/ideconsole/workspaceshell"
+	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
 	"unstable.build/rune/internal/ide/idecmd"
 	"unstable.build/rune/internal/ide/idetask"
@@ -1522,8 +1523,9 @@ func (e *ex) editFilesReadOnly(readOnly bool, args ...string) error {
 }
 
 // editFileOnCursor implements gf: it opens the file whose path is under
-// the cursor, honoring a :line[:column] suffix. When there is a visual
-// selection its text is used verbatim.
+// the cursor, honoring a :line[:column] suffix and expanding workspace
+// variables such as $RUNE_DATADIR. When there is a visual selection its
+// text is used verbatim.
 func (e *ex) editFileOnCursor(_ context.Context, _ ...string) error {
 	current, h, ok := e.handlerInFocus()
 	if !ok {
@@ -1540,7 +1542,7 @@ func (e *ex) editFileOnCursor(_ context.Context, _ ...string) error {
 	if p == "" {
 		return errors.New("no file name under cursor")
 	}
-	uri, isDir, ok := e.resolvePathOnCursor(current, p)
+	uri, isDir, ok := e.resolvePathOnCursor(current, e.expandPathVars(p))
 	if !ok {
 		return fmt.Errorf("can't find file %q", token)
 	}
@@ -1576,6 +1578,17 @@ func (e *ex) resolvePathOnCursor(
 		}
 	}
 	return workspaceapi.URI{}, false, false
+}
+
+// expandPathVars expands the workspace variables in p, such as
+// $RUNE_DATADIR and $WORKSPACE_PATH, so they name directories on the
+// workspace host. Any other $VAR is left literal: the editor's process
+// environment says nothing about the host that resolves p.
+func (e *ex) expandPathVars(p string) string {
+	if e.config.EnvSource == nil {
+		return p
+	}
+	return hostenv.ExpandVars(p, e.config.EnvSource)
 }
 
 var _ browser.ResourceOpener = (*ex)(nil)

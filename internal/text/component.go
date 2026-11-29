@@ -1187,14 +1187,15 @@ func isWordRune(r rune) bool {
 }
 
 // isPathRune reports whether r may appear inside a file path, roughly
-// vim's isfname: word runes plus / . - ~ + @ = , : — and \ on Windows,
-// where it separates directories rather than escaping.
+// vim's isfname: word runes plus / . - ~ + @ = , : $ — and \ on Windows,
+// where it separates directories rather than escaping. $ keeps a
+// variable such as $RUNE_DATADIR attached to the path it starts.
 func isPathRune(r rune) bool {
 	if isWordRune(r) {
 		return true
 	}
 	switch r {
-	case '/', '.', '-', '~', '+', '@', '=', ',', ':':
+	case '/', '.', '-', '~', '+', '@', '=', ',', ':', '$':
 		return true
 	case '\\':
 		return runtime.GOOS == "windows"
