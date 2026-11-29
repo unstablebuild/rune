@@ -135,6 +135,8 @@ type bootstrapHandler struct {
 	defaultTheme string
 	// afterFunc runs f after d, off the event loop.
 	afterFunc func(d time.Duration, f func())
+	// windowTitle is the title setWindowTitle handed the GUI last.
+	windowTitle string
 }
 
 func newBootstrapHandler(
@@ -281,6 +283,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithScheme(workspace.DocsScheme, newDocsSchemeFunc(b.configPath)),
 		ide.WithTrustedWorkspaceConfig(docsConfigYAML),
 		ide.WithTabsClickCallback(b.handleTabsClick),
+		ide.WithWindowTitleHook(b.setWindowTitle),
 		ide.WithConfigChangeHook(b.configChangeHook),
 		ide.WithDispatchOnPreview(cmdThemeColors, b.previewTheme),
 	}
@@ -585,6 +588,27 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 
 func (b *bootstrapHandler) scheduleNextTick(fn func()) bool {
 	return b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: fn})
+}
+
+// defaultWindowTitle titles the OS window while no workspace is focused.
+const defaultWindowTitle = "Rune"
+
+// setWindowTitle titles the OS window after workspace, the name of the
+// focused workspace, or defaultWindowTitle when it is empty, so that the
+// desktop tells several Rune windows apart. The IDE reports the name with
+// the UI lock held but not always on the event loop, where the GUI wants
+// its title set, so a title that changed is handed over on a later tick.
+func (b *bootstrapHandler) setWindowTitle(workspace string) {
+	title := workspace
+	if title == "" {
+		title = defaultWindowTitle
+	}
+	if b.g == nil || title == b.windowTitle {
+		return
+	}
+	if b.scheduleNextTick(func() { b.g.SetWindowTitle(title) }) {
+		b.windowTitle = title
+	}
 }
 
 // hudLoadTimeout leaves the screenshot time to land within the 5s that
