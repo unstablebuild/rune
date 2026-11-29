@@ -33,6 +33,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
@@ -1106,26 +1107,19 @@ func TestBootstrapLinkObserverOpensBarePaths(t *testing.T) {
 	assert.NotContains(t, tabsOf(t, b), missing,
 		"a path that names no file must open no tab")
 
-	// linkObserver is the entry point the GUI calls. It reports the
-	// failure through the notifications rather than returning it, so it
-	// must raise a notification and open no tab.
-	var notified []string
-	b.notify = func(context string, err error) {
-		notified = append(notified, context+": "+err.Error())
-	}
+	// linkObserver, which the GUI calls, has no caller to return the
+	// error to, so it raises it as a notification instead.
+	notes := &recordingNotifications{}
+	b.notifications = notes
 	b.linkObserver(gui.Link{Path: "missing.go", Line: 1})
-	assert.NotContains(t, tabsOf(t, b), missing,
-		"linkObserver must not open a tab for a missing file")
-	assert.NotEmpty(t, notified,
-		"linkObserver must raise an error notification for a missing file")
-
-	// The same for a file link that names no file.
-	notified = nil
 	b.linkObserver(gui.Link{URL: mustParseURL(t, missing.String())})
 	assert.NotContains(t, tabsOf(t, b), missing,
-		"linkObserver must not open a tab for a missing file link")
-	assert.NotEmpty(t, notified,
-		"linkObserver must raise an error notification for a missing file link")
+		"linkObserver must not open a tab for a missing file")
+	require.Len(t, notes.notes, 2, "each missing file must raise one notification")
+	for _, note := range notes.notes {
+		assert.Equal(t, browserapi.LevelError, note.level)
+		assert.Contains(t, note.msg, "missing.go")
+	}
 }
 
 func TestBootstrapLinkObserverOpensURLs(t *testing.T) {
@@ -1143,26 +1137,23 @@ func TestBootstrapLinkObserverOpensURLs(t *testing.T) {
 	assert.Equal(t, []string{"https://example.com/"}, *opened)
 	assert.Empty(t, tabsOf(t, b), "a url link must open no tab")
 
-	// A file link opens in the editor, and a second open through a
-	// #line:col link built by SchemeLink reuses the same tab and moves
-	// the cursor.
+	// A file link opens in the editor, and opening it again at a
+	// position reuses the tab and moves the cursor.
 	require.NoError(t, os.WriteFile(filepath.Join(root, "a.go"),
 		[]byte("package main\n\nfunc main() {\n\tprintln()\n}\n"), 0o644))
 	uri, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "a.go"))
 	require.NoError(t, err)
-	plainLink, ok := gui.SchemeLink(uri.String())
-	require.True(t, ok)
-	require.NoError(t, b.openLink(plainLink))
+	link := gui.Link{URL: mustParseURL(t, uri.String()), Path: uri.Path()}
+	require.NoError(t, b.openLink(link))
 	assert.Equal(t, []workspaceapi.URI{uri}, tabsOf(t, b),
 		"a file link must open the file in a tab")
 
-	fragLink, ok := gui.SchemeLink(uri.String() + "#3:2")
-	require.True(t, ok)
-	require.NoError(t, b.openLink(fragLink))
+	link.Line, link.Col = 3, 2
+	require.NoError(t, b.openLink(link))
 	assert.Equal(t, []workspaceapi.URI{uri}, tabsOf(t, b),
-		"re-opening the same file with a fragment must keep a single tab")
+		"re-opening the same file at a position must keep a single tab")
 	assert.Equal(t, term.Coordinates{Y: 2, X: 1}, cursorOf(t, b, uri),
-		"the fragment link's line and column must place the cursor")
+		"the link's line and column must place the cursor")
 
 	// A file link that names no file is reported rather than opening an
 	// empty buffer, the way a bare path is.

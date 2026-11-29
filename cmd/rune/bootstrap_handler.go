@@ -68,24 +68,22 @@ type bootstrapPrompter interface {
 }
 
 type bootstrapHandler struct {
-	inner         tui.Handler
-	dataDir       string
-	storage       storageapi.Service
-	configPath    string
-	workspace     string
-	shellRCDir    string
-	host          *hostenv.Host
-	filenames     []string
-	launchCmd     []string
-	runner        ide.ExtensionsRunner
-	trust         *pkgtrust.Store
-	mu            *sync.Mutex
-	publishEvent  func(term.Event) bool
-	cellPixelSize func() (int, int)
-	openBrowser   func(*url.URL) error
-	// notify reports a bootstrap failure. Tests set it to observe the
-	// notification; when it is nil the error goes to the IDE.
-	notify            func(context string, err error)
+	inner             tui.Handler
+	dataDir           string
+	storage           storageapi.Service
+	configPath        string
+	workspace         string
+	shellRCDir        string
+	host              *hostenv.Host
+	filenames         []string
+	launchCmd         []string
+	runner            ide.ExtensionsRunner
+	trust             *pkgtrust.Store
+	mu                *sync.Mutex
+	publishEvent      func(term.Event) bool
+	cellPixelSize     func() (int, int)
+	openBrowser       func(*url.URL) error
+	notifications     browserapi.Notifications
 	clip              clipboard.Register
 	soundOutput       *gui.Sounds
 	installBackupDir  string
@@ -172,6 +170,7 @@ func newBootstrapHandler(
 			time.AfterFunc(d, func() { debug.CapturePanicReport(f) })
 		},
 	}
+	bh.notifications = bootstrapNotifications{b: bh}
 	bh.recent = newRecentWorkspaces(bh.storage)
 	bh.quickMenu, bh.quickMenuSounds = readQuickMenu(configPath)
 	bh.quickMenuBar = newQuickMenuBar(bh.quickMenu, bh.quickMenuSounds, nil, bh.storage,
@@ -404,49 +403,31 @@ func (b *bootstrapHandler) dragObserver(ev gui.DragEvent) {
 	}
 }
 
-// linkObserver opens the link the user meta-clicked in the rendered
-// frame. A URL opens the way the browser opens one, a file link opens
-// the file at the position it names, and a bare path reference is
-// resolved against the focused workspace.
 func (b *bootstrapHandler) linkObserver(link gui.Link) {
 	if err := b.openLink(link); err != nil {
 		b.notifyError("open link", err)
 	}
 }
 
-// openLink opens a link and reports why it could not be opened.
 func (b *bootstrapHandler) openLink(link gui.Link) error {
-	switch {
-	case link.URL != nil && link.URL.Scheme != "file":
-		uri, err := workspaceapi.ParseURI(link.URL.String())
-		if err != nil {
-			return err
-		}
-		return b.currentIDE().Show(uri)
-	case link.URL != nil:
-		uri, err := workspaceapi.ParseURI(link.URL.String())
-		if err != nil {
-			return err
-		}
-		return b.currentIDE().OpenAt(uri, link.Line, link.Col)
-	default:
-		return b.currentIDE().OpenPathAt(link.Path, link.Line, link.Col)
+	if link.URL == nil {
+		return b.currentIDE().OpenWorkspacePathAt(link.Path, link.Line, link.Col)
 	}
-}
-
-func (b *bootstrapHandler) notifications() browserapi.Notifications {
-	return bootstrapNotifications{b: b}
+	uri, err := workspaceapi.ParseURI(link.URL.String())
+	if err != nil {
+		return err
+	}
+	if uri.Scheme() != "file" {
+		return b.currentIDE().Show(uri)
+	}
+	return b.currentIDE().OpenAt(uri, link.Line, link.Col)
 }
 
 // notifyError surfaces a bootstrap-flow failure to the user. The
 // bootstrap UI has no log pane, so log-only reporting is invisible.
 func (b *bootstrapHandler) notifyError(context string, err error) {
-	if b.notify != nil {
-		b.notify(context, err)
-		return
-	}
 	log.Errorf("bootstrap %s: %v", context, err)
-	_, nerr := b.notifications().Notify(browserapi.LevelError, "%s: %v", context, err)
+	_, nerr := b.notifications.Notify(browserapi.LevelError, "%s: %v", context, err)
 	if nerr != nil {
 		log.Warnf("bootstrap %s: notify: %v", context, nerr)
 	}
@@ -633,7 +614,7 @@ func (b *bootstrapHandler) installHUD(
 	i *ide.IDE, hud *ide.HUD, assets guiAssets, loadErr error,
 ) int {
 	if loadErr != nil {
-		_, err := b.notifications().Notify(browserapi.LevelError,
+		_, err := b.notifications.Notify(browserapi.LevelError,
 			"Could not reload the HUD: %v", loadErr)
 		if err != nil {
 			log.Warnf("notify HUD reload: %v", err)
@@ -781,7 +762,7 @@ func (b *bootstrapHandler) screenshot() {
 		log.Errorf("take screenshot: %v", err)
 		return
 	}
-	_, err = b.notifications().Notify(browserapi.LevelInfo,
+	_, err = b.notifications.Notify(browserapi.LevelInfo,
 		"Screenshot saved to %s", path)
 	if err != nil {
 		log.Warnf("notify screenshot: %v", err)
@@ -1032,7 +1013,7 @@ func (b *bootstrapHandler) activateAppMenuCommand(cmd appmenu.Command) {
 		if b.realIDE == nil {
 			// The wizard is still writing the configuration this
 			// command would act on.
-			_, _ = b.notifications().Notify(browserapi.LevelWarn,
+			_, _ = b.notifications.Notify(browserapi.LevelWarn,
 				"%s is not available during setup", cmd.Title)
 			return
 		}
@@ -1046,7 +1027,7 @@ func (b *bootstrapHandler) activateAppMenuCommand(cmd appmenu.Command) {
 func (b *bootstrapHandler) activateRecentCommand(cmd appmenu.Command) {
 	b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: func() {
 		if b.realIDE == nil {
-			_, _ = b.notifications().Notify(browserapi.LevelWarn,
+			_, _ = b.notifications.Notify(browserapi.LevelWarn,
 				"%s is not available during setup", cmd.Title)
 			return
 		}
@@ -1066,7 +1047,7 @@ func (b *bootstrapHandler) activateOpenPanel(cmd appmenu.Command, opts openpanel
 		// The wizard is still writing the configuration this
 		// command would act on.
 		b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: func() {
-			_, _ = b.notifications().Notify(browserapi.LevelWarn,
+			_, _ = b.notifications.Notify(browserapi.LevelWarn,
 				"%s is not available during setup", cmd.Title)
 		}})
 		return
@@ -1094,7 +1075,7 @@ func (b *bootstrapHandler) activateOpenPanel(cmd appmenu.Command, opts openpanel
 func (b *bootstrapHandler) dispatchAppMenuCommand(cmd appmenu.Command, args ...string) error {
 	_ = b.realIDE.CloseCommandPrompt()
 	if err := b.realIDE.DispatchCommand(cmd.Command, args...); err != nil {
-		_, _ = b.notifications().Notify(browserapi.LevelError,
+		_, _ = b.notifications.Notify(browserapi.LevelError,
 			"%s: %v", cmd.Title, err)
 		return err
 	}

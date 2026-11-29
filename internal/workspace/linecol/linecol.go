@@ -68,8 +68,6 @@ func Parse(s string) (line, col, n int, ok bool) {
 		if err != nil {
 			return 0, 0, 0, false
 		}
-		// A column of zero is no column rather than a bad one, so it
-		// stays zero and Coord turns it into the first column.
 		col = c
 		i = j
 	}
@@ -174,21 +172,11 @@ func closesReference(c byte) bool {
 
 // Coord converts a 1-based position to the 0-based coordinates an
 // editor cursor uses. A line of zero becomes row zero and a column of
-// zero becomes column zero; whether to move the cursor at all is the
-// caller's decision, not this function's.
+// zero becomes column zero.
 func Coord(line, col int) term.Coordinates {
-	y := line - 1
-	if y < 0 {
-		y = 0
-	}
-	x := col - 1
-	if x < 0 {
-		x = 0
-	}
-	return term.Coordinates{Y: y, X: x}
+	return term.Coordinates{Y: max(line-1, 0), X: max(col-1, 0)}
 }
 
-// isDigit reports whether b is an ASCII digit.
 func isDigit(b byte) bool {
 	return b >= '0' && b <= '9'
 }

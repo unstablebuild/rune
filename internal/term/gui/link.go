@@ -48,9 +48,6 @@ type Link struct {
 	Line, Col int
 }
 
-// linkKind tells a scheme link from a bare path reference. The scanner
-// knows which of the two it matched, so the click handler does not have
-// to guess from the text.
 type linkKind uint8
 
 const (
@@ -58,15 +55,13 @@ const (
 	linkPath
 )
 
-// linkSpan locates a link rendered as plain text in the composited
-// frame. x1 is exclusive.
 type linkSpan struct {
-	y, x0, x1 int
+	y, x0, x1 int // x1 is exclusive
 	link      Link
 	kind      linkKind
-	// text is the address of a scheme link, as it was rendered. The URL
-	// is parsed when the link is clicked, so that a frame with many
-	// links does not pay for a parse per link per frame.
+	// text is the address of a scheme link, as it was rendered. buildLink
+	// parses it on click, so a frame with many links does not pay for a
+	// parse per link per frame.
 	text string
 }
 
@@ -87,13 +82,10 @@ type rowScanner struct {
 	// offsets holds the offset in wrapped of every cell it holds, so
 	// that a position in the joined text maps back to a cell.
 	offsets []int
-	// segs holds the rows the joined text was built from.
-	segs []joinSegment
-	// pos holds the position of a bare path reference.
-	pos []byte
+	segs    []joinSegment
+	pos     []byte
 }
 
-// joinSegment records the part of a joined link that one row carries.
 type joinSegment struct {
 	row   int
 	x0    int
@@ -108,15 +100,10 @@ func (s *rowScanner) scan(cells [][]term.Cell, dst []linkSpan) []linkSpan {
 		if len(dst) == before {
 			continue
 		}
-		// A path that begins on the first cell of a row the terminal
-		// broke may be the second half of a path the row above started.
-		// Reading it on its own would name a different file, so it is
-		// not offered as a link.
 		dst = dropContinuedPaths(cells, y, before, dst)
 		if len(dst) == before {
 			continue
 		}
-		// A link that ends on the wrap marker continues on the next row.
 		for i := len(dst) - 1; i >= before; i-- {
 			if !wrapMarked(cells[y], dst[i].x1) {
 				continue
@@ -128,11 +115,9 @@ func (s *rowScanner) scan(cells [][]term.Cell, dst []linkSpan) []linkSpan {
 	return dst
 }
 
-// dropContinuedPaths removes the path spans of a row that starts in the
-// middle of a reference the row above broke. The row above carries the
-// wrap marker on the last cell the pane wrote, and a path that ends on a
-// path rune there says the reference ran to the margin rather than
-// ending in ordinary prose.
+// dropContinuedPaths drops the path spans of row y that may be the second
+// half of a path the row above broke at its pane's margin: read on their
+// own, they would name a different file.
 func dropContinuedPaths(
 	cells [][]term.Cell, y, before int, dst []linkSpan,
 ) []linkSpan {
@@ -182,12 +167,7 @@ func paneEnd(row []term.Cell, x int) int {
 	return end
 }
 
-// rowEndsInPath reports whether the cells end in something shaped like
-// a path, by checking the last run of path runes without building a
-// string. A row that ends mid-word is prose; one that ends in a
-// directory or an extension is a path.
 func rowEndsInPath(row []term.Cell) bool {
-	// Walk back over the path runes.
 	end := len(row)
 	for end > 0 {
 		c := row[end-1].Ch
@@ -203,8 +183,6 @@ func rowEndsInPath(row []term.Cell) bool {
 	if end == len(row) {
 		return false
 	}
-	// The run is row[end:]. It is a path when it holds a separator, or
-	// an extension that starts with a letter.
 	hasDot := false
 	for i := end; i < len(row); i++ {
 		switch row[i].Ch {
@@ -349,7 +327,7 @@ func (s *rowScanner) joinWrapped(
 		}
 	}
 	if span.kind == linkPath {
-		return s.joinPath(cells, y, dst, joined)
+		return s.joinPath(y, dst, joined)
 	}
 	trimmed := trimURL(s.wrapped)
 	if !hasHost(trimmed) {
@@ -373,8 +351,6 @@ func (s *rowScanner) joinWrapped(
 	return dst, y
 }
 
-// dropSpans removes the spans at the given indices, leaving the order
-// of the rest alone.
 func dropSpans(dst []linkSpan, drop []int) []linkSpan {
 	if len(drop) == 0 {
 		return dst
@@ -397,7 +373,7 @@ func dropSpans(dst []linkSpan, drop []int) []linkSpan {
 // below it. The reference is read from the joined text, so that a
 // position the terminal broke across the margin is read whole.
 func (s *rowScanner) joinPath(
-	cells [][]term.Cell, y int, dst []linkSpan, joined []int,
+	y int, dst []linkSpan, joined []int,
 ) ([]linkSpan, int) {
 	path, line, col, start, end, ok := parsePathRef(string(s.wrapped))
 	if !ok {
@@ -435,9 +411,6 @@ func (s *rowScanner) joinPath(
 	return dst, y
 }
 
-// appendCells appends the cells of a row to the joined text, recording
-// the offset of every cell so that a position in the text maps back to
-// the cell it fell in.
 func (s *rowScanner) appendCells(row []term.Cell, x0, x1 int) {
 	for x := x0; x < x1; x++ {
 		s.offsets = append(s.offsets, len(s.wrapped))
@@ -603,7 +576,6 @@ func (s *rowScanner) scanPath(
 		start = cell
 	}
 	if start == x {
-		// Nothing in front of the colon, so there is no path.
 		return dst, x + 1
 	}
 	if !slash && !dot {
@@ -622,7 +594,7 @@ func (s *rowScanner) scanPath(
 		}
 		s.text = appendCluster(s.text, &row[i])
 	}
-	if !isFilePathBytes(s.text) {
+	if !isFilePath(s.text) {
 		return dst, x + 1
 	}
 
@@ -682,8 +654,6 @@ func (s *rowScanner) parsePosition(
 	return line, col, x + rel, true
 }
 
-// coveredBySpan reports whether the cells of the row between x0 and x1
-// are covered by a link that was already found.
 func coveredBySpan(dst []linkSpan, y, x0, x1 int) bool {
 	for _, span := range dst {
 		if span.y != y {
@@ -696,7 +666,6 @@ func coveredBySpan(dst []linkSpan, y, x0, x1 int) bool {
 	return false
 }
 
-// isDigit reports whether r is an ASCII digit.
 func isDigit(r rune) bool {
 	return r >= '0' && r <= '9'
 }
@@ -733,19 +702,11 @@ func isPathRune(r rune) bool {
 // isFilePath reports whether the text names a file rather than prose. A
 // path with a directory separator is a path whatever it ends in, and a
 // bare name must carry an extension that starts with a letter, so that
-// "127.0.0.1:8080" and "1.5:1" are not paths.
-func isFilePath(path string) bool {
-	return isFilePathBytes([]byte(path))
-}
-
-// isFilePathBytes reports whether the bytes name a file rather than
-// prose. It takes bytes so the scanner can decide before it builds a
-// string for every colon it passes.
-func isFilePathBytes(path []byte) bool {
-	for _, b := range path {
-		if b == '/' {
-			return true
-		}
+// "127.0.0.1:8080" and "1.5:1" are not paths. It takes bytes so the
+// scanner decides before it builds a string for every colon it passes.
+func isFilePath(path []byte) bool {
+	if bytes.IndexByte(path, '/') >= 0 {
+		return true
 	}
 	dot := bytes.LastIndexByte(path, '.')
 	if dot <= 0 || dot == len(path)-1 {
@@ -781,7 +742,7 @@ func parsePathRef(text string) (path string, line, col, start, end int, ok bool)
 		return "", 0, 0, 0, 0, false
 	}
 	path = text[start:pos]
-	if !isFilePath(path) {
+	if !isFilePath([]byte(path)) {
 		return "", 0, 0, 0, 0, false
 	}
 	// grep -n prints the path first, so only a reference that starts
@@ -931,11 +892,11 @@ func hasHost(u []byte) bool {
 	return i >= 0 && len(u) > i+3
 }
 
-// SchemeLink builds a Link from text that carried a URL scheme. For a
-// file:// URL, any #line:col fragment or trailing :line:col suffix is
-// extracted into Path, Line, and Col and stripped from Link.URL. It
-// returns false if text does not parse as a URL.
-func SchemeLink(text string) (Link, bool) {
+// schemeLink builds a Link from text that carried a URL scheme. For a
+// file:// URL, a #line:col fragment or a trailing :line:col suffix moves
+// into Line and Col and out of the URL. It returns false if text does not
+// parse as a URL.
+func schemeLink(text string) (Link, bool) {
 	u, err := url.Parse(text)
 	if err != nil {
 		return Link{}, false
@@ -968,6 +929,10 @@ func SchemeLink(text string) (Link, bool) {
 	return Link{URL: u, Path: path, Line: line, Col: col}, true
 }
 
+// linkScanner gives every URL rendered as plain text a link affordance:
+// it underlines the spans while the meta modifier is held and turns a
+// meta-click on one into an observer call. It works off the composited
+// frame, so it is agnostic to which handler drew the text.
 type linkScanner struct {
 	observer func(Link)
 	pointer  *pointer
@@ -1110,14 +1075,11 @@ func (l *linkScanner) handleMouse(ev term.Event, cells [][]term.Cell) bool {
 	return true
 }
 
-// buildLink builds the Link of a span. The URL of a scheme link is
-// parsed here, so that a scan does not parse a URL for every link of
-// every frame.
 func (s linkSpan) buildLink() (Link, bool) {
 	if s.kind == linkPath {
 		return s.link, true
 	}
-	return SchemeLink(s.text)
+	return schemeLink(s.text)
 }
 
 func (l *linkScanner) at(x, y int) (linkSpan, bool) {

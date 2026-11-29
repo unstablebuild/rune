@@ -1880,8 +1880,6 @@ func benchCompilerGrid(rows, cols int) [][]term.Cell {
 	return grid
 }
 
-// BenchmarkRowScannerScanCompilerOutput measures the scan over a frame
-// of compiler output, where every row names a file and a position.
 func BenchmarkRowScannerScanCompilerOutput(b *testing.B) {
 	for _, frame := range benchFrames {
 		cells := benchCompilerGrid(frame.rows, frame.cols)
@@ -2265,7 +2263,7 @@ func TestSchemeLinkPositions(t *testing.T) {
 
 	for _, tc := range suite {
 		t.Run(tc.description, func(t *testing.T) {
-			link, ok := SchemeLink(tc.text)
+			link, ok := schemeLink(tc.text)
 			require.True(t, ok)
 			assert.Equal(t, tc.wantPath, link.Path)
 			// The position is not part of the file's address: a tab
