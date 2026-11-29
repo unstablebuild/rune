@@ -130,9 +130,10 @@ type Agent struct {
 	maxOutputTokens int                    // session-level max-output-token override
 	memory          MemoryRecaller
 	// autoDiagDisabled records language ids (keyed by string) for which
-	// auto-injected check_file_errors has been observed to fail because no
-	// LSP is running for that language. Once disabled, auto-diagnostics is
-	// skipped for that language for the rest of the session.
+	// auto-injected check_file_errors has been observed to fail because
+	// diagnostics are unavailable for that language. Once disabled,
+	// auto-diagnostics is skipped for that language for the rest of the
+	// session.
 	autoDiagDisabled sync.Map
 }
 
@@ -1714,7 +1715,7 @@ func (a *Agent) injectAutoDiagnostics(
 			"duration", diagDur,
 		)
 
-		if diagResult.IsError && isNoLSPForLanguage(diagResult.Content, langID) {
+		if diagResult.IsError && isDiagnosticsUnavailable(diagResult.Content) {
 			a.autoDiagDisabled.Store(langID, struct{}{})
 			log.Debug("auto-diagnostics: disabling for language this session",
 				"language", langID, "file", filePath)
@@ -1743,15 +1744,18 @@ func (a *Agent) injectAutoDiagnostics(
 	return toolMsgs, assistantMsg
 }
 
-// isNoLSPForLanguage reports whether a check_file_errors error message
-// indicates that no language server is available for the file's language,
-// as opposed to a transient or generic diagnostic failure. The matched
-// phrases are the stable strings produced by the LSP manager that survive
-// the gRPC boundary (the in-process ErrNoServer sentinel does not).
-func isNoLSPForLanguage(content, langID string) bool {
+// isDiagnosticsUnavailable reports whether a check_file_errors error
+// message means diagnostics cannot be served for the file's language at
+// all, as opposed to a transient or generic failure: no server is
+// configured, none is running, or the server does not implement
+// textDocument/diagnostic (e.g. clangd, which only publishes). Only error
+// text survives the gRPC boundary, so it is matched instead of sentinels;
+// method-not-found is matched case-insensitively because each server
+// words it differently.
+func isDiagnosticsUnavailable(content string) bool {
 	return strings.Contains(content, "LSP is not supported yet") ||
 		strings.Contains(content, "no language server") ||
-		strings.Contains(content, "server "+langID+" not running")
+		strings.Contains(strings.ToLower(content), "method not found")
 }
 
 func (a *Agent) persistMessages(

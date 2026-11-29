@@ -1727,10 +1727,19 @@ func TestAutoDiagnostics(t *testing.T) {
 	t.Run("unsupported-language apply_patch disables auto-diagnostics for that language for the session", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
+			file    string
 			diagErr string
 		}{
-			{"not supported yet", "error: diagnostic: python language LSP is not supported yet"},
-			{"server not running", "error: diagnostic: no language server: server python not running"},
+			{"not supported yet", "/workspace/main.py",
+				"error: diagnostic: python language LSP is not supported yet"},
+			{"server not running", "/workspace/main.py",
+				"error: diagnostic: no language server: server python not running"},
+			{"shared server not running", "/workspace/main.c",
+				"error: diagnostic: rpc error: code = Unknown desc = no language server: server ccpp not running"},
+			{"server rejects pull diagnostics", "/workspace/main.c",
+				"error: diagnostic: rpc error: code = Unknown desc = method not found"},
+			{"server rejects pull diagnostics capitalized", "/workspace/main.rs",
+				"error: diagnostic: rpc error: code = Unknown desc = Method not found"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				svc := &mockService{
@@ -1744,7 +1753,7 @@ func TestAutoDiagnostics(t *testing.T) {
 					name: "apply_patch",
 					result: ToolResult{
 						Content:      "applied 1/1 operations successfully",
-						TouchedFiles: []string{"/workspace/main.py"},
+						TouchedFiles: []string{tc.file},
 					},
 				}
 				diagTool := &mockTool{
