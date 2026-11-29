@@ -23,10 +23,13 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/png"
 	"io"
 	"log/slog"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"os"
@@ -36,6 +39,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -49,11 +53,12 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/term/graphemecluster"
-	"github.com/unstablebuild/rune-go-sdk/tui"
 	yaml "gopkg.in/yaml.v3"
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/kageshader"
 	"unstable.build/rune/internal/component/imagecomp"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/notifications"
@@ -424,6 +429,9 @@ type ideConfig struct {
 	// systemOpenURL opens a URL in the system browser for the "system"
 	// meta_open_url. Nil when the IDE was given none.
 	systemOpenURL func(*url.URL) error
+	// notifyError shows an error to the user. It is safe to call from any
+	// goroutine. Nil when the IDE was given none.
+	notifyError func(error)
 	// storage is the IDE-wide storage service. It's owned by the IDE
 	// and shared across workspaces; commandAliases consults it to
 	// resolve `{history}` placeholders in alias completer chains by
@@ -2162,6 +2170,27 @@ func (c ideConfig) promptBackgroundAttr() term.Attributes {
 	)
 }
 
+func (c ideConfig) promptFieldAttr() term.Attributes {
+	return c.getCfgAttr(
+		"field_attr", browser.DefaultConfig().FieldAttr,
+		"prompt", c.prompt,
+	)
+}
+
+func (c ideConfig) promptFocusFieldAttr() term.Attributes {
+	return c.getCfgAttr(
+		"focus_field_attr", browser.DefaultConfig().FocusFieldAttr,
+		"prompt", c.prompt,
+	)
+}
+
+func (c ideConfig) promptPlaceholderAttr() term.Attributes {
+	return c.getCfgAttr(
+		"placeholder_attr", browser.DefaultConfig().PlaceholderAttr,
+		"prompt", c.prompt,
+	)
+}
+
 func (c ideConfig) commandOverlayMatchedTextAttr() (ret term.Attributes) {
 	def := text.DefaultCommandOverlayConfig().MatchedTextAttr
 	return c.getCommandAttr("matched_text_attr", def)
@@ -2354,6 +2383,9 @@ func (c ideConfig) promptConfig() browser.PromptConfig {
 	ret.HoverAttr = c.promptHoverAttr()
 	ret.ClickedAttr = c.promptClickedAttr()
 	ret.BackgroundAttr = c.promptBackgroundAttr()
+	ret.FieldAttr = c.promptFieldAttr()
+	ret.FocusFieldAttr = c.promptFocusFieldAttr()
+	ret.PlaceholderAttr = c.promptPlaceholderAttr()
 	ret.Images = c.promptImages()
 	return ret
 }
@@ -3006,6 +3038,10 @@ func (c ideConfig) icons() (ret text.IconSet) {
 	}
 
 	for k, v := range m {
+		switch k {
+		case "default", "directory", "open_directory", "terminal", "console":
+			continue
+		}
 		vstr, ok := v.(string)
 		if !ok {
 			c.errors[fmt.Sprintf("browser.icons.%s", k)] =
@@ -3050,7 +3086,6 @@ func (c ideConfig) getSpecialIcon(m map[string]any, key string) (ret rune) {
 	} else if iconStr != "" {
 		ret = []rune(iconStr)[0]
 	}
-	delete(m, key)
 	return
 }
 
@@ -3098,6 +3133,42 @@ func (c ideConfig) windowScrollBarCharsets() (
 		}
 		return
 	}
+	if !c.scrollBarCharsets(sub, "window_manager.scroll_bar_charset", &cs, &hover) {
+		return
+	}
+	c.graphicsOutset(sub, "graphics", "window_manager.scroll_bar_charset",
+		outsetSide{&outset, "left"},
+	)
+	return
+}
+
+// focusScrollBarCharsets reads window_manager.focus_scroll_bar_charset
+// as windowScrollBarCharsets reads scroll_bar_charset, over cs and hover,
+// which keep what it leaves out. ok reports whether it is set.
+func (c ideConfig) focusScrollBarCharsets(cs, hover component.ScrollBarCharSet) (
+	focus, focusHover component.ScrollBarCharSet, ok bool,
+) {
+	cfg, ok := c.windowManager()
+	if !ok {
+		return cs, hover, false
+	}
+	sub, err := cfg.GetConfig("focus_scroll_bar_charset")
+	if err != nil {
+		if err != config.ErrNotFound {
+			c.errors["window_manager.focus_scroll_bar_charset"] = err
+		}
+		return cs, hover, false
+	}
+	c.scrollBarCharsets(sub, "window_manager.focus_scroll_bar_charset", &cs, &hover)
+	return cs, hover, true
+}
+
+// scrollBarCharsets reads the runes and graphics of the scroll bar
+// charset sub into cs and hover, reporting errors under name. It reports
+// whether the graphics were valid.
+func (c ideConfig) scrollBarCharsets(
+	sub config.Config, name string, cs, hover *component.ScrollBarCharSet,
+) bool {
 	for _, f := range []struct {
 		key string
 		dst *rune
@@ -3112,7 +3183,7 @@ func (c ideConfig) windowScrollBarCharsets() (
 		r, err := sub.GetRune(f.key)
 		if err != nil {
 			if err != config.ErrNotFound {
-				c.errors["window_manager.scroll_bar_charset."+f.key] = err
+				c.errors[name+"."+f.key] = err
 			}
 			continue
 		}
@@ -3128,15 +3199,86 @@ func (c ideConfig) windowScrollBarCharsets() (
 		tconfig.GraphicsSlot{Key: "hover_middle_char", URI: &hg.Middle},
 		tconfig.GraphicsSlot{Key: "hover_bottom_char", URI: &hg.Bottom},
 	); err != nil {
-		c.errors["window_manager.scroll_bar_charset"] = err
-		return
+		c.errors[name] = err
+		return false
 	}
 	hg.Overlay = g.Overlay
 	cs.Graphics, hover.Graphics = g, hg
-	c.graphicsOutset(sub, "graphics", "window_manager.scroll_bar_charset",
-		outsetSide{&outset, "left"},
-	)
-	return
+	return true
+}
+
+// backgroundFits are the fits of window_manager.background_graphics.
+var backgroundFits = map[string]term.ImageFit{
+	"fill": term.ImageFitFill,
+	"tile": term.ImageFitTile,
+}
+
+// windowBackground reads window_manager's prefix+"background_attr" and
+// prefix+"background_graphics" over def, which keeps what they leave
+// out: an attribute's default colour, a graphics slot or fit. An empty
+// URI clears a slot. Attributes other than fg and bg are ignored. ok
+// reports whether either key is set.
+func (c ideConfig) windowBackground(prefix string, def tcomponent.WindowBackground) (
+	bg tcomponent.WindowBackground, ok bool,
+) {
+	bg = def
+	cfg, found := c.windowManager()
+	if !found {
+		return bg, false
+	}
+	attrKey, graphicsKey := prefix+"background_attr", prefix+"background_graphics"
+	switch attr, err := config.GetAttributes(cfg, attrKey); {
+	case errors.Is(err, config.ErrNotFound):
+	case err != nil:
+		c.errors["window_manager."+attrKey] = err
+	default:
+		ok = true
+		if attr.Fg != term.ColorDefault {
+			bg.Attr.Fg = attr.Fg
+		}
+		if attr.Bg != term.ColorDefault {
+			bg.Attr.Bg = attr.Bg
+		}
+	}
+	bg.Attr = term.Attributes{Fg: bg.Attr.Fg, Bg: bg.Attr.Bg}
+
+	sub, err := cfg.GetConfig(graphicsKey)
+	if err != nil {
+		if !errors.Is(err, config.ErrNotFound) {
+			c.errors["window_manager."+graphicsKey] = err
+		}
+		return bg, ok
+	}
+	ok = true
+	g := &bg.Graphics
+	if err := tconfig.GetGraphics(cfg, graphicsKey, nil,
+		tconfig.GraphicsSlot{Key: "topleft", URI: &g.TopLeft},
+		tconfig.GraphicsSlot{Key: "topright", URI: &g.TopRight},
+		tconfig.GraphicsSlot{Key: "bottomleft", URI: &g.BottomLeft},
+		tconfig.GraphicsSlot{Key: "bottomright", URI: &g.BottomRight},
+		tconfig.GraphicsSlot{Key: "horizontaltop", URI: &g.HorizontalTop},
+		tconfig.GraphicsSlot{Key: "horizontalbottom", URI: &g.HorizontalBottom},
+		tconfig.GraphicsSlot{Key: "verticalleft", URI: &g.VerticalLeft},
+		tconfig.GraphicsSlot{Key: "verticalright", URI: &g.VerticalRight},
+		tconfig.GraphicsSlot{Key: "center", URI: &g.Center},
+	); err != nil {
+		c.errors["window_manager."+graphicsKey] = err
+	}
+	name, err := sub.GetString("fit")
+	switch {
+	case errors.Is(err, config.ErrNotFound):
+	case err != nil:
+		c.errors["window_manager."+graphicsKey+".fit"] = err
+	default:
+		fit, known := backgroundFits[name]
+		if !known {
+			c.errors["window_manager."+graphicsKey+".fit"] = fmt.Errorf(
+				`expected "fill" or "tile", got %q`, name)
+			break
+		}
+		g.Fit = fit
+	}
+	return bg, ok
 }
 
 func (c ideConfig) windowNoMaxSize() (ret bool) {
@@ -3212,16 +3354,19 @@ func (c ideConfig) windowBarCharsetWithDefault(key string, def tcomponent.Window
 		outsetSide{&g.Outset.Inward, "inward"},
 		outsetSide{&g.Outset.HorizontalTop, "horizontal_top"},
 	)
+	c.cellSides(sub, "graphics", name, outsetSide{&g.CornerWidth, "corner_width"})
 	cs.Graphics = g
 	for errorKey := range c.errors {
-		if strings.HasPrefix(errorKey, name+".graphics.outset") {
+		if strings.HasPrefix(errorKey, name+".graphics.outset") ||
+			errorKey == name+".graphics.corner_width" {
 			valid = false
 		}
 	}
 	return
 }
 
-// outsetSide is a side of a graphics outset, read from key into dst.
+// outsetSide is a side of a table of cells, such as a graphics outset,
+// read from key into dst.
 type outsetSide struct {
 	dst *int
 	key string
@@ -3237,22 +3382,29 @@ func (c ideConfig) graphicsOutset(
 	if err != nil {
 		return
 	}
-	o, err := g.GetConfig("outset")
+	c.cellSides(g, "outset", name+"."+graphics, sides...)
+}
+
+// cellSides reads into sides the table key of cfg, reporting its errors
+// under name. Each side is a number of cells, 0 or more; an invalid one
+// is left as it is.
+func (c ideConfig) cellSides(cfg config.Config, key, name string, sides ...outsetSide) {
+	t, err := cfg.GetConfig(key)
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors[name+"."+graphics+".outset"] = err
+			c.errors[name+"."+key] = err
 		}
 		return
 	}
 	for _, s := range sides {
-		n, err := o.GetInt(s.key)
-		key := name + "." + graphics + ".outset." + s.key
+		n, err := t.GetInt(s.key)
+		errKey := name + "." + key + "." + s.key
 		switch {
 		case errors.Is(err, config.ErrNotFound):
 		case err != nil:
-			c.errors[key] = err
+			c.errors[errKey] = err
 		case n < 0:
-			c.errors[key] = fmt.Errorf("expected 0 or more cells, got %d", n)
+			c.errors[errKey] = fmt.Errorf("expected 0 or more cells, got %d", n)
 		default:
 			*s.dst = n
 		}
@@ -3470,6 +3622,13 @@ func (c ideConfig) windowManagerConfig() handler.WindowManagerConfig {
 	ret.FocusFloatingFrameCharSet = c.optionalWindowCharset("focus_floating_frame_charset", ret.FocusFrameCharSet)
 	if cs, ok := c.windowBarCharsetWithDefault("focus_window_bar_charset", ret.WindowBarCharSet); ok {
 		ret.FocusWindowBarCharSet = &cs
+	}
+	ret.Background, _ = c.windowBackground("", tcomponent.WindowBackground{})
+	if bg, ok := c.windowBackground("focus_", ret.Background); ok {
+		ret.FocusBackground = &bg
+	}
+	if cs, hover, ok := c.focusScrollBarCharsets(scrollBar, scrollBarHover); ok {
+		ret.FocusScrollBarCharSet, ret.FocusScrollBarHoverCharSet = &cs, &hover
 	}
 	if c.storage != nil {
 		ret.FrameGraphicsStorage = storageapi.WithPartition(c.storage, frameImagesPartition)
@@ -3810,6 +3969,22 @@ func TelemetryEnabled(cfg config.Config) bool {
 	}
 	c := ideConfig{cfg: raw, errors: map[string]error{}}
 	return c.telemetryEnabled()
+}
+
+// HostTerminalConfig resolves from cfg what the terminals other
+// machines open on this one run: terminal.shell and terminal.max_lines,
+// as this machine's own terminals are configured. Nothing of a display
+// is read: those terminals are shown on the other machine.
+func HostTerminalConfig(cfg config.Config) vte.Config {
+	var raw map[string]any
+	if terminal, err := cfg.GetMap("terminal"); err == nil {
+		raw = map[string]any{"terminal": terminal}
+	}
+	c := ideConfig{cfg: raw, errors: map[string]error{}}
+	ret := vte.DefaultConfig()
+	ret.CommandAndArgs = c.terminalShell()
+	ret.MaxLines = c.terminalMaxLines()
+	return ret
 }
 
 // pkgEditorMode returns the editor mode exposed to package config.star
@@ -4280,6 +4455,7 @@ func (c ideConfig) statusBarConfig(
 		ErrorColor:       style.ErrorColor,
 		GitService:       svc,
 		Layout:           style.Layout,
+		Focus:            style.Focus,
 	}
 	if c.storage != nil {
 		ret.Storage = storageapi.WithPartition(c.storage, statusBarImagesPartition)
@@ -4288,12 +4464,30 @@ func (c ideConfig) statusBarConfig(
 }
 
 // statusBarStyle reads the keys of editor.status_bar that a HUD reload
-// restyles open status bars with.
+// restyles open status bars with, and its focus block over them.
 func (c ideConfig) statusBarStyle() text.StatusBarStyle {
+	cfg, ok := c.statusBar()
+	if !ok {
+		return text.StatusBarStyle{}
+	}
+	const path = "editor.status_bar"
+	style := c.statusBarStyleOf(cfg, path)
+	switch focus, err := tconfig.FocusOverlay(cfg, "focus"); {
+	case err == nil:
+		focused := c.statusBarStyleOf(focus, path+".focus")
+		style.Focus = &focused
+	case !errors.Is(err, config.ErrNotFound):
+		c.errors[path+".focus"] = err
+	}
+	return style
+}
+
+// statusBarStyleOf reads the style of the status bar section cfg at path.
+func (c ideConfig) statusBarStyleOf(cfg config.Config, path string) text.StatusBarStyle {
 	return text.StatusBarStyle{
-		Layout:          c.statusBarLayout(),
-		BackgroundColor: c.statusBarAttr("background_attr", term.Attributes{}).Bg,
-		ErrorColor:      c.statusBarAttr("foreground_error_attr", term.Attributes{}).Fg,
+		Layout:          c.statusBarLayout(cfg, path),
+		BackgroundColor: c.statusBarAttr(cfg, path, "background_attr").Bg,
+		ErrorColor:      c.statusBarAttr(cfg, path, "foreground_error_attr").Fg,
 	}
 }
 
@@ -4335,16 +4529,11 @@ func (c ideConfig) auxiliaryBarAttr(key string) term.Attributes {
 	return attrs
 }
 
-func (c ideConfig) statusBarAttr(key string, def term.Attributes) (ret term.Attributes) {
-	ret = def
-	cfg, ok := c.statusBar()
-	if !ok {
-		return
-	}
+func (c ideConfig) statusBarAttr(cfg config.Config, path, key string) (ret term.Attributes) {
 	attrs, err := config.GetAttributes(cfg, key)
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors[fmt.Sprintf("editor.status_bar.%s", key)] = err
+			c.errors[path+"."+key] = err
 		}
 	} else {
 		ret = attrs
@@ -4352,23 +4541,19 @@ func (c ideConfig) statusBarAttr(key string, def term.Attributes) (ret term.Attr
 	return
 }
 
-func (c ideConfig) statusBarLayout() (ret []text.StatusBarComponent) {
+func (c ideConfig) statusBarLayout(cfg config.Config, path string) (ret []text.StatusBarComponent) {
 	ret = nil // nil delegates default config to StatusBar
-	cfg, ok := c.statusBar()
-	if !ok {
-		return
-	}
 	val, err := cfg.GetString("layout")
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["editor.status_bar.layout"] = err
+			c.errors[path+".layout"] = err
 		}
 		return
 	}
 	ret, err = text.ParseStatusBarLayout(val)
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["editor.status_bar.layout"] = err
+			c.errors[path+".layout"] = err
 		}
 		return
 	}
@@ -4924,28 +5109,74 @@ func (c ideConfig) intro() initShaderConfig {
 	}
 }
 
-// resolveWallpaper returns the wallpaper of windows without a tab: the picture
-// of workspace.wallpaper_image, else the ASCII art of
+// resolveWallpaper returns the wallpaper of windows without a tab: the shader
+// of workspace.wallpaper_shader, else the picture of
+// workspace.wallpaper_image, else the ASCII art of
 // workspace.wallpaper_image_ascii, else the text of workspace.wallpaper_ascii,
-// else the built-in logo, which it returns too. An empty value turns its
-// wallpaper off, as the defaults do, so the logo shows when all three are
-// empty.
+// else the built-in logo, which it returns too. A shader shows the rest of
+// that chain where shaders cannot run. An empty value turns its wallpaper
+// off, as the defaults do, so the logo shows when all four are empty. Its
+// Focus is the wallpaper the focus_ keys resolve to the same way, or nil
+// when none is set. The focus wallpaper takes its shader, picture, art or
+// text from the normal keys unless a focus_ one of them is set, and each
+// attribute and the density characters a focus_ key leaves out from the
+// normal key.
 func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
+	wallpaper, logo := c.resolveWallpaperKeys("", "")
+	if c.cfg == nil {
+		return wallpaper, logo
+	}
+	cfg := c.workspace()
+	has := func(keys ...string) bool {
+		return slices.ContainsFunc(keys, func(key string) bool {
+			_, err := cfg.GetString("focus_" + key)
+			return !errors.Is(err, config.ErrNotFound)
+		})
+	}
+	content := []string{"wallpaper_shader", "wallpaper_image", "wallpaper_image_ascii", "wallpaper_ascii"}
+	style := []string{"wallpaper_attr", "wallpaper_background_attr", "wallpaper_density_characters"}
+	if !has(content...) && !has(style...) {
+		return wallpaper, logo
+	}
+	contentPrefix := ""
+	if has(content...) {
+		contentPrefix = "focus_"
+	}
+	focus, _ := c.resolveWallpaperKeys(contentPrefix, "focus_")
+	wallpaper.Focus = &focus
+	return wallpaper, logo
+}
+
+// resolveWallpaperKeys resolves a wallpaper as resolveWallpaper does, from
+// the picture, art and text keys named with content before them, and the
+// attribute and density keys named with style before them, or without it
+// when those are not set.
+func (c ideConfig) resolveWallpaperKeys(content, style string) (browser.Wallpaper, Logo) {
 	wallpaper := browser.NopWallpaper()
 	var logo Logo
+	var ownBackground bool
 	if c.cfg != nil {
 		cfg := c.workspace()
-		if w, ok := c.wallpaperImage(cfg); ok {
+		if w, ok := c.wallpaperImage(cfg, content, style); ok {
 			wallpaper = w
-		} else if w, ok := c.wallpaperImageASCII(cfg); ok {
+		} else if w, ok := c.wallpaperImageASCII(cfg, content, style); ok {
 			wallpaper = w
-		} else if w, ok := c.wallpaperText(cfg); ok {
-			wallpaper = w
+		} else if w, ok := c.wallpaperText(cfg, content, style); ok {
+			wallpaper, ownBackground = w, true
 		} else if c.logo != nil {
 			wallpaper, logo = c.logo.Wallpaper, *c.logo
 		}
+		// The rest of the chain is what windows show where shaders cannot
+		// run, such as in the terminal.
+		if w, ok := c.wallpaperShader(cfg, content, wallpaper); ok {
+			wallpaper, logo, ownBackground = w, Logo{}, false
+		}
 	}
-	wallpaper.BackgroundAttr = c.workspaceWallpaperBackgroundAttr()
+	// The text draws its own background: drawn on the BackgroundAttr, its
+	// characters would lose their attributes but the foreground colour.
+	if !ownBackground {
+		wallpaper.BackgroundAttr = c.wallpaperStyleAttr(style, "wallpaper_background_attr")
+	}
 	return wallpaper, logo
 }
 
@@ -4967,29 +5198,31 @@ var wallpaperImageFits = map[string]imagecomp.Fit{
 // workspace.wallpaper_image, as the GUI cannot draw larger pictures.
 const maxWallpaperImageSize = 8192
 
-// wallpaperImage returns the picture of workspace.wallpaper_image: the path
-// of an image, or a section with the path and how the picture is sized,
-// which a path alone leaves at [defaultWallpaperImage].
-func (c ideConfig) wallpaperImage(cfg config.Config) (browser.Wallpaper, bool) {
+// wallpaperImage returns the picture of workspace.wallpaper_image, named with
+// prefix before it: the path of an image, or a section with the path and how
+// the picture is sized, which a path alone leaves at [defaultWallpaperImage].
+// Its ASCII art takes the density characters of style.
+func (c ideConfig) wallpaperImage(cfg config.Config, prefix, style string) (browser.Wallpaper, bool) {
+	key := prefix + "wallpaper_image"
 	pcfg := defaultWallpaperImage
-	path, err := cfg.GetString("wallpaper_image")
+	path, err := cfg.GetString(key)
 	if err == config.ErrInvalidType {
 		var section config.Config
-		if section, err = cfg.GetConfig("wallpaper_image"); err != nil {
-			c.errors["workspace.wallpaper_image"] = errors.New(
+		if section, err = cfg.GetConfig(key); err != nil {
+			c.errors["workspace."+key] = errors.New(
 				"must be the path of an image or a section with its path")
 			return browser.Wallpaper{}, false
 		}
-		pcfg = c.wallpaperImageConfig(section)
+		pcfg = c.wallpaperImageConfig(section, key)
 		if path, err = section.GetString("path"); err != nil {
 			if err != config.ErrNotFound {
-				c.errors["workspace.wallpaper_image.path"] = err
+				c.errors["workspace."+key+".path"] = err
 			}
 			return browser.Wallpaper{}, false
 		}
 	} else if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["workspace.wallpaper_image"] = err
+			c.errors["workspace."+key] = err
 		}
 		return browser.Wallpaper{}, false
 	}
@@ -4998,36 +5231,38 @@ func (c ideConfig) wallpaperImage(cfg config.Config) (browser.Wallpaper, bool) {
 	}
 	img, err := openImage(os.ExpandEnv(path))
 	if err != nil {
-		c.errors["workspace.wallpaper_image"] = err
+		c.errors["workspace."+key] = err
 		return browser.Wallpaper{}, false
 	}
 	if size := img.Bounds().Size(); size.X > maxWallpaperImageSize || size.Y > maxWallpaperImageSize {
-		c.errors["workspace.wallpaper_image"] = fmt.Errorf("image is %dx%d, larger than %dx%d",
+		c.errors["workspace."+key] = fmt.Errorf("image is %dx%d, larger than %dx%d",
 			size.X, size.Y, maxWallpaperImageSize, maxWallpaperImageSize)
 		return browser.Wallpaper{}, false
 	}
-	pcfg.ASCII = c.wallpaperImageASCIIConfig(cfg)
+	pcfg.ASCII = c.wallpaperImageASCIIConfig(cfg, style)
 	// Shared by every window, so the screen keeps one copy of the pixels.
 	id := term.NewImageID()
 	return browser.Wallpaper{
-		NewComponent: func() tui.Component { return imagecomp.New(img, id, pcfg) },
+		NewComponent: func() browser.ComponentCloser { return browser.NopCloser(imagecomp.New(img, id, pcfg)) },
 	}, true
 }
 
-func (c ideConfig) wallpaperImageConfig(section config.Config) imagecomp.Config {
+// wallpaperImageConfig returns how the section of the workspace key sizes
+// its picture.
+func (c ideConfig) wallpaperImageConfig(section config.Config, key string) imagecomp.Config {
 	pcfg := defaultWallpaperImage
-	pcfg.Width = c.wallpaperImageLength(section, "width", pcfg.Width)
-	pcfg.Height = c.wallpaperImageLength(section, "height", pcfg.Height)
+	pcfg.Width = c.wallpaperImageLength(section, key, "width", pcfg.Width)
+	pcfg.Height = c.wallpaperImageLength(section, key, "height", pcfg.Height)
 	name, err := section.GetString("fit")
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["workspace.wallpaper_image.fit"] = err
+			c.errors["workspace."+key+".fit"] = err
 		}
 		return pcfg
 	}
 	fit, ok := wallpaperImageFits[name]
 	if !ok {
-		c.errors["workspace.wallpaper_image.fit"] = fmt.Errorf(
+		c.errors["workspace."+key+".fit"] = fmt.Errorf(
 			"unknown fit %q, expected one of: %s", name,
 			strings.Join(slices.Sorted(maps.Keys(wallpaperImageFits)), ", "))
 		return pcfg
@@ -5036,12 +5271,13 @@ func (c ideConfig) wallpaperImageConfig(section config.Config) imagecomp.Config 
 	return pcfg
 }
 
-// wallpaperImageLength returns the length key sets in section: a number of
-// cells, or a percentage of the window such as "100%".
+// wallpaperImageLength returns the length key sets in section, the section
+// of the workspace image key: a number of cells, or a percentage of the
+// window such as "100%".
 func (c ideConfig) wallpaperImageLength(
-	section config.Config, key string, def imagecomp.Length,
+	section config.Config, image, key string, def imagecomp.Length,
 ) imagecomp.Length {
-	errKey := "workspace.wallpaper_image." + key
+	errKey := "workspace." + image + "." + key
 	n, err := section.GetInt(key)
 	if err == config.ErrNotFound {
 		return def
@@ -5065,12 +5301,14 @@ func (c ideConfig) wallpaperImageLength(
 }
 
 // wallpaperImageASCII returns the ASCII art of the image of
-// workspace.wallpaper_image_ascii.
-func (c ideConfig) wallpaperImageASCII(cfg config.Config) (browser.Wallpaper, bool) {
-	path, err := cfg.GetString("wallpaper_image_ascii")
+// workspace.wallpaper_image_ascii, named with prefix before it, in the
+// density characters of style.
+func (c ideConfig) wallpaperImageASCII(cfg config.Config, prefix, style string) (browser.Wallpaper, bool) {
+	key := prefix + "wallpaper_image_ascii"
+	path, err := cfg.GetString(key)
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["workspace.wallpaper_image_ascii"] = err
+			c.errors["workspace."+key] = err
 		}
 		return browser.Wallpaper{}, false
 	}
@@ -5079,31 +5317,36 @@ func (c ideConfig) wallpaperImageASCII(cfg config.Config) (browser.Wallpaper, bo
 	}
 	img, err := openImage(os.ExpandEnv(path))
 	if err != nil {
-		c.errors["workspace.wallpaper_image_ascii"] = err
+		c.errors["workspace."+key] = err
 		return browser.Wallpaper{}, false
 	}
-	ascii := c.wallpaperImageASCIIConfig(cfg)
+	ascii := c.wallpaperImageASCIIConfig(cfg, style)
 	return browser.Wallpaper{
-		NewComponent: func() tui.Component {
-			return component.NewSpan(asciiart.NewComponent(img, ascii), component.SpanConfig{
+		NewComponent: func() browser.ComponentCloser {
+			return browser.NopCloser(component.NewSpan(asciiart.NewComponent(img, ascii), component.SpanConfig{
 				PadHorizontalPerc: 0.4,
 				PadVerticalPerc:   0.2,
 				ContentAlignment:  component.AlignmentCentered,
-			})
+			}))
 		},
 	}, true
 }
 
 // wallpaperImageASCIIConfig returns how the image wallpapers are encoded as
-// ASCII art, with the characters of workspace.wallpaper_density_characters.
-func (c ideConfig) wallpaperImageASCIIConfig(cfg config.Config) asciiart.Config {
-	densityChars, err := cfg.GetString("wallpaper_density_characters")
+// ASCII art, with the characters of workspace.wallpaper_density_characters,
+// named with style before it unless that is not set.
+func (c ideConfig) wallpaperImageASCIIConfig(cfg config.Config, style string) asciiart.Config {
+	key := "wallpaper_density_characters"
+	if _, err := cfg.GetString(style + key); !errors.Is(err, config.ErrNotFound) {
+		key = style + key
+	}
+	densityChars, err := cfg.GetString(key)
 	if err == nil && densityChars == "" {
 		err = errors.New("must not be empty")
 	}
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["workspace.wallpaper_density_characters"] = err
+			c.errors["workspace."+key] = err
 		}
 		densityChars = " ▓▓▓▓"
 	}
@@ -5133,12 +5376,18 @@ func openImage(imagePath string) (image.Image, error) {
 	return img, nil
 }
 
-// wallpaperText returns the text art of wallpaper_ascii, else of its
-// deprecated name wallpaper, which configs written before the rename still
-// set and the defaults leave out.
-func (c ideConfig) wallpaperText(cfg config.Config) (browser.Wallpaper, bool) {
+// wallpaperText returns the text art of wallpaper_ascii, named with prefix
+// before it, else of its deprecated name wallpaper, which configs written
+// before the rename still set and the defaults leave out, in the
+// attributes of style, on the background of style, whose colour overrides
+// the one of the text's attributes.
+func (c ideConfig) wallpaperText(cfg config.Config, prefix, style string) (browser.Wallpaper, bool) {
+	keys := []string{prefix + "wallpaper_ascii"}
+	if prefix == "" {
+		keys = append(keys, "wallpaper")
+	}
 	var cfgText string
-	for _, key := range []string{"wallpaper_ascii", "wallpaper"} {
+	for _, key := range keys {
 		text, err := cfg.GetString(key)
 		if err != nil {
 			if err != config.ErrNotFound {
@@ -5155,15 +5404,363 @@ func (c ideConfig) wallpaperText(cfg config.Config) (browser.Wallpaper, bool) {
 		return browser.Wallpaper{}, false
 	}
 	strcfg := component.StringConfig{
-		Attributes:           c.workspaceWallpaperAttr(),
-		BackgroundAttributes: c.workspaceWallpaperBackgroundAttr(),
+		Attributes:           c.wallpaperStyleAttr(style, "wallpaper_attr"),
+		BackgroundAttributes: c.wallpaperStyleAttr(style, "wallpaper_background_attr"),
 		Alignment:            component.AlignmentCentered,
 	}
+	if strcfg.BackgroundAttributes != (term.Attributes{}) {
+		strcfg.Attributes.Bg = strcfg.BackgroundAttributes.Bg
+	}
 	return browser.Wallpaper{
-		NewComponent: func() tui.Component {
-			return component.NewStringWithConfig(cfgText, strcfg)
+		NewComponent: func() browser.ComponentCloser {
+			return browser.NopCloser(component.NewStringWithConfig(cfgText, strcfg))
 		},
 	}, true
+}
+
+// The defaults of workspace.wallpaper_shader.
+const (
+	defaultWallpaperShaderFPS      = gshader.DefaultFPS
+	defaultWallpaperShaderDuration = 10 * time.Second
+	maxWallpaperShaderFPS          = 120
+)
+
+// wallpaperShader returns the wallpaper of workspace.wallpaper_shader, named
+// with prefix before it: a built-in shader, the path of a .kage file, or a
+// section with the shader and how it runs. Where shaders cannot run, it
+// shows fallback. It animates, looping, when the shader reads the time and
+// animate is not false; otherwise it is a still.
+func (c ideConfig) wallpaperShader(
+	cfg config.Config, prefix string, fallback browser.Wallpaper,
+) (browser.Wallpaper, bool) {
+	key := prefix + "wallpaper_shader"
+	errKey := "workspace." + key
+	name, section, subKey, err := wallpaperShaderName(cfg, key)
+	if err != nil {
+		if err != config.ErrNotFound {
+			c.errors[errKey+subKey] = err
+		}
+		return browser.Wallpaper{}, false
+	}
+	if name == "" {
+		return browser.Wallpaper{}, false
+	}
+	program, uniforms, err := wallpaperShaderProgram(name)
+	if err != nil {
+		c.errors[errKey] = err
+		return browser.Wallpaper{}, false
+	}
+	gcfg := c.wallpaperShaderConfig(section, errKey, program, uniforms)
+	gcfg.Key = term.NewImageID()
+	gcfg.Start = time.Now()
+	gcfg.Interrupter = tickInterrupter(c.scheduleNextTick)
+	gcfg.OnError = c.wallpaperShaderErrors(errKey)
+	sh := gshader.FromProgram(program, uniforms)
+	return browser.Wallpaper{
+		NewComponent: func() browser.ComponentCloser {
+			cfg := gcfg
+			cfg.Fallback = fallback.NewComponent()
+			return gshader.New(nil, sh, cfg)
+		},
+	}, true
+}
+
+// wallpaperShaderName returns the shader the workspace key names, and the
+// section with how it runs, empty when the key is only the name. subKey
+// is where under the key err is.
+func wallpaperShaderName(cfg config.Config, key string) (
+	name string, section config.Config, subKey string, err error,
+) {
+	name, err = cfg.GetString(key)
+	if err != config.ErrInvalidType {
+		return name, config.MapConfig(map[string]any{}), "", err
+	}
+	if section, err = cfg.GetConfig(key); err != nil {
+		return "", nil, "", errors.New("must name a built-in shader or a .kage file, or be a section with its shader")
+	}
+	name, err = section.GetString("shader")
+	return name, section, ".shader", err
+}
+
+// shaderFile is a .kage file the config names.
+type shaderFile struct {
+	// key is the path of the key naming the file.
+	key  []string
+	path string
+}
+
+// shaderFiles lists the .kage files workspace.wallpaper_shader and
+// workspace.focus_wallpaper_shader name, which the HUD reads each time it
+// loads. It leaves the errors of those keys to the HUD to report.
+func (c ideConfig) shaderFiles() []shaderFile {
+	cfg := c.workspace()
+	var files []shaderFile
+	for _, key := range []string{"wallpaper_shader", "focus_wallpaper_shader"} {
+		name, _, _, err := wallpaperShaderName(cfg, key)
+		if err != nil || name == "" {
+			continue
+		}
+		if path, isFile, err := wallpaperShaderFile(name); err == nil && isFile {
+			files = append(files, shaderFile{key: []string{"workspace", key}, path: path})
+		}
+	}
+	return files
+}
+
+// watchedFiles lists the files whose changes on disk change what the
+// config puts into effect: the config files and the shader files they
+// name.
+func (c ideConfig) watchedFiles() []string {
+	files := slices.Clone(c.includedFiles)
+	for _, f := range c.shaderFiles() {
+		files = append(files, f.path)
+	}
+	return files
+}
+
+// readShaderSources maps the path of each of files to its contents. It
+// leaves out the files it cannot read: the HUD reports why when it loads
+// them.
+func readShaderSources(files []shaderFile) map[string][]byte {
+	sources := make(map[string][]byte, len(files))
+	for _, f := range files {
+		if src, err := os.ReadFile(f.path); err == nil {
+			sources[f.path] = src
+		}
+	}
+	return sources
+}
+
+// changedShaderKeys lists the keys of files whose contents differ between
+// old and cur, which readShaderSources returned.
+func changedShaderKeys(files []shaderFile, old, cur map[string][]byte) [][]string {
+	var keys [][]string
+	for _, f := range files {
+		oldSrc, hadOld := old[f.path]
+		curSrc, hasCur := cur[f.path]
+		if hadOld != hasCur || !bytes.Equal(oldSrc, curSrc) {
+			keys = append(keys, f.key)
+		}
+	}
+	return keys
+}
+
+// wallpaperShaderFile returns the path of the .kage file name names, or
+// false and the built-in shader it names: one with no dot or path
+// separator once its environment variables are expanded.
+func wallpaperShaderFile(name string) (string, bool, error) {
+	path := os.ExpandEnv(name)
+	if !strings.ContainsAny(path, `./\~`) {
+		return path, false, nil
+	}
+	uri, err := workspaceapi.CurrentUserHostURI(path)
+	if err != nil {
+		return "", true, fmt.Errorf("expand shader %q: %w", name, err)
+	}
+	return uri.Path(), true, nil
+}
+
+// wallpaperShaderProgram returns the program of the built-in shader name,
+// or of the .kage file at the path name, and the uniforms it starts with.
+func wallpaperShaderProgram(name string) (*gshader.Program, gshader.Uniforms, error) {
+	path, isFile, err := wallpaperShaderFile(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !isFile {
+		b, ok := kageshader.Lookup(path)
+		if !ok {
+			names := kageshader.Names()
+			return nil, nil, fmt.Errorf("no built-in shader %q, only %s and %s; a file must end in .kage",
+				path, strings.Join(names[:len(names)-1], ", "), names[len(names)-1])
+		}
+		return b.Program, b.Uniforms, nil
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read shader: %w", err)
+	}
+	program, err := gshader.NewProgram(filepath.Base(path), src)
+	if err != nil {
+		return nil, nil, err
+	}
+	return program, gshader.Uniforms{}, nil
+}
+
+// wallpaperShaderConfig returns how the section of the workspace key errKey
+// runs program, and sets the uniforms it sets.
+func (c ideConfig) wallpaperShaderConfig(
+	section config.Config, errKey string, program *gshader.Program, uniforms gshader.Uniforms,
+) gshader.Config {
+	gcfg := gshader.Config{FPS: defaultWallpaperShaderFPS, Loop: true}
+	if fps, err := section.GetInt("fps"); err == nil && fps > 0 && fps <= maxWallpaperShaderFPS {
+		gcfg.FPS = fps
+	} else if err != config.ErrNotFound {
+		c.errors[errKey+".fps"] = fmt.Errorf("must be a number of frames per second from 1 to %d",
+			maxWallpaperShaderFPS)
+	}
+	duration := defaultWallpaperShaderDuration
+	if s, err := section.GetString("duration"); err != config.ErrNotFound {
+		d, perr := time.ParseDuration(s)
+		if err != nil || perr != nil || d <= 0 {
+			c.errors[errKey+".duration"] = errors.New(`must be a positive duration, such as "10s"`)
+		} else {
+			duration = d
+		}
+	}
+	animate, err := section.GetBool("animate")
+	if err != nil {
+		if err != config.ErrNotFound {
+			c.errors[errKey+".animate"] = err
+		}
+		animate = true
+	}
+	if animate && (program.Declares(gshader.UniformFrame) || program.Declares(gshader.UniformProgress)) {
+		gcfg.Duration = duration
+	}
+	if seed, ok := c.wallpaperShaderSeed(section, errKey); ok {
+		uniforms[gshader.UniformSeed] = seed
+	}
+	// On by default, as the default frame characters draw their lines at
+	// the outer edge of their cells.
+	gcfg.Backdrop = true
+	if underFrame, err := section.GetBool("under_frame"); err == nil {
+		gcfg.Backdrop = underFrame
+	} else if err != config.ErrNotFound {
+		c.errors[errKey+".under_frame"] = err
+	}
+	c.wallpaperShaderUniforms(section, errKey, program, uniforms)
+	return gcfg
+}
+
+// wallpaperShaderSeed returns the seed of the section of the workspace key
+// errKey: a whole number, or "random" for one chosen now.
+func (c ideConfig) wallpaperShaderSeed(section config.Config, errKey string) (float32, bool) {
+	if s, err := section.GetString("seed"); err == nil && s == "random" {
+		return float32(rand.IntN(1 << 16)), true
+	}
+	seed, err := section.GetFloat("seed")
+	if err != nil || seed != math.Trunc(seed) {
+		if err != config.ErrNotFound {
+			c.errors[errKey+".seed"] = errors.New(`must be a whole number or "random"`)
+		}
+		return 0, false
+	}
+	return float32(seed), true
+}
+
+// wallpaperShaderUniforms sets in uniforms the values that the uniforms map
+// of the section of the workspace key errKey sets: numbers, lists of
+// numbers, and colours for vec4 uniforms, each checked against the type
+// program declares.
+func (c ideConfig) wallpaperShaderUniforms(
+	section config.Config, errKey string, program *gshader.Program, uniforms gshader.Uniforms,
+) {
+	values, err := section.GetMap("uniforms")
+	if err != nil {
+		if err != config.ErrNotFound {
+			c.errors[errKey+".uniforms"] = errors.New("must map uniform names to values")
+		}
+		return
+	}
+	declared := program.Uniforms()
+	noColors := func(term.Color) color.RGBA { return color.RGBA{} }
+	for name, raw := range values {
+		key := errKey + ".uniforms." + name
+		typ, ok := declared[name]
+		switch {
+		case name == gshader.UniformFrame || name == gshader.UniformTotal || name == gshader.UniformProgress:
+			c.errors[key] = errors.New("is set from the time")
+			continue
+		case !ok:
+			c.errors[key] = fmt.Errorf("%s declares no uniform %s", program.Name(), name)
+			continue
+		}
+		v, err := configUniform(typ, raw)
+		if err == nil {
+			_, err = gshader.Uniforms{name: v}.Values(program, gshader.Defaults{}, noColors)
+		}
+		if err != nil {
+			c.errors[key] = err
+			continue
+		}
+		uniforms[name] = v
+	}
+}
+
+// configUniform converts raw, a configuration value, to the value of a
+// uniform of Kage type typ.
+func configUniform(typ string, raw any) (any, error) {
+	number := func(v any) (float64, bool) {
+		f, err := config.MapConfig(map[string]any{"v": v}).GetFloat("v")
+		return f, err == nil
+	}
+	switch v := raw.(type) {
+	case string:
+		if v == "default" {
+			return term.ColorDefault, nil
+		}
+		if c := term.GetColor(v); c != term.ColorDefault {
+			return c, nil
+		}
+		return nil, fmt.Errorf("unknown colour %q", v)
+	case []any:
+		floats := make([]float32, len(v))
+		for i, elem := range v {
+			f, ok := number(elem)
+			if !ok {
+				return nil, fmt.Errorf("must be a list of numbers, got a %T", elem)
+			}
+			floats[i] = float32(f)
+		}
+		return floats, nil
+	}
+	f, ok := number(raw)
+	if !ok {
+		return nil, fmt.Errorf("must be a number, a list of numbers or a colour, got a %T", raw)
+	}
+	if typ == "int" {
+		if f != math.Trunc(f) {
+			return nil, errors.New("must be a whole number")
+		}
+		return int(f), nil
+	}
+	return float32(f), nil
+}
+
+// wallpaperShaderErrors returns what reports the errors of the shader of
+// the workspace key errKey as it runs: each once, to the log and the user,
+// however many windows show it.
+func (c ideConfig) wallpaperShaderErrors(errKey string) func(error) {
+	var mu sync.Mutex
+	reported := map[string]bool{}
+	notify := c.notifyError
+	return func(err error) {
+		mu.Lock()
+		seen := reported[err.Error()]
+		reported[err.Error()] = true
+		mu.Unlock()
+		if seen {
+			return
+		}
+		err = fmt.Errorf("%s: %w", errKey, err)
+		log.WithError(err).Warn("wallpaper shader")
+		if notify != nil {
+			notify(err)
+		}
+	}
+}
+
+// tickInterrupter requests a draw by scheduling nothing for the next tick
+// of the event loop, which draws after running what it was scheduled.
+type tickInterrupter func(func()) bool
+
+// Interrupt satisfies term.Interrupter.
+func (s tickInterrupter) Interrupt(context.Context) error {
+	if s == nil || !s(func() {}) {
+		return errors.New("the event loop is not running")
+	}
+	return nil
 }
 
 func (c ideConfig) autoRestore() (ret bool) {
@@ -5370,11 +5967,6 @@ func (c ideConfig) workspace() config.Config {
 	return config.NopConfig()
 }
 
-func (c ideConfig) workspaceWallpaperAttr() term.Attributes {
-	return c.getConfigAttr("workspace", "wallpaper_attr",
-		term.Attributes{})
-}
-
 // workspaceHome returns the configured home workspace path with
 // environment variables expanded. It defaults to "~" when unset;
 // callers are responsible for expanding the "~" shortcut against the
@@ -5393,20 +5985,6 @@ func (c ideConfig) workspaceHome() string {
 		return "~"
 	}
 	return home
-}
-
-// workspaceSymbolDB reports whether the persistent per-workspace
-// symbol database is enabled. Defaults to false when unset.
-func (c ideConfig) workspaceSymbolDB() bool {
-	ws := c.workspace()
-	enabled, err := ws.GetBool("symboldb")
-	if err != nil {
-		if err != config.ErrNotFound {
-			c.errors["workspace.symboldb"] = err
-		}
-		return false
-	}
-	return enabled
 }
 
 // workspaceSearch reports whether workspaces get a semantic search index.
@@ -5428,9 +6006,29 @@ func (c ideConfig) workspaceRegexSearch() bool {
 	return enabled
 }
 
-func (c ideConfig) workspaceWallpaperBackgroundAttr() term.Attributes {
-	return c.getConfigAttr("workspace", "wallpaper_background_attr",
-		term.Attributes{})
+// workspaceSymbolsSearch defaults to true; disabling it keeps no symbol
+// index: lookups by name scan the workspace, and searchfunc, searchvar
+// and searchtype parse files directly.
+func (c ideConfig) workspaceSymbolsSearch() bool {
+	enabled := true
+	if c.cfg == nil {
+		return enabled
+	}
+	if search, ok := c.getConfig(config.MapConfig(c.cfg), "search"); ok {
+		overrideBool(search, "symbols_enabled", &enabled)
+	}
+	return enabled
+}
+
+// wallpaperStyleAttr returns the workspace attributes of key named with
+// style before it, or of key when that is not set.
+func (c ideConfig) wallpaperStyleAttr(style, key string) term.Attributes {
+	if style != "" {
+		if _, err := c.workspace().GetString(style + key); !errors.Is(err, config.ErrNotFound) {
+			key = style + key
+		}
+	}
+	return c.getConfigAttr("workspace", key, term.Attributes{})
 }
 
 func (c ideConfig) workspaceNotice() (path, literal, show string) {
@@ -5840,21 +6438,38 @@ func (c ideConfig) terminalStatus() (config.Config, bool) {
 // statusInboxStyle reads program_status, which styles the status inbox.
 // Its marker takes what program_status.marker_attr leaves unset of the
 // marker of the focused tab, browser.focus_tab_highlight_attr, but its
-// background, which is the selection's, and its divider the window
-// frame's left edge.
+// background, which is the selection's. Its focus block, over it, styles
+// the inbox while its window holds the focus.
 func (c ideConfig) statusInboxStyle() idestatus.InboxStyle {
+	const name = "program_status"
+	var cfg config.Config
+	if c.cfg != nil {
+		cfg, _ = c.getConfig(config.MapConfig(c.cfg), name)
+	}
+	ret := c.statusInboxStyleOf(cfg, name)
+	if cfg == nil {
+		return ret
+	}
+	switch focus, err := tconfig.FocusOverlay(cfg, "focus"); {
+	case err == nil:
+		focused := c.statusInboxStyleOf(focus, name+".focus")
+		ret.Focus = &focused
+	case !errors.Is(err, config.ErrNotFound):
+		c.errors[name+".focus"] = err
+	}
+	return ret
+}
+
+// statusInboxStyleOf reads the inbox style of cfg, a program_status
+// section, which is nil when there is none, reporting errors under name.
+func (c ideConfig) statusInboxStyleOf(cfg config.Config, name string) idestatus.InboxStyle {
 	ret := idestatus.DefaultInboxStyle()
 	ret.MarkerAttr = c.highlightTabAttr()
 	ret.MarkerAttr.Bg = term.ColorDefault
-	ret.Divider = c.statusDividerCharset(ret.Divider)
-	if c.cfg == nil {
+	if cfg == nil {
 		return ret
 	}
-	cfg, ok := c.getConfig(config.MapConfig(c.cfg), "program_status")
-	if !ok {
-		return ret
-	}
-	const prefix = "program_status."
+	prefix := name + "."
 	if marker, err := cfg.GetRune("marker"); err == nil {
 		ret.Marker = marker
 	} else if err != config.ErrNotFound {
@@ -5870,6 +6485,12 @@ func (c ideConfig) statusInboxStyle() idestatus.InboxStyle {
 	} else if err != config.ErrNotFound {
 		c.errors[prefix+"more_below"] = err
 	}
+	c.cellSides(cfg, "sidebar_margin", name,
+		outsetSide{&ret.SidebarMargin.Top, "top"},
+		outsetSide{&ret.SidebarMargin.Left, "left"},
+		outsetSide{&ret.SidebarMargin.Bottom, "bottom"},
+		outsetSide{&ret.SidebarMargin.Right, "right"},
+	)
 	for _, a := range []struct {
 		key string
 		dst *term.Attributes
@@ -5884,7 +6505,7 @@ func (c ideConfig) statusInboxStyle() idestatus.InboxStyle {
 		{"progress_remaining_selected_attr", &ret.ProgressRemainingSelectedAttr},
 		{"progress_label_attr", &ret.ProgressLabelAttr},
 		{"more_below_attr", &ret.MoreBelowAttr},
-		{"divider_attr", &ret.DividerAttr},
+		{"sidebar_attr", &ret.SidebarAttr},
 		{"placeholder_attr", &ret.PlaceholderAttr},
 	} {
 		if attr, err := config.GetAttributes(cfg, a.key); err == nil {
@@ -5903,14 +6524,14 @@ func (c ideConfig) statusInboxStyle() idestatus.InboxStyle {
 		c.errors[prefix+"progress_bar"] = err
 	}
 	var images browser.PromptImages
-	if c.buttonImages(cfg, "images", "program_status", &images.Outset,
+	if c.buttonImages(cfg, "images", name, &images.Outset,
 		buttonImageSlot{&images.Idle, "idle"},
 		buttonImageSlot{&images.Selected, "selected"},
 		buttonImageSlot{&images.Hover, "hover"},
 	) {
 		ret.Images = images
 	}
-	ret.MarkerGraphics = c.lineGraphics(cfg, "marker_graphics", "program_status", "top", "vertical", "bottom")
+	ret.MarkerGraphics = c.lineGraphics(cfg, "marker_graphics", name, "top", "vertical", "bottom")
 	var bar idestatus.ProgressBarGraphics
 	if err := tconfig.GetGraphics(cfg, "progress_bar_graphics", &bar.Overlay,
 		tconfig.GraphicsSlot{Key: "left", URI: &bar.Left},
@@ -5923,76 +6544,6 @@ func (c ideConfig) statusInboxStyle() idestatus.InboxStyle {
 		ret.ProgressBarGraphics = bar
 	}
 	return ret
-}
-
-// statusDividerCharset reads program_status.divider_charset over def.
-// Its vertical rune and image, and the image's mode, default to those
-// of the window frame's left edge, and its vertical_top and
-// vertical_bottom to its vertical rune.
-func (c ideConfig) statusDividerCharset(def tcomponent.DividerCharSet) (out tcomponent.DividerCharSet) {
-	const name = "program_status.divider_charset"
-	frame := c.windowFrameCharset()
-	out = def
-	out.VerticalTop, out.Vertical, out.VerticalBottom = 0, frame.VerticalLeft, 0
-	out.Graphics.Vertical = frame.Graphics.VerticalLeft
-	out.Graphics.Overlay = frame.Graphics.Overlay
-	defer func() {
-		if out.VerticalTop == 0 {
-			out.VerticalTop = out.Vertical
-		}
-		if out.VerticalBottom == 0 {
-			out.VerticalBottom = out.Vertical
-		}
-	}()
-	if c.cfg == nil {
-		return out
-	}
-	status, ok := c.getConfig(config.MapConfig(c.cfg), "program_status")
-	if !ok {
-		return out
-	}
-	cfg, err := status.GetConfig("divider_charset")
-	if err != nil {
-		if err != config.ErrNotFound {
-			c.errors[name] = err
-		}
-		return out
-	}
-	for _, f := range []struct {
-		key string
-		dst *rune
-	}{
-		{"top", &out.Top},
-		{"vertical_top", &out.VerticalTop},
-		{"vertical", &out.Vertical},
-		{"vertical_bottom", &out.VerticalBottom},
-		{"bottom", &out.Bottom},
-	} {
-		r, err := cfg.GetRune(f.key)
-		if err != nil {
-			if err != config.ErrNotFound {
-				c.errors[name+"."+f.key] = err
-			}
-			continue
-		}
-		*f.dst = r
-	}
-	g := out.Graphics
-	if err := tconfig.GetGraphics(cfg, "graphics", &g.Overlay,
-		tconfig.GraphicsSlot{Key: "top", URI: &g.Top},
-		tconfig.GraphicsSlot{Key: "vertical", URI: &g.Vertical},
-		tconfig.GraphicsSlot{Key: "bottom", URI: &g.Bottom},
-	); err != nil {
-		c.errors[name] = err
-		return out
-	}
-	c.graphicsOutset(cfg, "graphics", name,
-		outsetSide{&g.Outset.Left, "left"},
-		outsetSide{&g.Outset.Right, "right"},
-		outsetSide{&g.Outset.Inward, "inward"},
-	)
-	out.Graphics = g
-	return out
 }
 
 // parseProgressBarCharSet reads a progress bar from its left end, what is

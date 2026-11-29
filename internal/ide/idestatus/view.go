@@ -65,12 +65,22 @@ type InboxStyle struct {
 	// there are more out of sight below.
 	MoreBelow     rune
 	MoreBelowAttr term.Attributes
-	// Divider draws the line between the programs and the preview in
-	// DividerAttr, joined to the frame of the inbox's window, and
-	// PlaceholderAttr the text that stands in for them when there is
-	// nothing to show.
-	Divider                      tcomponent.DividerCharSet
-	DividerAttr, PlaceholderAttr term.Attributes
+	// SidebarAttr fills the sidebar, which the preview beside it stands
+	// apart from by keeping the window's background. Its colors stand in
+	// for the default colors of whatever is drawn in the sidebar. A
+	// default background takes the store's shade of the theme, as
+	// Store.SetDefaultAttributes sets it, and none without a theme.
+	SidebarAttr term.Attributes
+	// SidebarMargin is the cells around the sidebar's fill that keep the
+	// window's background: above it, on its left, below it, and between
+	// it and the preview, which takes the view's full height. The Focus
+	// style's is ignored, for the layout to stay put as the focus moves.
+	// Where the sidebar is drawn half a cell lower, the fill reaches half
+	// a cell into what is below the view, as into a frame's bottom row.
+	SidebarMargin Margin
+	// PlaceholderAttr styles the text that stands in for the programs
+	// and the preview when there is nothing to show.
+	PlaceholderAttr term.Attributes
 	// Images are drawn under each item, from the marker's column to the
 	// right edge of the selection: ButtonSelected's under the selected
 	// item, ButtonHover's under the one under the mouse and ButtonIdle's
@@ -81,6 +91,15 @@ type InboxStyle struct {
 	MarkerGraphics tcomponent.LineGraphics
 	// ProgressBarGraphics are drawn over the progress bars.
 	ProgressBarGraphics ProgressBarGraphics
+	// Focus styles an inbox while the writer's context tells it its
+	// window holds the focus, as term.WindowFocusFromContext reads it.
+	// Nil keeps this style, and its own Focus is ignored.
+	Focus *InboxStyle
+}
+
+// Margin is a number of cells on each side of a rectangle.
+type Margin struct {
+	Top, Left, Bottom, Right int
 }
 
 // ProgressBarGraphics names the images drawn over the cells of a progress
@@ -116,7 +135,6 @@ func (g ProgressBarGraphics) cell(i, barW, filled int) tcomponent.LineGraphics {
 
 // DefaultInboxStyle returns the style of an unconfigured inbox.
 func DefaultInboxStyle() InboxStyle {
-	vertical := component.FrameCharSetDefault().VerticalLeft
 	return InboxStyle{
 		Marker:                 '▌',
 		MarkerAttr:             browser.DefaultConfig().FocusTabHighlightAttr,
@@ -132,31 +150,44 @@ func DefaultInboxStyle() InboxStyle {
 		ProgressRemainingAttr:         statusMutedAttr,
 		ProgressRemainingSelectedAttr: term.Attributes{Fg: term.ColorSilver},
 		MoreBelow:                     statusMoreBelow,
-		Divider: tcomponent.DividerCharSet{
-			Top: '┬', VerticalTop: vertical, Vertical: vertical, VerticalBottom: vertical, Bottom: '┴',
-		},
-		DividerAttr:     statusMutedAttr,
+		// The GUI draws the sidebar half a cell lower, under a window bar
+		// and over half its frame's bottom row, and its frame's left
+		// column is a cell wide. A cell is about twice as tall as wide, so
+		// a column on the right makes the fill as far from every side.
+		SidebarMargin:   Margin{Right: 1},
 		PlaceholderAttr: statusMutedAttr,
 	}
 }
 
-// Preview is what the inbox shows of a program: Content, drawn at Width
-// by Height. Fit, if not nil, sizes Content when it was never sized, as
-// it would draw nothing; content shown elsewhere must have none, as
-// resizing it would reflow it there. Hidden content, shown nowhere, is
-// fit to the preview and drawn whole.
+// Preview is what the inbox shows of a program.
+//
+// Open, if not nil, opens a view of the program for the inbox alone,
+// width by height, and returns it with what closes it, or a nil view
+// when it has none to show. The inbox resizes that view as the preview
+// changes size, never sends it input, and closes it once it previews
+// something else or closes. Width and Height, when not zero, are the
+// size the view would rather have, such as that of a terminal another
+// view sizes, which a smaller view crops.
+//
+// Without Open, the inbox borrows Content, shown elsewhere at Width by
+// Height: it draws it at that size, cutting the top rows and right
+// columns that do not fit, and never resizes it, as that would reflow
+// it where it is shown. Content without a size shows no preview.
 type Preview struct {
+	Open          func(width, height int) (tui.Component, func())
 	Content       tui.Component
 	Width, Height int
-	Fit           func(width, height int)
-	Hidden        bool
+}
+
+func (p Preview) borrowed() bool {
+	return p.Open == nil && p.Content != nil && p.Width > 0 && p.Height > 0
 }
 
 // View is the status inbox: a sidebar listing every program that
 // reported a status, beside a live preview of the selected one, kept up
-// to date until it is closed. The preview draws its content at the
-// content's own size, as it looks in its window, cutting the top rows
-// and right columns that do not fit, and never sends it input. Use
+// to date until it is closed. The preview is a view of the program of
+// its own when its host opens one, and otherwise what shows the program
+// elsewhere, drawn as it looks there; it never gets input. Use
 // Store.View to create one.
 type View struct {
 	store   *Store
@@ -177,11 +208,13 @@ type View struct {
 	// ticker wakes the host while the view is open, for the spinners to
 	// turn and the preview to follow a workspace out of focus.
 	ticker *statusTicker
-	// fitted is the size hidden content was last fit to, for it to be
-	// resized only as the preview changes size.
-	fitted        statusFit
+	// shown is the preview of the selection.
+	shown         statusShown
 	minWidth      func() int
 	width, height int
+	// focused is whether the window of the writer last drawn to holds
+	// the focus, which selects the style drawn.
+	focused bool
 }
 
 // Select selects uri in the workspace at ws, and reports whether the
@@ -193,8 +226,8 @@ func (v *View) Select(ws, uri workspaceapi.URI) bool {
 	return i >= 0
 }
 
-// Resize sizes the view, and fits the previewed content to the preview
-// when that content was never sized or is hidden.
+// Resize sizes the view, and the view of the selected program it
+// previews, if it opened one, to the preview.
 func (v *View) Resize(width, height int) {
 	v.width, v.height = width, height
 	v.sizePreview()
@@ -208,51 +241,29 @@ func (v *View) Draw(w term.Writer) {
 	}
 	v.drawing = true
 	defer func() { v.drawing = false }()
-	sideW := v.sidebarWidth()
-	v.drawSidebar(&component.VirtualWriter{Writer: w, Width: sideW, Height: v.height}, sideW)
-	if sideW >= v.width {
-		return
+	v.focused, _ = term.WindowFocusFromContext(w.Context())
+	m := v.margin()
+	sideW, sideH := v.sidebarWidth(), v.sidebarHeight()
+	side := &sidebarWriter{
+		Writer: &component.VirtualWriter{
+			Writer: w, Offset: term.Coordinates{X: m.Left, Y: m.Top}, Width: sideW, Height: sideH,
+		},
+		attr: v.sidebarAttr(),
 	}
-	style := v.store.style
-	divider := term.NewCell(style.Divider.Vertical, 1, style.DividerAttr)
-	for y := range v.height {
-		w.SetCell(term.Coordinates{X: sideW, Y: y}, divider)
+	blank := term.NewCell(' ', 1, term.Attributes{})
+	for y := range sideH {
+		for x := range sideW {
+			side.SetCell(term.Coordinates{X: x, Y: y}, blank)
+		}
 	}
-	x := sideW + statusDividerWidth
+	v.drawSidebar(side, sideW)
+	x := v.previewX()
 	if x >= v.width {
 		return
 	}
 	v.drawPreview(&component.VirtualWriter{
 		Writer: w, Offset: term.Coordinates{X: x}, Width: v.width - x, Height: v.height,
 	}, v.width-x, v.height)
-}
-
-// StitchFrame joins the divider to the frame f drew width by height
-// around the view, and draws the divider's images with g, unless it is
-// nil. Called from within the view's own Draw, it draws nothing, as Draw
-// does.
-func (v *View) StitchFrame(
-	w term.Writer, f *component.Frame, g *tcomponent.FrameGraphics, width, height int, bar bool,
-) {
-	sideW := v.sidebarWidth()
-	if v.drawing || sideW >= v.width {
-		return
-	}
-	x := f.ContentPosition().X + sideW
-	if width < 3 || height < 3 || x <= 0 || x >= width-1 {
-		return
-	}
-	style := v.store.style
-	cs := style.Divider
-	if !bar {
-		w.SetCell(term.Coordinates{X: x}, term.NewCell(cs.Top, 1, f.Attributes))
-		w.SetCell(term.Coordinates{X: x, Y: 1}, term.NewCell(cs.VerticalTop, 1, style.DividerAttr))
-	}
-	w.SetCell(term.Coordinates{X: x, Y: height - 2}, term.NewCell(cs.VerticalBottom, 1, style.DividerAttr))
-	w.SetCell(term.Coordinates{X: x, Y: height - 1}, term.NewCell(cs.Bottom, 1, f.Attributes))
-	if g != nil {
-		g.DrawDivider(w, f, cs, style.DividerAttr, width, height, x, !bar)
-	}
 }
 
 // Handle moves the selection, wrapping around, with the arrows, j and
@@ -314,6 +325,30 @@ func (v *View) Cursor() (term.Coordinates, term.CursorStyle, bool) {
 	return term.Coordinates{}, term.CursorStyleDefault, false
 }
 
+// style returns the style the view draws with and the images of its
+// buttons: those of the focus style while its window holds the focus.
+func (v *View) style() (*InboxStyle, *component.ButtonImages) {
+	if v.focused && v.store.style.Focus != nil {
+		return v.store.style.Focus, v.store.focusImages
+	}
+	return &v.store.style, v.store.images
+}
+
+// sidebarAttr returns the colors that fill the sidebar.
+func (v *View) sidebarAttr() term.Attributes {
+	style, _ := v.style()
+	ret := style.SidebarAttr
+	if ret.Bg == term.ColorDefault {
+		ret.Bg = v.store.sidebarShade
+	}
+	return ret
+}
+
+// margin returns the sidebar's margin, which the focus style leaves alone.
+func (v *View) margin() Margin {
+	return v.store.style.SidebarMargin
+}
+
 // Selection returns the name of the selected program, or false when
 // nothing is listed.
 func (v *View) Selection() (string, bool) {
@@ -324,25 +359,27 @@ func (v *View) Selection() (string, bool) {
 	return v.entries[i].name, true
 }
 
-// Close stops updating the view and turning its spinners. It returns
-// nil.
+// Close stops updating the view and turning its spinners, and closes
+// the view of the selected program it previews, if any. It returns nil.
 func (v *View) Close() error {
 	delete(v.store.views, v)
 	v.setTicking(false)
+	v.closePreview()
 	return nil
 }
 
-// Dimensions returns the size the view asks for: the sidebar beside the
-// previewed content at its own size, at least as wide as minWidth asks
-// and 40 rows high.
+// Dimensions returns the size the view asks for: the sidebar in its
+// margin beside the preview at the size it asks for, at least as wide as
+// minWidth asks and 40 rows high.
 func (v *View) Dimensions() (int, int) {
+	m := v.margin()
 	sideW, sideH := v.sidebarSize()
 	w, h := v.previewSize()
-	width := sideW + statusDividerWidth + w
+	width := m.Left + sideW + m.Right + w
 	if v.minWidth != nil {
 		width = max(width, v.minWidth())
 	}
-	return width, max(sideH, h, statusMinHeight)
+	return width, max(m.Top+sideH+m.Bottom, h, statusMinHeight)
 }
 
 const (
@@ -353,7 +390,6 @@ const (
 	statusPreviewHeight = 21
 	statusSidebarMin    = 24
 	statusSidebarMax    = 40
-	statusDividerWidth  = 1
 	// statusMinHeight keeps the inbox from changing size as programs
 	// come and go.
 	statusMinHeight = 40
@@ -404,7 +440,6 @@ func (v *View) selectAt(i int) {
 	}
 	v.sel, v.selIdx = v.entries[i].ref(), i
 	v.scrolled = false
-	v.fitted = statusFit{}
 	v.sizePreview()
 }
 
@@ -468,52 +503,87 @@ func (v *View) sidebarSize() (int, int) {
 
 func (v *View) sidebarWidth() int {
 	w, _ := v.sidebarSize()
-	return min(w, v.width)
+	return max(min(w, v.width-v.margin().Left), 0)
 }
 
-func (v *View) preview() (Preview, bool) {
+// sidebarHeight returns the rows of the sidebar's fill.
+func (v *View) sidebarHeight() int {
+	m := v.margin()
+	return max(v.height-m.Top-m.Bottom, 0)
+}
+
+// previewX returns the column the preview starts at.
+func (v *View) previewX() int {
+	m := v.margin()
+	return m.Left + v.sidebarWidth() + m.Right
+}
+
+// preview returns the preview of the selection, or nil when nothing is
+// listed. What the view opens is kept while the selection stays; what it
+// borrows is asked for again, as it follows what shows it.
+func (v *View) preview() *statusShown {
 	i := v.resolve()
 	if i < 0 {
-		return Preview{}, false
+		v.closePreview()
+		return nil
 	}
-	return v.store.host.Preview(v.entries[i].ws, v.entries[i].uri)
+	e := v.entries[i]
+	if ref := e.ref(); v.shown.ref == ref && v.shown.preview.Open != nil {
+		return &v.shown
+	}
+	v.closePreview()
+	p, ok := v.store.host.Preview(e.ws, e.uri)
+	if !ok {
+		p = Preview{}
+	}
+	v.shown = statusShown{ref: e.ref(), preview: p}
+	return &v.shown
+}
+
+func (v *View) closePreview() {
+	if v.shown.close != nil {
+		v.shown.close()
+	}
+	v.shown = statusShown{}
 }
 
 func (v *View) previewSize() (int, int) {
-	p, ok := v.preview()
+	s := v.preview()
 	switch {
-	case !ok:
+	case s == nil || (s.preview.Open == nil && !s.preview.borrowed()):
 		return graphemecluster.StringWidth(statusPreviewNone) + 4, 0
-	case p.Hidden, p.Width == 0 && p.Height == 0:
+	case s.preview.Width <= 0 || s.preview.Height <= 0:
 		return statusPreviewWidth, statusPreviewHeight
 	}
-	return p.Width, p.Height
+	return s.preview.Width, s.preview.Height
 }
 
-// sizePreview must run whenever the selection or the size changes.
+// sizePreview opens the view of the selection the preview shows, or
+// resizes it to the preview. It must run whenever the selection or the
+// size changes.
 func (v *View) sizePreview() {
-	p, ok := v.preview()
-	if !ok || p.Fit == nil {
+	s := v.preview()
+	if s == nil || s.preview.Open == nil {
 		return
 	}
-	width := v.width - v.sidebarWidth() - statusDividerWidth
-	if width <= 0 || v.height <= 0 {
+	width := v.width - v.previewX()
+	if width <= 0 || v.height <= 0 || (s.opened && s.width == width && s.height == v.height) {
 		return
 	}
-	switch fit := (statusFit{ref: v.sel, width: width, height: v.height}); {
-	case p.Hidden:
-		if v.fitted != fit {
-			v.fitted = fit
-			p.Fit(width, v.height)
-		}
-	case p.Width == 0 && p.Height == 0:
-		p.Fit(width, v.height)
+	s.width, s.height = width, v.height
+	if !s.opened {
+		s.opened = true
+		s.comp, s.close = s.preview.Open(width, v.height)
+		return
+	}
+	if s.comp != nil {
+		s.comp.Resize(width, v.height)
 	}
 }
 
 func (v *View) drawSidebar(w term.Writer, width int) {
-	v.rows = slices.Repeat([]int{-1}, v.height)
-	style := v.store.style
+	v.rows = slices.Repeat([]int{-1}, v.sidebarHeight())
+	style, images := v.style()
 	if len(v.entries) == 0 {
 		statusText(w, statusIconX, statusPadTop, statusViewEmpty, style.PlaceholderAttr, width-statusPadRight)
 		return
@@ -530,7 +600,7 @@ func (v *View) drawSidebar(w term.Writer, width int) {
 	spans := v.layout(heights)
 	// A program cut short stops above the arrow's row.
 	list := &component.VirtualWriter{Writer: w, Width: width, Height: statusPadTop + rows}
-	g, images := v.store.graphics, v.store.images
+	g := v.store.graphics
 	for _, s := range spans {
 		st := component.ButtonIdle
 		var base term.Attributes
@@ -579,7 +649,7 @@ func (v *View) drawSidebar(w term.Writer, width int) {
 }
 
 func (v *View) listRows(heights []int) (int, bool) {
-	rows := v.height - statusPadTop
+	rows := v.sidebarHeight() - statusPadTop
 	// The arrow's row is kept while the programs do not all fit, however
 	// far the sidebar is scrolled, for them not to shift as the arrow
 	// comes and goes.
@@ -592,7 +662,7 @@ func (v *View) listRows(heights []int) (int, bool) {
 func (v *View) layout(heights []int) []statusSpan {
 	rows, _ := v.listRows(heights)
 	spans := statusLayout(v.top, heights, statusPadTop+rows)
-	v.rows = slices.Repeat([]int{-1}, v.height)
+	v.rows = slices.Repeat([]int{-1}, v.sidebarHeight())
 	for _, s := range spans {
 		for dy := range s.n {
 			v.rows[s.y+dy] = s.i
@@ -614,14 +684,15 @@ func (v *View) drawItem(w term.Writer, s statusSpan, sel, width int, base term.A
 	}
 	v.drawEntry(w, s.i, s.y, width, base, s.i == sel)
 	if s.i == sel {
-		v.store.style.MarkerGraphics.DrawCells(w, term.Coordinates{X: statusPadLeft, Y: s.y}, s.n,
+		style, _ := v.style()
+		style.MarkerGraphics.DrawCells(w, term.Coordinates{X: statusPadLeft, Y: s.y}, s.n,
 			true, v.markerCell(base))
 	}
 }
 
 // markerCell returns the marker drawn over base.
 func (v *View) markerCell(base term.Attributes) term.Cell {
-	style := v.store.style
+	style, _ := v.style()
 	return term.NewCell(style.Marker, uint8(max(graphemecluster.StringWidth(string(style.Marker)), 1)),
 		term.AttributesUnion(base, style.MarkerAttr))
 }
@@ -645,7 +716,7 @@ func (v *View) scroll(down bool) bool {
 
 func (v *View) drawEntry(w term.Writer, i, y, width int, base term.Attributes, selected bool) {
 	e := v.entries[i]
-	style := v.store.style
+	style, _ := v.style()
 	if bar, ok := v.progressBar(i, y, width, base, selected); ok {
 		bar.draw(w)
 	}
@@ -683,7 +754,7 @@ func (v *View) progressBar(i, y, width int, base term.Attributes, selected bool)
 	if e.wsName != "" {
 		y++
 	}
-	style := v.store.style
+	style, _ := v.style()
 	textEnd := width - statusPadRight - statusSelectionPad
 	bar := term.AttributesUnion(base, style.ProgressAttr)
 	remaining := style.ProgressRemainingAttr
@@ -701,32 +772,39 @@ func (v *View) progressBar(i, y, width int, base term.Attributes, selected bool)
 }
 
 func (v *View) drawPreview(w term.Writer, width, height int) {
-	p, ok := v.preview()
-	if ok && p.Hidden {
-		p.Content.Draw(&component.VirtualWriter{Writer: w, Width: width, Height: height})
+	// What the selection previews may only just have become something
+	// to open, such as a terminal done loading.
+	v.sizePreview()
+	s := v.preview()
+	switch {
+	case s != nil && s.comp != nil:
+		s.comp.Draw(&component.VirtualWriter{Writer: w, Width: width, Height: height})
 		return
-	}
-	if !ok || p.Width == 0 || p.Height == 0 {
-		s := component.NewStringWithConfig(statusPreviewNone, component.StringConfig{
-			Alignment:  component.AlignmentCentered,
-			Attributes: v.store.style.PlaceholderAttr,
+	case s != nil && s.preview.borrowed():
+		// The bottom of a program, such as its prompt, matters the most:
+		// the top rows are the ones cut.
+		p := s.preview
+		p.Content.Draw(&component.VirtualWriter{
+			Writer: w,
+			Offset: term.Coordinates{Y: -max(p.Height-height, 0)},
+			Width:  p.Width,
+			Height: p.Height,
 		})
-		s.Resize(width, height)
-		s.Draw(w)
 		return
 	}
-	// The bottom of a program, such as its prompt, matters the most: the
-	// top rows are the ones cut.
-	p.Content.Draw(&component.VirtualWriter{
-		Writer: w,
-		Offset: term.Coordinates{Y: -max(p.Height-height, 0)},
-		Width:  p.Width,
-		Height: p.Height,
+	style, _ := v.style()
+	none := component.NewStringWithConfig(statusPreviewNone, component.StringConfig{
+		Alignment:  component.AlignmentCentered,
+		Attributes: style.PlaceholderAttr,
 	})
+	none.Resize(width, height)
+	none.Draw(w)
 }
 
 func (v *View) handleMouse(ev term.Event) bool {
-	inSidebar := ev.MouseX >= 0 && ev.MouseX < v.sidebarWidth() && ev.MouseY >= 0
+	m := v.margin()
+	x, y := ev.MouseX-m.Left, ev.MouseY-m.Top
+	inSidebar := x >= 0 && x < v.sidebarWidth() && y >= 0 && y < v.sidebarHeight()
 	handled := true
 	switch ev.Key {
 	case 0, term.MouseLeft:
@@ -736,8 +814,8 @@ func (v *View) handleMouse(ev term.Event) bool {
 		return false
 	}
 	v.hover = -1
-	if inSidebar && ev.MouseY < len(v.rows) {
-		v.hover = v.rows[ev.MouseY]
+	if inSidebar && y < len(v.rows) {
+		v.hover = v.rows[y]
 	}
 	if ev.Key == term.MouseLeft {
 		v.selectAt(v.hover)
@@ -889,8 +967,14 @@ func (in statusInbox) glyph(state programstatus.State, kind programstatus.Kind, 
 	return string(icon)
 }
 
-type statusFit struct {
+// statusShown is the preview of the selection ref, and the view it
+// opened, if it did, width by height, which close closes.
+type statusShown struct {
 	ref           statusRef
+	preview       Preview
+	opened        bool
+	comp          tui.Component
+	close         func()
 	width, height int
 }
 
@@ -976,6 +1060,34 @@ func statusText(w term.Writer, x, y int, s string, attr term.Attributes, end int
 		x += cw
 	}
 	return x
+}
+
+// sidebarWriter writes to Writer with the colors of attr in place of
+// the default colors of each cell, but for a cell that keeps the
+// background under it, which keeps it whole. Its cells and images are
+// drawn half a cell lower where the writer can, for the fill to stand
+// as far from the window bar above it as from the frame's line below.
+type sidebarWriter struct {
+	term.Writer
+	attr term.Attributes
+}
+
+func (w *sidebarWriter) SetCell(pos term.Coordinates, c term.Cell) {
+	if c.Attrs&term.AttrKeepBackground == 0 {
+		if c.Bg == term.ColorDefault {
+			c.Bg = w.attr.Bg
+		}
+		if c.Fg == term.ColorDefault {
+			c.Fg = w.attr.Fg
+		}
+	}
+	c.Attrs |= term.AttrVerticalRenderOffset
+	w.Writer.SetCell(pos, c)
+}
+
+func (w *sidebarWriter) DrawImage(img term.Image) bool {
+	img.VerticalRenderOffset = true
+	return w.Writer.DrawImage(img)
 }
 
 // statusProgressBar is a progress bar at pct, with its percentage on its

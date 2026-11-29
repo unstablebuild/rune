@@ -1727,10 +1727,19 @@ func TestAutoDiagnostics(t *testing.T) {
 	t.Run("unsupported-language apply_patch disables auto-diagnostics for that language for the session", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
+			file    string
 			diagErr string
 		}{
-			{"not supported yet", "error: diagnostic: python language LSP is not supported yet"},
-			{"server not running", "error: diagnostic: no language server: server python not running"},
+			{"not supported yet", "/workspace/main.py",
+				"error: diagnostic: python language LSP is not supported yet"},
+			{"server not running", "/workspace/main.py",
+				"error: diagnostic: no language server: server python not running"},
+			{"shared server not running", "/workspace/main.c",
+				"error: diagnostic: rpc error: code = Unknown desc = no language server: server ccpp not running"},
+			{"server rejects pull diagnostics", "/workspace/main.c",
+				"error: diagnostic: rpc error: code = Unknown desc = method not found"},
+			{"server rejects pull diagnostics capitalized", "/workspace/main.rs",
+				"error: diagnostic: rpc error: code = Unknown desc = Method not found"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				svc := &mockService{
@@ -1744,7 +1753,7 @@ func TestAutoDiagnostics(t *testing.T) {
 					name: "apply_patch",
 					result: ToolResult{
 						Content:      "applied 1/1 operations successfully",
-						TouchedFiles: []string{"/workspace/main.py"},
+						TouchedFiles: []string{tc.file},
 					},
 				}
 				diagTool := &mockTool{
@@ -5435,6 +5444,38 @@ func TestCleanSummary(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := cleanSummary(tt.raw)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestAgentSpeed(t *testing.T) {
+	tests := []struct {
+		name  string
+		speed llmapi.Speed
+	}{
+		{"fast reaches every request", llmapi.SpeedFast},
+		{"unset sends no speed", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &mockService{
+				responses: []mockResponse{
+					toolCallResponse("my_tool", "{}", "c1"),
+					stopResponse("done"),
+				},
+			}
+			ag := NewAgent(svc, NewRegistry(&mockTool{
+				name:   "my_tool",
+				result: ToolResult{Content: "ok"},
+			}), noSkills(), newMockStore(), NoMemory(),
+				Config{SystemPrompt: "sys"})
+			ag.SetSpeed(tt.speed)
+			assert.Equal(t, tt.speed, ag.Speed())
+
+			collectEvents(t, ag.Run(context.Background(), "d", "go"))
+			require.Equal(t, 2, svc.getCallCount())
+			assert.Equal(t, tt.speed, svc.requests[0].Speed)
+			assert.Equal(t, tt.speed, svc.requests[1].Speed)
 		})
 	}
 }

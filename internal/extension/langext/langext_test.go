@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -39,6 +40,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/extension/langext/langexttest"
 	"unstable.build/rune/internal/workspace"
 	"unstable.build/rune/internal/workspace/walkdir"
@@ -851,34 +853,39 @@ func TestReinitializeNoOpWhenNothingInitialized(t *testing.T) {
 	assert.Equal(t, int32(0), calls.Load())
 }
 
-func TestReinitializeSkipsRootStillInitializing(t *testing.T) {
-	const ws = "/ws"
-	mfs := newMemFS(ws)
-	mfs.addFile("/ws/svc/pyproject.toml")
+func TestReinitializeRerunsRootStillInitializing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ws = "/ws"
+		mfs := newMemFS(ws)
+		mfs.addFile("/ws/svc/pyproject.toml")
 
-	var calls atomic.Int32
-	release := make(chan struct{})
-	started := make(chan struct{}, 1)
-	cfg := pyConfig(func(_ context.Context, _ Root) error {
-		calls.Add(1)
-		started <- struct{}{}
-		<-release // hold the in-flight claim open across Reinitialize
-		return nil
+		var calls, running, overlaps atomic.Int32
+		release := make(chan struct{})
+		cfg := pyConfig(func(_ context.Context, _ Root) error {
+			if running.Add(1) > 1 {
+				overlaps.Add(1)
+			}
+			defer running.Add(-1)
+			if calls.Add(1) == 1 {
+				<-release
+			}
+			return nil
+		})
+		i := NewInitializer(context.Background(), mfs, &fakeEditor{}, &langexttest.Installer{}, cfg)
+		root := rootForDir(mfs, ws, "/ws/svc")
+		go debug.CapturePanicReport(func() { _ = i.InitializeAt(context.Background(), root) })
+		synctest.Wait()
+
+		// The bring-up under way may have read what the reinitialization
+		// is for before it changed.
+		reinit := make(chan error, 1)
+		go debug.CapturePanicReport(func() { reinit <- i.Reinitialize(context.Background()) })
+		synctest.Wait()
+		close(release)
+		require.NoError(t, <-reinit)
+		assert.Equal(t, int32(2), calls.Load(), "the root must be brought up again")
+		assert.Zero(t, overlaps.Load(), "a root must not be brought up twice at once")
 	})
-
-	ed := &fakeEditor{}
-	i := NewInitializer(context.Background(), mfs, ed, &langexttest.Installer{}, cfg)
-	require.NoError(t, i.Start())
-
-	// Drive an open that starts a bring-up and blocks it in InitRoot.
-	go ed.fire(t, openEvent("/ws/svc/main.py"))
-	<-started
-
-	// The only root is still initializing, so Reinitialize must skip it.
-	require.NoError(t, i.Reinitialize(context.Background()))
-	assert.Equal(t, int32(1), calls.Load(), "an initializing root must not be re-run")
-
-	close(release)
 }
 
 // pyConfig builds a python-shaped ProjectConfig with the given InitRoot.

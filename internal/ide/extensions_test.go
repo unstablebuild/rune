@@ -336,6 +336,7 @@ func TestApplyConfigChange(t *testing.T) {
 		ws.Extensions.Store(extension.Runner(wsRunner))
 		h := &workspaceManagerHandler{
 			mu:               new(sync.Mutex),
+			scheduleNextTick: func(fn func()) bool { fn(); return true },
 			homeRunner:       &recordingRunner{},
 			reloadConfig:     func() (ideConfig, error) { return cur, nil },
 			configChangeHook: hook,
@@ -344,6 +345,7 @@ func TestApplyConfigChange(t *testing.T) {
 				return nil, nil
 			},
 		}
+		h.notifications = newWorkspaceNotifications(nil, notificationsConfig(), h)
 		h.configChange.lastApplied = old.cfg
 		h.workspaces[0] = ws
 		h.workspaceCount = 1
@@ -372,18 +374,48 @@ func TestApplyConfigChange(t *testing.T) {
 				t.Fatal("the hook must not run for an unchanged config")
 				return ConfigChangeResult{}, nil
 			})
-		change, result, err := h.applyConfigChange("test")
+		change, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Nil(t, change.New)
 		assert.Empty(t, result.LivePaths)
 		assert.Empty(t, wsRunner.runCalls())
 	})
 
+	t.Run("a forced unchanged config runs the hook with nothing changed", func(t *testing.T) {
+		t.Parallel()
+		var changes []ConfigChange
+		h, wsRunner := newHandler(t, withExt, withExt,
+			func(change ConfigChange) (ConfigChangeResult, error) {
+				changes = append(changes, change)
+				return ConfigChangeResult{}, nil
+			})
+		change, _, err := h.applyConfigChange(configChangeRequest{source: "configreload", force: true})
+		require.NoError(t, err)
+		require.Len(t, changes, 1, "the hook reloads the HUD, which reads its images again")
+		assert.Equal(t, withExt.cfg, changes[0].Old)
+		assert.Equal(t, withExt.cfg, changes[0].New)
+		assert.Equal(t, "configreload", changes[0].Source)
+		assert.Equal(t, changes[0], change)
+		assert.Empty(t, change.ChangedPaths())
+		assert.Empty(t, wsRunner.runCalls(), "no extension is started twice")
+	})
+
+	t.Run("a forced changed config applies the change", func(t *testing.T) {
+		t.Parallel()
+		h, wsRunner := newHandler(t, base(), withExt, nil)
+		change, result, err := h.applyConfigChange(configChangeRequest{source: "configreload", force: true})
+		require.NoError(t, err)
+		assert.Equal(t, withExt.cfg, change.New)
+		assert.Equal(t, [][]string{{"extensions", "rune-agent"}}, result.LivePaths)
+		require.Len(t, wsRunner.runCalls(), 1)
+		assert.Equal(t, withExt.cfg, h.configChange.lastApplied)
+	})
+
 	t.Run("a failed reload keeps the config in effect", func(t *testing.T) {
 		t.Parallel()
 		h, _ := newHandler(t, base(), withExt, nil)
 		h.reloadConfig = func() (ideConfig, error) { return ideConfig{}, errors.New("boom") }
-		change, _, err := h.applyConfigChange("test")
+		change, _, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.ErrorContains(t, err, "boom")
 		assert.Nil(t, change.New)
 		assert.Equal(t, base().cfg, h.configChange.lastApplied)
@@ -398,7 +430,7 @@ func TestApplyConfigChange(t *testing.T) {
 				assert.Equal(t, "test", change.Source)
 				return liveEnv(change)
 			})
-		change, result, err := h.applyConfigChange("test")
+		change, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Equal(t, withEnv.cfg, change.New)
 		assert.Equal(t, [][]string{{"gui", "env"}}, result.LivePaths)
@@ -416,7 +448,7 @@ func TestApplyConfigChange(t *testing.T) {
 				return ConfigChangeResult{}, nil
 			})
 		wsRunner = runner
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Equal(t, [][]string{{"extensions", "rune-agent"}}, result.LivePaths)
 		require.Len(t, wsRunner.runCalls(), 1)
@@ -429,7 +461,7 @@ func TestApplyConfigChange(t *testing.T) {
 			func(ConfigChange) (ConfigChangeResult, error) {
 				return ConfigChangeResult{}, errors.New("boom")
 			})
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.ErrorContains(t, err, "boom")
 		assert.Equal(t, [][]string{{"extensions", "rune-agent"}}, result.LivePaths)
 		require.Len(t, wsRunner.runCalls(), 1)
@@ -438,7 +470,7 @@ func TestApplyConfigChange(t *testing.T) {
 	t.Run("no hook still starts the extension", func(t *testing.T) {
 		t.Parallel()
 		h, wsRunner := newHandler(t, base(), withExt, nil)
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Equal(t, [][]string{{"extensions", "rune-agent"}}, result.LivePaths)
 		require.Len(t, wsRunner.runCalls(), 1)
@@ -452,7 +484,7 @@ func TestApplyConfigChange(t *testing.T) {
 			},
 		}}, errors: map[string]error{}}
 		h, wsRunner := newHandler(t, base(), cur, nil)
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Empty(t, result.LivePaths,
 			"the config waits for the package that installs the extension")
@@ -462,7 +494,7 @@ func TestApplyConfigChange(t *testing.T) {
 	t.Run("only extensions given a path start", func(t *testing.T) {
 		t.Parallel()
 		h, wsRunner := newHandler(t, base(), configWithConfigOnlyExtension(t), nil)
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Equal(t, [][]string{{"extensions", "other-ext"}}, result.LivePaths)
 		calls := wsRunner.runCalls()
@@ -476,7 +508,7 @@ func TestApplyConfigChange(t *testing.T) {
 		cur.cfg["extensions"].(map[string]any)["rune-agent"].(map[string]any)["config"] =
 			map[string]any{"status_bar": map[string]any{"enabled": false}}
 		h, wsRunner := newHandler(t, withExt, cur, nil)
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Equal(t, [][]string{{"extensions", "rune-agent"}}, result.LivePaths,
 			"the running extension fetches its config again")
@@ -487,7 +519,7 @@ func TestApplyConfigChange(t *testing.T) {
 		t.Parallel()
 		h, wsRunner := newHandler(t, withExt,
 			configWithExtension(t, "rune-agent", "rune-agent-v2"), nil)
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Empty(t, result.LivePaths)
 		assert.Empty(t, wsRunner.runCalls())
@@ -504,7 +536,7 @@ func TestApplyConfigChange(t *testing.T) {
 			gotNames = names
 			return []string{"go-intro"}, nil
 		}
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Equal(t, [][]string{{"tutorials", "go-intro"}}, result.LivePaths,
 			"only the tutorials made live are reported")
@@ -520,7 +552,7 @@ func TestApplyConfigChange(t *testing.T) {
 		h.tutorialsInstalled = func([]string) ([]string, error) {
 			return nil, errors.New("tutorial boom")
 		}
-		_, _, err := h.applyConfigChange("test")
+		_, _, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.ErrorContains(t, err, "tutorial boom")
 	})
 
@@ -530,7 +562,7 @@ func TestApplyConfigChange(t *testing.T) {
 			"ding": "$RUNE_DATADIR/lib/pkg/ding.wav",
 		}}, errors: map[string]error{}}
 		h, _ := newHandler(t, base(), cur, nil)
-		_, result, err := h.applyConfigChange("test")
+		_, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Equal(t, [][]string{{"sounds"}}, result.LivePaths)
 	})
@@ -540,56 +572,210 @@ func TestApplyConfigChange(t *testing.T) {
 		cur := base()
 		cur.cfg["editor"] = map[string]any{"mode": "emacs"}
 		h, _ := newHandler(t, base(), cur, liveEnv)
-		change, result, err := h.applyConfigChange("test")
+		change, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
 		require.NoError(t, err)
 		assert.Empty(t, result.LivePaths)
 		assert.Equal(t, [][]string{{"editor", "mode"}}, change.ChangedPaths())
+	})
+
+	t.Run("a shader file that changed reloads although the config did not", func(t *testing.T) {
+		t.Parallel()
+		shader := filepath.Join(t.TempDir(), "wall.kage")
+		require.NoError(t, os.WriteFile(shader, []byte("old"), 0o644))
+		cfg := ideConfig{cfg: map[string]any{"workspace": map[string]any{
+			"wallpaper_shader": shader,
+		}}, errors: map[string]error{}}
+		var hookCalls int
+		h, _ := newHandler(t, cfg, cfg, func(ConfigChange) (ConfigChangeResult, error) {
+			hookCalls++
+			return ConfigChangeResult{LivePaths: HUDLivePaths}, nil
+		})
+		h.configChange.lastShaders = readShaderSources(cfg.shaderFiles())
+
+		change, _, err := h.applyConfigChange(configChangeRequest{source: "test"})
+		require.NoError(t, err)
+		assert.Nil(t, change.New, "the shader in effect is the one on disk")
+
+		require.NoError(t, os.WriteFile(shader, []byte("new"), 0o644))
+		change, result, err := h.applyConfigChange(configChangeRequest{source: "test"})
+		require.NoError(t, err)
+		assert.Equal(t, 1, hookCalls)
+		assert.Equal(t, configChangeSummary{inEffect: []string{"workspace.wallpaper_shader"}},
+			change.summarize(result.LivePaths))
+
+		change, _, err = h.applyConfigChange(configChangeRequest{source: "test"})
+		require.NoError(t, err)
+		assert.Nil(t, change.New, "the new source is in effect")
+
+		require.NoError(t, os.Remove(shader))
+		change, _, err = h.applyConfigChange(configChangeRequest{source: "test"})
+		require.NoError(t, err)
+		assert.Equal(t, 2, hookCalls, "the HUD reports the missing shader")
+		assert.Equal(t, [][]string{{"workspace", "wallpaper_shader"}}, change.Files)
 	})
 }
 
 func TestConfigChangedCoalescesConcurrentCalls(t *testing.T) {
 	t.Parallel()
-	cur := configWithExtension(t, "rune-agent", "rune-agent-bin")
-	var reloads atomic.Int32
-	gate := make(chan struct{})
-	var once sync.Once
-	h := &workspaceManagerHandler{
-		mu: new(sync.Mutex),
-		reloadConfig: func() (ideConfig, error) {
-			reloads.Add(1)
-			once.Do(func() { <-gate })
-			return cur, nil
+	saved := func(source string) configChangeRequest { return configChangeRequest{source: source} }
+	for _, tt := range []struct {
+		name   string
+		during []configChangeRequest
+		// wantHooks lists the source of each run that applied the config.
+		wantHooks []string
+	}{
+		{
+			name:      "saves of an unchanged config apply nothing more",
+			during:    []configChangeRequest{saved("second"), saved("third")},
+			wantHooks: []string{"first"},
 		},
-		tutorialsInstalled: func([]string) ([]string, error) { return nil, nil },
-	}
-	h.notifications = newWorkspaceNotifications(nil, notificationsConfig(), h)
+		{
+			name: "a forced call stays forced behind a save",
+			during: []configChangeRequest{
+				{source: "configreload", force: true}, saved("third"),
+			},
+			wantHooks: []string{"first", "third"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cur := configWithExtension(t, "rune-agent", "rune-agent-bin")
+			var reloads atomic.Int32
+			gate := make(chan struct{})
+			var once sync.Once
+			var hooks []string
+			h := &workspaceManagerHandler{
+				mu:               new(sync.Mutex),
+				scheduleNextTick: func(fn func()) bool { fn(); return true },
+				reloadConfig: func() (ideConfig, error) {
+					reloads.Add(1)
+					once.Do(func() { <-gate })
+					return cur, nil
+				},
+				configChangeHook: func(change ConfigChange) (ConfigChangeResult, error) {
+					hooks = append(hooks, change.Source)
+					return ConfigChangeResult{}, nil
+				},
+				tutorialsInstalled: func([]string) ([]string, error) { return nil, nil },
+			}
+			h.notifications = newWorkspaceNotifications(nil, notificationsConfig(), h)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.configChanged("first")
-	}()
-	require.Eventually(t, func() bool { return reloads.Load() == 1 },
-		time.Second, time.Millisecond, "the first call is reloading")
-	h.configChanged("second")
-	h.configChanged("third")
-	close(gate)
-	<-done
-	assert.Equal(t, int32(2), reloads.Load(),
-		"the calls made during a run coalesce into one more run")
-	assert.Equal(t, cur.cfg, h.configChange.lastApplied)
-	assert.False(t, h.configChange.running)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.configChanged(saved("first"))
+			}()
+			require.Eventually(t, func() bool { return reloads.Load() == 1 },
+				time.Second, time.Millisecond, "the first call is reloading")
+			for _, req := range tt.during {
+				h.configChanged(req)
+			}
+			close(gate)
+			<-done
+			assert.Equal(t, int32(2), reloads.Load(),
+				"the calls made during a run coalesce into one more run")
+			assert.Equal(t, tt.wantHooks, hooks)
+			assert.Equal(t, cur.cfg, h.configChange.lastApplied)
+			assert.False(t, h.configChange.running)
+		})
+	}
+}
+
+func TestConfigChangedReportsProgress(t *testing.T) {
+	t.Parallel()
+	old := map[string]any{"editor": map[string]any{"mode": "vim"}}
+	cur := map[string]any{"editor": map[string]any{"mode": "emacs"}}
+	progress := []capturedUpdate{
+		{progress: 0, total: 1, ok: true},
+		{msg: "Reloading the config: halfway", progress: 2, total: 4, ok: true},
+		{progress: 1, total: 1, ok: true},
+	}
+	for _, tt := range []struct {
+		name        string
+		force       bool
+		cur         map[string]any
+		wantNotes   []capturedNote
+		wantUpdates []capturedUpdate
+	}{
+		{
+			name:  "a reload shows how far it got until it is done",
+			force: true,
+			cur:   cur,
+			wantNotes: []capturedNote{
+				{browserapi.LevelInfo, "Reloading the config"},
+				{browserapi.LevelInfo, "Config reloaded. None of the changes are in effect yet. " +
+					"Run workspacereload to load: editor.mode."},
+			},
+			wantUpdates: progress,
+		},
+		{
+			name: "a save shows how far it got until it is done",
+			cur:  cur,
+			wantNotes: []capturedNote{
+				{browserapi.LevelInfo, "Reloading the config"},
+				{browserapi.LevelInfo, "Config changed (test). None of the changes are in effect " +
+					"yet. Run workspacereload to load: editor.mode."},
+			},
+			wantUpdates: progress,
+		},
+		{
+			name: "a save that changes nothing shows nothing",
+			cur:  old,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			n := idepkgtest.NewNotifications(t)
+			rec := &recordingNotifications{inner: n}
+			h := &workspaceManagerHandler{
+				mu:               new(sync.Mutex),
+				scheduleNextTick: func(fn func()) bool { fn(); return true },
+				empty:            &ex{notifications: rec},
+				reloadConfig: func() (ideConfig, error) {
+					return ideConfig{cfg: tt.cur, errors: map[string]error{}}, nil
+				},
+				configChangeHook: func(change ConfigChange) (ConfigChangeResult, error) {
+					assert.NotNil(t, change.Progress)
+					change.Progress.Report(1, 2, "halfway")
+					return ConfigChangeResult{}, nil
+				},
+				tutorialsInstalled: func([]string) ([]string, error) { return nil, nil },
+			}
+			h.configChange.lastApplied = old
+			h.notifications = newWorkspaceNotifications(nil, notificationsConfig(), h)
+			h.configChanged(configChangeRequest{source: "test", force: tt.force})
+			if tt.wantNotes == nil {
+				assert.Empty(t, rec.snapshot())
+			} else {
+				assert.Equal(t, tt.wantNotes, rec.snapshot())
+			}
+			if tt.wantUpdates == nil {
+				assert.Empty(t, rec.updatesSnapshot())
+			} else {
+				assert.Equal(t, tt.wantUpdates, rec.updatesSnapshot())
+			}
+			assert.Len(t, n.Active(), min(len(tt.wantNotes), 1), "only what took effect is left")
+		})
+	}
 }
 
 func TestNotifyConfigChange(t *testing.T) {
 	t.Parallel()
-	old := map[string]any{"editor": map[string]any{"mode": "vim"}}
-	for _, tt := range []struct {
-		name  string
-		new   map[string]any
-		live  [][]string
+	type notice struct {
 		level browserapi.NotificationLevel
 		msg   string
+	}
+	info := func(msg string) []notice { return []notice{{browserapi.LevelInfo, msg}} }
+	old := map[string]any{"editor": map[string]any{"mode": "vim"}}
+	boom := errors.New("boom")
+	for _, tt := range []struct {
+		name  string
+		force bool
+		// new is nil when the config did not load.
+		new  map[string]any
+		live [][]string
+		err  error
+		want []notice
 	}{
 		{
 			name: "all live",
@@ -600,20 +786,18 @@ func TestNotifyConfigChange(t *testing.T) {
 					"rune-agent": map[string]any{"path": "rune-agent-bin"},
 				},
 			},
-			live:  [][]string{{"gui", "env"}, {"extensions", "rune-agent"}},
-			level: browserapi.LevelSuccess,
-			msg: "Config changed (package pkg). All changes are in effect now: " +
-				"extensions.rune-agent, gui.env.",
+			live: [][]string{{"gui", "env"}, {"extensions", "rune-agent"}},
+			want: []notice{{browserapi.LevelSuccess, "Config changed (package pkg). " +
+				"All changes are in effect now: extensions.rune-agent, gui.env."}},
 		},
 		{
-			name:  "none live",
-			new:   map[string]any{"editor": map[string]any{"mode": "emacs", "tabspaces": 2}},
-			level: browserapi.LevelInfo,
-			msg: "Config changed (package pkg). None of the changes are in effect yet; " +
-				"restart the program to load: editor.mode, editor.tabspaces.",
+			name: "workspacereload loads the rest",
+			new:  map[string]any{"editor": map[string]any{"mode": "emacs", "tabspaces": 2}},
+			want: info("Config changed (package pkg). None of the changes are in effect yet. " +
+				"Run workspacereload to load: editor.mode, editor.tabspaces."),
 		},
 		{
-			name: "some live",
+			name: "live and workspacereload",
 			new: map[string]any{
 				"editor": map[string]any{"mode": "vim"},
 				"sounds": map[string]any{"ding": "ding.wav"},
@@ -621,32 +805,119 @@ func TestNotifyConfigChange(t *testing.T) {
 					"rune-agent": map[string]any{"config": map[string]any{"a": 1}},
 				},
 			},
-			live:  [][]string{{"sounds"}},
-			level: browserapi.LevelInfo,
-			msg: "Config changed (package pkg). In effect now: sounds.ding. " +
-				"Restart the program to load: extensions.rune-agent.",
+			live: [][]string{{"sounds"}},
+			want: info("Config changed (package pkg). In effect now: sounds.ding. " +
+				"Run workspacereload to load: extensions.rune-agent."),
+		},
+		{
+			name: "a restart loads the rest",
+			new:  map[string]any{"editor": map[string]any{"mode": "vim"}, "log_level": "debug"},
+			want: info("Config changed (package pkg). None of the changes are in effect yet. " +
+				"Restart Rune to load: log_level."),
+		},
+		{
+			name: "live and a restart",
+			new: map[string]any{
+				"editor":    map[string]any{"mode": "vim"},
+				"sounds":    map[string]any{"ding": "ding.wav"},
+				"log_level": "debug",
+			},
+			live: [][]string{{"sounds"}},
+			want: info("Config changed (package pkg). In effect now: sounds.ding. " +
+				"Restart Rune to load: log_level."),
+		},
+		{
+			name: "workspacereload and a restart",
+			new:  map[string]any{"editor": map[string]any{"mode": "emacs"}, "log_level": "debug"},
+			want: info("Config changed (package pkg). None of the changes are in effect yet. " +
+				"Run workspacereload to load: editor.mode. Restart Rune to load: log_level."),
+		},
+		{
+			name: "every group",
+			new: map[string]any{
+				"editor":    map[string]any{"mode": "emacs"},
+				"sounds":    map[string]any{"ding": "ding.wav"},
+				"log_level": "debug",
+			},
+			live: [][]string{{"sounds"}},
+			want: info("Config changed (package pkg). In effect now: sounds.ding. " +
+				"Run workspacereload to load: editor.mode. Restart Rune to load: log_level."),
+		},
+		{
+			name: "a section with keys in two groups",
+			new: map[string]any{
+				"editor": map[string]any{"mode": "vim"},
+				"browser": map[string]any{"window_manager": map[string]any{
+					"frame_attr": map[string]any{"fg": "blue"},
+					"dim":        true,
+				}},
+			},
+			live: HUDLivePaths,
+			want: info("Config changed (package pkg). In effect now: " +
+				"browser.window_manager.frame_attr. " +
+				"Run workspacereload to load: browser.window_manager.dim."),
+		},
+		{
+			name: "nothing changed notifies nothing",
+			new:  old,
+		},
+		{
+			name: "a config that does not load",
+			err:  boom,
+			want: []notice{{browserapi.LevelError, "Config changed (package pkg): load config: boom"}},
+		},
+		{
+			name: "a change that failed to apply in part",
+			new:  map[string]any{"editor": map[string]any{"mode": "emacs"}},
+			err:  boom,
+			want: []notice{
+				{browserapi.LevelError, "Config changed (package pkg): boom"},
+				{browserapi.LevelInfo, "Config changed (package pkg). None of the changes are " +
+					"in effect yet. Run workspacereload to load: editor.mode."},
+			},
+		},
+		{
+			name:  "a reload of an unchanged config",
+			force: true,
+			new:   old,
+			want: []notice{{browserapi.LevelSuccess, "Config reloaded. No changes since it was " +
+				"last applied; the images it names were read again."}},
+		},
+		{
+			name:  "a reload of a changed config",
+			force: true,
+			new: map[string]any{
+				"editor": map[string]any{"mode": "emacs"},
+				"sounds": map[string]any{"ding": "ding.wav"},
+			},
+			live: [][]string{{"sounds"}},
+			want: info("Config reloaded. In effect now: sounds.ding. " +
+				"Run workspacereload to load: editor.mode."),
+		},
+		{
+			name:  "a reload of a config that does not load",
+			force: true,
+			err:   boom,
+			want:  []notice{{browserapi.LevelError, "Could not reload the config: boom"}},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			n := idepkgtest.NewNotifications(t)
-			notifyConfigChange(n, ConfigChange{Old: old, New: tt.new, Source: "package pkg"},
-				ConfigChangeResult{LivePaths: tt.live})
-			active := n.Active()
-			require.Len(t, active, 1)
-			for _, noti := range active {
-				assert.Equal(t, tt.level, noti.Level)
-				assert.Equal(t, tt.msg, noti.Msg)
+			n.ExpectErrorNotification = tt.err != nil
+			req := configChangeRequest{source: "package pkg", force: tt.force}
+			var change ConfigChange
+			if tt.new != nil {
+				change = ConfigChange{Old: old, New: tt.new, Source: req.source}
 			}
+			notifyConfigChange(n, req, change, ConfigChangeResult{LivePaths: tt.live}, tt.err)
+			var got []notice
+			for _, noti := range n.Active() {
+				got = append(got, notice{noti.Level, noti.Msg})
+			}
+			assert.ElementsMatch(t, tt.want, got)
 		})
 	}
-
-	t.Run("nothing changed notifies nothing", func(t *testing.T) {
-		t.Parallel()
-		n := idepkgtest.NewNotifications(t)
-		notifyConfigChange(n, ConfigChange{Old: old, New: old, Source: "x"}, ConfigChangeResult{})
-		assert.Empty(t, n.Active())
-	})
 }
 
 func TestPkgInstallStartsExtensionWithPackageEnv(t *testing.T) {
@@ -796,7 +1067,7 @@ func TestPkgInstallExtensionConfigWithoutPath(t *testing.T) {
 
 	install(e, "themepkg")
 	assert.Contains(t, flatScreen(e.screen()), "Config changed (package themepkg). None of the "+
-		"changes are in effect yet; restart the program to load: extensions.pkgext.")
+		"changes are in effect yet. Run workspacereload to load: extensions.pkgext.")
 	assert.Equal(t, map[string]any{
 		"config": map[string]any{"status_bar": map[string]any{"enabled": false}},
 	}, pkgext(e))

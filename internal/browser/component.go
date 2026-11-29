@@ -1259,10 +1259,26 @@ func (c *Component) SetDim(to bool) bool {
 	return c.wm.SetDim(to)
 }
 
+// SetFocusStyle turns the focus window's focus style on or off, as
+// handler.WindowManager.SetFocusStyle does, and returns whether it was
+// on. The tab of the focus window keeps its own style.
+func (c *Component) SetFocusStyle(on bool) bool {
+	return c.wm.SetFocusStyle(on)
+}
+
 // SetDefaultAttr forwards the live theme default attributes to the window
 // manager so grayscale dimming resolves a ColorDefault foreground.
 func (c *Component) SetDefaultAttr(attr term.Attributes) {
 	c.wm.SetDefaultAttr(attr)
+}
+
+// SetBackgrounds sets the window backgrounds as
+// handler.WindowManager.SetBackgrounds does, as a Restyle with them
+// would. The rest of the style stays as it is.
+func (c *Component) SetBackgrounds(bg tcomponent.WindowBackground, focus *tcomponent.WindowBackground) {
+	c.config.WindowManagerConfig.Background = bg
+	c.config.WindowManagerConfig.FocusBackground = focus
+	c.wm.SetBackgrounds(bg, focus)
 }
 
 // WindowManagerPosition returns the offset from the top left corner
@@ -1522,11 +1538,13 @@ func (c *Component) Selection() (string, bool) {
 // cfg.Message, rendered as markdown, and takes over events until the
 // user picks an option or closes the window, which promptHandler is
 // told as browserapi.Prompter describes. The prompt is styled with
-// Config.PromptConfig. It panics when cfg.Validate fails.
+// Config.PromptConfig. Picking an option while a Mandatory field is
+// blank raises an error notification and keeps the prompt open. It
+// panics when cfg.Validate fails.
 //
 // Prompt uses cfg.Message to de-duplicate prompts: while a prompt with
 // the same message is open, it returns that prompt's window and
-// promptHandler is never called.
+// promptHandler is never called, whatever the fields of either.
 func (c *Component) Prompt(
 	cfg browserapi.PromptConfig, promptHandler handler.PromptHandler,
 ) Window {
@@ -1542,22 +1560,48 @@ func (c *Component) Prompt(
 		message: cfg.Message,
 	}
 	style := c.config.PromptConfig
+	wm := c.config.WindowManagerConfig
+	fields := make([]handler.PromptField, len(cfg.Fields))
+	for i, f := range cfg.Fields {
+		fields[i] = handler.PromptField{
+			Question:    f.Question,
+			Answer:      f.Answer,
+			Secret:      f.Secret,
+			Mandatory:   f.Mandatory,
+			Placeholder: f.Placeholder,
+		}
+	}
 	promptConfig := handler.PromptConfig{
 		PromptConfig: component.PromptConfig{
 			Message:              cfg.Message,
 			Options:              cfg.Options,
 			BackgroundAttributes: style.BackgroundAttr,
+			FieldAttr:            style.FieldAttr,
+			FocusFieldAttr:       style.FocusFieldAttr,
+			FieldFrame:           wm.FrameCharSet,
+			FocusFieldFrame:      wm.FocusFrameCharSet,
+			FieldFrameAttr:       wm.FrameAttr,
+			FocusFieldFrameAttr:  wm.FocusFrameAttr,
 			MinWidth:             style.MinWidth,
 			NewMessage: func(str string) component.Floating {
 				return c.promptMessage(str, cfg.MaxWidth)
 			},
 			ButtonImages: c.ButtonImages(),
 		},
-		PromptHandler:  clearHandler,
-		OptionBindings: cfg.Bindings,
-		OptionAttr:     style.TextAttr,
-		HighlightAttr:  style.HighlightAttr,
-		ClickedAttr:    style.ClickedAttr,
+		PromptHandler: clearHandler,
+		Fields:        fields,
+		OnUnanswered: func(i int) {
+			if q := cfg.Fields[i].Question; q != "" {
+				c.notify(browserapi.LevelError, "%s is required", q)
+				return
+			}
+			c.notify(browserapi.LevelError, "An answer is required")
+		},
+		OptionBindings:  cfg.Bindings,
+		OptionAttr:      style.TextAttr,
+		HighlightAttr:   style.HighlightAttr,
+		ClickedAttr:     style.ClickedAttr,
+		PlaceholderAttr: style.PlaceholderAttr,
 	}
 
 	prompt := handler.NewPrompt(promptConfig)
@@ -1582,6 +1626,12 @@ func (c *Component) OpenPrompt(
 		return win, false, nil
 	}
 	return c.Prompt(cfg, h), true, nil
+}
+
+// Prompting reports whether a prompt that Prompt or OpenPrompt opened is
+// still open, waiting for an answer.
+func (c *Component) Prompting() bool {
+	return len(c.prompts) > 0
 }
 
 // promptMessage renders the message of a prompt, as markdown when it
@@ -2127,7 +2177,8 @@ func (c *Component) findWindow(winID uint64) (*browserWindow, bool) {
 func (c *Component) overwriteFocusWindowUnion(w term.Writer) {
 	// Without union junctions, the window manager drew these corners
 	// already, along with any frame images that rewriting them would hide.
-	if !c.union.Frame || c.focusWindow == (thandler.Window{}) || c.wm.SizeTiles() == 1 {
+	if !c.union.Frame || c.focusWindow == (thandler.Window{}) || c.wm.SizeTiles() == 1 ||
+		!c.wm.FocusStyle() {
 		return
 	}
 	topleft := c.focusWindow.Position()
@@ -2136,6 +2187,11 @@ func (c *Component) overwriteFocusWindowUnion(w term.Writer) {
 	mainHeight := c.union.MainHeight()
 	attr := c.config.WindowManagerConfig.FocusFrameAttr
 	cs := c.config.WindowManagerConfig.FocusFrameCharSet
+	// The corners keep the background the window manager gave them,
+	// such as the focused window's.
+	if attr.Bg == term.ColorDefault {
+		attr.Attrs |= term.AttrKeepBackground
+	}
 
 	if topleft == (term.Coordinates{}) {
 		cell := term.NewCell(cs.TopLeft, 1, attr)
@@ -2171,34 +2227,103 @@ func (c *Component) overwriteFocusWindowUnion(w term.Writer) {
 }
 
 func (c *Component) wallpaper() browserapi.Handler {
-	wallpaper := c.config.Wallpaper
-	if wallpaper.NewComponent == nil {
-		wallpaper.NewComponent = component.Nop
+	w := &wallpaper{normal: newWallpaperComponent(c.config.Wallpaper)}
+	if focus := c.config.Wallpaper.Focus; focus != nil {
+		w.focused = newWallpaperComponent(*focus)
 	}
-	instance := wallpaper.NewComponent()
-	// if background attrs were passed try to re-construct string wallpaper
-	// or set a background via component.Background.
-	if wallpaper.BackgroundAttr != (term.Attributes{}) {
-		if str, ok := instance.(component.String); ok {
-			cfg := str.Config()
-			cfg.BackgroundAttributes = wallpaper.BackgroundAttr
-			cfg.Attributes.Bg = wallpaper.BackgroundAttr.Bg
-			instance = component.NewStringWithConfig(str.String(), cfg)
-		} else {
-			// activate override behaviour
-			nonZeroCh := ' '
-			instance = component.NewBackground(instance,
-				term.NewCell(nonZeroCh, 0, wallpaper.BackgroundAttr))
-		}
-	}
-	// make wallpaper satisfy Floating to avoid browserContent panic
-	// if wallpaper is being set as a default on a floating window
-	floating := component.StaticFloating(instance, 80, 40)
 	return &browserContent{
-		Handler:   NopFloatingHandler(handler.NopFloatingFromComponent(floating)),
+		Handler:   w,
 		c:         c,
 		wallpaper: true,
 	}
+}
+
+// newWallpaperComponent returns a new component of wallpaper, on its
+// BackgroundAttr.
+func newWallpaperComponent(wallpaper Wallpaper) ComponentCloser {
+	if wallpaper.NewComponent == nil {
+		return NopCloser(component.Nop())
+	}
+	instance := wallpaper.NewComponent()
+	if wallpaper.BackgroundAttr == (term.Attributes{}) {
+		return instance
+	}
+	// A non-zero character makes the background override all but the
+	// characters and foreground colours of instance.
+	return onBackground{
+		Background: component.NewBackground(instance, term.NewCell(' ', 0, wallpaper.BackgroundAttr)),
+		Closer:     instance,
+	}
+}
+
+// onBackground is a ComponentCloser drawn by a component.Background.
+type onBackground struct {
+	*component.Background
+	io.Closer
+}
+
+// wallpaper is the content of a window with nothing else to show. It
+// draws focused, if any, in a window holding the window manager's focus
+// style, and normal in any other. It ignores input. As the content of a
+// floating window, it asks for the size its components need, or keeps
+// the size it was given when they don't know it.
+type wallpaper struct {
+	normal, focused ComponentCloser
+	width, height   int
+}
+
+var _ browserapi.Floating = (*wallpaper)(nil)
+
+// Resize satisfies tui.Component.
+func (w *wallpaper) Resize(width, height int) {
+	w.width, w.height = width, height
+	w.normal.Resize(width, height)
+	if w.focused != nil {
+		w.focused.Resize(width, height)
+	}
+}
+
+// Draw satisfies tui.Component.
+func (w *wallpaper) Draw(wr term.Writer) {
+	if focused, _ := term.WindowFocusFromContext(wr.Context()); focused && w.focused != nil {
+		w.focused.Draw(wr)
+		return
+	}
+	w.normal.Draw(wr)
+}
+
+// Dimensions satisfies component.Floating.
+func (w *wallpaper) Dimensions() (width, height int) {
+	f, ok := w.normal.(component.Floating)
+	if !ok {
+		return w.width, w.height
+	}
+	width, height = f.Dimensions()
+	if f, ok := w.focused.(component.Floating); ok {
+		fw, fh := f.Dimensions()
+		width, height = max(width, fw), max(height, fh)
+	}
+	return width, height
+}
+
+// Handle satisfies tui.Handler.
+func (*wallpaper) Handle(term.Event) (exit, handled bool) { return false, false }
+
+// Cursor satisfies tui.Handler.
+func (*wallpaper) Cursor() (c term.Coordinates, s term.CursorStyle, show bool) {
+	return c, s, false
+}
+
+// Selection satisfies tui.Handler.
+func (*wallpaper) Selection() (string, bool) { return "", false }
+
+// Close satisfies browserapi.Handler.
+func (w *wallpaper) Close() error {
+	var err error
+	if w.focused != nil {
+		err = w.focused.Close()
+	}
+	return errors.Join(w.normal.Close(), err)
 }
 
 func isWallpaper(h browserapi.Handler) bool {
@@ -2278,6 +2403,15 @@ func (c *clearOnClosePromptHandler) OnSelect(idx int, option string) {
 	c.root.OnSelect(idx, option)
 }
 
+func (c *clearOnClosePromptHandler) OnAnswer(idx int, option string, answers []string) {
+	c.clear()
+	if ah, ok := c.root.(handler.AnswerHandler); ok {
+		ah.OnAnswer(idx, option, answers)
+		return
+	}
+	c.root.OnSelect(idx, option)
+}
+
 func (c *clearOnClosePromptHandler) OnClose() error {
 	c.clear()
 	return c.root.OnClose()
@@ -2327,16 +2461,6 @@ func (c *browserContent) Close() error {
 	}
 	c.closed = true
 	return c.Handler.Close()
-}
-
-// StitchFrame satisfies tcomponent.FrameStitcher for a Handler that
-// does, and draws nothing for any other.
-func (c *browserContent) StitchFrame(
-	w term.Writer, f *component.Frame, g *tcomponent.FrameGraphics, width, height int, bar bool,
-) {
-	if s, ok := c.Handler.(tcomponent.FrameStitcher); ok {
-		s.StitchFrame(w, f, g, width, height, bar)
-	}
 }
 
 var _ Floating = (*browserFloatingContent)(nil)

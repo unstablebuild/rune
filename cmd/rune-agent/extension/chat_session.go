@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
@@ -43,6 +44,10 @@ const (
 
 // errChatClosed is what a chat session that ended answers with.
 var errChatClosed = errors.New("the agent chat is closed")
+
+// errChatBusy is what a chat session answers work that needs it idle
+// with while a turn, or other such work, runs.
+var errChatBusy = errors.New("the agent chat is busy, try again once it is idle")
 
 // chatSession is a rune-agent chat: its agent, the turn it runs and the
 // log of what it shows, which every view of the chat replays and then
@@ -65,6 +70,7 @@ type chatSession struct {
 	agent      *agent.Agent
 	commands   *commandAdapter
 	webBrowser *agentools.WebBrowser
+	runeGUI    *agentools.RuneGUI
 
 	// tx carries what the agent loop shows to the log.
 	tx chan dialoguetui.MessageEvent
@@ -82,8 +88,14 @@ type chatSession struct {
 	mu sync.Mutex
 	// views show the chat, the last focused last.
 	views []*chatView
-	busy  bool
-	queue []dialoguetui.SubmitMessage
+	// previews show the chat to viewers of their own; they are none of
+	// its views.
+	previews []*chatView
+	busy     bool
+	queue    []dialoguetui.SubmitMessage
+	// replaced counts the transcripts replaced. It changes holding
+	// both pubMu and mu.
+	replaced int
 	// prompts are the prompts pending, by ID.
 	prompts map[int]sessionPrompt
 	// interruptTurn cancels the running turn.
@@ -188,7 +200,7 @@ func (s *chatSession) publishLocked(ev chatEvent) (chatEvent, bool) {
 	if !ok {
 		return ev, false
 	}
-	views := s.shownIn()
+	views := s.showing()
 	for _, v := range views {
 		v.show(ev)
 	}
@@ -205,9 +217,31 @@ func (s *chatSession) shownIn() []*chatView {
 	return slices.Clone(s.views)
 }
 
-// replace replaces the transcript with msgs.
+// showing returns the views and the previews of the chat.
+func (s *chatSession) showing() []*chatView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Concat(s.views, s.previews)
+}
+
+// replace replaces the transcript with msgs, below which the follow-ups
+// still queued stay shown.
 func (s *chatSession) replace(msgs []llmapi.Message) {
-	s.publish(chatEvent{Kind: chatEventHistory, History: msgs})
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	s.replaceLocked(msgs)
+}
+
+// replaceLocked is replace for callers holding pubMu.
+func (s *chatSession) replaceLocked(msgs []llmapi.Message) {
+	s.mu.Lock()
+	s.replaced++
+	queued := slices.Clone(s.queue)
+	s.mu.Unlock()
+	s.publishLocked(chatEvent{Kind: chatEventHistory, History: msgs})
+	for _, msg := range queued {
+		s.publishLocked(chatEvent{Kind: chatEventQueued, Text: submittedText(msg)})
+	}
 }
 
 // setStatusBarState applies fn to the status bar every view shows.
@@ -215,7 +249,7 @@ func (s *chatSession) setStatusBarState(fn func(*dialoguetui.StatusBarState)) {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 	fn(&s.status)
-	for _, v := range s.shownIn() {
+	for _, v := range s.showing() {
 		v.setStatusBarState(s.status)
 	}
 }
@@ -239,6 +273,25 @@ func (s *chatSession) submit(msg dialoguetui.SubmitMessage) error {
 	s.mu.Unlock()
 	s.startLocked(msg)
 	return nil
+}
+
+// hold makes the session busy with work that is not a turn, as a
+// compaction is, so that what is submitted meanwhile is queued behind it
+// instead of running against the dialogue the work changes. The work
+// ends when release is called, which starts the follow-up queued first.
+// It fails with errChatBusy while a turn or other such work runs, and
+// with errChatClosed once the session ended.
+func (s *chatSession) hold() (release func(), err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.ended:
+		return nil, errChatClosed
+	case s.busy:
+		return nil, errChatBusy
+	}
+	s.busy = true
+	return s.turnEnded, nil
 }
 
 // startLocked shows msg sent and hands it to the agent loop. It must
@@ -273,11 +326,19 @@ func (s *chatSession) TakeLast() (dialoguetui.SubmitMessage, bool) {
 	}
 	msg := s.queue[n-1]
 	s.queue = s.queue[:n-1]
+	replaced := s.replaced
 	s.mu.Unlock()
 	// The view taking it back holds its lock, which showing it the
 	// event needs.
 	go debug.CapturePanicReport(func() {
-		s.publish(chatEvent{Kind: chatEventUnqueued})
+		s.pubMu.Lock()
+		defer s.pubMu.Unlock()
+		// A transcript replaced since shows the follow-ups queued by
+		// then, which this one no longer was.
+		if s.replaced != replaced {
+			return
+		}
+		s.publishLocked(chatEvent{Kind: chatEventUnqueued})
 	})
 	return msg, true
 }
@@ -371,7 +432,7 @@ func (s *chatSession) attach(uri workspaceapi.URI) (*chat, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := newChatView(s, uri)
+	v := newChatView(s, uri, false)
 	events, _ := s.log.snapshot()
 	v.replay(events, s.status)
 	s.mu.Lock()
@@ -379,6 +440,25 @@ func (s *chatSession) attach(uri workspaceapi.URI) (*chat, error) {
 	s.mu.Unlock()
 	s.h.focusedViews.Store(s.id, v)
 	return &chat{content: v.content(), id: s.id, uri: uri}, nil
+}
+
+// preview opens a preview of the chat: a view that takes no input,
+// answers no prompt, reports at no tab and is none of the chat's views,
+// so it keeps no idle session from ending. It fails with errChatClosed
+// once the session ended.
+func (s *chatSession) preview() (browserapi.Handler, error) {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	if s.isEnded() {
+		return nil, errChatClosed
+	}
+	v := newChatView(s, s.uri, true)
+	events, _ := s.log.snapshot()
+	v.replay(events, s.status)
+	s.mu.Lock()
+	s.previews = append(s.previews, v)
+	s.mu.Unlock()
+	return v.previewContent(), nil
 }
 
 // viewURILocked returns the URI a new view is shown at: requested, or
@@ -469,6 +549,12 @@ func (s *chatSession) focus(v *chatView) {
 func (s *chatSession) detach(v *chatView) {
 	s.pubMu.Lock()
 	s.mu.Lock()
+	if v.preview {
+		s.previews = slices.DeleteFunc(s.previews, func(o *chatView) bool { return o == v })
+		s.mu.Unlock()
+		s.pubMu.Unlock()
+		return
+	}
 	s.views = slices.DeleteFunc(s.views, func(o *chatView) bool { return o == v })
 	var focused *chatView
 	if n := len(s.views); n > 0 {
@@ -507,7 +593,7 @@ func (s *chatSession) attachToFocused(a dialoguetui.Attachment) {
 // compose box colours of style, whose frame images by URI are
 // frameImages.
 func (s *chatSession) restyle(style dialoguetui.ComponentConfig, frameImages map[string]stdimage.Image) {
-	for _, v := range s.shownIn() {
+	for _, v := range s.showing() {
 		v.restyle(style, frameImages)
 	}
 }
@@ -530,7 +616,7 @@ func (s *chatSession) finish(reason string) {
 	s.tab.close()
 	s.pubMu.Lock()
 	s.log.close()
-	views := s.shownIn()
+	views := s.showing()
 	s.pubMu.Unlock()
 	for _, v := range views {
 		v.end()
@@ -541,6 +627,9 @@ func (s *chatSession) finish(reason string) {
 	close(s.done)
 	if s.webBrowser != nil {
 		s.webBrowser.Close()
+	}
+	if s.runeGUI != nil {
+		s.runeGUI.Close()
 	}
 	// Purely observational; no result fields are honored.
 	s.h.hookRunner.Run(s.h.ctx, hooks.Payload{

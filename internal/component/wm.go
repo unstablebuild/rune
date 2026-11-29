@@ -17,6 +17,7 @@
 package component
 
 import (
+	"context"
 	"image"
 	"slices"
 
@@ -43,6 +44,13 @@ type WindowManagerConfig struct {
 	// Nil keeps FrameCharSet; a non-nil value is used without merging empty slots.
 	FloatingFrameCharSet *component.FrameCharSet
 	NoMaxSize            bool
+	// FloatingOwnBorder tells that floating windows without the frame
+	// Frame gives them draw a border of their own around their content:
+	// a window at least 3 cells wide and tall leaves the cells under its
+	// outermost ring as they are, for the transparent pixels of that
+	// border's images to show them, and its background treats the ring
+	// as a border.
+	FloatingOwnBorder bool
 
 	// WindowBar replaces the top frame line of floating windows with a
 	// solid bar drawn with WindowBarCharSet, and displays CloseIcon at
@@ -52,10 +60,15 @@ type WindowManagerConfig struct {
 	CloseIcon        rune
 	CloseIconAttr    term.Attributes
 
+	// Background is the background of every window that
+	// Window.SetBackground gives none of its own.
+	Background WindowBackground
+
 	// FrameGraphicsStorage caches the images of FrameCharSet.Graphics,
-	// ScrollBarCharSet.Graphics and WindowBarCharSet.Graphics. Without
-	// it, or without Interrupter, frames and window bars draw their
-	// runes only.
+	// ScrollBarCharSet.Graphics, WindowBarCharSet.Graphics and the
+	// windows' background graphics. Without it, or without Interrupter,
+	// frames and window bars draw their runes only, and backgrounds their
+	// colour only.
 	FrameGraphicsStorage storageapi.Service
 	// Interrupter is signalled each time an image of the frames'
 	// graphics loads, so the host repaints with it.
@@ -78,6 +91,13 @@ type WindowBarCharSet struct {
 type WindowBarGraphics struct {
 	Left, Horizontal, Right string
 
+	// CornerWidth is how many cells of the bar each end's image covers,
+	// from the end inward, in place of the Horizontal images there,
+	// which an end that names no image or does not draw leaves to them.
+	// The close icon keeps its cell under the left end, and the title
+	// stays out of both. Outset reaches past those cells. 0 means 1.
+	CornerWidth int
+
 	// Outset stretches the Left and Right images past their cells.
 	Outset WindowBarOutset
 
@@ -88,8 +108,8 @@ type WindowBarGraphics struct {
 	Overlay bool
 }
 
-// Empty reports whether g names no image, whatever its Outset and
-// Overlay.
+// Empty reports whether g names no image, whatever its CornerWidth,
+// Outset and Overlay.
 func (g WindowBarGraphics) Empty() bool {
 	return g.Left == "" && g.Horizontal == "" && g.Right == ""
 }
@@ -104,6 +124,23 @@ func (g WindowBarGraphics) Empty() bool {
 // values are 0.
 type WindowBarOutset struct {
 	Top, Bottom, Sides, Inward, HorizontalTop int
+}
+
+// WindowBackground is what a window shows wherever its content, frame,
+// scroll bar and window bar leave the default background. Graphics'
+// images show through those cells, and the cells of the slices that
+// show no image take Attr.Bg. Attr.Fg replaces the default foreground of
+// those cells, image or not. A cell with AttrReverse keeps its colours.
+// Attr's other attributes are ignored.
+type WindowBackground struct {
+	Attr     term.Attributes
+	Graphics BackgroundGraphics
+}
+
+// Empty reports whether b leaves its window as the window draws itself.
+func (b WindowBackground) Empty() bool {
+	return b.Attr.Fg == term.ColorDefault && b.Attr.Bg == term.ColorDefault &&
+		b.Graphics.Empty()
 }
 
 // WindowBarCloseIconX is the bar-local X offset at which the close
@@ -126,6 +163,15 @@ type WindowManager struct {
 	minimizedPos    map[uint64]windowPos
 
 	graphics *FrameGraphics
+
+	// bgWriter and bgBare are kept to draw backgrounds without
+	// allocating.
+	bgWriter backgroundWriter
+	bgBare   []image.Rectangle
+	masks    FrameMasks
+	// barText are the images under the text of the window bar being
+	// drawn, which drawWindowBar leaves to drawBarText.
+	barText []deferredImage
 }
 
 // Draw satisfies tui.Component
@@ -265,30 +311,468 @@ func closeTileLayoutContent(c tui.Component) {
 
 // DrawWindow can be used to arbitrarily draw floating windows returned
 // by FloatingWindows. If win is not a floating window, this method will panic.
+// A window with a background, or a floating window with images in its
+// border, is cleared first and draws it last.
 func (wm *WindowManager) DrawWindow(win Window, w term.Writer) {
 	if wm.minimizedDirty {
 		wm.Resize(wm.width, wm.height)
 	}
 
-	nonMinimizedW := component.VirtualWriter{
-		Writer: w,
-		Offset: wm.minimizedOffset,
-		Height: wm.minimizedHeight,
-		Width:  wm.minimizedWidth,
+	t, ok := wm.backgroundTarget(win)
+	if !ok {
+		wm.drawWindow(win, w)
+		wm.drawBarText(w)
+		return
 	}
+	wm.bgWriter.begin(w, t, &wm.masks)
+	wm.drawWindow(win, &wm.bgWriter)
+	wm.drawBackground(t)
+}
+
+// backgroundTarget is where a window draws its background, in cells of
+// the window manager's writer.
+type backgroundTarget struct {
+	bg WindowBackground
+	// area is the cells the window covers, and interior those of them
+	// it clears, which leaves the cells under a floating window's border
+	// showing through its images.
+	area, interior image.Rectangle
+	// framed reports that a border takes the outermost ring of area.
+	framed bool
+	// under reports that the cells under the border show what is under
+	// the window, as those of a floating window do.
+	under bool
+	// backdrop reports that the window's content may draw a picture under
+	// the cells of its frame, one cell thick, to show inside its lines.
+	backdrop bool
+}
+
+type frameBackdropKey struct{}
+
+// FrameBackdropFromContext reports whether the writer of ctx draws the
+// content of a tiled window whose frame, one cell thick, shows the
+// pictures the content draws under the frame's cells.
+func FrameBackdropFromContext(ctx context.Context) bool {
+	ok, _ := ctx.Value(frameBackdropKey{}).(bool)
+	return ok
+}
+
+func (wm *WindowManager) backgroundTarget(win Window) (backgroundTarget, bool) {
+	t := backgroundTarget{bg: win.Background()}
+	switch n := win.node.(type) {
+	case *floatingNode:
+		if n.minimized != 0 {
+			return backgroundTarget{}, false
+		}
+		t.area = image.Rect(0, 0, n.realWidth, n.realHeight).Add(
+			image.Pt(n.realOffset.X, n.realOffset.Y))
+		t.interior = t.area
+		if frame, ok := n.bordered(); ok {
+			pos := frame.ContentPosition()
+			w, h := frame.ContentSize()
+			t.interior = image.Rect(pos.X, pos.Y, pos.X+w, pos.Y+h).Add(t.area.Min)
+			t.framed, t.under = true, true
+		} else if inner, ok := n.ownBorderInterior(); ok {
+			t.interior, t.framed, t.under = inner, true, true
+		}
+	case *TileNode:
+		pos := n.Position()
+		t.area = image.Rect(pos.X, pos.Y, pos.X+n.width, pos.Y+n.height)
+		t.interior = t.area
+		t.framed = wm.config.Frame
+		if frame, ok := n.Content().(*component.Frame); ok && t.framed && wm.graphics != nil {
+			w, h := frame.ContentSize()
+			t.backdrop = frame.ContentPosition() == term.Coordinates{X: 1, Y: 1} &&
+				w == n.width-2 && h == n.height-2
+		}
+	}
+	if t.bg.Empty() && !t.backdrop && (!t.under || wm.graphics == nil) {
+		return backgroundTarget{}, false
+	}
+	screen := image.Rect(0, 0, wm.minimizedWidth, wm.minimizedHeight)
+	offset := image.Pt(wm.minimizedOffset.X, wm.minimizedOffset.Y)
+	t.area = t.area.Intersect(screen).Add(offset)
+	t.interior = t.interior.Intersect(screen).Add(offset)
+	return t, !t.area.Empty()
+}
+
+func (wm *WindowManager) drawBackground(t backgroundTarget) {
+	bg, area := t.bg, t.area
+	w := wm.bgWriter.Writer
+	bare := wm.bgBare[:0]
+	if wm.graphics != nil && !bg.Graphics.Empty() {
+		bare = wm.graphics.DrawBackground(w, bg.Graphics, area, bare)
+	} else {
+		bare = append(bare, area)
+	}
+	wm.bgBare = bare
+	// The bar's text keeps what is under the window, which a writer
+	// shows under the text along with the images drawn over it after.
+	wm.drawBarText(&wm.bgWriter)
+	// The default background is what a tile's border shows outside its
+	// lines already, unless a picture of the content goes under it.
+	insides := bg.Attr.Bg != term.ColorDefault || t.under
+	if insides || wm.bgWriter.backdrops {
+		wm.fillBorderInsides(bg.Attr.Bg, insides, area, bare)
+		wm.fillSpills(area, bare)
+	}
+	if bg.Attr.Fg == term.ColorDefault && bg.Attr.Bg == term.ColorDefault {
+		return
+	}
+	if bg.Attr.Bg != term.ColorDefault {
+		wm.fillShiftedGaps(bg.Attr.Bg, area, bare)
+	}
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		for x := area.Min.X; x < area.Max.X; x++ {
+			d := wm.bgWriter.cells[(y-area.Min.Y)*area.Dx()+x-area.Min.X]
+			if d&cellDefaultBg == 0 || d&(cellSprite|cellMasked) == cellSprite|cellMasked {
+				continue
+			}
+			var attr term.Attributes
+			if d&cellDefaultFg != 0 {
+				attr.Fg = bg.Attr.Fg
+			}
+			p := image.Pt(x, y)
+			// The window's colour would cover the picture the content
+			// drew under the cell.
+			if slices.ContainsFunc(bare, p.In) && d&cellBackdrop == 0 {
+				attr.Bg = bg.Attr.Bg
+			}
+			if attr != (term.Attributes{}) {
+				w.UnionAttributes(term.Coordinates{X: x, Y: y}, attr)
+			}
+		}
+	}
+}
+
+func (wm *WindowManager) fillBorderInsides(c term.Color, insides bool, area image.Rectangle, bare []image.Rectangle) {
+	w := &wm.bgWriter
+	for _, s := range w.sprites {
+		i := s.i
+		if w.cells[i]&(cellSprite|cellMasked) != cellSprite {
+			continue
+		}
+		backdrop := w.cells[i]&cellBackdrop != 0
+		if !backdrop && !insides {
+			continue
+		}
+		p := image.Pt(area.Min.X+i%area.Dx(), area.Min.Y+i/area.Dx())
+		if !slices.ContainsFunc(bare, p.In) {
+			continue
+		}
+		sides := RingSides(p, area)
+		var fill term.Image
+		var ok bool
+		if backdrop {
+			fill, ok = wm.masks.Outside(s.img, sides, term.ColorDefault)
+		} else {
+			fill, ok = wm.masks.Inside(s.img, sides, c)
+		}
+		if !ok || !w.Writer.DrawImage(fill) {
+			continue
+		}
+		w.cells[i] |= cellMasked
+	}
+}
+
+func (wm *WindowManager) fillSpills(area image.Rectangle, bare []image.Rectangle) {
+	w := &wm.bgWriter
+	for y := area.Min.Y; y < area.Max.Y; y += max(1, area.Dy()-1) {
+		for x := area.Min.X; x < area.Max.X; x++ {
+			p := image.Pt(x, y)
+			i, _ := w.index(term.Coordinates{X: x, Y: y})
+			if w.cells[i]&cellMasked == 0 &&
+				(w.cells[i]&cellKept == 0 || slices.ContainsFunc(bare, p.In)) {
+				continue
+			}
+			sides := RingSides(p, area)
+			n, ok := w.spill(i, sides)
+			if !ok || w.cells[n]&cellDefaultBg != 0 || w.bg[n] == term.ColorDefault {
+				continue
+			}
+			w.Writer.DrawImage(term.Image{
+				Fill: true, FillColor: w.bg[n],
+				Pos:   term.Coordinates{X: area.Min.X + n%area.Dx(), Y: area.Min.Y + n/area.Dx()},
+				Width: 1, Height: 1,
+				Layer:                        term.ImageLayerBelowText,
+				VerticalRenderOffset:         sides == SideBottom,
+				NegativeVerticalRenderOffset: sides == SideTop,
+			})
+		}
+	}
+}
+
+func (wm *WindowManager) fillShiftedGaps(c term.Color, area image.Rectangle, bare []image.Rectangle) {
+	w := wm.bgWriter.Writer
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		start := -1
+		for x := area.Min.X; x <= area.Max.X; x++ {
+			var d cellDefaults
+			if x < area.Max.X {
+				d = wm.bgWriter.cells[(y-area.Min.Y)*area.Dx()+x-area.Min.X]
+			}
+			shifted := d&(cellShifted|cellFilled) == cellShifted &&
+				slices.ContainsFunc(bare, image.Pt(x, y).In)
+			switch {
+			case shifted && start < 0:
+				start = x
+			case !shifted && start >= 0:
+				w.DrawImage(term.Image{
+					Fill: true, FillColor: c,
+					Pos:   term.Coordinates{X: start, Y: y},
+					Width: x - start, Height: 1,
+					Layer: term.ImageLayerBelowBackground,
+				})
+				start = -1
+			}
+		}
+	}
+}
+
+// cellDefaults records which of a cell's colours are the default, and
+// whether the renderer moves the cell and which way, its content fills
+// under it, or an image of the border covers it, whether a fill paints
+// the inside of that image's line, whether the cell still shows what is
+// under the window, untouched, whether it keeps it under a cell written
+// with AttrKeepBackground, and whether the content drew a picture under
+// it.
+type cellDefaults uint16
+
+const (
+	cellDefaultBg cellDefaults = 1 << iota
+	cellDefaultFg
+	cellShifted
+	// cellShiftedUp is set along with cellShifted for a cell moved up.
+	cellShiftedUp
+	cellFilled
+	cellSprite
+	cellMasked
+	cellUnder
+	cellKept
+	cellBackdrop
+)
+
+func shiftFlags(prev cellDefaults, attrs term.AttrMask) cellDefaults {
+	prev &= cellShifted | cellShiftedUp
+	switch {
+	case attrs&term.AttrVerticalRenderOffset != 0:
+		return cellShifted
+	case attrs&term.AttrNegativeVerticalRenderOffset != 0 && prev != cellShifted:
+		return cellShifted | cellShiftedUp
+	}
+	return prev
+}
+
+// backgroundWriter forwards everything to Writer, and records, for each
+// cell of area, which of its colours were last left the default and its
+// background, and the images over the cells of its outermost ring when a
+// border takes it. The images are kept in a slice reused across windows
+// because a map would put each of these large values on the heap. Its
+// context tells the content when it may draw a picture under that border,
+// as FrameBackdropFromContext reports.
+type backgroundWriter struct {
+	term.Writer
+	area   image.Rectangle
+	cells  []cellDefaults
+	bg     []term.Color
+	framed bool
+	// sprites holds the last image of the border drawn over each cell,
+	// at spriteIdx[cell]-1.
+	sprites   []spriteAt
+	spriteIdx []int32
+	masks     *FrameMasks
+
+	backdrop bool
+	// backdrops reports that the content drew a picture under a cell of
+	// the border.
+	backdrops bool
+	ctx       context.Context
+	// parent is the context backdropCtx was last derived from.
+	parent, backdropCtx context.Context
+}
+
+type spriteAt struct {
+	i   int
+	img term.Image
+}
+
+func (w *backgroundWriter) begin(dst term.Writer, t backgroundTarget, masks *FrameMasks) {
+	w.Writer, w.area, w.framed, w.masks, w.backdrop = dst, t.area, t.framed, masks, t.backdrop
+	w.backdrops = false
+	w.ctx = dst.Context()
+	if t.backdrop {
+		if w.ctx != w.parent {
+			w.parent, w.backdropCtx = w.ctx, context.WithValue(w.ctx, frameBackdropKey{}, true)
+		}
+		w.ctx = w.backdropCtx
+	}
+	n := t.area.Dx() * t.area.Dy()
+	w.cells = slices.Grow(w.cells[:0], n)[:n]
+	w.bg = slices.Grow(w.bg[:0], n)[:n]
+	clear(w.cells)
+	clear(w.bg)
+	w.spriteIdx = slices.Grow(w.spriteIdx[:0], n)[:n]
+	clear(w.spriteIdx)
+	clear(w.sprites)
+	w.sprites = w.sprites[:0]
+	ring := cellDefaultBg | cellDefaultFg
+	if t.under {
+		ring |= cellUnder
+	}
+	// A window drawn here only for its backdrop draws its cells as it
+	// would anywhere else.
+	interior := t.interior
+	if t.bg.Empty() && !t.under {
+		interior = image.Rectangle{}
+	}
+	for y := t.area.Min.Y; y < t.area.Max.Y; y++ {
+		for x := t.area.Min.X; x < t.area.Max.X; x++ {
+			if image.Pt(x, y).In(interior) {
+				w.SetCell(term.Coordinates{X: x, Y: y}, term.Cell{})
+				continue
+			}
+			i, _ := w.index(term.Coordinates{X: x, Y: y})
+			w.cells[i] = ring
+		}
+	}
+}
+
+func (w *backgroundWriter) index(pos term.Coordinates) (int, bool) {
+	if !image.Pt(pos.X, pos.Y).In(w.area) {
+		return 0, false
+	}
+	return (pos.Y-w.area.Min.Y)*w.area.Dx() + pos.X - w.area.Min.X, true
+}
+
+func (w *backgroundWriter) spill(i int, sides Sides) (int, bool) {
+	switch sides {
+	case SideBottom:
+		n := i - w.area.Dx()
+		return n, w.cells[n]&(cellShifted|cellShiftedUp) == cellShifted
+	case SideTop:
+		n := i + w.area.Dx()
+		return n, w.cells[n]&(cellShifted|cellShiftedUp) == cellShifted|cellShiftedUp
+	}
+	return 0, false
+}
+
+func (w *backgroundWriter) SetCell(pos term.Coordinates, c term.Cell) {
+	if i, ok := w.index(pos); ok {
+		d := w.cells[i] & cellDefaultBg
+		if c.Attrs&term.AttrKeepBackground != 0 {
+			if w.cells[i]&(cellUnder|cellKept) != 0 {
+				d |= cellKept
+			}
+		} else {
+			d = 0
+			if c.Bg == term.ColorDefault {
+				d = cellDefaultBg
+			}
+			w.bg[i] = c.Bg
+		}
+		if c.Fg == term.ColorDefault {
+			d |= cellDefaultFg
+		}
+		if c.Attrs&term.AttrReverse != 0 {
+			d = 0
+			w.bg[i] = c.Fg
+		}
+		w.cells[i] = d | shiftFlags(0, c.Attrs) | w.cells[i]&cellBackdrop
+	}
+	w.Writer.SetCell(pos, c)
+}
+
+func (w *backgroundWriter) Context() context.Context { return w.ctx }
+
+func (w *backgroundWriter) UnionAttributes(pos term.Coordinates, attr term.Attributes) {
+	if i, ok := w.index(pos); ok {
+		if attr.Bg != term.ColorDefault {
+			w.cells[i] &^= cellDefaultBg
+			w.bg[i] = attr.Bg
+		}
+		if attr.Fg != term.ColorDefault {
+			w.cells[i] &^= cellDefaultFg
+		}
+		if attr.Attrs&term.AttrReverse != 0 {
+			// The background is now the foreground, which is not recorded.
+			w.cells[i] &= cellShifted | cellShiftedUp | cellUnder
+			w.bg[i] = term.ColorDefault
+		}
+		w.cells[i] = w.cells[i]&^(cellShifted|cellShiftedUp) | shiftFlags(w.cells[i], attr.Attrs)
+	}
+	w.Writer.UnionAttributes(pos, attr)
+}
+
+func (w *backgroundWriter) DrawImage(img term.Image) bool {
+	var ring Sides
+	if w.framed && img.Width == 1 && img.Height == 1 {
+		ring = RingSides(image.Pt(img.Pos.X, img.Pos.Y), w.area)
+	}
+	if ring != 0 && !img.Fill && img.Layer == term.ImageLayerAboveText {
+		if i, _ := w.index(img.Pos); w.cells[i]&cellUnder != 0 {
+			if _, ok := w.masks.Inside(img, ring, term.ColorDefault); ok {
+				w.SetCell(img.Pos, term.NewCell(' ', 1, term.Attributes{Attrs: term.AttrKeepBackground}))
+			}
+		}
+	}
+	ok := w.Writer.DrawImage(img)
+	if !ok {
+		return ok
+	}
+	if w.backdrop && !img.Fill && img.Src != nil && img.Layer == term.ImageLayerBelowBackground {
+		covered := img.Visible().Intersect(w.area)
+		for y := covered.Min.Y; y < covered.Max.Y; y++ {
+			for x := covered.Min.X; x < covered.Max.X; x++ {
+				if RingSides(image.Pt(x, y), w.area) != 0 {
+					i, _ := w.index(term.Coordinates{X: x, Y: y})
+					w.cells[i] |= cellBackdrop
+					w.backdrops = true
+				}
+			}
+		}
+	}
+	if ring != 0 {
+		i, _ := w.index(img.Pos)
+		switch {
+		case !img.Fill && img.Layer == term.ImageLayerAboveText:
+			w.cells[i] |= cellSprite
+			if j := w.spriteIdx[i]; j != 0 {
+				w.sprites[j-1].img = img
+			} else {
+				w.sprites = append(w.sprites, spriteAt{i: i, img: img})
+				w.spriteIdx[i] = int32(len(w.sprites))
+			}
+		case img.Fill && img.Src != nil && img.Layer == term.ImageLayerBelowText &&
+			w.cells[i]&cellSprite != 0:
+			w.cells[i] |= cellMasked
+		}
+	}
+	if !img.Fill || img.Layer != term.ImageLayerBelowBackground {
+		return ok
+	}
+	covered := img.Visible().Intersect(w.area)
+	for y := covered.Min.Y; y < covered.Max.Y; y++ {
+		for x := covered.Min.X; x < covered.Max.X; x++ {
+			i, _ := w.index(term.Coordinates{X: x, Y: y})
+			w.cells[i] |= cellFilled
+		}
+	}
+	return ok
+}
+
+func (wm *WindowManager) drawWindow(win Window, w term.Writer) {
+	nonMinimizedW := wm.nonMinimized(w)
 
 	f, ok := win.node.(*floatingNode)
 	if !ok {
 		wm.tree.DrawTile(win.node.(*TileNode), &nonMinimizedW)
 		wm.drawFrameGraphics(win, &nonMinimizedW)
-		wm.stitchFrame(win, &nonMinimizedW, false)
 		return
 	}
 
 	if f.minimized == 0 {
 		f.Draw(&nonMinimizedW)
 		wm.drawFloatingBorder(f, &nonMinimizedW)
-		wm.stitchFrame(win, &nonMinimizedW, wm.hasWindowBar(f))
 		wm.drawWindowBar(f, &nonMinimizedW)
 		return
 	}
@@ -317,8 +801,15 @@ func (wm *WindowManager) DrawWindow(win Window, w term.Writer) {
 	}
 }
 
-// drawFrameGraphics draws the images of win's frame over its border and
-// scroll bar.
+func (wm *WindowManager) nonMinimized(w term.Writer) component.VirtualWriter {
+	return component.VirtualWriter{
+		Writer: w,
+		Offset: wm.minimizedOffset,
+		Height: wm.minimizedHeight,
+		Width:  wm.minimizedWidth,
+	}
+}
+
 func (wm *WindowManager) drawFrameGraphics(win Window, w term.Writer) {
 	if wm.graphics == nil || !wm.config.Frame {
 		return
@@ -332,9 +823,6 @@ func (wm *WindowManager) drawFrameGraphics(win Window, w term.Writer) {
 	wm.graphics.DrawScrollBar(vw, frame, width, height, wm.config.ScrollBarOutset)
 }
 
-// drawFloatingBorder draws the border of f's frame, which f leaves to it,
-// with its images over whatever is drawn under the window, and the
-// images of its scroll bar. The top row is left to the window bar.
 func (wm *WindowManager) drawFloatingBorder(f *floatingNode, w term.Writer) {
 	frame, ok := f.bordered()
 	if !ok {
@@ -355,32 +843,6 @@ func (wm *WindowManager) drawFloatingBorder(f *floatingNode, w term.Writer) {
 // has no FrameGraphicsStorage or Interrupter, which draws no images.
 func (wm *WindowManager) FrameGraphics() *FrameGraphics {
 	return wm.graphics
-}
-
-// FrameStitcher is the content of a window that joins rules of its own
-// to the frame the WindowManager draws around it.
-type FrameStitcher interface {
-	// StitchFrame draws over the frame f drew width by height at 0,0 of
-	// w, after the frame's images, which g draws unless it is nil. bar
-	// reports that a window bar takes the frame's top row, which
-	// StitchFrame must then leave alone.
-	StitchFrame(w term.Writer, f *component.Frame, g *FrameGraphics, width, height int, bar bool)
-}
-
-// stitchFrame lets win's content join its rules to win's frame.
-func (wm *WindowManager) stitchFrame(win Window, w term.Writer, bar bool) {
-	if !wm.config.Frame {
-		return
-	}
-	frame := win.node.Content().(*component.Frame)
-	s, ok := frame.Content().(FrameStitcher)
-	if !ok {
-		return
-	}
-	width, height := win.node.Width(), win.node.Height()
-	s.StitchFrame(&component.VirtualWriter{
-		Writer: w, Offset: win.node.Position(), Width: width, Height: height,
-	}, frame, wm.graphics, width, height, bar)
 }
 
 // Close releases the images of the frames' graphics. It does not close
@@ -738,6 +1200,13 @@ func (wm *WindowManager) normalFrameCharSet(w Window) component.FrameCharSet {
 	return wm.config.FrameCharSet
 }
 
+// SetBackground draws every window without a background of its own, as
+// Window.SetBackground gives one, with bg from the next Draw on, as
+// Restyle does with a config of it.
+func (wm *WindowManager) SetBackground(bg WindowBackground) {
+	wm.config.Background = bg
+}
+
 // SetFrameAttr sets the default and focus window border attributes. Note that
 // this has no effect if WindowManager was initialized with border == false.
 func (wm *WindowManager) SetFrameAttr(attr term.Attributes) {
@@ -786,10 +1255,11 @@ func (wm *WindowManager) FloatingWindow(
 }
 
 // Restyled returns c with the style of s: its frame, scroll bar and
-// window bar attributes and charsets, ScrollBarOutset, close icon and
-// whether floating windows draw the window bar, which takes their top
-// frame row either way. What changes the layout or how images load,
-// Frame, NoMaxSize, FrameGraphicsStorage and Interrupter, stays c's.
+// window bar attributes and charsets, ScrollBarOutset, close icon,
+// Background and whether floating windows draw the window bar, which
+// takes their top frame row either way. What changes the layout or how
+// images load, Frame, NoMaxSize, FrameGraphicsStorage and Interrupter,
+// stays c's.
 func (c WindowManagerConfig) Restyled(s WindowManagerConfig) WindowManagerConfig {
 	c.FrameAttr = s.FrameAttr
 	c.FrameCharSet = s.FrameCharSet
@@ -801,6 +1271,7 @@ func (c WindowManagerConfig) Restyled(s WindowManagerConfig) WindowManagerConfig
 	c.WindowBarCharSet = s.WindowBarCharSet
 	c.CloseIcon = s.CloseIcon
 	c.CloseIconAttr = s.CloseIconAttr
+	c.Background = s.Background
 	return c
 }
 
@@ -883,27 +1354,32 @@ func (wm *WindowManager) hasWindowBar(f *floatingNode) bool {
 // drawWindowBar draws a floating window's bar over the top row of its
 // frame, which drawFloatingBorder leaves to it: the close icon and the
 // window title over the bar's images, and each other cell's image over
-// whatever is drawn under the window, or its rune.
+// whatever is drawn under the window, or its rune. It leaves the images
+// under the text to drawBarText.
 func (wm *WindowManager) drawWindowBar(f *floatingNode, w term.Writer) {
 	if !wm.hasWindowBar(f) || f.realWidth < 3 || f.realHeight < 3 {
 		return
 	}
 	frame := f.Content().(*component.Frame)
-	text := wm.windowBarText(f, frame.Attributes)
 	gr := wm.windowBarCharSet(f).Graphics
 	if wm.graphics == nil {
 		gr = WindowBarGraphics{}
 	}
+	left, right := gr.corners()
+	text := wm.windowBarText(f, frame.Attributes, left, right)
 	limitX := f.realWidth - 1
+	textAt := func(x int) int {
+		return slices.IndexFunc(text, func(c windowBarCell) bool { return c.x == x })
+	}
 	// cw escapes, so it is allocated by the first image only.
 	var cw *cellImageWriter
-	draw := func(uri string, ch rune, x int, area image.Rectangle) {
+	draw := func(uri string, ch rune, x int, area image.Rectangle) (drawn bool) {
 		at := term.Coordinates{X: f.realOffset.X + x, Y: f.realOffset.Y}
 		area = area.Add(image.Pt(at.X, at.Y))
 		cell := term.NewCell(ch, 1, frame.Attributes)
-		i := slices.IndexFunc(text, func(c windowBarCell) bool { return c.x == x })
+		i := textAt(x)
 		if uri != "" && cw == nil {
-			cw = &cellImageWriter{Writer: w}
+			cw = &cellImageWriter{Writer: w, deferred: &wm.barText}
 		}
 		switch {
 		case uri == "" && i >= 0:
@@ -917,7 +1393,7 @@ func (wm *WindowManager) drawWindowBar(f *floatingNode, w term.Writer) {
 			}
 			cw.keep = false
 			cw.layer = term.ImageLayerBelowText
-			if !wm.graphics.drawArea(cw, uri, at, area) {
+			if drawn = wm.graphics.drawArea(cw, uri, at, area); !drawn {
 				w.SetCell(at, text[i].solid)
 			}
 		default:
@@ -928,21 +1404,72 @@ func (wm *WindowManager) drawWindowBar(f *floatingNode, w term.Writer) {
 			}
 			cw.keep = true
 			cw.layer = term.ImageLayerAboveText
-			if !wm.graphics.drawArea(cw, uri, at, area) && !gr.Overlay {
+			if drawn = wm.graphics.drawArea(cw, uri, at, area); !drawn && !gr.Overlay {
 				w.SetCell(at, cell)
 			}
 		}
+		return drawn
 	}
 	o := gr.Outset
 	column := image.Rect(0, -max(0, o.HorizontalTop), 1, 1)
+	inLeft := func(x int) bool { return x < left }
+	inRight := func(x int) bool { return limitX-x < right }
 	for x := 1; x < limitX; x++ {
-		draw(gr.Horizontal, frame.HorizontalTop, x, column)
+		if !inLeft(x) && !inRight(x) {
+			draw(gr.Horizontal, frame.HorizontalTop, x, column)
+			continue
+		}
+		// A corner's cell takes what the strip leaves under its image,
+		// for the end to go over.
+		at := term.Coordinates{X: f.realOffset.X + x, Y: f.realOffset.Y}
+		switch i := textAt(x); {
+		case i >= 0 && gr.Overlay:
+			w.SetCell(at, text[i].solid)
+		case i >= 0:
+			w.SetCell(at, text[i].onImage)
+		case gr.Overlay:
+			under := term.NewCell(frame.HorizontalTop, 1, frame.Attributes)
+			under.Attrs |= term.AttrKeepBackground
+			w.SetCell(at, under)
+		}
 	}
 	// The ends go last so that no cell of the bar covers their outsets.
 	top, bottom := max(0, o.Top), max(0, o.Bottom)
 	sides, inward := max(0, o.Sides), max(0, o.Inward)
-	draw(gr.Left, frame.TopLeft, 0, image.Rect(-sides, -top, 1+inward, 1+bottom))
-	draw(gr.Right, frame.TopRight, limitX, image.Rect(-inward, -top, 1+sides, 1+bottom))
+	leftDrawn := draw(gr.Left, frame.TopLeft, 0, image.Rect(-sides, -top, left+inward, 1+bottom))
+	rightDrawn := draw(gr.Right, frame.TopRight, limitX, image.Rect(1-right-inward, -top, 1+sides, 1+bottom))
+	for x := 1; x < limitX; x++ {
+		if (inLeft(x) || inRight(x)) && !(inLeft(x) && leftDrawn) && !(inRight(x) && rightDrawn) {
+			draw(gr.Horizontal, frame.HorizontalTop, x, column)
+		}
+	}
+}
+
+// corners returns how many cells of the bar its left and right ends
+// cover: CornerWidth for an end that names an image, and 1 otherwise.
+func (g WindowBarGraphics) corners() (left, right int) {
+	left, right = 1, 1
+	if g.Left != "" {
+		left = max(1, g.CornerWidth)
+	}
+	if g.Right != "" {
+		right = max(1, g.CornerWidth)
+	}
+	return left, right
+}
+
+// drawBarText draws through w the images drawWindowBar left under the
+// text of a bar, and the cells they replace where w draws no image.
+func (wm *WindowManager) drawBarText(w term.Writer) {
+	vw := wm.nonMinimized(w)
+	for _, d := range wm.barText {
+		if !vw.DrawImage(d.img) {
+			vw.SetCell(d.at, d.fallback)
+		}
+	}
+	// Drop the Src references along with the placements.
+	clear(wm.barText)
+	wm.barText = wm.barText[:0]
 }
 
 // windowBarCell is a cell of a window bar's close icon or title, x cells
@@ -959,9 +1486,10 @@ type windowBarCell struct {
 }
 
 // windowBarText returns the cells of f's close icon and title, from left
-// to right.
+// to right, the title out of the left and right cells of the bar that
+// its ends cover.
 func (wm *WindowManager) windowBarText(
-	f *floatingNode, barAttr term.Attributes,
+	f *floatingNode, barAttr term.Attributes, left, right int,
 ) (ret []windowBarCell) {
 	if wm.config.CloseIcon != 0 {
 		solid, onImage := wm.config.CloseIconAttr, wm.config.CloseIconAttr
@@ -978,8 +1506,8 @@ func (wm *WindowManager) windowBarText(
 	}
 	// interior bar cells span [1, realWidth-2]; keep one bar cell
 	// after the close icon so the icon stays distinguishable.
-	minX := WindowBarCloseIconX + 2
-	maxX := f.realWidth - 2
+	minX := max(WindowBarCloseIconX+2, left)
+	maxX := f.realWidth - 1 - right
 	avail := maxX - minX + 1
 	if avail < 3 {
 		return ret

@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +53,7 @@ import (
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/idepkg"
 	"unstable.build/rune/internal/ide/idepkg/idepkgtest"
+	"unstable.build/rune/internal/ide/syntax"
 	"unstable.build/rune/internal/llm/llamaserver"
 	"unstable.build/rune/internal/localstorage"
 	"unstable.build/rune/internal/text"
@@ -205,6 +207,97 @@ func TestLlamaServerPackage(t *testing.T) {
 	assert.False(t, outdated, "a configured server is the user's to keep up to date")
 
 	assert.ErrorContains(t, m.pkgmanager.Install(ctx, "nope"), "latest version of nope")
+}
+
+// countingReleases counts the release server's package lookups. The first
+// waits for release, so concurrent lookups pile up behind it.
+type countingReleases struct {
+	*idepkgtest.ReleaseManager
+	lookups atomic.Int32
+	release chan struct{}
+}
+
+func (r *countingReleases) GetPackage(ctx context.Context, pkgID string) (release.Package, error) {
+	if r.lookups.Add(1) == 1 {
+		<-r.release
+	}
+	return r.ReleaseManager.GetPackage(ctx, pkgID)
+}
+
+func TestPkgManagerSharesConcurrentLookupsOfAMissingPackage(t *testing.T) {
+	t.Parallel()
+	pkgs := idepkgtest.MakePackages(release.Package{Name: "go", Latest: "1"})
+	bundles := idepkgtest.MakeBundles([]release.Bundle{{Package: "go", Version: "1"}})
+	for _, c := range []struct {
+		name        string
+		autoInstall bool
+	}{
+		{name: "installed without asking", autoInstall: true},
+		{name: "installed through the prompt"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			rm := &countingReleases{
+				ReleaseManager: idepkgtest.NewReleaseManager(pkgs, bundles),
+				release:        make(chan struct{}),
+			}
+			rm.SetMissProgressComplete(true)
+			m := newTestWorkspaceManagerHandlerForPkgManager(t, rm, false, 0)
+			if c.autoInstall {
+				require.NoError(t, m.pkgmanager.setAutoInstall())
+			}
+			var pkgs syntax.PkgManager = m.pkgmanager.libDir
+
+			const n = 50
+			files := make([][]string, n)
+			errs := make([]error, n)
+			var found, listed sync.WaitGroup
+			found.Add(n)
+			for i := range n {
+				listed.Go(func() {
+					it, err := pkgs.LibDir(context.Background(), "go")
+					found.Done()
+					if err != nil {
+						errs[i] = err
+						return
+					}
+					defer it.Close()
+					files[i], errs[i] = iterator.ToSlice(context.Background(), it)
+				})
+			}
+			// Lookups that do not share the first pile up behind it.
+			time.Sleep(200 * time.Millisecond)
+			close(rm.release)
+			found.Wait()
+
+			if !c.autoInstall {
+				handlertest.TestHandlerSequence(t, m, 40, 15, []handlertest.SequenceTestCase{
+					{InputSequence: "Y", Expected: `┌──────────────────────────────────────┐
+│                                      │
+├──────────────────────────────────────┤
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│          workspaceWallpaper          │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+├──────────────────────────────────────┤
+│1                                     │
+└━─────────────────────────────────────┘`},
+				})
+			}
+			listed.Wait()
+			assert.Equal(t, int32(1), rm.lookups.Load(), "one lookup on the release server")
+			for i := range n {
+				require.NoError(t, errs[i])
+				assert.NotEmpty(t, files[i])
+			}
+			require.NoError(t, m.Close())
+		})
+	}
 }
 
 func TestPkgManager_HandlePkgInstall_NotAuthenticated(t *testing.T) {
@@ -742,7 +835,7 @@ func TestEditorReloadsWhenAnIncludedFileChanges(t *testing.T) {
 	assert.Equal(t, "file saved", changes[0].Source)
 	assert.True(t, changes[0].TouchesPath("editor", "tabspaces"))
 	assert.Contains(t, flatScreen(e.screen()), "Config changed (file saved). None of the changes "+
-		"are in effect yet; restart the program to load: editor.tabspaces.")
+		"are in effect yet. Run workspacereload to load: editor.tabspaces.")
 
 	require.NoError(t, os.WriteFile(etc, installed, 0o644))
 	require.Eventually(t, func() bool { return len(h.takeChanges()) > 0 },
@@ -754,6 +847,37 @@ func TestEditorReloadsWhenAnIncludedFileChanges(t *testing.T) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	assert.Equal(t, state.lastApplied, cfg.cfg, "the config in effect follows the file")
+}
+
+func TestEditorAppliesNothingWhenItsConfigIsReadAgainUnchanged(t *testing.T) {
+	h := newRestartHostWithConfig(t, "browser:\n  icons:\n    default: d\n"+
+		"    terminal: t\n    directory: D\n    open_directory: O\n")
+	e := h.start(t, launch{})
+	change, _, err := e.workspaceHandler.applyConfigChange(configChangeRequest{source: "test"})
+	require.NoError(t, err)
+	assert.Nil(t, change.New, "starting leaves the config in effect as the file has it")
+}
+
+func TestEditorReloadsWhenItsWallpaperShaderChanges(t *testing.T) {
+	still, err := os.ReadFile("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	animation, err := os.ReadFile("testdata/wallpaper_animation.kage")
+	require.NoError(t, err)
+	shader := filepath.Join(t.TempDir(), "wall.kage")
+	require.NoError(t, os.WriteFile(shader, still, 0o644))
+	h := newRestartHostWithConfig(t, "workspace:\n  wallpaper_shader: "+shader+"\n")
+	e := h.start(t, launch{})
+
+	require.NoError(t, os.WriteFile(shader, animation, 0o644))
+	var changes []ConfigChange
+	require.Eventually(t, func() bool {
+		changes = append(changes, h.takeChanges()...)
+		return len(changes) > 0
+	}, 10*time.Second, 20*time.Millisecond, "saving the shader reloads it")
+	e.drain()
+	require.Len(t, changes, 1)
+	assert.Equal(t, "file saved", changes[0].Source)
+	assert.Equal(t, [][]string{{"workspace", "wallpaper_shader"}}, changes[0].ChangedPaths())
 }
 
 type launch struct {
@@ -807,6 +931,21 @@ func newRestartHost(t *testing.T) *restartHost {
 	e.drain()
 	e.stop(t)
 	h.takeChanges()
+	return h
+}
+
+// newRestartHostWithConfig returns a host with no packages whose user
+// config is config.
+func newRestartHostWithConfig(t *testing.T, config string) *restartHost {
+	t.Helper()
+	dir := t.TempDir()
+	h := &restartHost{
+		dir:        dir,
+		dataDir:    t.TempDir(),
+		configPath: filepath.Join(dir, "rune.yaml"),
+		rm:         idepkgtest.NewReleaseManager(idepkgtest.MakePackages(), idepkgtest.MakeBundles()),
+	}
+	h.writeConfig(t, config)
 	return h
 }
 

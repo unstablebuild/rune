@@ -31,6 +31,9 @@ import (
 // call, then returns false (no items are yielded to AddCommand). Close
 // triggers the visual reset and replay of compacted messages.
 //
+// The chat is held busy from Next until Close: a turn that ran meanwhile
+// would read the dialogue being replaced, and write to it.
+//
 // AddCommand's deferred cleanup order is:
 //  1. Remove(animNode) — safe because Reset has not been called yet
 //  2. it.Close()       — calls compactFn which does Reset + replay
@@ -40,10 +43,15 @@ type compactIterator struct {
 	dialogueID string
 	model      string
 	compactFn  func(msgs []llmapi.Message)
+	// hold makes the chat busy and returns what ends that, or fails
+	// when the chat cannot be compacted now. It is nil for a chat
+	// that runs no turns.
+	hold func() (release func(), err error)
 
-	called bool
-	closed bool
-	err    error
+	called  bool
+	closed  bool
+	release func()
+	err     error
 }
 
 func (c *compactIterator) Next(ctx context.Context) (component.Responsive, bool) {
@@ -51,6 +59,11 @@ func (c *compactIterator) Next(ctx context.Context) (component.Responsive, bool)
 		return nil, false
 	}
 	c.called = true
+	if c.hold != nil {
+		if c.release, c.err = c.hold(); c.err != nil {
+			return nil, false
+		}
+	}
 
 	// This call blocks while the LLM summarises the conversation.
 	args := []string{"compact", c.dialogueID}
@@ -79,6 +92,11 @@ func (c *compactIterator) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.release != nil {
+		// The follow-ups queued meanwhile are shown below the transcript
+		// replaced, and the first of them starts once it is.
+		defer c.release()
+	}
 	if c.err != nil || c.compactFn == nil || c.store == nil {
 		return nil
 	}

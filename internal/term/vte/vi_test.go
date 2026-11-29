@@ -14,29 +14,26 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//go:build e2e
-
 package vte
 
 import (
 	"context"
-	"os"
-	"path/filepath"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/ernestrc/sensible/find"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/sounds"
-	"unstable.build/rune/internal/term/programstatus"
+	"unstable.build/rune/internal/term/vsh/vshtest"
 	"unstable.build/rune/internal/term/vte/vtescreen"
 	"unstable.build/rune/internal/term/vte/vtetest"
 	"unstable.build/rune/internal/text"
@@ -122,10 +119,12 @@ $ ▐
                     
                     
                     `},
-			{"<", // cursor should stay the same entering vi mode
+			// entering vi mode moves the cursor back a column, onto the
+			// prompt: its start is only known once the shell answers
+			{"<",
 				`$ echo bla          
 bla                 
-$ ▐                 
+$▐                  
                     
                     
                     
@@ -231,7 +230,7 @@ bla1234567890123456o
 aaaaaaX             
 $                   
 $                   
-$ ▐                 `},
+$▐                  `},
 			{"iclear>",
 				`$ ▐                 
                     
@@ -276,7 +275,9 @@ $ ▐
                     
                     
                     `},
-			{"echo \"<k0llvk0yG0lllllp", // multiline paste lands on its last character
+			// 0 lands on the prompt before the shell answered, so seven l
+			// reach the quote
+			{"echo \"<k0llvk0yG0lllllllp", // multiline paste lands on its last character
 				`$ echo bla          
 bla                 
 $ echo "$ echo blabl
@@ -449,8 +450,10 @@ aaaaaaaaaaaaaaaa▐
                     
                     
                     `},
+			// the prompt start is only known once the shell answers, so
+			// until then nothing keeps the cursor off the prompt
 			{"<0kk",
-				`$ ▐cho blaaaaaaaaaaa
+				`▐ echo blaaaaaaaaaaa
 aaaaaaaaaaaaaaaaaaaa
 aaaaaaaaaaaaaaaa    
                     
@@ -461,7 +464,7 @@ aaaaaaaaaaaaaaaa
                     
                     `},
 			{"\\$\\$0",
-				`$ ▐cho blaaaaaaaaaaa
+				`▐ echo blaaaaaaaaaaa
 aaaaaaaaaaaaaaaaaaaa
 aaaaaaaaaaaaaaaa    
                     
@@ -528,11 +531,30 @@ bcde▐               `},
 		testSequence(t, cfg, defaultWaitForIdleVte, cases)
 	})
 
+	t.Run("keys typed faster than the shell answers", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultConfig()
+		cfg.Modal = true
+		h, ch := testSequence(t, cfg, defaultWaitForIdleVte, []vtetest.Case{
+			{"echo<0C", screen("$ ▐")},
+		})
+		// Each key schedules its edit while the bells the previous ones
+		// asked for are still being answered.
+		for _, r := range "echo hello" {
+			h.Handle(term.Event{Type: term.EventKey, Ch: r, Raw: []byte(string(r))})
+		}
+		vtetest.TestCases(t, h, 20, 10, defaultWaitForIdleVte, ch, []vtetest.Case{
+			{"", screen("$ echo hello▐")},
+		})
+	})
+
 	t.Run("tab", func(t *testing.T) {
 		t.Parallel()
+		// The shell's Tab completes nothing for "zz", so the tab is
+		// only vi's: one cell in its model, as on the screen.
 		cases := []vtetest.Case{
-			{"echo<0Cecho \ta",
-				`$ echo  ▐           
+			{"echo<0Cecho zz\ta",
+				`$ echo zz ▐         
                     
                     
                     
@@ -546,6 +568,20 @@ bcde▐               `},
 		cfg := DefaultConfig()
 		cfg.Modal = true
 		testSequence(t, cfg, defaultWaitForIdleVte, cases)
+	})
+
+	// A Tab that lists completions prompts again below the listing; the
+	// vi edits that follow must change that line, not the one above.
+	t.Run("vi edits after a Tab listing", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultConfig()
+		cfg.Modal = true
+		testSequenceVsh(t, cfg, defaultWaitForIdleVte,
+			vshtest.Options{Files: map[string]string{"src/a.txt": "", "src/b.txt": ""}}, []string{"sh"},
+			[]vtetest.Case{
+				{InputSequence: "ls src/✌", Expected: screen("$ ls src/", "a.txt  b.txt", "$ ls src/▐")},
+				{InputSequence: "<0C", Expected: screen("$ ls src/", "a.txt  b.txt", "$ ▐")},
+			})
 	})
 
 	t.Run("copy/paste", func(t *testing.T) {
@@ -616,319 +652,384 @@ $ ech▐              `},
 		cfg.Modal = true
 		testSequence(t, cfg, defaultWaitForIdleVte, cases)
 	})
-}
 
-func TestZshEdgeCases(t *testing.T) {
-	// only run this if zsh is present in system running test harness
-	zshPath, err := find.Executable("zsh")
-	if err != nil {
-		t.SkipNow()
-	}
-
-	// zsh started as terminal.shell loads Rune's dotfiles, which source
-	// the ones in $HOME
-	home := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(home, ".zshrc"), []byte(`
-setopt COMBINING_CHARS
-PS1='$ '
-autoload -U compinit && compinit -u
-zstyle ':completion:*' menu select
-# Deterministic completion target for RUNE-193: xfoo has a fixed
-# completion list so the rendered menu does not depend on which
-# command binaries the host has installed.
-xfoo() { :; }
-_xfoo() { compadd -- alpha bravo charlie delta }
-compdef _xfoo xfoo
-`), 0o644))
-	t.Setenv("HOME", home)
-
-	t.Run("insert mode edit wrap-around", func(t *testing.T) {
-		cases := []vtetest.Case{
-			{"echo blaaaaaa<0Cecho blaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-				`$ echo blaaaaaaaaaaa
-aaaaaaaaaaaaaaaaaaaa
-aaaaaaaaaaaaaaaa▐   
-                    
-                    
-                    
-                    
-                    
-                    
-                    `},
-		}
-		cfg := DefaultConfig()
-		cfg.Modal = true
-		testSequenceShell(t, cfg, defaultWaitForIdleVte, zshPath, cases)
-	})
-
-	// Once the wrapped line scrolls the screen, or there is scrollback above
-	// the prompt, the vi cursor must keep inserting where the user is typing
-	// instead of drifting to another row.
-	for _, tc := range []struct {
-		name string
-		vtetest.Case
-	}{
-		{"insert mid-line on the bottom row wraps and scrolls", vtetest.Case{
-			InputSequence: "seq 30>echo aa bb cc dd<02WaXXXX",
-			Expected: `23                  
-24                  
-25                  
-26                  
-27                  
-28                  
-29                  
-30                  
-$ echo aa bXXXX▐ cc 
-dd                  `}},
-		{"insert at end of line on the bottom row wraps and scrolls", vtetest.Case{
-			InputSequence: "seq 30>echo<0Cecho aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			Expected: `23                  
-24                  
-25                  
-26                  
-27                  
-28                  
-29                  
-30                  
-$ echo aaaaaaaaaaaaa
-aaaaaaaaaaaaaaaaa▐  `}},
-		// '$' clears the screen, which leaves the prompt on the top row
-		// with scrollback above it
-		{"insert at end of line with scrollback above the prompt wraps", vtetest.Case{
-			InputSequence: "seq 30>$echo<0Cecho aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			Expected: `$ echo aaaaaaaaaaaaa
-aaaaaaaaaaaaaaaaa▐  
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    `}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := DefaultConfig()
-			cfg.Modal = true
-			testSequenceShell(t, cfg, defaultWaitForIdleVte, zshPath, []vtetest.Case{tc.Case})
-		})
-	}
-
-	// RUNE-193: tab-completion below the prompt confused lastPromptLine
-	// so that subsequent vi edits on the real prompt row rang the bell
-	// instead of mutating the buffer. With menu-select enabled, zsh
-	// renders the completion list on rows below the prompt; after <esc>
-	// dismisses the menu, leftover prompt-like rows can still sit below
-	// the cursor row and trick the heuristic.
-	t.Run("tab completion then vi delete-to-end", func(t *testing.T) {
-		cases := []vtetest.Case{
-			// type `xfoo `, press <tab> to render the (fixed)
-			// zsh completion menu below the prompt, then
-			// <esc>0C to delete the command and re-enter
-			// insert mode. The prompt row must show an empty
-			// `$ ` with the cursor right after it — proving
-			// the `C` was not bell-rejected by lastPromptLine
-			// misclassifying the real prompt row. zsh leaves
-			// the completion menu drawn below the prompt; the
-			// visual cleanup of those rows is the shell's
-			// responsibility, so the test only asserts the
-			// prompt row, leaving menu rows un-checked.
-			{"xfoo ✌<0C",
-				`$ ▐                 
-alpha    charlie    
-bravo    delta      
-                    
-                    
-                    
-                    
-                    
-                    
-                    `},
-		}
-		cfg := DefaultConfig()
-		cfg.Modal = true
-		testSequenceShell(t, cfg, defaultWaitForIdleVte, zshPath, cases)
-	})
-
-	// RUNE-193 regression guard: when the user enters modal mode
-	// while the shell cursor sits on a wrapped continuation row,
-	// lastPromptLine must still include the original prompt row
-	// in the block so vi motions/edits that land on the upper row
-	// succeed instead of being bell-rejected. Type `echo` plus
-	// enough `a`s to wrap onto row 1, then <esc>k (vi up onto the
-	// prompt row) and insert `X`. The `X` must land on row 0,
-	// proving the prompt row is part of the editable block.
+	// RUNE-193: entering modal mode while the shell cursor sits on a
+	// wrapped continuation row must keep the prompt row in the editable
+	// block, so an edit that lands on the upper row mutates the line
+	// instead of being bell-rejected.
 	t.Run("modal entered on wrapped continuation row", func(t *testing.T) {
-		cases := []vtetest.Case{
-			{"echo aaaaaaaaaaaaaaaaaa<kiX",
-				`$ ecX▐o aaaaaaaaaaaa
-aaaaaa              
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    `},
+		t.Parallel()
+		cfg := DefaultConfig()
+		cfg.Modal = true
+		testSequence(t, cfg, defaultWaitForIdleVte, []vtetest.Case{
+			{InputSequence: "echo aaaaaaaaaaaaaaaaaa<kiX", Expected: screen("$ ecX▐o aaaaaaaaaaaa", "aaaaaa")},
+		})
+	})
+
+	// Once the wrapped line scrolls the screen, or there is scrollback
+	// above the prompt, the vi cursor must keep inserting where the
+	// user is typing instead of drifting to another row.
+	t.Run("edits on a wrapping bottom row", func(t *testing.T) {
+		t.Parallel()
+		var lines strings.Builder
+		for i := 1; i <= 30; i++ {
+			fmt.Fprintf(&lines, "%d\n", i)
+		}
+		scrolled := []string{"23", "24", "25", "26", "27", "28", "29", "30"}
+		unwrapped := append([]string{"22"}, scrolled...)
+		// Every vi-mode key is synchronised with the shell through a
+		// bell round-trip, so each case types a burst short enough for
+		// the bell queue even on a loaded host.
+		for _, tc := range []struct {
+			name  string
+			cases []vtetest.Case
+		}{
+			{name: "insert within the wrapped line", cases: []vtetest.Case{
+				// 0 lands on the prompt before the shell answered, a WORD
+				// of its own
+				{InputSequence: "cat lines>echo aa bb cc dd<03WaXXXX",
+					Expected: screen(append(scrolled, "$ echo aa bXXXX▐ cc ", "dd")...)},
+			}},
+			{name: "insert past the wrap", cases: []vtetest.Case{
+				{InputSequence: "cat lines>echo<0C", Expected: screen(append(unwrapped, "$ ▐")...)},
+				{InputSequence: "echo aaaaaaaaaa", Expected: screen(append(unwrapped, "$ echo aaaaaaaaaa▐")...)},
+				{InputSequence: "aaaaaaaaaaaaaaaaaaaa",
+					Expected: screen(append(scrolled, "$ echo aaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaa▐")...)},
+			}},
+			// ^L clears the screen, which leaves the prompt on the top
+			// row with scrollback above it.
+			{name: "insert past the wrap after a clear", cases: []vtetest.Case{
+				{InputSequence: "cat lines>$echo<0C", Expected: screen("$ ▐")},
+				{InputSequence: "echo aaaaaaaaaa", Expected: screen("$ echo aaaaaaaaaa▐")},
+				{InputSequence: "aaaaaaaaaaaaaaaaaaaa",
+					Expected: screen("$ echo aaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaa▐")},
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := DefaultConfig()
+				cfg.Modal = true
+				testSequenceVsh(t, cfg, defaultWaitForIdleVte,
+					vshtest.Options{Files: map[string]string{"lines": lines.String()}}, []string{"sh"},
+					tc.cases)
+			})
+		}
+	})
+
+	t.Run("modal during a running command navigates scrollback and copies", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultConfig()
+		clip := clipboard.NewInMemory()
+		cfg.Clipboard = clip
+		cfg.Modal = true
+		handler, ch := testSequence(t, cfg, defaultWaitForIdleVte, []vtetest.Case{
+			{InputSequence: "echo abc>sleep 30>", Expected: screen("$ echo abc", "abc", "$ sleep 30", "▐")},
+			{InputSequence: "<kk0", Expected: screen("$ echo abc", "▐bc", "$ sleep 30", "")},
+			{InputSequence: "vey", Expected: screen("$ echo abc", "▐bc", "$ sleep 30", "")},
+		})
+		data, err := clip.Paste(clipboard.DefaultRegisterID)
+		require.NoError(t, err)
+		assert.Equal(t, "abc", data.Text)
+
+		// ^C leaves modal mode; a second one reaches the command.
+		vtetest.TestCases(t, handler, 20, 10, defaultWaitForIdleVte, ch, []vtetest.Case{
+			{InputSequence: "#", Expected: screen("$ echo abc", "abc", "$ sleep 30", "▐")},
+		})
+		_, handled := handler.Handle(ctrlC)
+		require.True(t, handled)
+		vtetest.TestCases(t, handler, 20, 10, defaultWaitForIdleVte, ch, []vtetest.Case{
+			{InputSequence: "", Expected: screen("$ echo abc", "abc", "$ sleep 30", "^C", "$ ▐")},
+		})
+	})
+
+	t.Run("line joins", func(t *testing.T) {
+		t.Parallel()
+		for _, sequence := range modalLineJoinSequences {
+			t.Run(sequence.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := DefaultConfig()
+				cfg.Modal = true
+				testSequenceVsh(t, cfg, defaultWaitForIdleVte,
+					vshtest.Options{Commands: vshCommands()}, []string{"sh"}, sequence.cases)
+			})
+		}
+	})
+
+	// The frozen screen edits nothing, and its program reads none of the
+	// keys, which fullscreen would print. A refused join leaves the
+	// cursor where the rows would join, past the last column: 0 takes it
+	// back to the row's start.
+	t.Run("line joins on a full-screen program", func(t *testing.T) {
+		t.Parallel()
+		program := screen("first row", "se▐ond row")
+		firstRow := screen("▐irst row", "second row")
+		cfg := DefaultConfig()
+		cfg.Modal = true
+		testSequenceVsh(t, cfg, defaultWaitForIdleVte, vshtest.Options{Commands: vshCommands()}, []string{"sh"},
+			[]vtetest.Case{
+				{InputSequence: "fullscreen>", Expected: program},
+				{InputSequence: "⎋", Expected: program},
+				{InputSequence: "kgJ0", Expected: firstRow},
+				{InputSequence: "A⌦<0", Expected: firstRow},
+				{InputSequence: "jI^<0", Expected: firstRow},
+				{InputSequence: "j0X0", Expected: firstRow},
+				{InputSequence: "jVkgJ0", Expected: firstRow},
+				{InputSequence: "i>", Expected: screen("$ fullscreen", `read ""`, "$ ▐")},
+			})
+	})
+
+	// A command reading a line answers the probe as the shell does, and
+	// gets no line join either: the next line it reads is the one typed.
+	t.Run("line joins during a command", func(t *testing.T) {
+		t.Parallel()
+		running := func(rows ...string) string {
+			return screen(append([]string{"25", "26", "27", "28", "29", "30"}, rows...)...)
 		}
 		cfg := DefaultConfig()
 		cfg.Modal = true
-		testSequenceShell(t, cfg, defaultWaitForIdleVte, zshPath, cases)
+		testSequenceVsh(t, cfg, defaultWaitForIdleVte, vshtest.Options{Commands: vshCommands()}, []string{"sh"},
+			[]vtetest.Case{
+				{InputSequence: "seq 30>cat>one>", Expected: running("$ cat", "one", "one", "▐")},
+				{InputSequence: "<kgJ0", Expected: running("$ cat", "one", "▐ne", "")},
+				{InputSequence: "X0", Expected: running("$ cat", "▐ne", "one", "")},
+				{InputSequence: "jI^<0", Expected: running("$ cat", "▐ne", "one", "")},
+				{InputSequence: "kA⌦<0", Expected: running("▐ cat", "one", "one", "")},
+				{InputSequence: "itwo>",
+					Expected: screen("27", "28", "29", "30", "$ cat", "one", "one", "two", "two", "▐")},
+			})
+	})
+
+	t.Run("append", func(t *testing.T) {
+		t.Parallel()
+		for _, sequence := range modalAppendSequences {
+			t.Run(sequence.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := DefaultConfig()
+				cfg.Modal = true
+				testSequenceVsh(t, cfg, defaultWaitForIdleVte,
+					vshtest.Options{Commands: vshCommands()}, []string{"sh"}, sequence.cases)
+			})
+		}
+	})
+
+	t.Run("append on a full-screen program", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultConfig()
+		cfg.Modal = true
+		testSequenceVsh(t, cfg, defaultWaitForIdleVte, vshtest.Options{Commands: vshCommands()}, []string{"sh"},
+			[]vtetest.Case{
+				{InputSequence: "fullscreen>⎋kA", Expected: screen("first row▐", "second row")},
+				{InputSequence: "X", Expected: screen("first row▐", "second row")},
+				{InputSequence: "i>", Expected: screen("$ fullscreen", `read ""`, "$ ▐")},
+			})
+	})
+
+	t.Run("hide", func(t *testing.T) {
+		t.Parallel()
+		for _, sequence := range modalHideSequences {
+			t.Run(sequence.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := DefaultConfig()
+				cfg.Modal = true
+				testSequenceVsh(t, cfg, defaultWaitForIdleVte,
+					vshtest.Options{Commands: vshCommands()}, []string{"sh"}, sequence.cases)
+			})
+		}
+	})
+
+	t.Run("hide on a full-screen program", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultConfig()
+		cfg.Modal = true
+		testSequenceVsh(t, cfg, defaultWaitForIdleVte, vshtest.Options{Commands: vshCommands()}, []string{"sh"},
+			[]vtetest.Case{
+				{InputSequence: "fullscreen>⎋kVjz", Expected: screen("first row", "se▐ond row")},
+				{InputSequence: "i>", Expected: screen("$ fullscreen", `read ""`, "$ ▐")},
+			})
+	})
+
+	t.Run("leave", func(t *testing.T) {
+		t.Parallel()
+		for _, sequence := range modalLeaveSequences {
+			t.Run(sequence.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := DefaultConfig()
+				cfg.Modal = true
+				testSequenceVsh(t, cfg, defaultWaitForIdleVte,
+					vshtest.Options{Commands: vshCommands()}, []string{"sh"}, sequence.cases)
+			})
+		}
 	})
 }
 
-func TestBashViModeEdgeCases(t *testing.T) {
-	bashPath, err := find.Executable("bash")
-	if err != nil {
-		t.Skip("bash not found in PATH")
+// modalAppendSequences press A in modal mode, which appends after the
+// last cell the program wrote on the cursor's row: past it are the cells
+// that make the row as wide as the screen, which it never wrote. On the
+// prompt, what is typed next reaches the end of the shell's line. They
+// run on the Rune shell, and on real ones in the e2e suite.
+var modalAppendSequences = func() []struct {
+	name  string
+	cases []vtetest.Case
+} {
+	scrolled := func(rows ...string) string {
+		return screen(append([]string{"22", "23", "24", "25", "26", "27", "28", "29"}, rows...)...)
 	}
-	for _, rc := range []struct {
-		name    string
-		bashrc  string
-		inputrc string
+	return []struct {
+		name  string
+		cases []vtetest.Case
 	}{
-		{name: "set -o vi in bashrc", bashrc: "set -o vi\n"},
-		{name: "editing-mode vi in inputrc", inputrc: "set editing-mode vi\n"},
-	} {
-		for _, sh := range []struct {
-			name           string
-			loginShell     string
-			commandAndArgs []string
-		}{
-			{"SHELL", bashPath, nil},
-			// SHELL is not bash so that only terminal.shell can start it
-			{"terminal.shell", "/bin/sh", []string{bashPath}},
-		} {
-			t.Run(rc.name+"/"+sh.name, func(t *testing.T) {
-				home := t.TempDir()
-				require.NoError(t, os.WriteFile(filepath.Join(home, ".bash_profile"),
-					[]byte(". ~/.bashrc\n"), 0o644))
-				require.NoError(t, os.WriteFile(filepath.Join(home, ".bashrc"),
-					[]byte(rc.bashrc+"PS1='$ '\n"), 0o644))
-				if rc.inputrc != "" {
-					require.NoError(t, os.WriteFile(filepath.Join(home, ".inputrc"),
-						[]byte(rc.inputrc), 0o644))
-				}
-				t.Setenv("HOME", home)
-				t.Setenv("SHELL", sh.loginShell)
-				// an inherited INPUTRC would mask a missing export
-				t.Setenv("INPUTRC", "")
-				// bash 3.2 as shipped on macOS prints a zsh-migration banner on
-				// every interactive startup, which would scroll the screen away.
-				t.Setenv("BASH_SILENCE_DEPRECATION_WARNING", "1")
-
-				cases := []vtetest.Case{
-					{"echo blaaa<0Cecho hi", `$ echo hi▐          
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    `},
-				}
-				cfg := DefaultConfig()
-				cfg.Modal = true
-				testSequenceCommand(t, cfg, defaultWaitForIdleVte, sh.commandAndArgs, cases)
-			})
-		}
+		{name: "on the first row", cases: []vtetest.Case{
+			{InputSequence: "echo bla<AX", Expected: screen("$ echo blaX▐")},
+		}},
+		{name: "below output", cases: []vtetest.Case{
+			{InputSequence: "echo one>echo bla<AX", Expected: screen("$ echo one", "one", "$ echo blaX▐")},
+		}},
+		{name: "on a scrolled screen", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<AX", Expected: scrolled("30", "$ echo blaX▐")},
+		}},
+		{name: "after a space", cases: []vtetest.Case{
+			{InputSequence: "echo bla <AX", Expected: screen("$ echo bla X▐")},
+		}},
+		{name: "twice", cases: []vtetest.Case{
+			{InputSequence: "echo bla<AX<AY", Expected: screen("$ echo blaXY▐")},
+		}},
+		{name: "above the prompt", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<kA", Expected: scrolled("30▐", "$ echo bla")},
+			{InputSequence: "X<GAY", Expected: scrolled("30", "$ echo blaY▐")},
+		}},
 	}
-}
+}()
 
-func TestZshViModeEdgeCases(t *testing.T) {
-	zshPath, err := find.Executable("zsh")
-	if err != nil {
-		t.Skip("zsh not found in PATH")
+// modalHideSequences press z on a selection in modal mode, which would
+// hide its rows in an editor: the terminal hides none, and leaves visual
+// mode with the rows as the program drew them. They run on the Rune
+// shell, and on real ones in the e2e suite.
+var modalHideSequences = func() []struct {
+	name  string
+	cases []vtetest.Case
+} {
+	fresh := func(prompt string) string { return screen("$ echo one", "one", prompt) }
+	scrolled := func(rows ...string) string {
+		return screen(append([]string{"22", "23", "24", "25", "26", "27", "28", "29"}, rows...)...)
 	}
-	for _, sh := range []struct {
-		name           string
-		loginShell     string
-		commandAndArgs []string
+	return []struct {
+		name  string
+		cases []vtetest.Case
 	}{
-		{"SHELL", zshPath, nil},
-		// SHELL is not zsh so that only terminal.shell can start it
-		{"terminal.shell", "/bin/sh", []string{zshPath}},
-	} {
-		t.Run(sh.name, func(t *testing.T) {
-			home := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(home, ".zshrc"),
-				[]byte("bindkey -v\nPS1='$ '\n"), 0o644))
-			t.Setenv("HOME", home)
-			t.Setenv("SHELL", sh.loginShell)
-			// an inherited ZDOTDIR would mask a missing export
-			t.Setenv("ZDOTDIR", "")
-
-			cases := []vtetest.Case{
-				{"echo blaaa<0Cecho hi", `$ echo hi▐          
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    `},
-			}
-			cfg := DefaultConfig()
-			cfg.Modal = true
-			testSequenceCommand(t, cfg, defaultWaitForIdleVte, sh.commandAndArgs, cases)
-		})
+		{name: "characters", cases: []vtetest.Case{
+			{InputSequence: "echo one>echo bla<vhz", Expected: fresh("$ echo b▐a")},
+			{InputSequence: "\\$aX", Expected: fresh("$ echo blaX▐")},
+		}},
+		{name: "rows", cases: []vtetest.Case{
+			{InputSequence: "echo one>echo bla<Vkz0", Expected: screen("$ echo one", "▐ne", "$ echo bla")},
+			{InputSequence: "G\\$aX", Expected: fresh("$ echo blaX▐")},
+		}},
+		{name: "rows on a scrolled screen", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<Vkz0", Expected: scrolled("▐0", "$ echo bla")},
+			{InputSequence: "G\\$aX", Expected: scrolled("30", "$ echo blaX▐")},
+		}},
+		{name: "history", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<ggVjjz0",
+				Expected: screen("$ seq 30", "1", "▐", "3", "4", "5", "6", "7", "8", "9")},
+			{InputSequence: "G\\$aX", Expected: scrolled("30", "$ echo blaX▐")},
+		}},
 	}
+}()
+
+// modalLeaveSequences type right after a key that leaves modal mode,
+// before the shell can have answered the bell that moves its cursor
+// there: what is typed reaches it after. They run on the Rune shell, and
+// on real ones in the e2e suite.
+var modalLeaveSequences = []struct {
+	name  string
+	cases []vtetest.Case
+}{
+	{name: "i", cases: []vtetest.Case{
+		{InputSequence: "echo bla<hh⏩iX", Expected: screen("$ echo X▐la")},
+	}},
+	{name: "ctrl-c", cases: []vtetest.Case{
+		{InputSequence: "echo bla<hh⏩#X", Expected: screen("$ echo X▐la")},
+	}},
+	// entering again, before or after the shell got the i, and leaving
+	// without moving, which leaves the shell's cursor where it was
+	{name: "i, then esc", cases: []vtetest.Case{
+		{InputSequence: "echo bla<hh⏩iX<iY>", Expected: screen("$ echo XYbla", "XYbla", "$ ▐")},
+	}},
+	{name: "i, then esc once the shell got it", cases: []vtetest.Case{
+		{InputSequence: "echo bla<hhiX", Expected: screen("$ echo X▐la")},
+		{InputSequence: "⏩<iY>", Expected: screen("$ echo XYbla", "XYbla", "$ ▐")},
+	}},
 }
 
-func TestFishEdgeCases(t *testing.T) {
-	fishPath, err := find.Executable("fish")
-	if err != nil {
-		t.SkipNow()
+// modalLineJoinSequences press the keys that join two rows in modal mode,
+// which a shell's single line refuses: on the prompt or above it, on
+// screen or in the history. Each leaves the rows as the shell drew them
+// and its line editable. They run on the Rune shell, and on real ones in
+// the e2e suite.
+var modalLineJoinSequences = func() []struct {
+	name  string
+	cases []vtetest.Case
+} {
+	fresh := func(prompt string) string { return screen("$ echo one", "one", prompt) }
+	scrolled := func(prompt string) string {
+		return screen("22", "23", "24", "25", "26", "27", "28", "29", "30", prompt)
 	}
-	for _, keys := range []struct{ name, configFish string }{
-		{"default key bindings", ""},
-		{"vi key bindings", "fish_vi_key_bindings\n"},
-	} {
-		for _, sh := range []struct {
-			name           string
-			loginShell     string
-			commandAndArgs []string
-		}{
-			{"SHELL", fishPath, nil},
-			// SHELL is not fish so that only terminal.shell can start it
-			{"terminal.shell", "/bin/sh", []string{fishPath}},
-		} {
-			t.Run(keys.name+"/"+sh.name, func(t *testing.T) {
-				home := t.TempDir()
-				configDir := filepath.Join(home, ".config")
-				require.NoError(t, os.MkdirAll(filepath.Join(configDir, "fish"), 0o755))
-				require.NoError(t, os.WriteFile(filepath.Join(configDir, "fish", "config.fish"),
-					[]byte("set -g fish_greeting\nfunction fish_prompt; printf '$ '; end\n"+
-						"function fish_mode_prompt; end\n"+keys.configFish), 0o644))
-				t.Setenv("HOME", home)
-				t.Setenv("XDG_CONFIG_HOME", configDir)
-				t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
-				t.Setenv("SHELL", sh.loginShell)
-
-				cases := []vtetest.Case{
-					{"echo blaaa<0Cecho hi", `$ echo hi▐          
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    `},
-				}
-				cfg := DefaultConfig()
-				cfg.Modal = true
-				testSequenceCommand(t, cfg, defaultWaitForIdleVte, sh.commandAndArgs, cases)
-			})
-		}
+	return []struct {
+		name  string
+		cases []vtetest.Case
+	}{
+		{name: "gJ", cases: []vtetest.Case{
+			{InputSequence: "echo one>echo bla<gJ", Expected: fresh("$ echo bl▐")},
+			{InputSequence: "k0gJ0", Expected: screen("$ echo one", "▐ne", "$ echo bla")},
+			{InputSequence: "G\\$aX", Expected: fresh("$ echo blaX▐")},
+		}},
+		{name: "delete at the end of the line", cases: []vtetest.Case{
+			{InputSequence: "echo one>echo bla<A⌦", Expected: fresh("$ echo bla▐")},
+			{InputSequence: "X", Expected: fresh("$ echo blaX▐")},
+			{InputSequence: "<kA⌦<0", Expected: screen("$ echo one", "▐ne", "$ echo blaX")},
+			{InputSequence: "G\\$aY", Expected: fresh("$ echo blaXY▐")},
+		}},
+		{name: "backspace at the start of a line", cases: []vtetest.Case{
+			{InputSequence: "echo one>echo bla<k0I^<G\\$aX", Expected: fresh("$ echo blaX▐")},
+		}},
+		{name: "backspace on a changed line", cases: []vtetest.Case{
+			{InputSequence: "echo one>echo bla<S^", Expected: fresh("$ ▐")},
+			{InputSequence: "echo two>", Expected: screen("$ echo one", "one", "$ echo two", "two", "$ ▐")},
+		}},
+		{name: "delete before the start of a line", cases: []vtetest.Case{
+			{InputSequence: "echo one>echo bla<k0XG\\$aX", Expected: fresh("$ echo blaX▐")},
+		}},
+		{name: "gJ on a scrolled screen", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<gJ", Expected: scrolled("$ echo bl▐")},
+			{InputSequence: "kgJ0", Expected: screen("22", "23", "24", "25", "26", "27", "28", "29", "▐0", "$ echo bla")},
+			{InputSequence: "G\\$aX", Expected: scrolled("$ echo blaX▐")},
+		}},
+		{name: "delete at the end of the line on a scrolled screen", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<\\$a⌦X", Expected: scrolled("$ echo blaX▐")},
+		}},
+		{name: "delete at the end of a scrolled row", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<kA⌦<G\\$aX", Expected: scrolled("$ echo blaX▐")},
+		}},
+		{name: "backspace at the start of a scrolled row", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<k0I^<G\\$aX", Expected: scrolled("$ echo blaX▐")},
+		}},
+		{name: "backspace on a changed line on a scrolled screen", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<S^", Expected: scrolled("$ ▐")},
+			{InputSequence: "echo two>",
+				Expected: screen("24", "25", "26", "27", "28", "29", "30", "$ echo two", "two", "$ ▐")},
+		}},
+		{name: "delete before the start of a scrolled row", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<k0XG\\$aX", Expected: scrolled("$ echo blaX▐")},
+		}},
+		{name: "history", cases: []vtetest.Case{
+			{InputSequence: "seq 30>echo bla<gg0",
+				Expected: screen("▐ seq 30", "1", "2", "3", "4", "5", "6", "7", "8", "9")},
+			{InputSequence: "jgJ0XjI^<jA⌦<0",
+				Expected: screen("$ seq 30", "▐", "2", "3", "4", "5", "6", "7", "8", "9")},
+			{InputSequence: "G\\$aX", Expected: scrolled("$ echo blaX▐")},
+		}},
 	}
-}
+}()
 
 func TestViEditUnit(t *testing.T) {
 	t.Parallel()
@@ -1007,16 +1108,23 @@ func TestViEditUnit(t *testing.T) {
 		}
 		commands := []struct {
 			name string
-			ev   term.Event
+			keys string
 		}{
-			{name: "open below", ev: term.Event{Type: term.EventKey, Ch: 'o'}},
-			{name: "open above", ev: term.Event{Type: term.EventKey, Ch: 'O'}},
-			{name: "append", ev: term.Event{Type: term.EventKey, Ch: 'a'}},
-			{name: "delete character", ev: term.Event{Type: term.EventKey, Ch: 'x'}},
-			{name: "move up", ev: term.Event{Type: term.EventKey, Ch: 'k'}},
-			{name: "move down", ev: term.Event{Type: term.EventKey, Ch: 'j'}},
-			{name: "end of line", ev: term.Event{Type: term.EventKey, Ch: '$'}},
-			{name: "join lines", ev: term.Event{Type: term.EventKey, Ch: 'J'}},
+			{name: "open below", keys: "o"},
+			{name: "open above", keys: "O"},
+			{name: "append", keys: "a"},
+			{name: "delete character", keys: "x"},
+			{name: "delete character before", keys: "X"},
+			{name: "move up", keys: "k"},
+			{name: "move down", keys: "j"},
+			{name: "end of line", keys: "$"},
+			{name: "join lines", keys: "J"},
+			{name: "join lines verbatim", keys: "gJ"},
+			{name: "join selected lines verbatim", keys: "VkgJ"},
+			{name: "backspace at the start of a line", keys: "I<backspace>"},
+			{name: "backspace on a changed line", keys: "cc<backspace>"},
+			{name: "backspace on an opened line", keys: "o<backspace>"},
+			{name: "delete at the end of a line", keys: "A<delete>"},
 		}
 
 		for _, operation := range operations {
@@ -1045,8 +1153,12 @@ func TestViEditUnit(t *testing.T) {
 						assert.LessOrEqual(t, at.X, vi.copy.vi.CellView().Columns(at.Y))
 					}
 					assert.NotPanics(t, func() {
-						_, _ = vi.copy.vi.Handle(command.ev)
+						for _, ev := range keyEvents(t, command.keys) {
+							_, _ = vi.copy.vi.Handle(ev)
+						}
 					})
+					assert.Equal(t, operation.want, comp.scroll.Buffer().String(),
+						"the copy vi only tells what a key does")
 				})
 			}
 		}
@@ -1803,10 +1915,296 @@ func TestViRemoteMoveTo(t *testing.T) {
 	}
 }
 
+func TestViTypedKeys(t *testing.T) {
+	t.Parallel()
+	const (
+		// press presses a key of kind in modal mode.
+		press = iota
+		// typeKeys types keys outside modal mode, which send keys.
+		typeKeys
+		// reach tells that the key pressed number key, from 1, reached
+		// the program, or never will.
+		reach
+		// tick runs what was scheduled on the event loop.
+		tick
+	)
+	type step struct {
+		do   int
+		kind viKeyKind
+		keys string
+		key  int
+		// held is whether typeKeys held keys.
+		held bool
+		// want is what reached the program during the step.
+		want string
+	}
+	for _, tc := range []struct {
+		name string
+		// noTicks is whether the event loop takes no more ticks.
+		noTicks  bool
+		writeErr error
+		steps    []step
+	}{
+		{
+			name: "keys typed while no key left modal mode are not held",
+			steps: []step{
+				{do: typeKeys, keys: "a", want: "a"},
+			},
+		},
+		{
+			name: "a key that stays in modal mode holds nothing",
+			steps: []step{
+				{do: press, kind: viKeyRead},
+				{do: press, kind: viKeyEdit},
+				{do: press, kind: viKeyUp},
+				{do: typeKeys, keys: "a", want: "a"},
+			},
+		},
+		{
+			name: "keys typed after i wait for it to reach the program",
+			steps: []step{
+				{do: press, kind: viKeyExit},
+				{do: typeKeys, keys: "a", held: true},
+				{do: typeKeys, keys: "b", held: true},
+				{do: tick},
+				// what i sent is written on a tick scheduled before
+				{do: reach, key: 1},
+				{do: tick, want: "ab"},
+			},
+		},
+		{
+			name: "keys typed after enter wait for it to reach the program",
+			steps: []step{
+				{do: press, kind: viKeyEnter},
+				{do: typeKeys, keys: "ls", held: true},
+				{do: reach, key: 1},
+				{do: tick, want: "ls"},
+			},
+		},
+		{
+			name: "keys typed after each of two keys that left wait for both",
+			steps: []step{
+				{do: press, kind: viKeyExit},
+				{do: typeKeys, keys: "a", held: true},
+				{do: press, kind: viKeyEnter},
+				{do: typeKeys, keys: "b", held: true},
+				{do: reach, key: 2},
+				{do: tick},
+				{do: reach, key: 1},
+				{do: tick, want: "ab"},
+			},
+		},
+		{
+			name: "keys typed once an earlier key reached the program wait for a later one",
+			steps: []step{
+				{do: press, kind: viKeyExit},
+				{do: typeKeys, keys: "a", held: true},
+				{do: press, kind: viKeyEnter},
+				{do: reach, key: 1},
+				{do: tick, want: "a"},
+				{do: typeKeys, keys: "b", held: true},
+				{do: reach, key: 2},
+				{do: tick, want: "b"},
+			},
+		},
+		{
+			name: "keys are held no more once every key that left reached the program",
+			steps: []step{
+				{do: press, kind: viKeyExit},
+				{do: typeKeys, keys: "a", held: true},
+				{do: reach, key: 1},
+				{do: tick, want: "a"},
+				{do: typeKeys, keys: "b", want: "b"},
+			},
+		},
+		{
+			name: "a key that left with nothing typed after it writes nothing",
+			steps: []step{
+				{do: press, kind: viKeyExit},
+				{do: reach, key: 1},
+				{do: tick},
+				{do: typeKeys, keys: "a", want: "a"},
+			},
+		},
+		{
+			name:    "the keys typed are written at once when the event loop takes no tick",
+			noTicks: true,
+			steps: []step{
+				{do: press, kind: viKeyExit},
+				{do: typeKeys, keys: "a", held: true},
+				{do: reach, key: 1, want: "a"},
+				{do: typeKeys, keys: "b", want: "b"},
+			},
+		},
+		{
+			name:     "the program failing a write holds no keys typed after",
+			writeErr: errors.New("closed"),
+			steps: []step{
+				{do: press, kind: viKeyExit},
+				{do: typeKeys, keys: "a", held: true},
+				{do: press, kind: viKeyExit},
+				{do: typeKeys, keys: "b", held: true},
+				{do: reach, key: 1},
+				{do: reach, key: 2},
+				{do: tick, want: "ab"},
+				{do: typeKeys, keys: "c", want: "c"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			comp := newTestParentComponent("$ echo hi", term.Coordinates{X: 2})
+			comp.writeErr = tc.writeErr
+			var ticks []func()
+			cfg := DefaultConfig()
+			cfg.ScheduleNextTick = func(cb func()) bool {
+				if tc.noTicks {
+					return false
+				}
+				ticks = append(ticks, cb)
+				return true
+			}
+			var v viHandler
+			v.doInit(comp, cfg)
+
+			var pressed []viKey
+			for i, s := range tc.steps {
+				before := len(comp.written)
+				switch s.do {
+				case press:
+					pressed = append(pressed, v.leave(viKey{kind: s.kind}))
+				case typeKeys:
+					// as Handler.writeToPty does
+					held := v.hold([]byte(s.keys))
+					if !held {
+						_ = comp.WriteToPty([]byte(s.keys))
+					}
+					assert.Equal(t, s.held, held, "step %d: held", i)
+				case reach:
+					v.sent(pressed[s.key-1].typed)
+				case tick:
+					for len(ticks) > 0 {
+						cb := ticks[0]
+						ticks = ticks[1:]
+						cb()
+					}
+				}
+				assert.Equal(t, s.want, string(comp.written[before:]), "step %d", i)
+			}
+		})
+	}
+}
+
+func TestViEnterViMode(t *testing.T) {
+	t.Parallel()
+	// the shell's cursor is after "$ echo hi", and the session left the
+	// vi cursor on the e
+	var (
+		shell   = term.Coordinates{X: 9}
+		session = term.Coordinates{X: 2}
+		// entering puts the cursor on the character before the shell's
+		fresh = term.Coordinates{X: 8}
+	)
+	for _, tc := range []struct {
+		name  string
+		probe viProbe
+		// leaving is whether a key left modal mode, and reached is
+		// whether it reached the program since.
+		leaving, reached bool
+		wantCursor       term.Coordinates
+		wantProbe        viProbe
+		// wantResumed is whether leaving without moving sends nothing.
+		wantResumed bool
+	}{
+		{
+			name:       "a session starts at the shell's cursor",
+			probe:      viUnprobed,
+			wantCursor: fresh, wantProbe: viUnprobed,
+		},
+		{
+			name:       "a probe still waiting for its bell answers for the next session",
+			probe:      viProbing,
+			wantCursor: fresh, wantProbe: viProbing,
+		},
+		{
+			name:       "a session probes the shell again",
+			probe:      viSynced,
+			wantCursor: fresh, wantProbe: viUnprobed,
+		},
+		{
+			name:       "a session probes the shell again after one it refused",
+			probe:      viRefused,
+			wantCursor: fresh, wantProbe: viUnprobed,
+		},
+		{
+			name:  "a session goes on while the key that left waits for its probe",
+			probe: viProbing, leaving: true,
+			wantCursor: session, wantProbe: viProbing, wantResumed: true,
+		},
+		{
+			name:  "a session goes on while the key that left waits for its bell",
+			probe: viSynced, leaving: true,
+			wantCursor: session, wantProbe: viSynced, wantResumed: true,
+		},
+		{
+			name:  "a session starts at the shell's cursor once the key that left reached it",
+			probe: viSynced, leaving: true, reached: true,
+			wantCursor: fresh, wantProbe: viUnprobed,
+		},
+		{
+			// the keys typed after it are written on the next tick
+			name:  "a session starts at the shell's cursor once the shell refused the key that left",
+			probe: viRefused, leaving: true,
+			wantCursor: fresh, wantProbe: viUnprobed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			comp := newTestParentComponent("$ echo hi", shell)
+			var ticks []func()
+			cfg := DefaultConfig()
+			cfg.ScheduleNextTick = func(cb func()) bool {
+				ticks = append(ticks, cb)
+				return true
+			}
+			var v viHandler
+			v.doInit(comp, cfg)
+			v.Resize(20, 4)
+			v.viSetCursorAtScroll(session)
+			v.probe = tc.probe
+			if tc.leaving {
+				k := v.leave(viKey{kind: viKeyExit})
+				if tc.reached {
+					v.sent(k.typed)
+					for _, cb := range ticks {
+						cb()
+					}
+				}
+			}
+			// whatever the last session left it at
+			v.resumed = !tc.wantResumed
+
+			v.enterViMode(shell)
+
+			assert.Equal(t, tc.wantCursor, v.cursorAtScroll())
+			assert.Equal(t, tc.wantCursor, v.entry, "leaving without moving must not reach the shell")
+			assert.Equal(t, tc.wantProbe, v.probe)
+			assert.Equal(t, tc.wantResumed, v.resumed)
+			v.copy.mu.Lock()
+			defer v.copy.mu.Unlock()
+			assert.Equal(t, tc.wantCursor, v.copy.vi.CursorAtScroll(), "the copy vi runs keys from the same cursor")
+		})
+	}
+}
+
 type testParentComponent struct {
 	scroll *component.Scroll
 	uri    workspaceapi.URI
 	cursor term.Coordinates
+	// written is what WriteToPty was given, and writeErr what it
+	// returns.
+	written  []byte
+	writeErr error
 }
 
 func newTestParentComponent(content string, cursorAtScroll term.Coordinates) *testParentComponent {
@@ -1845,9 +2243,22 @@ func (c *testParentComponent) pendingCallbacks() int {
 	return 0
 }
 
-func (c *testParentComponent) scheduleBellCallback(callback func()) bool {
+func (c *testParentComponent) scheduleBellCallback(callback, _ func()) bool {
 	callback()
 	return true
+}
+
+func (c *testParentComponent) systemCanDispatchBell(callback func(error)) {
+	callback(nil)
+}
+
+func (c *testParentComponent) shellCommand() (uint64, bool, bool) {
+	return 0, false, false
+}
+
+func (c *testParentComponent) WriteToPty(data []byte) error {
+	c.written = append(c.written, data...)
+	return c.writeErr
 }
 
 type nopLocker struct {
@@ -1980,23 +2391,3 @@ func (r *testRemote) flush() error {
 func (r *testRemote) triggerBell() error {
 	return nil
 }
-
-type nopTabManager struct {
-}
-
-func (nopTabManager) Tab(
-	uri workspaceapi.URI, icon rune, name string, h browserapi.Handler,
-) (browserapi.Handler, error) {
-	panic("not implemented")
-}
-
-func (nopTabManager) SetTabName(workspaceapi.URI, string, term.Attributes) error {
-	return nil
-}
-
-func (nopTabManager) OnTabExit(workspaceapi.URI) bool {
-	return false
-}
-
-func (nopTabManager) SetTabStatus(workspaceapi.URI, programstatus.Report) error { return nil }
-func (nopTabManager) EndTabStatus(workspaceapi.URI) error                       { return nil }

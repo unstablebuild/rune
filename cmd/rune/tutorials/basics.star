@@ -624,11 +624,11 @@ category shares a prefix, you can guess the sequence and let the finder rank it 
 `workspaceopen` resolves from typing `woso`, and `woso` fires in four keystrokes
 instead of thirteen.
 
-Let's try it with themes 💄 Themes control every color Rune draws with, and the `guitheme`
-command switches the active one.
+Let's try it with themes 💄 Themes control every color Rune draws with, and the
+`guithemecolors` command switches the active one.
 
 1. Press `""" + ck + """` to open the command prompt.
-2. Type `guith` and press `<space>` to complete to `guitheme`.
+2. Type `guith` and press `<space>` to complete to `guithemecolors`.
 3. Type a space, then use """ + completer_pick_phrase + """ to pick a
    different theme from the completer, and press `<enter>`.
 """
@@ -637,7 +637,7 @@ config_open_md = """\
 Nice, the whole interface just re-themed at once, terminal colors and
 all.
 
-`guitheme` only changed this session. The file that decides what Rune
+`guithemecolors` only changed this session. The file that decides what Rune
 looks like when it starts """ + config_file_ref + """ is one keypress away.
 
 Open it now: """ + keypress("config") + """.
@@ -659,9 +659,10 @@ so reading the file is how you find what is tunable.
 """
 
 config_done_md = """\
-Rune reads the config once at startup, so `gui.default_theme` takes
-effect the next time you launch. `guitheme` stays the quick way to
-change the theme for the session you are in right now.
+Saving put `gui.default_theme` into effect right away: Rune watches your
+config file and applies most changes as you save them, and the
+notification lists which ones took. `guithemecolors` stays the quick way
+to try a theme for the session you are in right now.
 """
 
 cheatsheet_md = """\
@@ -864,7 +865,7 @@ def teach_cheatsheet():
 def teach_guicommands():
     theme = wait_command(
         title   = "Why commands look like that",
-        command = "guitheme",
+        command = "guithemecolors",
         text    = guicommands_md,
     )
     return theme.args[0] if len(theme.args) else "romero"
@@ -915,4 +916,4 @@ def run():
     teach_cheatsheet()
 
 
-tutorial(id = "basics", title = "Rune basics", version = "73", entry = run)
+tutorial(id = "basics", title = "Rune basics", version = "74", entry = run)

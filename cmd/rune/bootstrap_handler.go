@@ -58,10 +58,14 @@ import (
 	"unstable.build/rune/internal/term/gui/glassbar"
 	"unstable.build/rune/internal/term/gui/openpanel"
 	"unstable.build/rune/internal/text"
+	"unstable.build/rune/internal/text/textrpc"
 	"unstable.build/rune/internal/workspace"
 )
 
-const cmdThemeReload = "themereload"
+const (
+	cmdConfigReload = "configreload"
+	cmdScreenshot   = "screenshot"
+)
 
 type bootstrapPrompter interface {
 	Prompt(message string, options []string, bindings []term.KeyComb, h sdkhandler.PromptHandler) browser.Window
@@ -91,7 +95,7 @@ type bootstrapHandler struct {
 	realIDE           *ide.IDE
 	g                 *gui.GUI
 	transparentWindow bool
-	initialThemeAttr  term.Attributes
+	initialTheme      ide.ThemeColors
 	client            *apiclient.Client
 	upgradeMgr        *ideupgrade.Manager
 	upgradeCancel     context.CancelFunc
@@ -241,7 +245,7 @@ func (b *bootstrapHandler) buildPreIDE() (*ide.IDE, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.applyInitialThemeAttr(preIDE)
+	b.applyInitialThemeColors(preIDE)
 	return preIDE, nil
 }
 
@@ -278,29 +282,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithTrustedWorkspaceConfig(docsConfigYAML),
 		ide.WithTabsClickCallback(b.handleTabsClick),
 		ide.WithConfigChangeHook(b.configChangeHook),
-		ide.WithDispatchOnPreview(cmdSetTheme,
-			func(cmd string, args ...string) (component.Responsive, func(), bool) {
-				if cmd != cmdSetTheme || b.g == nil {
-					return nil, nil, false
-				}
-				if len(args) == 0 {
-					return nil, nil, false
-				}
-				theme := b.g.Theme()
-				_, err := b.g.SetTheme(args[0])
-				if err != nil {
-					return nil, nil, false
-				}
-				return nil, func() {
-					theme, err := b.g.SetTheme(theme)
-					if err == nil && b.realIDE != nil {
-						b.realIDE.SetDefaultAttributes(term.Attributes{
-							Fg: term.FromTcellColor(theme.Foreground),
-							Bg: term.FromTcellColor(theme.Background),
-						})
-					}
-				}, true
-			}),
+		ide.WithDispatchOnPreview(cmdThemeColors, b.previewTheme),
 	}
 	opts = append(opts, embeddedTutorialOptions()...)
 	if startingTutorial {
@@ -325,7 +307,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 	if err != nil {
 		return nil, err
 	}
-	b.applyInitialThemeAttr(realIDE)
+	b.applyInitialThemeColors(realIDE)
 	return realIDE, nil
 }
 
@@ -344,6 +326,7 @@ func (b *bootstrapHandler) setupPreIDE() error {
 	return errors.Join(
 		subscribeGUICommands(b.g, b.soundOutput, b.preIDE, b.transparentWindow, b.launchCmd),
 		b.subscribeQuickMenuCommand(b.preIDE),
+		b.subscribeScreenshotCommand(b.preIDE),
 	)
 }
 
@@ -356,20 +339,46 @@ func (b *bootstrapHandler) wallpaperTheme() string {
 	return b.g.Theme()
 }
 
-// applyInitialThemeAttr must run before Ready(): Ready() captures
+// previewTheme shows the theme the guithemecolors command cmd names while
+// the command prompt previews it, and returns the func that restores the
+// theme shown before. It previews nothing, returning false, without a
+// GUI or for a theme the GUI doesn't have.
+func (b *bootstrapHandler) previewTheme(cmd string, args ...string) (component.Responsive, func(), bool) {
+	if cmd != cmdThemeColors || b.g == nil || len(args) == 0 {
+		return nil, nil, false
+	}
+	prev := b.g.Theme()
+	theme, err := b.g.SetTheme(args[0])
+	if err != nil {
+		return nil, nil, false
+	}
+	// The window manager draws the theme's focus background, so the
+	// preview hands the theme's colours over as guithemecolors does.
+	if b.realIDE != nil {
+		b.realIDE.SetThemeColors(themeColors(theme))
+	}
+	return nil, func() {
+		theme, err := b.g.SetTheme(prev)
+		if err == nil && b.realIDE != nil {
+			b.realIDE.SetThemeColors(themeColors(theme))
+		}
+	}, true
+}
+
+// applyInitialThemeColors must run before Ready(): Ready() captures
 // defAttr to materialize the init shader, so a later
-// SetDefaultAttributes would not propagate into the running shader
+// SetThemeColors would not propagate into the running shader
 // (RUNE-203). Seeding both the pre-bootstrap and configured IDEs
 // with the same attrs also avoids a color jump across performSwap.
 //
 // The IDE is already running async workspace builds by the time it is
 // returned, and those read the state the setter writes, so the seed
 // takes the event loop lock like a loop iteration would.
-func (b *bootstrapHandler) applyInitialThemeAttr(i *ide.IDE) {
-	b.initialThemeAttr = resolveInitialThemeAttr(i.Browser(), i.Config())
+func (b *bootstrapHandler) applyInitialThemeColors(i *ide.IDE) {
+	b.initialTheme = resolveInitialThemeColors(i.Browser(), i.Config())
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	i.SetDefaultAttributes(b.initialThemeAttr)
+	i.SetThemeColors(b.initialTheme)
 }
 
 func (b *bootstrapHandler) browser() browser.Browser {
@@ -474,18 +483,16 @@ func (b *bootstrapHandler) applyGUIEnv() error {
 func (b *bootstrapHandler) applyGUIThemes(guiCfg config.Config) {
 	themes := getGUIColorThemes(b.browser(), guiCfg)
 	if theme, reapplied := b.g.SetColorThemes(themes); reapplied {
-		b.currentIDE().SetDefaultAttributes(term.Attributes{
-			Fg: term.FromTcellColor(theme.Foreground),
-			Bg: term.FromTcellColor(theme.Background),
-		})
+		b.currentIDE().SetThemeColors(themeColors(theme))
 	}
 }
 
 // configChangeHook applies to this process what the IDE cannot of a
 // config change: the gui.env, which the extensions the IDE starts next
 // inherit, and the HUD, whose install also restyles the GUI and tells
-// the running extensions to fetch their config again. It runs off the
-// event loop.
+// the running extensions to fetch their config again. The HUD is left
+// alone once the IDE is closed or the event loop stops accepting ticks.
+// It must not run on the event loop.
 func (b *bootstrapHandler) configChangeHook(change ide.ConfigChange) (
 	ide.ConfigChangeResult, error,
 ) {
@@ -496,8 +503,17 @@ func (b *bootstrapHandler) configChangeHook(change ide.ConfigChange) (
 			result.LivePaths = append(result.LivePaths, []string{"gui", "env"})
 		}
 	}
-	i := b.currentIDE()
-	hud, assets, loadErr := b.loadHUD(i)
+	// The swap to the configured IDE and Close assign it off the locker,
+	// so only the event loop reads it safely.
+	current := make(chan *ide.IDE, 1)
+	if !b.scheduleNextTick(func() { current <- b.currentIDE() }) {
+		return result, err
+	}
+	i := <-current
+	if i == nil {
+		return result, err
+	}
+	hud, assets, loadErr := b.loadHUD(i, change.Progress)
 	if b.scheduleNextTick(func() { b.installHUD(i, hud, assets, loadErr) }) && loadErr == nil {
 		result.LivePaths = append(result.LivePaths, ide.HUDLivePaths...)
 	}
@@ -508,7 +524,7 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 	i *ide.IDE, client *apiclient.Client,
 ) error {
 	b.mu.Lock()
-	i.SetDefaultAttributes(b.initialThemeAttr)
+	i.SetThemeColors(b.initialTheme)
 	b.mu.Unlock()
 
 	b.client = client
@@ -538,8 +554,11 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 	if err := b.subscribeQuickMenuCommand(i); err != nil {
 		errs = append(errs, fmt.Errorf("subscribe quick menu command: %w", err))
 	}
-	if err := b.subscribeThemeReloadCommand(i); err != nil {
-		errs = append(errs, fmt.Errorf("subscribe theme reload command: %w", err))
+	if err := b.subscribeConfigReloadCommand(i); err != nil {
+		errs = append(errs, fmt.Errorf("subscribe config reload command: %w", err))
+	}
+	if err := b.subscribeScreenshotCommand(i); err != nil {
+		errs = append(errs, fmt.Errorf("subscribe screenshot command: %w", err))
 	}
 
 	if client.TelemetryEnabled() {
@@ -577,28 +596,55 @@ const hudLoadTimeout = 3 * time.Second
 // longer shows its new config in the next screenshot.
 const extensionReloadSettle = 300 * time.Millisecond
 
-// reloadHUDAndScreenshot takes a screenshot that shows i with the HUD of
-// the config file, or with an error notification when the config does not
-// load, and with the extensions that fetched their config again redrawn.
-// i is left as it is if it is no longer the current IDE. It must not run
-// on the event loop.
-func (b *bootstrapHandler) reloadHUDAndScreenshot(i *ide.IDE) {
-	hud, assets, err := b.loadHUD(i)
+// errScreenshotNotQueued is reported when the event loop did not accept
+// a screenshot request, off the event loop.
+var errScreenshotNotQueued = errors.New("could not queue screenshot request")
+
+// takeScreenshot takes a screenshot on a later tick, after reloading the
+// HUD of the config file like SIGUSR2 when reload is set, and reports it
+// to done, as screenshot does. It may run on or off the event loop.
+func (b *bootstrapHandler) takeScreenshot(reload bool, done func(path string, err error)) {
 	ok := b.scheduleNextTick(func() {
-		b.queueScreenshot(b.installHUD(i, hud, assets, err))
+		if !reload {
+			b.screenshot(done)
+			return
+		}
+		// The swap to the configured IDE assigns it off the locker, so
+		// only the event loop reads it safely.
+		i := b.currentIDE()
+		go debug.CapturePanicReport(func() {
+			b.reloadHUDAndScreenshot(i, done)
+		})
 	})
 	if !ok {
-		log.Errorf("request screenshot: could not queue screenshot request")
+		done("", errScreenshotNotQueued)
+	}
+}
+
+// reloadHUDAndScreenshot takes a screenshot that shows i with the HUD of
+// the config file, or with an error notification when the config does not
+// load, and with the extensions that fetched their config again redrawn,
+// and reports it to done, as screenshot does. i is left as it is if it is
+// no longer the current IDE. It must not run on the event loop.
+func (b *bootstrapHandler) reloadHUDAndScreenshot(i *ide.IDE, done func(path string, err error)) {
+	hud, assets, err := b.loadHUD(i, nil)
+	ok := b.scheduleNextTick(func() {
+		b.queueScreenshot(b.installHUD(i, hud, assets, err), done)
+	})
+	if !ok {
+		done("", errScreenshotNotQueued)
 	}
 }
 
 // loadHUD reads the HUD of the config file for i and the files its gui
-// section names, for installHUD to install. It must not run on the event
-// loop.
-func (b *bootstrapHandler) loadHUD(i *ide.IDE) (*ide.HUD, guiAssets, error) {
+// section names, for installHUD to install, reporting the images it read
+// to progress, which may be nil. It must not run on the event loop.
+func (b *bootstrapHandler) loadHUD(
+	i *ide.IDE, progress ide.Progress,
+) (*ide.HUD, guiAssets, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), hudLoadTimeout)
 	defer cancel()
-	hud, err := i.LoadHUD(ctx)
+	hud, err := i.LoadHUD(ctx, progress)
 	if err != nil {
 		log.Errorf("reload the HUD: %v", err)
 		return nil, guiAssets{}, err
@@ -627,28 +673,58 @@ func (b *bootstrapHandler) installHUD(
 	return b.applyHUD(i, hud, assets)
 }
 
-// subscribeThemeReloadCommand registers on i the command that applies the
-// HUD of the config file without a screenshot.
-func (b *bootstrapHandler) subscribeThemeReloadCommand(i *ide.IDE) error {
+// subscribeConfigReloadCommand registers on i the command that applies
+// the config file as saving it does, even when it did not change.
+func (b *bootstrapHandler) subscribeConfigReloadCommand(i *ide.IDE) error {
 	man := textapi.CommandManual{
-		Name: cmdThemeReload,
-		Summary: "Reads the config file again and restyles every open workspace " +
-			"without reopening it: window frames, scroll bars and window bars; " +
-			"frame unions; prompts and their buttons; the command prompt frame, " +
-			"separator and manual; the editor and extension status bars; the " +
-			"wallpaper; sounds, the terminal bell and program status sounds; and " +
-			"the GUI quick menu, themes and app icon, and its default theme and " +
-			"sound volume when they changed. Images those keys name are read " +
-			"again. Other settings need workspacereload or a restart.",
+		Name: cmdConfigReload,
+		Summary: "Reads the config file and the files it includes again and applies " +
+			"what changed that the running Rune can, as saving the config does: the " +
+			"appearance of every open workspace, `gui.env`, sounds, agents, and new " +
+			"extensions and tutorials. It reads again every image the config names, " +
+			"even when nothing changed, and a notification shows how many it read " +
+			"until it is done. Another then lists the changes in effect and those " +
+			"that take workspacereload or a restart.",
 	}
 	handler := func(context.Context, textapi.Command) error {
-		go debug.CapturePanicReport(func() {
-			hud, assets, err := b.loadHUD(i)
-			ok := b.scheduleNextTick(func() {
-				b.installHUD(i, hud, assets, err)
-			})
-			if !ok {
-				log.Errorf("%s: could not queue UI event", cmdThemeReload)
+		go debug.CapturePanicReport(i.ReloadConfig)
+		return nil
+	}
+	return i.SubscribeCommand(man, text.FuncCommandHandler(handler, nil))
+}
+
+// subscribeScreenshotCommand registers on i the command that takes a
+// screenshot, after reloading the HUD of the config file with --reload.
+func (b *bootstrapHandler) subscribeScreenshotCommand(i *ide.IDE) error {
+	man := textapi.CommandManual{
+		Name: cmdScreenshot,
+		Summary: fmt.Sprintf("Takes a screenshot and saves it to %s. With --reload, it "+
+			"first reads the config file again and applies its appearance keys, "+
+			"reading again every image they name. A caller that waits on the "+
+			"command, such as an alias, waits for the screenshot.",
+			filepath.Join(b.dataDir, "screenshots")),
+		Synopsis: "[--reload]",
+	}
+	handler := func(ctx context.Context, cmd textapi.Command) error {
+		switch {
+		case len(cmd.Args) == 0:
+			path, err := b.g.Screenshot()
+			if err != nil {
+				return err
+			}
+			b.notifyScreenshot(path, nil)
+			return nil
+		case len(cmd.Args) > 1 || cmd.Args[0] != "--reload":
+			return fmt.Errorf("unexpected arguments %q: expected [--reload]", cmd.Args)
+		}
+		w, _ := textrpc.WaiterFromContext(ctx)
+		if w != nil {
+			w.Claimed = true
+		}
+		b.takeScreenshot(true, func(path string, err error) {
+			b.notifyScreenshot(path, err)
+			if w != nil {
+				w.Ch <- err
 			}
 		})
 		return nil
@@ -657,13 +733,14 @@ func (b *bootstrapHandler) subscribeThemeReloadCommand(i *ide.IDE) error {
 }
 
 // queueScreenshot queues a screenshot, after extensionReloadSettle when
-// signalled extensions are fetching their config again.
-func (b *bootstrapHandler) queueScreenshot(signalled int) {
+// signalled extensions are fetching their config again, and reports it to
+// done, as screenshot does.
+func (b *bootstrapHandler) queueScreenshot(signalled int, done func(path string, err error)) {
 	queue := func() {
 		// A screenshot shows the last frame drawn, which this tick's
 		// changes reach only after it ends.
-		if !b.scheduleNextTick(b.screenshot) {
-			log.Errorf("request screenshot: could not queue screenshot request")
+		if !b.scheduleNextTick(func() { b.screenshot(done) }) {
+			done("", errScreenshotNotQueued)
 		}
 	}
 	if signalled == 0 {
@@ -748,16 +825,20 @@ func (b *bootstrapHandler) applyGUIConfig(cfg config.Config, assets guiAssets) {
 			"Could not apply 'gui.default_theme': %v", err)
 		return
 	}
-	b.currentIDE().SetDefaultAttributes(term.Attributes{
-		Fg: term.FromTcellColor(theme.Foreground),
-		Bg: term.FromTcellColor(theme.Background),
-	})
+	b.currentIDE().SetThemeColors(themeColors(theme))
 }
 
-// screenshot captures the last frame the GUI drew. It must run on the
-// event loop.
-func (b *bootstrapHandler) screenshot() {
-	path, err := b.g.Screenshot()
+// screenshot captures the last frame the GUI drew and reports its path, or
+// why it was not taken, to done. done runs exactly once: on the event
+// loop, or off it with errScreenshotNotQueued when a caller could not
+// queue the request. screenshot must run on the event loop.
+func (b *bootstrapHandler) screenshot(done func(path string, err error)) {
+	done(b.g.Screenshot())
+}
+
+// notifyScreenshot shows where a screenshot was saved, and only logs why
+// one was not taken, since that may be reported off the event loop.
+func (b *bootstrapHandler) notifyScreenshot(path string, err error) {
 	if err != nil {
 		log.Errorf("take screenshot: %v", err)
 		return
@@ -802,7 +883,7 @@ func (b *bootstrapHandler) Resize(w, h int) {
 // the main thread, which is where AppKit requires the frame change.
 func (b *bootstrapHandler) positionQuickMenu(width int) {
 	cells := b.quickMenuCells()
-	if cells == 0 || width <= cells || b.g == nil {
+	if cells == 0 || width <= cells || !b.hasWindow() {
 		return
 	}
 	x, y, w, _ := b.g.CellRect(width-cells, quickMenuTopCell, cells, 1)
@@ -888,9 +969,9 @@ func (b *bootstrapHandler) performSwap() error {
 
 // installAppMenu replaces the application menu bar. It must run on the
 // main thread, so callers publish it as an EventInterrupt rather than
-// calling it directly. Without a GUI there is no menu bar to replace.
+// calling it directly. Without a window there is no menu bar to replace.
 func (b *bootstrapHandler) installAppMenu() {
-	if b.g == nil {
+	if !b.hasWindow() {
 		return
 	}
 	appmenu.Install(
@@ -918,6 +999,12 @@ func (b *bootstrapHandler) appMenuModels() []string {
 	}
 	slices.Sort(models)
 	return slices.Compact(models)
+}
+
+// hasWindow reports whether there is a GUI window for native platform UI
+// such as the menu bar and the native quick menu.
+func (b *bootstrapHandler) hasWindow() bool {
+	return b.g != nil && !b.g.Offscreen()
 }
 
 func (b *bootstrapHandler) appMenuTutorials() []string {
@@ -958,7 +1045,7 @@ func (b *bootstrapHandler) publishAppMenuInstall() {
 // invisible until the window was resized.
 func (b *bootstrapHandler) publishQuickMenuInstall() {
 	b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: func() {
-		if b.g == nil {
+		if !b.hasWindow() {
 			return
 		}
 		glassbar.Install(quickMenuGlassButtons(b.quickMenuButtons()),

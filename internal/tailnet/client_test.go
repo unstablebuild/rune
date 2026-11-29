@@ -451,6 +451,37 @@ func TestClientPeers(t *testing.T) {
 		}, 5*time.Second, 10*time.Millisecond)
 	})
 
+	t.Run("a machine is asked once however many list it at once", func(t *testing.T) {
+		var nodes []*tailcfg.Node
+		up := make(map[netip.Addr]bool)
+		for id := 2; id < 18; id++ {
+			nodes = append(nodes, testNode(id, fmt.Sprintf("desktop%d", id), alice))
+			up[testAddr(id)] = id%2 == 0
+		}
+		// A listing that finds a machine unknown can lose the race to the
+		// probe another one started; each round gives it a fresh chance.
+		for range 20 {
+			_, lc := newFakeLocalAPI(t, laptop, nodes...)
+			dialer := &stubDialer{serving: up}
+			c := newTestClient(t, lc, dialer)
+			c.listWait = time.Hour
+			var wg sync.WaitGroup
+			for range 64 {
+				wg.Add(1)
+				go debug.CapturePanicReport(func() {
+					defer wg.Done()
+					_, err := c.Peers(context.Background())
+					assert.NoError(t, err)
+				})
+			}
+			wg.Wait()
+			for _, n := range nodes {
+				require.Equal(t, 1, dialer.dialedTo(workspaceAddr(int(n.ID))),
+					"asked %s again", n.Name)
+			}
+		}
+	})
+
 	t.Run("machines are probed before they are listed", func(t *testing.T) {
 		f, lc := newFakeLocalAPI(t, laptop, desktop, phone)
 		dialer := &stubDialer{}
@@ -593,6 +624,18 @@ func TestClientDial(t *testing.T) {
 		_ = conn.Close()
 		assert.Equal(t, int32(2), f.mapReads.Load(), "a fresh map is reused")
 	})
+
+	t.Run("an attachment goes to the attachment port", func(t *testing.T) {
+		_, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice), testNode(2, "desktop", alice))
+		dialer := &stubDialer{serving: map[netip.Addr]bool{testAddr(2): true}}
+		c := newTestClient(t, lc, dialer)
+		conn, err := c.DialAttachment(context.Background(), "desktop")
+		require.NoError(t, err)
+		_ = conn.Close()
+		want := netip.AddrPortFrom(testAddr(2),
+			uint16(runenet.AttachmentPort(runenet.DefaultPort))).String()
+		assert.Equal(t, []string{want}, dialer.calls())
+	})
 }
 
 // tailnetClient is a Client on m, reaching the tailnet as the
@@ -679,5 +722,34 @@ func TestClientListen(t *testing.T) {
 			assert.False(t, serving(server, addr), "still bound to %s", addr)
 		}
 		assert.Equal(t, runenet.DefaultPort, lis.Addr().(*net.TCPAddr).Port)
+	})
+
+	t.Run("attachments", func(t *testing.T) {
+		lis := tailnetClient(server).ListenAttachments()
+		t.Cleanup(func() { _ = lis.Close() })
+		port := uint16(runenet.AttachmentPort(runenet.DefaultPort))
+		assert.Equal(t, int(port), lis.Addr().(*net.TCPAddr).Port)
+		accepted := make(chan net.Conn, 1)
+		go debug.CapturePanicReport(func() {
+			conn, err := lis.Accept()
+			if err == nil {
+				accepted <- conn
+			}
+		})
+		var conn net.Conn
+		var err error
+		require.Eventually(t, func() bool {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			conn, err = caller.Dial(ctx, "tcp", netip.AddrPortFrom(addrs[0], port).String())
+			return err == nil
+		}, tailnettest.Timeout, 100*time.Millisecond, "dial %s: %v", addrs[0], err)
+		defer conn.Close()
+		select {
+		case got := <-accepted:
+			_ = got.Close()
+		case <-time.After(tailnettest.Timeout):
+			t.Fatal("the attachment listener never accepted the connection")
+		}
 	})
 }

@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -49,6 +50,7 @@ import (
 	"unstable.build/rune/internal/term/gui"
 	"unstable.build/rune/internal/term/gui/glassbar"
 	"unstable.build/rune/internal/text"
+	"unstable.build/rune/internal/text/textrpc"
 )
 
 // fakeHandler counts calls to each tui.Handler method so tests can
@@ -468,7 +470,7 @@ func TestApplyInitialThemeAttrHoldsEventLoopLock(t *testing.T) {
 	b.mu.Lock()
 	go func() {
 		defer close(done)
-		b.applyInitialThemeAttr(b.realIDE)
+		b.applyInitialThemeColors(b.realIDE)
 	}()
 
 	select {
@@ -649,11 +651,21 @@ func TestConfigChangeHookAppliesThemes(t *testing.T) {
 	}
 }
 
+func TestConfigChangeHookAfterCloseAppliesNothing(t *testing.T) {
+	b := newConfiguredBootstrapForEnvTest(t, configFilename,
+		"editor:\n  mode: modal\n", t.TempDir())
+	require.NoError(t, b.Close())
+
+	result, err := b.configChangeHook(configChange(t, "gui:\n  quick_menu: []\n"))
+	require.NoError(t, err)
+	assert.Empty(t, result.LivePaths, "a closed IDE has no HUD to reload")
+}
+
 // reloadHUD runs the reload that runectl screenshot asks for, and waits
 // for the tick that applies it.
 func reloadHUD(t *testing.T, b *bootstrapHandler) {
 	t.Helper()
-	b.reloadHUDAndScreenshot(b.realIDE)
+	b.reloadHUDAndScreenshot(b.realIDE, func(string, error) {})
 	applied := make(chan struct{})
 	require.True(t, b.scheduleNextTick(func() { close(applied) }))
 	select {
@@ -796,27 +808,141 @@ func TestQuickMenuCommandWorksOnceAReloadAddsSprites(t *testing.T) {
 	assert.Zero(t, b.realIDE.RightInset())
 }
 
-func TestThemeReloadCommandAppliesHUD(t *testing.T) {
+func TestConfigReloadCommandAppliesHUD(t *testing.T) {
 	b := newConfiguredBootstrapForEnvTest(t, configFilename,
 		"editor:\n  mode: modal\ngui:\n  quick_menu: []\n", t.TempDir())
-	require.NoError(t, b.subscribeThemeReloadCommand(b.realIDE))
+	require.NoError(t, b.subscribeConfigReloadCommand(b.realIDE))
 	const sprite = "file:///nonexistent/open.png"
 	require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
 		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
 		"sprite: {idle: "+sprite+"}}\n"), 0o644))
+	reload := func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NoError(t, b.realIDE.DispatchCommand(cmdConfigReload))
+	}
+	bar := func() any {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.quickMenuBar
+	}
 
-	b.mu.Lock()
-	require.NoError(t, b.realIDE.DispatchCommand(cmdThemeReload))
-	b.mu.Unlock()
-
+	reload()
 	require.Eventually(t, func() bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		return len(b.quickMenu) == 1 && b.quickMenu[0].Sprite.Idle == sprite
-	}, 10*time.Second, 10*time.Millisecond, "themereload must apply the config's HUD")
+	}, 10*time.Second, 10*time.Millisecond, "configreload must apply the config's HUD")
+	b.mu.Lock()
+	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	b.mu.Unlock()
+
+	// The watcher saw the save too, and its reload may still be applying.
+	var before any
+	require.Eventually(t, func() bool {
+		prev := before
+		before = bar()
+		return before == prev
+	}, 10*time.Second, 500*time.Millisecond)
+	reload()
+	require.Eventually(t, func() bool { return bar() != before },
+		10*time.Second, 10*time.Millisecond,
+		"configreload must apply the HUD again, rebuilding the bar, when nothing changed")
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	require.Len(t, b.quickMenu, 1)
+	assert.Equal(t, sprite, b.quickMenu[0].Sprite.Idle)
+}
+
+func TestScreenshotCommand(t *testing.T) {
+	const sprite = "file:///nonexistent/open.png"
+	tests := []struct {
+		name        string
+		args        []string
+		wantErr     string
+		wantClaimed bool
+		// wantResult is a substring of the error the waiter receives.
+		wantResult  string
+		wantApplied bool
+	}{
+		{name: "unexpected argument", args: []string{"--now"}, wantErr: "expected [--reload]"},
+		{name: "too many arguments", args: []string{"--reload", "x"}, wantErr: "expected [--reload]"},
+		{name: "no GUI", wantErr: "screenshots require GUI mode"},
+		{name: "reload answers the waiter after applying the HUD", args: []string{"--reload"},
+			wantClaimed: true, wantResult: "screenshots require GUI mode", wantApplied: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newConfiguredBootstrapForEnvTest(t, configFilename,
+				"editor:\n  mode: modal\ngui:\n  quick_menu: []\n", t.TempDir())
+			require.NoError(t, b.subscribeScreenshotCommand(b.realIDE))
+			require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
+				"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
+				"sprite: {idle: "+sprite+"}}\n"), 0o644))
+
+			w := &textrpc.Waiter{Ch: make(chan error, 1)}
+			line := strings.Join(append([]string{cmdScreenshot}, tt.args...), " ")
+			b.mu.Lock()
+			err := b.realIDE.DispatchCommandLine(
+				textrpc.ContextWithWaiter(context.Background(), w), line)
+			b.mu.Unlock()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantClaimed, w.Claimed)
+			if !tt.wantClaimed {
+				return
+			}
+			select {
+			case err := <-w.Ch:
+				require.ErrorContains(t, err, tt.wantResult)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the screenshot did not report")
+			}
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			applied := len(b.quickMenu) == 1 && b.quickMenu[0].Sprite.Idle == sprite
+			assert.Equal(t, tt.wantApplied, applied, "the HUD must be applied before the screenshot")
+		})
+	}
+}
+
+func TestTakeScreenshotReportsOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		reload  bool
+		accept  bool
+		wantErr error
+	}{
+		{name: "not queued", wantErr: errScreenshotNotQueued},
+		{name: "reload not queued", reload: true, wantErr: errScreenshotNotQueued},
+		{name: "taken on the next tick", accept: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var queued []func()
+			b := &bootstrapHandler{publishEvent: func(ev term.Event) bool {
+				if tt.accept {
+					queued = append(queued, ev.UserFunc)
+				}
+				return tt.accept
+			}}
+			var got []error
+			b.takeScreenshot(tt.reload, func(_ string, err error) { got = append(got, err) })
+			for _, f := range queued {
+				f()
+			}
+			require.Len(t, got, 1)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, got[0], tt.wantErr)
+				return
+			}
+			// Without a GUI the tick reports why it took none.
+			require.ErrorContains(t, got[0], "screenshots require GUI mode")
+		})
+	}
 }
 
 func TestReloadHUDAppliesChangedVolumeAndTheme(t *testing.T) {
@@ -872,6 +998,43 @@ func TestReloadHUDAppliesChangedVolumeAndTheme(t *testing.T) {
 	}
 }
 
+func TestPreviewThemeHandsTheThemeColorsOver(t *testing.T) {
+	original := tcell.GetColorValues()
+	t.Cleanup(func() { tcell.SetColorValues(original) })
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n"+
+		"gui:\n  themes:\n"+
+		"    livea: {foreground: '#112233', background: '#445566', focus_background: '#778899'}\n"+
+		"    liveb: {foreground: '#aabbcc', background: '#ddeeff'}\n",
+		t.TempDir())
+	guiCfg, ok, err := getGUIConfig(b.config())
+	require.NoError(t, err)
+	require.True(t, ok)
+	themes := getGUIColorThemes(b.browser(), guiCfg)
+	g, err := gui.New(b, gui.WithColorThemes("", themes))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	before, err := b.g.SetTheme("liveb")
+	require.NoError(t, err)
+	b.realIDE.SetThemeColors(themeColors(before))
+	_, restore, ok := b.previewTheme(cmdThemeColors, "livea")
+	require.True(t, ok)
+	assert.Equal(t, "livea", b.g.Theme())
+	assert.Equal(t, themeColors(themes["livea"]).Default, b.realIDE.DefaultAttributes(),
+		"the preview hands the theme's colours over")
+
+	restore()
+	assert.Equal(t, "liveb", b.g.Theme())
+	assert.Equal(t, themeColors(before).Default, b.realIDE.DefaultAttributes(),
+		"the end of the preview hands the colours before back")
+
+	_, _, ok = b.previewTheme(cmdThemeColors, "missing")
+	assert.False(t, ok, "a theme the GUI doesn't have previews nothing")
+}
+
 func TestReloadHUDAppliesAppIcon(t *testing.T) {
 	dir := t.TempDir()
 	iconPath := filepath.Join(dir, "icon.png")
@@ -919,7 +1082,7 @@ func TestApplyHUDIgnoresTheGUIConfigOfAnOlderHUD(t *testing.T) {
 	load := func(volume string) *ide.HUD {
 		require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
 			"gui:\n  sound_volume: "+volume+"\n"), 0o644))
-		hud, err := b.realIDE.LoadHUD(ctx)
+		hud, err := b.realIDE.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		return hud
 	}
@@ -958,7 +1121,7 @@ func TestQueueScreenshotWaitsForSignalledExtensions(t *testing.T) {
 					pending = f
 				},
 			}
-			b.queueScreenshot(tt.signalled)
+			b.queueScreenshot(tt.signalled, func(string, error) {})
 			assert.Equal(t, tt.wantWait, waited)
 			if tt.wantWait == nil {
 				assert.Equal(t, 1, queued, "queued on the next tick")
@@ -992,8 +1155,13 @@ func newBootstrapForWorkspace(
 	t.Cleanup(restoreFlags)
 
 	mu := new(sync.Mutex)
-	pump, stopPump := newBootstrapPublishPump(mu)
-	t.Cleanup(stopPump)
+	// b is set under mu, which the pump holds when it handles a key.
+	var b *bootstrapHandler
+	pump, stopPump := newBootstrapPublishPump(mu, func(ev term.Event) {
+		if b != nil {
+			b.Handle(ev)
+		}
+	})
 	// The host loop does not run scheduled callbacks during ide.New;
 	// hold them until construction returns, as runGUI's guiPublisher does.
 	var publisher guiPublisher
@@ -1005,7 +1173,7 @@ func newBootstrapForWorkspace(
 	var opened []string
 	soundOutput := gui.NewSounds()
 	soundOutput.SetMuted(true)
-	b, err := newBootstrapHandler(
+	built, err := newBootstrapHandler(
 		dataDir, configPath, workspace, "", /* shellRCDir */
 		hostenv.New(dataDir, ""), nil, nil,
 		ide.FuncExtensionsRunner(testE2EExtensionsRunner),
@@ -1018,11 +1186,15 @@ func newBootstrapForWorkspace(
 		dataDir, rootCfg, pkgtrust.NewStore(),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = b.Close() })
-	require.NotNil(t, b.realIDE, "the workspace must give the handler a real IDE")
+	t.Cleanup(func() { _ = built.Close() })
+	t.Cleanup(stopPump)
+	require.NotNil(t, built.realIDE, "the workspace must give the handler a real IDE")
+	mu.Lock()
+	b = built
+	mu.Unlock()
 	publisher.attach(pumpPublisher(pump))
-	b.realIDE.WaitWorkspaces()
-	return b, &opened
+	built.realIDE.WaitWorkspaces()
+	return built, &opened
 }
 
 type pumpPublisher func(term.Event) bool

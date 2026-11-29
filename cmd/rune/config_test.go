@@ -34,6 +34,7 @@ import (
 
 	"unstable.build/rune/internal/browser/browsertest"
 	"unstable.build/rune/internal/ide"
+	"unstable.build/rune/internal/ide/idestatus"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/gui"
 )
@@ -90,8 +91,8 @@ func TestDefaultSearchIndexing(t *testing.T) {
 		want         bool
 	}{
 		{"search", "regex_enabled", true},
+		{"search", "symbols_enabled", true},
 		{"search", "semantic_enabled", false},
-		{"workspace", "symboldb", true},
 	} {
 		t.Run(tt.section+"."+tt.key, func(t *testing.T) {
 			section, err := cfg.GetConfig(tt.section)
@@ -122,6 +123,23 @@ func TestDefaultConfigShowsTheLogoWithItsIntro(t *testing.T) {
 	assert.Equal(t, map[string]any{
 		"path": "", "width": "60%", "height": "60%", "fit": "contain",
 	}, image)
+	shader, err := workspace.GetConfig("wallpaper_shader")
+	require.NoError(t, err)
+	name, err := shader.GetString("shader")
+	require.NoError(t, err)
+	assert.Empty(t, name, "no shader, so the logo shows")
+	fps, err := shader.GetInt("fps")
+	require.NoError(t, err)
+	assert.Equal(t, 30, fps)
+	duration, err := shader.GetString("duration")
+	require.NoError(t, err)
+	assert.Equal(t, "10s", duration)
+	animate, err := shader.GetBool("animate")
+	require.NoError(t, err)
+	assert.True(t, animate)
+	underFrame, err := shader.GetBool("under_frame")
+	require.NoError(t, err)
+	assert.True(t, underFrame, "the GUI's frame draws its lines along the outer edge of its cells")
 
 	animations, err := cfg.GetConfig("animations")
 	require.NoError(t, err)
@@ -524,6 +542,113 @@ func TestGetGUISoundVolume(t *testing.T) {
 			}
 			assert.Equal(t, tc.want, getGUISoundVolume(b, config.MapConfig(tc.cfg)))
 		})
+	}
+}
+
+func TestGetGUIColorThemesFocusBackground(t *testing.T) {
+	cases := []struct {
+		name  string
+		theme map[string]any
+		want  term.Color
+		warn  bool
+	}{
+		{name: "absent is none", theme: map[string]any{"background": "#ffffff"}, want: term.ColorDefault},
+		{
+			name:  "a colour",
+			theme: map[string]any{"focus_background": "#102030"},
+			want:  term.NewRGBColor(0x10, 0x20, 0x30),
+		},
+		{name: "default is none", theme: map[string]any{"focus_background": "default"}, want: term.ColorDefault},
+		{
+			name:  "invalid",
+			theme: map[string]any{"focus_background": map[string]any{}}, want: term.ColorDefault, warn: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			b := browsertest.NewMockBrowser(ctrl)
+			if tc.warn {
+				b.EXPECT().Notify(browserapi.LevelWarn, gomock.Any(), "test", gomock.Any()).
+					Return("", nil)
+			}
+			themes := getGUIColorThemes(b, config.MapConfig(map[string]any{
+				"themes": map[string]any{"test": tc.theme},
+			}))
+			assert.Equal(t, tc.want, themeColors(themes["test"]).FocusBackground)
+		})
+	}
+}
+
+func TestBuiltInThemesFocusBackground(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("editor:\n  mode: modal\n"), 0o644))
+	cfg, err := ide.Config(path, runeDefaultConfig())
+	require.NoError(t, err)
+	guiCfg, ok, err := getGUIConfig(cfg)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ctrl := gomock.NewController(t)
+	themes := getGUIColorThemes(browsertest.NewMockBrowser(ctrl), guiCfg)
+	require.NotEmpty(t, themes)
+	light := map[string]bool{"pike": true, "ritchie": true}
+	for name, theme := range themes {
+		colors := themeColors(theme)
+		got := colors.FocusBackground
+		if !light[name] {
+			assert.Equal(t, term.ColorDefault, got,
+				"%s keeps the look it has without a focus background", name)
+			continue
+		}
+		require.NotEqual(t, term.ColorDefault, got, "%s colours the focus window", name)
+		// The focus window reads as the theme's background highlighted, not
+		// as another colour: a small step brighter. A channel already at 255
+		// has no room to move.
+		fr, fg, fb := got.RGB()
+		br, bg, bb := colors.Default.Bg.RGB()
+		brighter := false
+		for _, step := range []int32{fr - br, fg - bg, fb - bb} {
+			assert.True(t, step >= 0 && step <= 10,
+				"%s steps %d from its background, want 0 to 10 brighter", name, step)
+			brighter = brighter || step > 0
+		}
+		assert.True(t, brighter, "%s is brighter than its background", name)
+	}
+}
+
+func TestBuiltInThemesSidebarShade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("editor:\n  mode: modal\n"), 0o644))
+	cfg, err := ide.Config(path, runeDefaultConfig())
+	require.NoError(t, err)
+	guiCfg, ok, err := getGUIConfig(cfg)
+	require.NoError(t, err)
+	require.True(t, ok)
+	themes := getGUIColorThemes(browsertest.NewMockBrowser(gomock.NewController(t)), guiCfg)
+	require.NotEmpty(t, themes)
+	// gap is the largest difference between the channels of a and b.
+	gap := func(a, b term.Color) int32 {
+		ar, ag, ab := a.RGB()
+		br, bg, bb := b.RGB()
+		return max(ar-br, br-ar, ag-bg, bg-ag, ab-bb, bb-ab)
+	}
+	for name, theme := range themes {
+		def := themeColors(theme).Default
+		shade := idestatus.SidebarShade(def)
+		require.NotEqual(t, term.ColorDefault, shade, "%s shades its inbox's sidebar", name)
+		gray, ok := theme.Colors[term.ColorGray.Tcell()]
+		require.True(t, ok, "%s names its gray", name)
+		for _, other := range []struct {
+			what  string
+			color term.Color
+		}{
+			{"the window's background", def.Bg},
+			{"the selected card's and muted text's gray", term.FromTcellColor(gray)},
+			{"the text", def.Fg},
+		} {
+			assert.GreaterOrEqual(t, gap(shade, other.color), int32(8),
+				"%s's sidebar, %s, stands apart from %s, %s", name, shade, other.what, other.color)
+		}
 	}
 }
 

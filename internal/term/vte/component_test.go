@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -32,7 +33,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
@@ -1213,6 +1213,142 @@ func ptyOutput(pty *workspacetest.File) string {
 	return sb.String()
 }
 
+func TestComponentShellMark(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		desc   string
+		output string
+		want   vteparser.ShellMark
+	}{
+		{desc: "a program that sent no mark has none"},
+		{desc: "a shell without integration has none", output: "$ ls\r\n"},
+		{desc: "a prompt starts", output: "\x1b]133;A\x07$ ",
+			want: vteparser.ShellMarkPromptStart},
+		{desc: "a new command's prompt starts a prompt", output: "\x1b]133;N\x07",
+			want: vteparser.ShellMarkPromptStart},
+		{desc: "a continuation prompt starts a prompt", output: "\x1b]133;P;k=s\x07",
+			want: vteparser.ShellMarkPromptStart},
+		{desc: "a prompt ends", output: "\x1b]133;A\x07$ \x1b]133;B\x07",
+			want: vteparser.ShellMarkPromptEnd},
+		{desc: "a command's output starts", output: "\x1b]133;B\x07ls\r\n\x1b]133;C\x07",
+			want: vteparser.ShellMarkCommandStart},
+		{desc: "the command's output keeps its mark", output: "\x1b]133;C\x07a\r\nb\r\n",
+			want: vteparser.ShellMarkCommandStart},
+		{desc: "a command ends", output: "\x1b]133;C\x07done\r\n\x1b]133;D;0\x07",
+			want: vteparser.ShellMarkCommandEnd},
+		{desc: "the last mark is kept", output: "\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07",
+			want: vteparser.ShellMarkPromptStart},
+		{desc: "a mark ended by ST is read", output: "\x1b]133;C\x1b\\",
+			want: vteparser.ShellMarkCommandStart},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+			comp, err := NewComponent(&testExecutor{}, &testExecutor{},
+				&mockTabManager{}, DefaultConfig())
+			require.NoError(t, err)
+			require.NoError(t, comp.Resize(10, 3))
+			comp.parser.AdvanceBytes([]byte(tc.output))
+			assert.Equal(t, tc.want, comp.ShellMark())
+		})
+	}
+}
+
+func TestComponentShellCommand(t *testing.T) {
+	t.Parallel()
+	const (
+		prompt  = "\x1b]133;A\x07$ \x1b]133;B\x07"
+		command = "\x1b]133;C\x07"
+		done    = "\x1b]133;D;0\x07"
+		working = "\x1b]7501;state=working\x1b\\"
+		cleared = "\x1b]7501;state=clear\x1b\\"
+	)
+	cases := []struct {
+		desc         string
+		output       string
+		wantSeq      uint64
+		wantRunning  bool
+		wantReported bool
+	}{
+		{desc: "a shell without marks runs nothing", output: "$ ls\r\n" + working},
+		{desc: "the prompt runs nothing", output: prompt},
+		{desc: "a command runs", output: prompt + command, wantSeq: 1, wantRunning: true},
+		{desc: "a command ends", output: prompt + command + done, wantSeq: 1},
+		{desc: "the next command is another", output: prompt + command + done + prompt + command,
+			wantSeq: 2, wantRunning: true},
+		{desc: "its program reports a status", output: prompt + command + working,
+			wantSeq: 1, wantRunning: true, wantReported: true},
+		{desc: "clearing the status keeps that it reported", output: prompt + command + working + cleared,
+			wantSeq: 1, wantRunning: true, wantReported: true},
+		{desc: "a status before the command is not its", output: working + prompt + command,
+			wantSeq: 1, wantRunning: true},
+		{desc: "the next command reported none", output: prompt + command + working + done + prompt + command,
+			wantSeq: 2, wantRunning: true},
+		{desc: "a reset keeps counting commands", output: prompt + command + "\x1bc" + prompt + command,
+			wantSeq: 2, wantRunning: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+			comp, err := NewComponent(&testExecutor{}, &testExecutor{},
+				&mockTabManager{}, DefaultConfig())
+			require.NoError(t, err)
+			require.NoError(t, comp.Resize(10, 3))
+			comp.parser.AdvanceBytes([]byte(tc.output))
+			seq, running, reported := comp.ShellCommand()
+			assert.Equal(t, tc.wantSeq, seq)
+			assert.Equal(t, tc.wantRunning, running)
+			assert.Equal(t, tc.wantReported, reported)
+		})
+	}
+}
+
+func TestComponentForegroundProcessGroup(t *testing.T) {
+	t.Parallel()
+	errHost := errors.New("host unreachable")
+	cases := []struct {
+		desc string
+		// answer is what the host of the pty tells.
+		pgrp    int
+		err     error
+		closed  bool
+		want    int
+		wantErr error
+		// wantAsked is whether the host was asked.
+		wantAsked bool
+	}{
+		{desc: "the host tells", pgrp: 77, want: 77, wantAsked: true},
+		{desc: "a host that cannot tell fails", err: errors.ErrUnsupported,
+			wantErr: errors.ErrUnsupported, wantAsked: true},
+		{desc: "the host's failure is passed on", err: errHost, wantErr: errHost, wantAsked: true},
+		{desc: "a closed terminal asks nothing", pgrp: 77, closed: true, wantErr: os.ErrClosed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+			var asked []workspaceapi.Pty
+			shell := &pidExecutor{startedPid: 4242, foreground: func(p workspaceapi.Pty) (int, error) {
+				asked = append(asked, p)
+				return tc.pgrp, tc.err
+			}}
+			comp, err := NewComponent(shell, shell, &mockTabManager{}, DefaultConfig())
+			require.NoError(t, err)
+			pty := comp.pty
+			if tc.closed {
+				require.NoError(t, comp.Close())
+			}
+			got, err := comp.ForegroundProcessGroup()
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.want, got)
+			if !tc.wantAsked {
+				assert.Empty(t, asked)
+				return
+			}
+			assert.Equal(t, []workspaceapi.Pty{pty}, asked, "the host is asked of the terminal's own pty")
+		})
+	}
+}
+
 // liveDraw is what Draw paints when no synchronized update holds it.
 func liveDraw(comp *Component) string {
 	w := term.NewStringWriter(comp.width, comp.height)
@@ -1881,12 +2017,21 @@ func TestComponentRestoreFromSnapshotCursorWithScrollback(t *testing.T) {
 type pidExecutor struct {
 	testExecutor
 	startedPid workspaceapi.Pid
+	// foreground answers ForegroundProcessGroup; nil cannot tell.
+	foreground func(workspaceapi.Pty) (int, error)
 }
 
 func (e *pidExecutor) StartCommand(
 	context.Context, workspaceapi.Cmd,
 ) (workspaceapi.Pid, error) {
 	return e.startedPid, nil
+}
+
+func (e *pidExecutor) ForegroundProcessGroup(p workspaceapi.Pty) (int, error) {
+	if e.foreground == nil {
+		return 0, errors.ErrUnsupported
+	}
+	return e.foreground(p)
 }
 
 func (*pidExecutor) LookPath(context.Context, string, string) (string, error) {
@@ -2037,6 +2182,11 @@ func TestHandlerExitStatus(t *testing.T) {
 					"the terminal reported its exit before the status arrived")
 				require.Empty(t, h.tm.exits(),
 					"the terminal asked to be dropped before the status arrived")
+				select {
+				case <-h.handler.Component().Exited():
+					t.Fatal("the status was final before it arrived")
+				default:
+				}
 			}
 			if tc.closeWaiting {
 				require.NoError(t, h.handler.Close())
@@ -2061,6 +2211,11 @@ func TestHandlerExitStatus(t *testing.T) {
 			assert.Equal(t, tc.wantExitErr, h.handler.ExitErr())
 			assert.Equal(t, []error{tc.wantExitErr}, h.tm.exits(),
 				"the terminal must ask to be dropped once, with its status final")
+			select {
+			case <-h.handler.Component().Exited():
+			case <-time.After(5 * time.Second):
+				t.Fatal("the status is final but Exited was never closed")
+			}
 			assert.True(t, h.pub.sawEventNone(),
 				"the terminal must wake the event loop once it exited")
 			if tc.watched {
@@ -2097,7 +2252,7 @@ func newExitStatusHarness(t *testing.T, watched bool) *exitStatusHarness {
 		cfg.Watcher = workspaceapi.ChanProcessWatcher(h.watched)
 	}
 	exe := workspacetest.NewPtyExecutor()
-	handler, err := NewHandler(h.pub, discardNotifications{}, exe, exe, h.tm, cfg)
+	handler, err := NewHandler(h.pub, nopNotifications{}, exe, exe, h.tm, cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handler.Close() })
 	h.handler = handler
@@ -2162,8 +2317,6 @@ func (p *exitStatusPublisher) sawEventNone() bool {
 	defer p.mu.Unlock()
 	return p.none
 }
-
-type discardNotifications struct{}
 
 func TestHandlerPointerLeaves(t *testing.T) {
 	t.Parallel()
@@ -2252,7 +2405,7 @@ func newLeaveHarness(t *testing.T, modal bool, output string) (*Handler, *worksp
 	cfg.Modal = modal
 	cfg.WidthHint, cfg.HeightHint = 60, 15
 	exe := workspacetest.NewPtyExecutor()
-	h, err := NewHandler(&exitStatusPublisher{}, discardNotifications{}, exe, exe, &mockTabManager{}, cfg)
+	h, err := NewHandler(&exitStatusPublisher{}, nopNotifications{}, exe, exe, &mockTabManager{}, cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = h.Close() })
 	var proc *workspacetest.Process
@@ -2273,24 +2426,6 @@ func newLeaveHarness(t *testing.T, modal bool, output string) (*Handler, *worksp
 	return h, proc
 }
 
-func (discardNotifications) Notify(
-	browserapi.NotificationLevel, string, ...any,
-) (string, error) {
-	return "", nil
-}
-
-func (discardNotifications) NotifyOnce(
-	browserapi.NotificationLevel, string, ...any,
-) (string, error) {
-	return "", nil
-}
-
-func (discardNotifications) UpdateNotificationProgress(
-	string, string, int64, int64,
-) error {
-	return nil
-}
-
 func TestComponentClipboardAccess(t *testing.T) {
 	cfg := DefaultConfig()
 	assert.Equal(t, ClipboardAccess{Write: true}, cfg.ClipboardAccess,
@@ -2308,4 +2443,74 @@ func TestComponentClipboardAccess(t *testing.T) {
 
 	reply := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("secret")) + "\x07"
 	assert.Equal(t, reply+reply, ptyOutput(pty), "a reset must keep the access")
+}
+
+// batchFile is a pty master that hands out output as a BatchReader: each
+// batch a test puts is what one ReadBatch returns, however large.
+type batchFile struct {
+	*pipeFile
+	batches chan []byte
+}
+
+func (f *batchFile) Fd() uintptr { return 0 }
+
+func (f *batchFile) ReadBatch() ([]byte, error) {
+	batch, ok := <-f.batches
+	if !ok {
+		return nil, io.EOF
+	}
+	return batch, nil
+}
+
+type batchTerminal struct {
+	*pipeTerminal
+	file *batchFile
+}
+
+func (p *batchTerminal) NewPty(context.Context) (workspaceapi.Pty, error) {
+	return workspaceapi.Pty{Master: p.file, Slave: pipeSlave{p.file.pipeFile}}, nil
+}
+
+func TestRunParsesEachBatchWhole(t *testing.T) {
+	t.Parallel()
+
+	file := &batchFile{pipeFile: newPipeFile(t), batches: make(chan []byte)}
+	pt := &batchTerminal{pipeTerminal: &pipeTerminal{pty: file.pipeFile}, file: file}
+	cfg := DefaultConfig()
+	cfg.WidthHint, cfg.HeightHint = 80, 24
+	comp, err := NewComponent(pt, pt, nopTabManager{}, cfg)
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	var fed []int
+	comp.TeeStream(func(batch []byte) {
+		mu.Lock()
+		fed = append(fed, len(batch))
+		mu.Unlock()
+	})
+	done := make(chan error, 1)
+	go debug.CapturePanicReport(func() {
+		done <- comp.Run(dropEventPublisher{make(chan struct{}, 1)})
+	})
+	t.Cleanup(func() { _ = comp.Close() })
+
+	// Far larger than any read buffer, so a reader that split batches
+	// would feed the parser more than once.
+	big := []byte(strings.Repeat("x", 256<<10) + "\r\n")
+	sizes := []int{len(big), 1, 5}
+	file.batches <- big
+	file.batches <- []byte("y")
+	file.batches <- []byte("z\x1b[0m")
+	close(file.batches)
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, io.EOF)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run loop did not end with the batches")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, sizes, fed, "each batch is one feed")
+	assert.True(t, comp.IsComplete())
 }

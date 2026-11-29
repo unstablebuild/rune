@@ -41,3 +41,7 @@ func (e ebitenInputManager) CursorPosition() (int, int) {
 func (e ebitenInputManager) IsMouseButtonPressed(button ebiten.MouseButton) bool {
 	return ebiten.IsMouseButtonPressed(button)
 }
+
+func (e ebitenInputManager) IsWindowHovered() bool {
+	return ebiten.IsWindowHovered()
+}

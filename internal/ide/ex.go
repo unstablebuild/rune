@@ -75,7 +75,8 @@ import (
 	tterm "unstable.build/rune/internal/term"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
-	"unstable.build/rune/internal/term/vte/vtereservoir"
+	"unstable.build/rune/internal/term/vte/vteclient"
+	"unstable.build/rune/internal/term/vte/vteregistry"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/cmdenv"
 	"unstable.build/rune/internal/text/exoeditor"
@@ -155,36 +156,33 @@ type ex struct {
 	executor           *currentExecutor
 	extensionsExecutor *workspaceshell.Executor
 	storage            storageapi.Service
-	// terminalStorage holds saved terminal sessions, whose snapshots
-	// are too large to share a partition with anything that is listed.
-	// It is opened on first use and released by Close: a firstmover
-	// partition caches backend handles once resolved.
-	terminalStorage          storageapi.Service
-	workspaceURI             workspaceapi.URI
-	closed                   bool
-	home                     bool
-	reservoir                *vtereservoir.Facility
-	initialReservoirCapacity int
-	container                *notifications.Container
-	notifications            browserapi.Notifications
-	emulatorConfig           vte.Config
-	newEmulatorHandler       func([]string) (vtereservoir.VTE, error)
-	tm                       browser.TabManager
-	tabAliases               *tabNameAliaser
-	statusWindows            map[string]browser.Window
-	newPluginHandler         func(int, ...string) (pluginHandler, error)
-	workspace                workspace.Workspace
-	terminal                 *asyncTerminal
-	tasks                    *idetask.Manager
-	dispatchOnPreview        map[string]previewFunc
-	filepathCompleter        command.Completer
-	sequencer                thandler.Sequencer
-	publishEvent             func(term.Event) bool
-	cancelPartialReissue     func()
-	ctxPartialReissue        context.Context
-	reissueEvent             term.Event
-	cmd                      *command.Prompt
-	syncCommandPrompt        bool
+	workspaceURI       workspaceapi.URI
+	closed             bool
+	home               bool
+	// terminals keeps the workspace's terminals, which outlive the tabs
+	// that show them.
+	terminals      *terminalSessions
+	container      *notifications.Container
+	notifications  browserapi.Notifications
+	emulatorConfig vte.Config
+	// newEmulatorHandler opens a terminal. Tests replace it.
+	newEmulatorHandler   func([]string) (vte.View, error)
+	tm                   browser.TabManager
+	tabAliases           *tabNameAliaser
+	statusWindows        map[string]browser.Window
+	newPluginHandler     func(int, ...string) (pluginHandler, error)
+	workspace            workspace.Workspace
+	terminal             *asyncTerminal
+	tasks                *idetask.Manager
+	dispatchOnPreview    map[string]previewFunc
+	filepathCompleter    command.Completer
+	sequencer            thandler.Sequencer
+	publishEvent         func(term.Event) bool
+	cancelPartialReissue func()
+	ctxPartialReissue    context.Context
+	reissueEvent         term.Event
+	cmd                  *command.Prompt
+	syncCommandPrompt    bool
 	// editorPrefix is the previous key if the editor consumed it even
 	// though it starts a sequence binding. A modal editor can open a
 	// pending command of its own with such a key, as Helix's g menu
@@ -250,7 +248,7 @@ type ex struct {
 	isPromptDispatch bool
 	macro            macroRecorder
 
-	companionTerminal    vtereservoir.VTE
+	companionTerminal    vte.View
 	companionTerminalWin browser.Window
 	companionConsole     *ideconsole.Handler
 	companionConsoleURI  workspaceapi.URI
@@ -269,12 +267,15 @@ type ex struct {
 	bgCancel            context.CancelFunc
 	runInFlight         *aliasRun
 	runQueue            []queuedDispatch
-	// asyncVTELoads tracks in-flight asyncVTE and asyncPlugin factory
-	// goroutines. Test-only synchronization point.
-	asyncVTELoads sync.WaitGroup
+	// asyncPluginLoads tracks in-flight asyncPlugin factory goroutines.
+	// Test-only synchronization point.
+	asyncPluginLoads sync.WaitGroup
 	// defAttr holds the live theme default attributes so the grayscale
 	// command-prompt dim writer resolves a ColorDefault foreground.
 	defAttr term.Attributes
+	// themeFocusBg is the live theme's focus background colour, which
+	// focusBackground falls back to, or term.ColorDefault for none.
+	themeFocusBg term.Color
 }
 
 type commandObserver interface {
@@ -409,41 +410,34 @@ func (e *ex) init(
 		e.sched, extensionHandleWait)
 	e.editorObserver.onResourceOpener = e.pendingTabs.reopenAsync
 	e.tabAliases = newTabNameAliaser(tm, e.sched)
-	e.tm = failedTerminalKeeper{tabNameAliaser: e.tabAliases, e: e}
+	tabs := failedTerminalKeeper{tabNameAliaser: e.tabAliases, keep: e.keepFailedTerminalTab}
+	e.tm = tabs
 	e.comp.SubscribeWindow((*windowSubscriber)(e))
-	if initialVTECapacity != 0 {
-		e.initialReservoirCapacity = initialVTECapacity
-		e.reservoir = vtereservoir.New(e.Browser(), e.Browser(),
-			e.terminal, e.executor, e.tm, e.emulatorConfig, initialVTECapacity)
+	sessionsCfg := terminalSessionsConfig{
+		Ctx: e.bgCtx, Publisher: e.Browser(), Notifications: e.notifications,
+		Terminal: e.terminal, VTE: e.emulatorConfig, ReservoirCapacity: initialVTECapacity,
 	}
-	newEmulator := func(cmdAndArgs []string) (
-		vtereservoir.VTE, error,
-	) {
-		if e.reservoir != nil && argsMatchEmulatorShell(cmdAndArgs, e.emulatorConfig.CommandAndArgs) {
-			e.log(log.TraceLevel, "getting vte instance from reservoir")
-			return e.reservoir.Get()
-		}
-		cfg := e.emulatorConfig
-		if len(cmdAndArgs) != 0 {
-			cfg.CommandAndArgs = cmdAndArgs
-		}
-		v, err := vte.NewHandler(e.Browser(), e.Browser(),
-			e.terminal, e.executor, e.tm, cfg)
-		if err != nil {
-			return nil, err
-		}
-		return vteAdapter{v}, nil
+	var vtes vte.Host
+	if peer, ok := m.Peer(); ok {
+		// The peer serving the workspace owns its terminals, which
+		// outlive this process: this process shows replicas of them,
+		// and keeps none warm.
+		vtes = vteclient.New(peer, e.Browser(), e.notifications, e.tm, vteclient.Config{
+			VTE: e.emulatorConfig, Machine: uri.Host(),
+		})
+		sessionsCfg.ReservoirCapacity = 0
+		sessionsCfg.Durable = true
+	} else {
+		vtes = vteregistry.New(e.Browser(), e.Browser(), e.terminal, e.executor, e.tm,
+			vteregistry.Config{VTE: e.emulatorConfig})
 	}
-	e.newEmulatorHandler = func(cmdAndArgs []string) (
-		vtereservoir.VTE, error,
-	) {
-		// Spawns can block on transport RPCs (reservoir warm-up
-		// waits, NewPty/StartCommand); run them off the event loop
-		// behind a placeholder so the UI stays responsive even when
-		// the workspace transport is slow or wedged.
-		return newAsyncVTE(e, func() (vtereservoir.VTE, error) {
-			return newEmulator(cmdAndArgs)
-		}), nil
+	e.terminals = newTerminalSessions(vtes, tabs, sessionsCfg)
+	// Spawns can block on transport RPCs (reservoir warm-up waits,
+	// NewPty/StartCommand); they run off the event loop behind a
+	// placeholder so the UI stays responsive even when the workspace
+	// transport is slow or wedged.
+	e.newEmulatorHandler = func(cmdAndArgs []string) (vte.View, error) {
+		return e.terminals.open(cmdAndArgs), nil
 	}
 	pluginOpts := []plugin.Option{
 		plugin.WithVTEConfig(e.emulatorConfig),
@@ -522,12 +516,7 @@ func (e *ex) setExecutor(
 	e.executor.set(exe)
 	e.wsExecutor = wsExec
 	e.extensionsExecutor = extExec
-	if e.reservoir != nil {
-		_ = e.reservoir.Close()
-		e.reservoir = vtereservoir.New(e.Browser(), e.Browser(),
-			e.terminal, e.executor, e.tm, e.emulatorConfig,
-			e.initialReservoirCapacity)
-	}
+	e.terminals.resetReservoir()
 }
 
 func (e *ex) completeReadFile(
@@ -630,12 +619,15 @@ func (e *ex) doInit(
 
 	e.cleanPartialReissueState()
 	cmdBrowserCfg := e.config.Config
+	cmdBrowserCfg.WindowManagerConfig = e.promptWindowManager(cmdBrowserCfg.WindowManagerConfig)
 	if cmdBrowserCfg.WindowManagerConfig.Frame {
 		wmOriginY := 2
 		if cmdBrowserCfg.TabBarHeight != 0 {
 			wmOriginY = cmdBrowserCfg.TabBarHeight - 1
 		}
 		cmdBrowserCfg.WindowManagerConfig.Frame = false
+		// The prompt draws its frame itself, over what is under it.
+		cmdBrowserCfg.WindowManagerConfig.FloatingOwnBorder = true
 		cmdBrowserCfg.TabBarHeight = wmOriginY
 	}
 	e.cmdV.C = browser.NewComponent(cmdBrowserCfg)
@@ -871,7 +863,8 @@ func (e *ex) tabclose(_ context.Context, args ...string) error {
 
 // closeWindowContent closes what win shows as tabclose closes what the
 // focused window shows: it hides the companion terminal and the file
-// explorer, and asks before discarding changes pending to be written.
+// explorer, asks whether to detach or terminate a terminal running a
+// program, and asks before discarding changes pending to be written.
 func (e *ex) closeWindowContent(win browser.Window) error {
 	b := e.comp.Browser()
 	if sameWindow(win, e.companionTerminalWin) {
@@ -881,13 +874,19 @@ func (e *ex) closeWindowContent(win browser.Window) error {
 		e.closeFileExplorerWindow()
 		return nil
 	}
+	if av, ok := terminalViewIn(win); ok {
+		e.closeTerminalViews([]*asyncVTE{av})
+		return nil
+	}
 	content, err := win.Content()
 	if err != nil {
 		return fmt.Errorf("get window content: %w", err)
 	}
 	tab, isTab := content.(*browser.Tab)
 	if !isTab && win.IsFloating() {
-		// Its content only lives in this window, so no tab may take its place.
+		// Content that is not a tab is closed once swapped out, so it lives
+		// only in this window: close the window rather than fill a floating
+		// window with a free tab.
 		return win.Close()
 	}
 	if isTab && e.tabIsDirty(tab) {
@@ -914,9 +913,14 @@ func sameWindow(a, b browser.Window) bool {
 }
 
 // closeTabFromIcon closes tab like tabclose closes the one in focus,
-// asking first when it has changes pending to be written.
+// asking first when it has changes pending to be written or shows a
+// terminal running a program.
 func (e *ex) closeTabFromIcon(tab *browser.Tab) {
 	b := e.comp.Browser()
+	if av, ok := tab.Handler().(*asyncVTE); ok {
+		e.closeTerminalViews([]*asyncVTE{av})
+		return
+	}
 	if e.tabIsDirty(tab) {
 		e.openCloseDirtyTabsPrompt(
 			fmt.Sprintf("File '%s' has changes pending to be written. "+
@@ -932,46 +936,57 @@ func (e *ex) closeTabFromIcon(tab *browser.Tab) {
 }
 
 func (e *ex) tabcloseall(_ context.Context, args ...string) error {
-	b := e.comp.Browser()
 	dirty := e.dirtyTabCount(e.comp.Tabs())
 	if dirty > 0 {
 		e.openCloseDirtyTabsPrompt(
 			fmt.Sprintf("There are %d tabs with changes pending to be written. "+
 				"Close and discard changes?", dirty),
 			func() error {
-				b.RemoveAllTabs()
+				e.closeTabs(e.comp.Tabs())
 				return nil
 			},
 		)
 		return nil
 	}
-	// on focus dispatch to vte.Handler via Close
-	b.RemoveAllTabs()
+	e.closeTabs(e.comp.Tabs())
 	return nil
 }
 
 func (e *ex) tabcloseinactive(_ context.Context, args ...string) error {
-	b := e.comp.Browser()
 	inactive := e.inactiveTabs()
+	if len(inactive) == 0 {
+		return errors.New("no inactive tabs left")
+	}
 	dirty := e.dirtyTabCount(inactive)
 	if dirty > 0 {
 		e.openCloseDirtyTabsPrompt(
 			fmt.Sprintf("There are %d inactive tabs with changes pending to be written. "+
 				"Close and discard changes?", dirty),
 			func() error {
-				if removed := b.RemoveInactiveTabs(); !removed {
-					return errors.New("no inactive tabs left")
-				}
+				e.closeTabs(e.inactiveTabs())
 				return nil
 			},
 		)
 		return nil
 	}
-	if removed := b.RemoveInactiveTabs(); !removed {
-		return errors.New("no inactive tabs left")
-
-	}
+	e.closeTabs(inactive)
 	return nil
+}
+
+// closeTabs closes tabs as tabclose closes one: the tab of a terminal
+// that may be running a program stays until the user detaches or
+// terminates the terminal, and every other tab closes at once.
+func (e *ex) closeTabs(tabs []*browser.Tab) {
+	b := e.comp.Browser()
+	var views []*asyncVTE
+	for _, tab := range tabs {
+		if av, ok := tab.Handler().(*asyncVTE); ok {
+			views = append(views, av)
+			continue
+		}
+		b.RemoveTab(tab)
+	}
+	e.closeTerminalViews(views)
 }
 
 func (e *ex) tabIsDirty(tab *browser.Tab) bool {
@@ -1044,7 +1059,7 @@ func (e *ex) flushCloseIgnoreNonFlushed(_ context.Context, args ...string) error
 	if !ok {
 		return nil
 	}
-	_ = e.flusher.forceFlush(uri, t)
+	_ = e.flusher.forceFlush(uri, t, nil)
 	return nil
 }
 
@@ -1063,73 +1078,73 @@ func (e *ex) flushClose(_ context.Context, args ...string) error {
 	return e.flusher.flushAndThen(uri, t, false /* force */, func() {
 		e.forceExit = false
 		e.exit = true
-	})
+	}, nil)
 }
 
-func (e *ex) flush(ctx context.Context, args ...string) error {
+func (e *ex) flush(ctx context.Context, _ ...string) error {
 	if h, ok := e.fileExplorerHandlerInFocus(); ok {
 		return h.flush()
 	}
-	if h, ok := e.terminalInFocus(); ok {
-		var name string
-		var err error
-		if len(args) == 0 {
-			name, err = e.nextTerminalSessionName(ctx, h)
-		} else {
-			name, err = normalizeTerminalSessionName(args)
-		}
-		if err != nil {
-			return err
-		}
-		return e.saveTerminalSession(ctx, name, h)
-	}
 	uri, t, ok := e.focusTab()
 	if !ok {
 		return textapi.ErrInvalidSave
 	}
-	return e.flusher.flush(uri, t)
+	return e.flusher.flush(uri, t, resultWaiter(ctx))
 }
 
-func (e *ex) forceFlush(ctx context.Context, args ...string) error {
+func (e *ex) forceFlush(ctx context.Context, _ ...string) error {
 	if h, ok := e.fileExplorerHandlerInFocus(); ok {
 		return h.forceFlush()
 	}
-	if h, ok := e.terminalInFocus(); ok {
-		var name string
-		var err error
-		if len(args) == 0 {
-			name, err = e.nextTerminalSessionName(ctx, h)
-		} else {
-			name, err = normalizeTerminalSessionName(args)
-		}
-		if err != nil {
-			return err
-		}
-		return e.saveTerminalSession(ctx, name, h)
-	}
 	uri, t, ok := e.focusTab()
 	if !ok {
 		return textapi.ErrInvalidSave
 	}
-	return e.flusher.forceFlush(uri, t)
+	return e.flusher.forceFlush(uri, t, resultWaiter(ctx))
 }
 
-func (e *ex) flushAll(_ context.Context, args ...string) (ret error) {
-	for _, t := range e.comp.Tabs() {
-		if err := e.flusher.flush(t.URI(), t); err != nil {
-			ret = multierror.Append(ret, err)
-		}
-	}
-	return
+func (e *ex) flushAll(ctx context.Context, _ ...string) error {
+	return e.saveAll(ctx, e.flusher.flush)
 }
 
-func (e *ex) forceFlushAll(_ context.Context, args ...string) (ret error) {
+func (e *ex) forceFlushAll(ctx context.Context, _ ...string) error {
+	return e.saveAll(ctx, e.flusher.forceFlush)
+}
+
+// saveAll saves every tab with save. A caller that waits for the result
+// gets it once every save that started has finished, joined with the
+// errors of those that did not start.
+func (e *ex) saveAll(
+	ctx context.Context,
+	save func(workspaceapi.URI, browserapi.Handler, *textrpc.Waiter) error,
+) error {
+	w := resultWaiter(ctx)
+	var errs error
+	var started []*textrpc.Waiter
 	for _, t := range e.comp.Tabs() {
-		if err := e.flusher.forceFlush(t.URI(), t); err != nil {
-			ret = multierror.Append(ret, err)
+		var tw *textrpc.Waiter
+		if w != nil {
+			tw = &textrpc.Waiter{Ch: make(chan error, 1)}
+		}
+		if err := save(t.URI(), t, tw); err != nil {
+			errs = multierror.Append(errs, err)
+		} else if tw != nil {
+			started = append(started, tw)
 		}
 	}
-	return
+	if len(started) == 0 {
+		return errs
+	}
+	w.Claimed = true
+	go debug.CapturePanicReport(func() {
+		for _, tw := range started {
+			if err := <-tw.Ch; err != nil {
+				errs = multierror.Append(errs, err)
+			}
+		}
+		w.Ch <- errs
+	})
+	return nil
 }
 
 func (e *ex) forcequit(_ context.Context, args ...string) error {
@@ -1155,11 +1170,13 @@ func (e *ex) waitInflight() {
 	}
 }
 
-// waitAsyncVTELoads blocks until every in-flight asyncVTE factory
-// goroutine has delivered its result to the scheduler. Test-only
-// synchronization point, mirroring text.Component.WaitStreamingLoads.
+// waitAsyncVTELoads blocks until every in-flight asyncVTE and
+// asyncPlugin factory goroutine has delivered its result to the
+// scheduler. Test-only synchronization point, mirroring
+// text.Component.WaitStreamingLoads.
 func (e *ex) waitAsyncVTELoads() {
-	e.asyncVTELoads.Wait()
+	e.asyncPluginLoads.Wait()
+	e.terminals.wait()
 }
 
 func (e *ex) dispatchCommand(cmd string, args ...string) (err error) {
@@ -1964,7 +1981,7 @@ func (e *ex) defaultcolors(_ context.Context, args ...string) error {
 	}
 
 	content, _ := e.invokeWindow().Content()
-	emh, ok := content.(vtereservoir.VTE)
+	emh, ok := content.(vte.View)
 	if ok {
 		emh.SetDefaultAttributes(attrs)
 		return nil
@@ -1978,7 +1995,7 @@ func (e *ex) defaultcolors(_ context.Context, args ...string) error {
 		th.SetDefaultAttributes(attrs)
 		return nil
 	}
-	emh, ok = t.Handler().(vtereservoir.VTE)
+	emh, ok = t.Handler().(vte.View)
 	if ok {
 		emh.SetDefaultAttributes(attrs)
 		return nil
@@ -2784,7 +2801,7 @@ func (e *ex) terminalneworsplit(_ context.Context, args ...string) error {
 	}
 	win := e.invokeWindow()
 	content, _ := win.Content()
-	_, vok := content.(vtereservoir.VTE)
+	_, vok := content.(vte.View)
 	_, tok := content.(*browser.Tab)
 	if !vok && !tok {
 		err = win.SetContent(t)
@@ -2796,6 +2813,275 @@ func (e *ex) terminalneworsplit(_ context.Context, args ...string) error {
 		return err
 	}
 	return nil
+}
+
+func (e *ex) terminalInFocus() (vte.View, bool) {
+	return terminalIn(e.invokeWindow())
+}
+
+// terminalIn returns the terminal win shows, in a tab or not.
+func terminalIn(win browser.Window) (vte.View, bool) {
+	content, err := win.Content()
+	if err != nil {
+		return nil, false
+	}
+	switch h := content.(type) {
+	case vte.View:
+		return h, true
+	case *browser.Tab:
+		if s, ok := h.Handler().(vte.View); ok {
+			return s, true
+		}
+	}
+	return nil, false
+}
+
+// terminalViewIn returns the view of a terminal of the workspace that
+// win shows, in a tab or not.
+func terminalViewIn(win browser.Window) (*asyncVTE, bool) {
+	v, _ := terminalIn(win)
+	av, ok := v.(*asyncVTE)
+	return av, ok
+}
+
+// terminalInFocusTab returns the terminal the invoking window shows in
+// a tab, which closing the window's content closes.
+func (e *ex) terminalInFocusTab() (*asyncVTE, error) {
+	h, ok := e.terminalInFocus()
+	if !ok {
+		return nil, errors.New("not a terminal")
+	}
+	av, ok := h.(*asyncVTE)
+	if !ok {
+		return nil, errors.New("not a terminal tab")
+	}
+	return av, nil
+}
+
+func (e *ex) completeTerminals(ctx context.Context, cmd textapi.Command) (
+	iterator.Iterator[string], string, error,
+) {
+	if len(cmd.Args) > 1 {
+		return iterator.FromSlice[string](nil), "", nil
+	}
+	return e.terminals.candidates(ctx), "", nil
+}
+
+// terminalattach shows a terminal of the workspace in a tab of the
+// invoking window, the first detached one when args name none. A
+// terminal another tab shows already gets a view of its own.
+func (e *ex) terminalattach(_ context.Context, args ...string) error {
+	var info vte.Info
+	if len(args) == 0 {
+		infos := e.terminals.list()
+		if len(infos) == 0 || infos[0].Attachments != 0 {
+			return errors.New("no detached terminal")
+		}
+		info = infos[0]
+	} else {
+		var err error
+		if info, err = e.terminals.lookup(args); err != nil {
+			return err
+		}
+	}
+	return e.attachTerminalTab(info, e.invokeWindow())
+}
+
+// attachTerminalTab shows the terminal info describes in a new tab of
+// win.
+func (e *ex) attachTerminalTab(info vte.Info, win browser.Window) error {
+	av := e.terminals.attach(info.ID)
+	title := info.Title
+	if title == "" {
+		title = av.Title()
+	}
+	t, err := e.comp.Tab(av.URI(), e.config.Icons.Terminal, title, av)
+	if err != nil {
+		_ = av.Close()
+		return fmt.Errorf("wm.Tab: %w", err)
+	}
+	tab := t.(*browser.Tab)
+	tab.Subscribe((*tabSubscriber)(e))
+	if err := win.SetContent(tab); err != nil {
+		_ = tab.Close()
+		return err
+	}
+	return nil
+}
+
+// terminaldetach closes the focused terminal's tab and leaves the
+// terminal running.
+func (e *ex) terminaldetach(_ context.Context, _ ...string) error {
+	av, err := e.terminalInFocusTab()
+	if err != nil {
+		return err
+	}
+	av.closeMode = vteCloseDetach
+	e.comp.Browser().RemoveWindowContent(e.invokeWindow())
+	return nil
+}
+
+// terminalclose terminates a terminal of the workspace, the focused one
+// when args name none, asking first when that ends a program or a view
+// of it elsewhere.
+func (e *ex) terminalclose(_ context.Context, args ...string) error {
+	if len(args) == 0 {
+		av, err := e.terminalInFocusTab()
+		if err != nil {
+			return err
+		}
+		win := e.invokeWindow()
+		closeTab := func() error {
+			// The window may show something else by the time it is
+			// closed.
+			if v, ok := terminalIn(win); !ok || v != av {
+				return nil
+			}
+			av.closeMode = vteCloseDelete
+			e.comp.Browser().RemoveWindowContent(win)
+			return nil
+		}
+		info, ok := e.terminals.info(av.ID())
+		if !ok {
+			return closeTab()
+		}
+		e.terminals.liveness(info.ID, func(l vte.Liveness) {
+			if warning := terminalCloseWarning(info, 1, l); warning != "" {
+				e.openCloseDirtyTabsPrompt(warning, closeTab)
+				return
+			}
+			_ = closeTab()
+		})
+		return nil
+	}
+	info, err := e.terminals.lookup(args)
+	if err != nil {
+		return err
+	}
+	end := func() error { return e.terminals.remove(info.ID) }
+	e.terminals.liveness(info.ID, func(l vte.Liveness) {
+		if warning := terminalCloseWarning(info, 0, l); warning != "" {
+			e.openCloseDirtyTabsPrompt(warning, end)
+			return
+		}
+		if err := end(); err != nil {
+			_, _ = e.notifications.Notify(browserapi.LevelError, "close terminal: %v", err)
+		}
+	})
+	return nil
+}
+
+// closeTerminalViews closes the tabs and windows that show views, views
+// of terminals of the workspace. The last views of a terminal that may
+// be running a program close once the user chooses to detach or to
+// terminate it, and any other view closes at once.
+func (e *ex) closeTerminalViews(views []*asyncVTE) {
+	var ids []vte.ID
+	for _, t := range e.lastViews(views) {
+		ids = append(ids, t.info.ID)
+	}
+	if len(ids) == 0 {
+		e.askTerminalsClose(views, nil)
+		return
+	}
+	e.terminals.livenessOf(ids, func(ls map[vte.ID]vte.Liveness) {
+		e.askTerminalsClose(views, ls)
+	})
+}
+
+// askTerminalsClose closes views as closeTerminalViews does, where ls
+// tells what their terminals run. A terminal ls does not tell of may be
+// running a program.
+func (e *ex) askTerminalsClose(views []*asyncVTE, ls map[vte.ID]vte.Liveness) {
+	var (
+		asked   []*asyncVTE
+		infos   []vte.Info
+		running []vte.Liveness
+	)
+	// Views may have closed, other views attached, or terminals ended
+	// while ls was told.
+	for _, t := range e.lastViews(views) {
+		if l := ls[t.info.ID]; l != vte.LivenessIdle {
+			asked = append(asked, t.views...)
+			infos = append(infos, t.info)
+			running = append(running, l)
+		}
+	}
+	for _, av := range views {
+		if !slices.Contains(asked, av) {
+			e.removeView(av, vteCloseAuto)
+		}
+	}
+	if len(asked) > 0 {
+		e.openTerminalClosePrompt(terminalDetachQuestion(infos, running), asked)
+	}
+}
+
+// closingTerminal is a terminal whose every view is closing.
+type closingTerminal struct {
+	info  vte.Info
+	views []*asyncVTE
+}
+
+// lastViews returns the terminals that closing views leaves without a
+// view, in the order of views.
+func (e *ex) lastViews(views []*asyncVTE) []closingTerminal {
+	var ret []closingTerminal
+	for _, av := range views {
+		info, ok := e.terminalOf(av)
+		if !ok {
+			continue
+		}
+		i := slices.IndexFunc(ret, func(t closingTerminal) bool { return t.info.ID == info.ID })
+		if i < 0 {
+			i = len(ret)
+			ret = append(ret, closingTerminal{info: info})
+		}
+		ret[i].views = append(ret[i].views, av)
+	}
+	return slices.DeleteFunc(ret, func(t closingTerminal) bool {
+		return t.info.Attachments > len(t.views)
+	})
+}
+
+// terminalOf describes the terminal av shows, which is false while av
+// loads, once it closed, and once the terminal is gone.
+func (e *ex) terminalOf(av *asyncVTE) (vte.Info, bool) {
+	if av.real == nil || av.closed {
+		return vte.Info{}, false
+	}
+	return e.terminals.info(av.ID())
+}
+
+// removeView closes the tab or the window that shows av, which leaves
+// the terminal of av as mode tells. A view nothing shows any longer is
+// left as it is.
+func (e *ex) removeView(av *asyncVTE, mode vteCloseMode) {
+	b := e.comp.Browser()
+	for _, tab := range b.Tabs() {
+		if tab.Handler() == av {
+			av.closeMode = mode
+			b.RemoveTab(tab)
+			return
+		}
+	}
+	var win browser.Window
+	b.IterateWindows(func(w browser.Window) {
+		if content, err := w.Content(); err == nil && content == av {
+			win = w
+		}
+	})
+	if win == nil {
+		return
+	}
+	av.closeMode = mode
+	if !win.IsFloating() {
+		b.RemoveWindowContent(win)
+		return
+	}
+	if err := win.Close(); err != nil {
+		_, _ = e.notifications.Notify(browserapi.LevelError, "close window: %v", err)
+	}
 }
 
 func (e *ex) panic(_ context.Context, args ...string) error {
@@ -3183,17 +3469,32 @@ func (e *ex) handleEvent(ev term.Event) (
 }
 
 func (e *ex) resetCommandList(cmd *command.Prompt) {
+	cmd.Reset(e.commandList())
+}
+
+// commandList returns what the command prompt lists, sorted by name. An
+// alias named like a command takes its place, as it does on dispatch.
+func (e *ex) commandList() []command.Manual {
 	// commands can be registered dynamicall via Editor.Register:
 	// compile a new list every time we switch to command mode
-	commands := e.comp.Commands()
-	for i, c := range commands {
-		commands[i].RawArgs = e.rawArgsCommands[c.Name]
+	aliases := e.aliasExpander.Aliases()
+	shadowed := make(map[string]bool, len(aliases))
+	for _, a := range aliases {
+		shadowed[a.Name] = true
 	}
-	commands = append(commands, e.aliasExpander.Aliases()...)
+	var commands []command.Manual
+	for _, c := range e.comp.Commands() {
+		if shadowed[c.Name] {
+			continue
+		}
+		c.RawArgs = e.rawArgsCommands[c.Name]
+		commands = append(commands, c)
+	}
+	commands = append(commands, aliases...)
 	sort.Slice(commands, func(i, j int) bool {
 		return commands[i].Name < commands[j].Name
 	})
-	cmd.Reset(commands)
+	return commands
 }
 
 func (e *ex) openCommandPrompt() {
@@ -3360,9 +3661,7 @@ func (e *ex) Resize(width, height int) {
 	e.height = height
 	e.width = width
 	e.tasks.SetMaxWidthHeight(width, height)
-	if e.reservoir != nil {
-		e.reservoir.Resize(width, height)
-	}
+	e.terminals.resize(width, height)
 	e.container.Resize(width, height)
 	// if a top bar is added we don't reposition
 	// command window until the next resize, but that's
@@ -3392,13 +3691,21 @@ func (e *ex) Draw(w term.Writer) {
 	}
 }
 
-// setDefaultAttr stores the live theme default attributes and forwards
-// them to the browser window manager so grayscale dimming (both the
+// setThemeColors stores the live theme colours. The default attributes go
+// to the browser window manager so grayscale dimming (both the
 // unfocused-window path and the command prompt) resolves a ColorDefault
-// foreground against the current theme.
-func (e *ex) setDefaultAttr(attr term.Attributes) {
-	e.defAttr = attr
-	e.comp.Browser().SetDefaultAttr(attr)
+// foreground against the current theme. The focus background colour
+// restyles the focus window and the command prompt where the config sets
+// no focus background.
+func (e *ex) setThemeColors(c ThemeColors) {
+	e.defAttr = c.Default
+	e.comp.Browser().SetDefaultAttr(c.Default)
+	if c.FocusBackground == e.themeFocusBg {
+		return
+	}
+	e.themeFocusBg = c.FocusBackground
+	e.comp.Browser().SetBackgrounds(e.config.Config.WindowManagerConfig.Background, e.focusBackground())
+	e.cmdV.C.SetBackgrounds(e.promptBackground(), nil)
 }
 
 func (e *ex) drawCmdPrompt(w term.Writer) {
@@ -3406,6 +3713,12 @@ func (e *ex) drawCmdPrompt(w term.Writer) {
 	// can pass a DimWriter below and dim everything.
 	prev := e.comp.SetDim(false)
 	defer e.comp.SetDim(prev)
+	// The prompt takes the focus background, so no window under it
+	// keeps the look of the focus.
+	if e.promptTakesFocusBackground() {
+		prev := e.comp.SetFocusStyle(false)
+		defer e.comp.SetFocusStyle(prev)
+	}
 
 	if e.config.Config.Dim {
 		if e.config.Config.BW {
@@ -3517,11 +3830,6 @@ func (e *ex) Close() (ret error) {
 	if err := e.comp.Close(); err != nil {
 		ret = multierror.Append(ret, err)
 	}
-	if e.reservoir != nil {
-		if err := e.reservoir.Close(); err != nil {
-			ret = multierror.Append(ret, err)
-		}
-	}
 	if e.cancelPartialReissue != nil {
 		e.cancelPartialReissue()
 		e.cleanPartialReissueState()
@@ -3530,6 +3838,9 @@ func (e *ex) Close() (ret error) {
 	if e.companionTerminal != nil {
 		_ = e.companionTerminal.Close()
 		e.companionTerminal = nil
+	}
+	if err := e.terminals.close(); err != nil {
+		ret = multierror.Append(ret, err)
 	}
 	if e.companionConsole != nil {
 		_ = e.companionConsole.Close()
@@ -3563,12 +3874,6 @@ func (e *ex) Close() (ret error) {
 	}
 	if err := e.container.Close(); err != nil {
 		ret = multierror.Append(ret, err)
-	}
-	if e.terminalStorage != nil {
-		if err := e.terminalStorage.Close(); err != nil {
-			ret = multierror.Append(ret, err)
-		}
-		e.terminalStorage = nil
 	}
 	return ret
 }
@@ -3619,12 +3924,65 @@ func (e *ex) restyle(s hudStyle, images, statusBarImages map[string]image.Image)
 			g.Reload(images)
 		}
 	}
-	e.comp.Browser().Restyle(s.browser)
-	e.cmdV.C.Restyle(s.browser)
+	style := s.browser
+	style.WindowManager.FocusBackground = e.focusBackground()
+	e.comp.Browser().Restyle(style)
+	cmdStyle := style
+	cmdStyle.WindowManager = e.promptWindowManager(cmdStyle.WindowManager)
+	e.cmdV.C.Restyle(cmdStyle)
 	e.container.Restyle(s.notifications)
 	if e.statusBars != nil {
 		e.statusBars.Restyle(s.statusBar, statusBarImages)
 	}
+}
+
+// focusBackground returns the background of the window holding the focus
+// style: the config's focus background, or else, while the theme has a
+// focus background colour, the normal background in that colour, or else
+// nil for the normal background. So a theme colours the focus window
+// only when the config sets none of the focus background keys.
+func (e *ex) focusBackground() *tcomponent.WindowBackground {
+	wm := e.config.Config.WindowManagerConfig
+	if wm.FocusBackground != nil || e.themeFocusBg == term.ColorDefault {
+		return wm.FocusBackground
+	}
+	bg := wm.Background
+	bg.Attr.Bg = e.themeFocusBg
+	return &bg
+}
+
+// promptWindowManager returns cfg for the browser of the command prompt,
+// whose window draws promptBackground.
+func (e *ex) promptWindowManager(cfg thandler.WindowManagerConfig) thandler.WindowManagerConfig {
+	cfg.Background = e.promptBackground()
+	cfg.FocusBackground = nil
+	return cfg
+}
+
+// promptBackground returns the background of the command prompt's window:
+// the colours of the focus background, without its images, and no
+// background without one.
+func (e *ex) promptBackground() tcomponent.WindowBackground {
+	var bg tcomponent.WindowBackground
+	if fb := e.focusBackground(); fb != nil {
+		bg.Attr = fb.Attr
+	}
+	return bg
+}
+
+// promptTakesFocusBackground reports whether the command prompt takes
+// the colours of the focus background, as promptBackground gives them.
+func (e *ex) promptTakesFocusBackground() bool {
+	return e.promptBackground().Attr != (term.Attributes{})
+}
+
+// promptInside returns the colour inside the command prompt's frame:
+// that of its elements, or else the focus background's it takes.
+func (e *ex) promptInside() term.Color {
+	if bg := e.config.CommandOverlay.ElementAttr.Bg; bg != term.ColorDefault {
+		return bg
+	}
+	return e.promptBackground().Attr.Bg
 }
 
 // restyleChats gives e's acp chats, open and later, the status bar and
@@ -3757,57 +4115,15 @@ func onFocusChangeHandler(handler tui.Handler, isInFocus bool) {
 }
 
 func onFocusChangeTab(t *browser.Tab, isInFocus bool) {
-	emulator, ok := t.Handler().(vtereservoir.VTE)
+	emulator, ok := t.Handler().(vte.View)
 	if !ok {
 		return
 	}
 	emulator.OnFocusChange(isInFocus)
 }
 
-var _ component.Scrollable = vteAdapter{}
-
-// argsMatchEmulatorShell reports whether the requested
-// terminal command is satisfied by the configured shell, in which
-// case the warm reservoir can serve it. An empty argument list
-// always falls back to the default shell so it matches.
-func argsMatchEmulatorShell(cmdAndArgs, configured []string) bool {
-	if len(cmdAndArgs) == 0 {
-		return true
-	}
-	return slices.Equal(cmdAndArgs, configured)
-}
-
-// adapts vte.Handler to vtereservoir.VTE
-type vteAdapter struct {
-	*vte.Handler
-}
-
-func (v vteAdapter) SetDefaultAttributes(attr term.Attributes) {
-	v.Handler.SetDefaultAttributes(attr)
-}
-
-func (v vteAdapter) IsComplete() bool {
-	return v.Component().IsComplete()
-}
-
-func (v vteAdapter) URI() workspaceapi.URI {
-	return v.Component().URI()
-}
-
-func (v vteAdapter) Title() string {
-	return v.Component().Title()
-}
-
-func (v vteAdapter) UsedAlternateBuffer() bool {
-	return v.Component().UsedAlternateBuffer()
-}
-
-func (v vteAdapter) ClearPrimaryBuffer() bool {
-	return v.Component().ClearPrimaryBuffer()
-}
-
 var _ component.Scrollable = companionTerminalHandler{}
-var _ vtereservoir.VTE = companionTerminalHandler{}
+var _ vte.View = companionTerminalHandler{}
 
 func (e *ex) fileExplorerHandlerInFocus() (*fileExplorerHandler, bool) {
 	if e.fileExplorerWin == nil || e.fileExplorerWin.Closed() {
@@ -3831,7 +4147,7 @@ func (e *ex) fileExplorerHandlerInFocus() (*fileExplorerHandler, bool) {
 // change to deliver on focus calls to underlying vte.Handler
 type companionTerminalHandler struct {
 	browser.Floating
-	vth vtereservoir.VTE
+	vth vte.View
 }
 
 // SeekUp satisfies component.Scrollable.
@@ -3852,6 +4168,10 @@ func (c companionTerminalHandler) SeekOffset() int {
 // MaxSeekOffset satisfies component.Scrollable.
 func (c companionTerminalHandler) MaxSeekOffset() int {
 	return c.vth.MaxSeekOffset()
+}
+
+func (c companionTerminalHandler) ID() vte.ID {
+	return c.vth.ID()
 }
 
 func (c companionTerminalHandler) OnFocusChange(inFocus bool) {

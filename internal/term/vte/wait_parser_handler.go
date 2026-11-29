@@ -18,6 +18,7 @@ package vte
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -29,9 +30,22 @@ import (
 var _ vteparser.Handler = (*waitParserHandler)(nil)
 
 type waitParserHandler struct {
-	ch      chan func()
+	ch      chan bellCallback
 	trigger func()
 	vteparser.Handler
+	// pending counts the callbacks scheduled and not yet done, queued or
+	// running. Whoever moves it off zero, or leaves it above zero when a
+	// callback is done, asks for the next bell: each add returns to one
+	// caller only, so exactly one bell is outstanding while callbacks
+	// wait. Deciding from len(ch) instead lets a callback scheduled while
+	// the parser answers a bell go unasked for by both sides.
+	pending atomic.Int32
+}
+
+type bellCallback struct {
+	run func()
+	// dropped, if set, is called instead of run when drop discards it.
+	dropped func()
 }
 
 func newWaitParserHandler(ctx context.Context, h vteparser.Handler) *waitParserHandler {
@@ -40,7 +54,7 @@ func newWaitParserHandler(ctx context.Context, h vteparser.Handler) *waitParserH
 		// event-loop channel size so we stop processing callbacks
 		// before event loop callbacks get backed up and bell
 		// cannot be triggered anymore.
-		ch:      make(chan func(), 50),
+		ch:      make(chan bellCallback, 50),
 		Handler: h,
 	}
 	go debug.CapturePanicReport(func() {
@@ -67,19 +81,30 @@ func (w *waitParserHandler) monitorStarvation(ctx context.Context) {
 			// it's possible bell cannot be triggered: drain events to relieve
 			// event loop
 			if prevLength > 0 && currLength == prevLength && w.trigger != nil {
-				// drain
 				w.log(log.DebugLevel, "scheduler is not making progress: draining %d events", len(w.ch))
-				for {
-					select {
-					case <-w.ch:
-						continue
-					default:
-					}
-					break
-				}
+				w.drop()
 			}
 			prevLength = currLength
 		}
+	}
+}
+
+// drop discards every callback waiting for a bell, so that the next
+// scheduleBellCallback rings the shell again, and a bell that arrives
+// late runs none of them. It tells those scheduled with
+// scheduleBellCallbackOrDrop.
+func (w *waitParserHandler) drop() {
+	for {
+		select {
+		case cb := <-w.ch:
+			w.pending.Add(-1)
+			if cb.dropped != nil {
+				cb.dropped()
+			}
+			continue
+		default:
+		}
+		return
 	}
 }
 
@@ -88,30 +113,35 @@ func (w *waitParserHandler) pendingCallbacks() int {
 }
 
 func (w *waitParserHandler) scheduleBellCallback(callback func()) (ok bool) {
+	return w.scheduleBellCallbackOrDrop(callback, nil)
+}
+
+// scheduleBellCallbackOrDrop is scheduleBellCallback, but drop calls
+// dropped instead of callback.
+func (w *waitParserHandler) scheduleBellCallbackOrDrop(callback, dropped func()) (ok bool) {
 	if w.trigger == nil {
 		panic("must install first a trigger via useTrigger")
 	}
 
-	first := len(w.ch) == 0
 	select {
-	case w.ch <- callback:
-		if first && len(w.ch) == 1 {
-			w.trigger()
-		}
-		ok = true
+	case w.ch <- bellCallback{run: callback, dropped: dropped}:
 	default:
 		// don't block
+		return false
 	}
-
-	return
+	// Only once queued, or the bell could find no callback to run.
+	if w.pending.Add(1) == 1 {
+		w.trigger()
+	}
+	return true
 }
 
 func (w *waitParserHandler) Bell() {
-	isLast := len(w.ch) == 1
 	select {
 	case cb := <-w.ch:
-		cb()
-		if lenCh := len(w.ch); !isLast && lenCh > 0 {
+		cb.run()
+		// After cb, so the bell is ordered after what it wrote to the pty.
+		if w.pending.Add(-1) > 0 {
 			w.trigger()
 		}
 	default:

@@ -38,6 +38,7 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/searchbox"
+	"unstable.build/rune/internal/term/vte/vtesnap"
 )
 
 var _ tui.Handler = (*Handler)(nil)
@@ -72,8 +73,12 @@ type Handler struct {
 
 	modalEnabled bool
 	viMode       bool
-	mouse        *mouse.Mouse
-	mouseDriver  *mouseDriver
+	// escArmed is set from the <esc> that entered modal mode until a key
+	// or click other than <esc>: while it is, <esc> goes to a running
+	// command.
+	escArmed    bool
+	mouse       *mouse.Mouse
+	mouseDriver *mouseDriver
 
 	// viEnabled tracks whether the vi handler was initialized: both modal
 	// mode and the scrollback search render through it.
@@ -126,6 +131,7 @@ func (e *Handler) Init(
 	if config.Modal || config.Search.Editor != nil {
 		e.viEnabled = true
 		e.vi.init(e.comp, config)
+		e.vi.refused = e.modalRefused
 	}
 	if config.Search.Editor != nil {
 		e.searchCtl = &searchController{
@@ -190,6 +196,24 @@ func (e *Handler) CursorAtScroll() term.Coordinates {
 	return e.comp.CursorAtScroll()
 }
 
+// MarkExited records that the terminal's process ended with exitErr,
+// which ExitErr then reports. A replica is told so by its stream, which
+// stays open afterwards: the final output still reflows when the
+// terminal is resized. The replica has no pty run loop ending on its
+// own to report the exit, so it is reported from here.
+func (e *Handler) MarkExited(exitErr error) {
+	e.comp.mu.Lock()
+	e.comp.exitErr = exitErr
+	e.comp.mu.Unlock()
+	e.comp.markExited()
+	e.exit.Store(true)
+	e.comp.MarkComplete()
+	e.comp.notifyTabExit()
+	if err := e.publisher.PublishEvent(term.Event{Type: term.EventNone}); err != nil {
+		e.log(log.ErrorLevel, "terminal exit publish: %s", err)
+	}
+}
+
 // Snapshot returns a durable snapshot of the terminal's rendered
 // buffers. It captures output/history, not the live pty process.
 func (e *Handler) Snapshot() (Snapshot, error) {
@@ -233,6 +257,21 @@ func (e *Handler) RestoreFromSnapshot(snapshot Snapshot) error {
 	}
 	if e.viEnabled {
 		e.vi.setCursorAtScroll(cursor)
+	}
+	return nil
+}
+
+// ApplySnapshot replaces the emulator's state with snap; see
+// Component.ApplySnapshot. The handler takes the snapshot's size too:
+// a replica whose window already has that size is never resized, and
+// its modal view would otherwise stay empty. A snapshot of an unsized
+// terminal leaves the handler's size as it was.
+func (e *Handler) ApplySnapshot(snap *vtesnap.Snapshot) error {
+	if err := e.comp.ApplySnapshot(snap); err != nil {
+		return err
+	}
+	if snap.Terminal.Width > 0 && snap.Terminal.Height > 0 {
+		e.Resize(snap.Terminal.Width, snap.Terminal.Height)
 	}
 	return nil
 }
@@ -323,7 +362,11 @@ func (e *Handler) Handle(ev term.Event) (exit, handled bool) {
 	if ev.Type == term.EventMouse {
 		e.setPointerShape(ev)
 	}
+	if !keepsEscArmed(ev) {
+		e.escArmed = false
+	}
 	if e.handleSearch(ev) {
+		e.escArmed = false
 		return false, true
 	}
 	if !e.viMode && e.searchViewing() && ev.Type == term.EventMouse {
@@ -335,6 +378,15 @@ func (e *Handler) Handle(ev term.Event) (exit, handled bool) {
 	}
 	if e.modalEnabled {
 		if e.viMode {
+			if e.escArmed && isPlainEsc(ev) && e.vi.escReachesCommand() {
+				// a lone <esc> is what the user means for the program:
+				// interrupt it, close its dialog
+				e.sendEsc()
+				return false, true
+			}
+			if isShiftEsc(ev) {
+				return false, true
+			}
 			exit, handled := e.vi.Handle(ev)
 			if exit {
 				e.exitViMode()
@@ -342,27 +394,11 @@ func (e *Handler) Handle(ev term.Event) (exit, handled bool) {
 			return false, handled
 		}
 
-		if ev.Key == term.KeyEsc && ev.Mod == 0 && !e.comp.IsAltBuffer() {
-			handled = true
-			cursor := e.comp.CursorAtScroll()
-			e.comp.systemCanDispatchBell(func(err error) {
-				if err == nil {
-					e.enterViMode(cursor)
-					return
-				}
-				msg := "You pressed <esc>, which would enable modal (vi) mode, " +
-					"but the shell did not ring the bell that enables it. " +
-					"Rune sets this up for zsh, bash and fish when they are " +
-					"the terminal's shell, taken from terminal.shell in your config or else $SHELL. " +
-					"To use another of them, set terminal.shell to it and open a new " +
-					"terminal rather than starting it from this one. Otherwise, check " +
-					"that your shell config does not turn off the bell or rebind ctrl-g."
-				e.log(log.WarnLevel, "%s: %v", msg, err)
-				if _, err := e.notifications.NotifyOnce(browserapi.LevelWarn, "%s", msg); err != nil {
-					e.log(log.ErrorLevel, "notify: %v", err)
-				}
-			})
-			return
+		// a full-screen program keeps <esc> for its own
+		if isShiftEsc(ev) || isPlainEsc(ev) && !e.comp.IsAltBuffer() {
+			e.enterViMode(e.comp.CursorAtScroll())
+			e.escArmed = isPlainEsc(ev)
+			return false, true
 		}
 	}
 
@@ -388,7 +424,7 @@ func (e *Handler) Handle(ev term.Event) (exit, handled bool) {
 		return
 	}
 
-	err := e.comp.WriteToPty(raw)
+	err := e.writeToPty(raw)
 	if err != nil {
 		e.log(log.ErrorLevel, "write to pty: %s", err)
 		e.notify(browserapi.LevelError, "write to pty: %v", err)
@@ -413,6 +449,51 @@ func (e *Handler) Handle(ev term.Event) (exit, handled bool) {
 func (e *Handler) isPointerLeave(ev term.Event) bool {
 	return ev.Type == term.EventMouse && ev.Key == 0 &&
 		(ev.MouseX < 0 || ev.MouseY < 0 || ev.MouseX >= e.width || ev.MouseY >= e.height)
+}
+
+func isPlainEsc(ev term.Event) bool {
+	return ev.Type == term.EventKey && ev.Key == term.KeyEsc && ev.Mod == 0
+}
+
+func isShiftEsc(ev term.Event) bool {
+	return ev.Type == term.EventKey && ev.Key == term.KeyEsc && ev.Mod == term.ModShift
+}
+
+// keepsEscArmed reports whether ev leaves Handler.escArmed set: among
+// what the user does, only <esc> and moving the pointer do.
+func keepsEscArmed(ev term.Event) bool {
+	switch ev.Type {
+	case term.EventKey:
+		return isPlainEsc(ev)
+	case term.EventMouse:
+		return ev.Key == 0
+	case term.EventInterrupt, term.EventNone, term.EventResize, term.EventError:
+		return true
+	}
+	return false
+}
+
+// sendEsc writes a plain <esc> to the program, in the encoding it asked
+// for.
+func (e *Handler) sendEsc() {
+	esc := term.Event{Type: term.EventKey, Key: term.KeyEsc, Raw: []byte{0x1b}}
+	handled, raw := e.handleInput(esc, e.comp.keyboard.encoding())
+	if handled || len(raw) == 0 {
+		return
+	}
+	if err := e.writeToPty(raw); err != nil {
+		e.log(log.ErrorLevel, "write to pty: %s", err)
+		e.notify(browserapi.LevelError, "write to pty: %v", err)
+	}
+}
+
+// writeToPty writes raw, what a key the user pressed sends the program,
+// after what the keys that left modal mode before it send.
+func (e *Handler) writeToPty(raw []byte) error {
+	if e.vi.hold(raw) {
+		return nil
+	}
+	return e.comp.WriteToPty(raw)
 }
 
 // copyPassesThrough reports whether ev is cmd+c with nothing selected to
@@ -446,6 +527,7 @@ func Whitelisted(k term.KeyComb) bool {
 
 // OnFocusChange allows clients to report whether this vte.Handler is on focus or not.
 func (e *Handler) OnFocusChange(inFocus bool) {
+	e.escArmed = false
 	err := e.comp.OnFocusChange(inFocus)
 	if err != nil {
 		e.notify(browserapi.LevelError, "failed to report focus changed: %v", err)
@@ -663,15 +745,49 @@ func (e *Handler) notify(level browserapi.NotificationLevel, msg string, args ..
 func (e *Handler) enterViMode(cursor term.Coordinates) {
 	e.viMode = true
 	e.comp.Unselect()
+	if e.comp.IsAltBuffer() {
+		// the program keeps drawing the screen, so modal mode works on a
+		// copy of it
+		snap, _ := e.comp.Snapshot()
+		e.vi.freeze(snap.Alternate.Cells, snap.Alternate.Cursor)
+		return
+	}
 	e.vi.enterViMode(cursor)
 }
 
 func (e *Handler) exitViMode() {
 	e.viMode = false
+	e.vi.thaw()
 	if !e.searchViewing() {
 		e.vi.deactivate()
 	}
 }
+
+// modalRefused tells the user that modal mode turned read-only for the
+// rest of the session; probed is whether the program was rung and did
+// not answer.
+func (e *Handler) modalRefused(probed bool) {
+	cause := "Modal mode cannot edit the input of the program running in this terminal " +
+		"or move its cursor."
+	if probed {
+		cause = "The program in this terminal did not answer Rune, so modal mode cannot " +
+			"edit its input or move its cursor."
+	}
+	e.notify(browserapi.LevelWarn, "%s You can still move around, search and copy, "+
+		"or press i to type again.%s", cause, e.modalRefusedEscHint())
+}
+
+// modalRefusedEscHint tells the user who pressed <esc> for the program,
+// as to interrupt it, how to send it one, when there is a way: a
+// command must be running for <esc> to reach it.
+func (e *Handler) modalRefusedEscHint() string {
+	if _, running, _ := e.comp.ShellCommand(); !running {
+		return ""
+	}
+	return " " + modalRefusedEscHint
+}
+
+const modalRefusedEscHint = "To send <esc> to the program instead, press i, then <esc> twice."
 
 // searchViewing reports whether the scrollback search results are on
 // screen instead of the live terminal view.

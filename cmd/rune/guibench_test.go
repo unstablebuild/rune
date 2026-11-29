@@ -226,7 +226,7 @@ func invalidateBurstScenario() guiBenchScenario {
 		syntaxLangs:    []string{"go"},
 		openFile:       "main.go",
 		step: func(s *guiBenchSession, frame int) {
-			s.dispatch("guitheme", themes[frame%len(themes)])
+			s.dispatch(cmdThemeColors, themes[frame%len(themes)])
 		},
 	}
 }

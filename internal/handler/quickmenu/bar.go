@@ -193,7 +193,7 @@ func (b *Bar) Handle(ev term.Event) (exit, handled bool) {
 		// The window only reports a motion while no button is held, so
 		// any press has ended, even if its release went elsewhere.
 		b.pressed, b.armed, b.foreign = -1, false, false
-		if b.hoverOver(b.hoverAt(ev.MouseX, ev.MouseY)) {
+		if b.hoverOver(at) {
 			b.play(b.cfg.Sounds.Hover)
 		}
 	case term.MouseLeft:
@@ -221,7 +221,7 @@ func (b *Bar) Handle(ev term.Event) (exit, handled bool) {
 	case term.MouseRelease:
 		pressed := b.pressed
 		b.pressed, b.armed, b.foreign = -1, false, false
-		entered := b.hoverOver(b.hoverAt(ev.MouseX, ev.MouseY))
+		entered := b.hoverOver(at)
 		clicked := pressed >= 0 && at == pressed
 		if entered && !clicked {
 			b.play(b.cfg.Sounds.Hover)
@@ -337,15 +337,6 @@ func (b *Bar) buttonAt(x, y int) int {
 		return i
 	}
 	return -1
-}
-
-// hoverAt skips the window's last column and row, where the window
-// reports a pointer that has left it.
-func (b *Bar) hoverAt(x, y int) int {
-	if x >= b.width-1 || y >= b.height-1 {
-		return -1
-	}
-	return b.buttonAt(x, y)
 }
 
 func (b *Bar) drawButton(w term.Writer, i int) {

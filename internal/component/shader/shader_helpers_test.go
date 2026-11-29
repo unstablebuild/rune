@@ -1003,14 +1003,20 @@ func testReveal(
 			for x := range cols {
 				want := old.Cells[y][x]
 				want.Fg = shaderutils.DesaturateColor(want.Fg, 1, revealAttr.Fg)
+				want.Bg = shaderutils.DesaturateColor(want.Bg, 1, revealAttr.Bg)
 				if cells[y][x].Ch == 'O' {
 					require.Equal(t, want, cells[y][x], "cell %d,%d", x, y)
 				}
 			}
 		}
-		require.NotEmpty(t, images)
-		assert.Equal(t, color.RGBA{R: 76, G: 76, B: 76, A: 255}, images[0].Src.(*image.RGBA).RGBAAt(0, 0))
+		pictures := slices.DeleteFunc(images, func(img term.Image) bool { return img.Src == nil })
+		require.NotEmpty(t, pictures)
+		assert.Equal(t, color.RGBA{R: 76, G: 76, B: 76, A: 255}, pictures[0].Src.(*image.RGBA).RGBAAt(0, 0))
 		assert.Equal(t, red, old.Images[0].Src.(*image.RGBA).RGBAAt(0, 0), "the snapshot given is left as is")
+	})
+
+	t.Run("desaturates a snapshot with a fill", func(t *testing.T) {
+		assertDesaturatesSnapshotWithFill(t, newShader)
 	})
 
 	t.Run("pure", func(t *testing.T) {
@@ -1037,6 +1043,67 @@ func testReveal(
 		edgeRow("x"),
 	}}
 	testShaderEdgeCases(t, func(defaultAttr term.Attributes) shader.Shader { return newShader(edge, defaultAttr) })
+}
+
+// assertDesaturatesSnapshotWithFill checks the shaders newShader makes
+// reveal a desaturated snapshot that shows a fill without a mask, as the
+// frames of windows draw, beside a picture: every frame shows the fill
+// and the picture desaturated, over a canvas of the default background
+// desaturated, and the first frame shows all three.
+func assertDesaturatesSnapshotWithFill(
+	t *testing.T, newShader func(from shader.Snapshot, defaultAttr term.Attributes) shader.ImageShader,
+) {
+	t.Helper()
+	const cols, rows, total = 24, 10, 60
+	old, live, _ := revealScreens(cols, rows)
+	fill := term.Image{
+		Fill: true, FillColor: term.NewRGBColor(0, 90, 200),
+		Pos:   term.Coordinates{X: cols - 2, Y: 1},
+		Width: 2, Height: rows - 2,
+		Layer: term.ImageLayerBelowText,
+	}
+	tests := []struct {
+		desaturation float64
+		picture      color.RGBA
+		fill         term.Color
+	}{
+		{desaturation: 0.5, picture: color.RGBA{R: 166, G: 38, B: 38, A: 255}, fill: term.NewRGBColor(38, 83, 138)},
+		{desaturation: 1, picture: color.RGBA{R: 76, G: 76, B: 76, A: 255}, fill: term.NewRGBColor(76, 76, 76)},
+	}
+	// revealAttr's default background is black.
+	canvas := term.NewRGBColor(0, 0, 0)
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("by %v", tc.desaturation), func(t *testing.T) {
+			sh := newShader(shader.Snapshot{
+				Cells:        old.Cells,
+				Images:       append(slices.Clone(old.Images), fill),
+				Desaturation: tc.desaturation,
+			}, revealAttr)
+			for frame := range total {
+				fills, canvases, pictures := 0, 0, 0
+				for _, img := range sh.ShadeImages(frame, total, cloneCells(live), nil) {
+					switch {
+					case img.Src != nil:
+						require.Equal(t, tc.picture, img.Src.(*image.RGBA).RGBAAt(0, 0), "frame %d", frame)
+						pictures++
+					case img.Layer == term.ImageLayerBelowBackground:
+						require.True(t, img.Fill, "frame %d", frame)
+						require.Equal(t, canvas, img.FillColor, "frame %d", frame)
+						canvases++
+					default:
+						require.True(t, img.Fill, "frame %d", frame)
+						require.Equal(t, tc.fill, img.FillColor, "frame %d", frame)
+						fills++
+					}
+				}
+				if frame == 0 {
+					require.Positive(t, fills, "the first frame shows the fill")
+					require.Positive(t, canvases, "the first frame shows the canvas")
+					require.Positive(t, pictures, "the first frame shows the picture")
+				}
+			}
+		})
+	}
 }
 
 // assertRevealPictures checks the pictures images place over cells, a

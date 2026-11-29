@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
@@ -31,10 +30,8 @@ import (
 
 	"github.com/ernestrc/go-multierror"
 	"github.com/unstablebuild/blue/iterator"
-	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
-	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/cmd/rune/ide/apiclient"
 	"unstable.build/rune/cmd/rune/loginshell"
 	"unstable.build/rune/internal/debug"
@@ -46,7 +43,7 @@ import (
 const (
 	cmdSetOpacity        = "guiopacity"
 	cmdSetBackgroundBlur = "guibackgroundblur"
-	cmdSetTheme          = "guitheme"
+	cmdThemeColors       = "guithemecolors"
 	cmdPlaySound         = "guisound"
 	cmdSetVolume         = "guivolume"
 )
@@ -123,24 +120,6 @@ func subscribeGUICommands(
 			iterator.Iterator[string], string, error,
 		)
 	}{
-		{
-			cmd: textapi.CommandManual{
-				Name: "screenshot",
-				Summary: fmt.Sprintf("Takes a screenshot and saves it to %s.",
-					filepath.Join(*flagDataPath, "screenshots")),
-			},
-			handleCommand: func(_ context.Context, cmd textapi.Command) error {
-				if len(cmd.Args) != 0 {
-					return errors.New("screenshot expects no arguments")
-				}
-				path, err := g.Screenshot()
-				if err != nil {
-					return err
-				}
-				_, err = i.Notifications().Notify(browserapi.LevelInfo, "Screenshot saved to %s", path)
-				return err
-			},
-		},
 		{
 			cmd: textapi.CommandManual{
 				Name:    "guiminimize",
@@ -320,11 +299,11 @@ func subscribeGUICommands(
 		},
 		{
 			cmd: textapi.CommandManual{
-				Name:     cmdSetTheme,
+				Name:     cmdThemeColors,
 				Synopsis: "[<name>]",
-				Summary: "Sets the color theme. If the name argument is omitted, " +
-					"the theme is reset. If a name is passed, this name must be " +
-					"one of the themes configured via `gui.themes`.",
+				Summary: "Sets the theme colors: the palette of one of the themes " +
+					"configured via `gui.themes`. If the name argument is omitted, " +
+					"the colors are reset.",
 			},
 			handleCommand: func(ctx context.Context, cmd textapi.Command) (err error) {
 				if len(cmd.Args) == 0 {
@@ -332,10 +311,7 @@ func subscribeGUICommands(
 				}
 				theme, err := g.SetTheme(cmd.Args[0])
 				if err == nil {
-					i.SetDefaultAttributes(term.Attributes{
-						Fg: term.FromTcellColor(theme.Foreground),
-						Bg: term.FromTcellColor(theme.Background),
-					})
+					i.SetThemeColors(themeColors(theme))
 				}
 				return
 			},

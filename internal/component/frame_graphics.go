@@ -21,6 +21,7 @@ import (
 	"errors"
 	"image"
 	"log/slog"
+	"slices"
 
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
@@ -56,36 +57,6 @@ type SeparatorOutset struct {
 // Empty reports whether no image URIs are set, regardless of mode or outsets.
 func (g SeparatorGraphics) Empty() bool {
 	return g.Left == "" && g.Horizontal == "" && g.Right == ""
-}
-
-// DividerCharSet stitches an interior vertical rule into a frame. Top and
-// Bottom take the rule's cells in the frame's top and bottom rows,
-// VerticalTop and VerticalBottom its first and last cells inside the
-// frame, and Vertical the cells between.
-type DividerCharSet struct {
-	Top, VerticalTop, Vertical, VerticalBottom, Bottom rune
-	Graphics                                           DividerGraphics
-}
-
-// DividerGraphics names the two junction images and the repeating rule.
-// Empty junction slots preserve the frame's top and bottom images. An
-// empty vertical slot leaves the rule's characters visible.
-type DividerGraphics struct {
-	Top, Vertical, Bottom string
-	Overlay               bool
-	Outset                DividerOutset
-}
-
-// DividerOutset extends junction images left and right along the frame,
-// and inward along the rule, in whole cells. Outsets cover content
-// without changing the layout.
-type DividerOutset struct {
-	Left, Right, Inward int
-}
-
-// URIs returns the URIs g names, empty ones included.
-func (g DividerGraphics) URIs() []string {
-	return []string{g.Top, g.Vertical, g.Bottom}
 }
 
 // LineGraphics names the images drawn over a line of cells: Start over
@@ -150,14 +121,89 @@ func linePos(from term.Coordinates, i int, vertical bool) term.Coordinates {
 	return from
 }
 
+// BackgroundGraphics names the images of a window's background panel, a
+// nine-slice: each corner image covers its corner cell, each edge image
+// the cells of its edge between the corners, one cell thick, and Center
+// every cell inside them. In an area narrower or shorter than two cells,
+// Center covers every cell alone. A slice whose URI is empty shows no
+// image.
+type BackgroundGraphics struct {
+	TopLeft, TopRight, BottomLeft, BottomRight string
+	HorizontalTop, HorizontalBottom            string
+	VerticalLeft, VerticalRight                string
+	Center                                     string
+	// Fit is how every image covers its slice. ImageFitTile repeats it
+	// unscaled from the slice's top-left corner.
+	Fit term.ImageFit
+}
+
+// Empty reports whether g names no image, whatever its Fit.
+func (g BackgroundGraphics) Empty() bool {
+	for _, uri := range g.URIs() {
+		if uri != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// URIs returns the URIs g names, empty ones included.
+func (g BackgroundGraphics) URIs() []string {
+	return []string{
+		g.TopLeft, g.TopRight, g.BottomLeft, g.BottomRight,
+		g.HorizontalTop, g.HorizontalBottom, g.VerticalLeft, g.VerticalRight,
+		g.Center,
+	}
+}
+
+// backgroundSlice is the image of a BackgroundGraphics slot and the
+// cells it covers.
+type backgroundSlice struct {
+	uri  string
+	area image.Rectangle
+}
+
+// slices returns the slices of g over area, empty ones included.
+func (g BackgroundGraphics) slices(area image.Rectangle) [9]backgroundSlice {
+	var ret [9]backgroundSlice
+	if area.Dx() < 2 || area.Dy() < 2 {
+		ret[8] = backgroundSlice{g.Center, area}
+		return ret
+	}
+	x0, y0 := area.Min.X, area.Min.Y
+	x1, y1 := area.Max.X-1, area.Max.Y-1
+	ret = [9]backgroundSlice{
+		{g.TopLeft, image.Rect(x0, y0, x0+1, y0+1)},
+		{g.TopRight, image.Rect(x1, y0, x1+1, y0+1)},
+		{g.BottomLeft, image.Rect(x0, y1, x0+1, y1+1)},
+		{g.BottomRight, image.Rect(x1, y1, x1+1, y1+1)},
+		{g.HorizontalTop, image.Rect(x0+1, y0, x1, y0+1)},
+		{g.HorizontalBottom, image.Rect(x0+1, y1, x1, y1+1)},
+		{g.VerticalLeft, image.Rect(x0, y0+1, x0+1, y1)},
+		{g.VerticalRight, image.Rect(x1, y0+1, x1+1, y1)},
+		{g.Center, image.Rect(x0+1, y0+1, x1, y1)},
+	}
+	return ret
+}
+
 // FrameGraphics draws the images that FrameCharSet.Graphics names over
 // the border of a component.Frame. It keeps one image per URI, so a URI
 // is fetched and decoded once and shares one ImageID across every frame
-// and slot it is drawn in.
+// and slot it is drawn in. The images of window backgrounds are kept per
+// URI and fit, apart from those of frames.
 type FrameGraphics struct {
 	storage     storageapi.Service
 	interrupter term.Interrupter
 	images      map[string]*imageuri.Component
+	backgrounds map[backgroundKey]*imageuri.Component
+	// reloaded holds the images of the last Reload, which backgrounds
+	// first drawn since are made from instead of fetched.
+	reloaded map[string]image.Image
+}
+
+type backgroundKey struct {
+	uri string
+	fit term.ImageFit
 }
 
 var frameImageStyle = imageuri.Style{
@@ -175,18 +221,38 @@ func NewFrameGraphics(
 		storage:     storage,
 		interrupter: interrupter,
 		images:      make(map[string]*imageuri.Component),
+		backgrounds: make(map[backgroundKey]*imageuri.Component),
 	}
 }
 
 // Draw draws, over the border that f draws when it is width x height at
-// 0,0 of w, the image of every slot of f.FrameCharSet.Graphics that has a
-// URI. Each image fills its cell over a blank cell with f.Attributes, or
-// over the rune f drew there when the graphics are Overlay. Cells under
-// the scroll bar, and the cells of an image that is not loaded yet,
-// failed to load or that w cannot draw keep their rune. It draws nothing
-// when width or height is below 3, where f draws no border.
+// 0,0 of w, the images of f.FrameCharSet.Graphics, each cell of the
+// border its part of the image component.FrameCharSetGraphics says it
+// shows, over a blank cell with f.Attributes, or over the rune f drew
+// there when the graphics are Overlay. Cells under the scroll bar, and
+// the cells of an image that is not loaded yet, failed to load or that w
+// cannot draw keep their rune. It draws nothing when width or height is
+// below 3, where f draws no border.
 func (g *FrameGraphics) Draw(
 	w term.Writer, f *component.Frame, width, height int,
+) {
+	g.draw(w, f, width, height, false)
+}
+
+// DrawOver draws the images of f's graphics as Draw does, but over a
+// blank cell that keeps the background of the cell under it rather than
+// taking f's, so that each image's transparent pixels show what is under
+// the frame. The cells whose image does not draw take f's rune and
+// colours. Drawing the frame through a FrameUnderWriter first keeps that
+// background in the cells under the images.
+func (g *FrameGraphics) DrawOver(
+	w term.Writer, f *component.Frame, width, height int,
+) {
+	g.draw(w, f, width, height, true)
+}
+
+func (g *FrameGraphics) draw(
+	w term.Writer, f *component.Frame, width, height int, over bool,
 ) {
 	gr := f.Graphics
 	if width < 3 || height < 3 || gr.Empty() {
@@ -200,34 +266,124 @@ func (g *FrameGraphics) Draw(
 		under:  term.NewCell(' ', 1, f.Attributes),
 		keep:   gr.Overlay,
 	}
-	draw := func(uri string, ch rune, x, y int) {
-		if uri == "" ||
+	if over {
+		cw.under.Attrs |= term.AttrKeepBackground
+	}
+	draw := func(ch rune, x, y int) {
+		c := frameCellAt(gr, x, y, width, height)
+		if c.uri == "" ||
 			(sb && x == limitX && y >= sbPos.Y && y < sbPos.Y+sbHeight) {
 			return
 		}
 		cw.fallback = term.NewCell(ch, 1, f.Attributes)
-		g.drawCell(&cw, uri, term.Coordinates{X: x, Y: y})
+		g.drawFrameCell(&cw, c, term.Coordinates{X: x, Y: y})
 	}
 
+	// Each side is drawn on its own, so that a renderer drawing images
+	// of one picture together draws a side at once.
 	for x := 1; x < limitX; x++ {
-		draw(gr.HorizontalTop, f.HorizontalTop, x, 0)
-		draw(gr.HorizontalBottom, f.HorizontalBottom, x, limitY)
+		draw(f.HorizontalTop, x, 0)
+	}
+	for x := 1; x < limitX; x++ {
+		draw(f.HorizontalBottom, x, limitY)
 	}
 	for y := 1; y < limitY; y++ {
-		draw(gr.VerticalLeft, f.VerticalLeft, 0, y)
-		draw(gr.VerticalRight, f.VerticalRight, limitX, y)
+		draw(f.VerticalLeft, 0, y)
 	}
-	draw(gr.TopLeft, f.TopLeft, 0, 0)
-	draw(gr.TopRight, f.TopRight, limitX, 0)
-	draw(gr.BottomLeft, f.BottomLeft, 0, limitY)
-	draw(gr.BottomRight, f.BottomRight, limitX, limitY)
+	for y := 1; y < limitY; y++ {
+		draw(f.VerticalRight, limitX, y)
+	}
+	draw(f.TopLeft, 0, 0)
+	draw(f.TopRight, limitX, 0)
+	draw(f.BottomLeft, 0, limitY)
+	draw(f.BottomRight, limitX, limitY)
+}
+
+// FrameUnderWriter forwards everything to Writer, and writes the cells
+// of the border of a frame Width by Height at 0,0 that Graphics draws an
+// image over keeping the background of the cell under them, for
+// FrameGraphics.DrawOver to draw the images over it. The cells in Keep
+// keep it too, whatever Graphics draws, for images drawn over the border
+// other than the frame's, such as a separator's junctions.
+type FrameUnderWriter struct {
+	term.Writer
+	Graphics      component.FrameCharSetGraphics
+	Width, Height int
+	Keep          []term.Coordinates
+}
+
+// SetCell satisfies term.Writer.
+func (w *FrameUnderWriter) SetCell(pos term.Coordinates, c term.Cell) {
+	if frameCellAt(w.Graphics, pos.X, pos.Y, w.Width, w.Height).uri != "" || slices.Contains(w.Keep, pos) {
+		c.Attrs |= term.AttrKeepBackground
+	}
+	w.Writer.SetCell(pos, c)
+}
+
+// frameCell is what a cell of a frame's border shows: the part at cell
+// of the picture of uri cut into size cells, or all of it when size is
+// at most 1 by 1. An empty uri shows no image.
+type frameCell struct {
+	uri        string
+	cell, size image.Point
+}
+
+// frameCellAt returns what gr draws over the cell at x, y of the border
+// of a frame width by height, as component.FrameCharSetGraphics
+// describes it, and no image for a cell off the border.
+func frameCellAt(gr component.FrameCharSetGraphics, x, y, width, height int) frameCell {
+	if width < 3 || height < 3 || x < 0 || y < 0 || x >= width || y >= height ||
+		(x > 0 && y > 0 && x < width-1 && y < height-1) {
+		return frameCell{}
+	}
+	right, bottom := width-1-x < x, height-1-y < y
+	dx, dy := x, y
+	if right {
+		dx = width - 1 - x
+	}
+	if bottom {
+		dy = height - 1 - y
+	}
+	var corner string
+	switch {
+	case !right && !bottom:
+		corner = gr.TopLeft
+	case right && !bottom:
+		corner = gr.TopRight
+	case !right && bottom:
+		corner = gr.BottomLeft
+	default:
+		corner = gr.BottomRight
+	}
+	cw, ch := max(1, gr.CornerWidth), max(1, gr.CornerHeight)
+	if corner != "" && dx < cw && dy < ch {
+		col, row := dx, dy
+		if right {
+			col = cw - 1 - dx
+		}
+		if bottom {
+			row = ch - 1 - dy
+		}
+		return frameCell{uri: corner, cell: image.Pt(col, row), size: image.Pt(cw, ch)}
+	}
+	switch {
+	case dx == 0 && dy == 0:
+		return frameCell{}
+	case y == 0:
+		return frameCell{uri: gr.HorizontalTop}
+	case y == height-1:
+		return frameCell{uri: gr.HorizontalBottom}
+	case x == 0:
+		return frameCell{uri: gr.VerticalLeft}
+	}
+	return frameCell{uri: gr.VerticalRight}
 }
 
 // drawBorder draws the border that f draws when it is width x height at
-// 0,0 of w, in place of f, which must not draw it: the image of each
-// slot of f.Graphics that names one goes over the cell as w holds it, so
-// that its transparent pixels show what was drawn there before, and
-// every other cell takes its slot's rune, as do the cells whose image is
+// 0,0 of w, in place of f, which must not draw it: the part of an image
+// of f.Graphics a cell shows goes over the cell as w holds it, so that
+// its transparent pixels show what was drawn there before, and every
+// other cell takes its slot's rune, as do the cells whose image is
 // not loaded yet, failed to load or that w cannot draw, and those under
 // Overlay images, which keep the background under the window so that
 // the image's transparent pixels show it. The cells of f's scroll bar
@@ -245,10 +401,11 @@ func (g *FrameGraphics) drawBorder(
 	gr := f.Graphics
 	// cw escapes, so it is allocated by the first image only.
 	var cw *cellImageWriter
-	draw := func(uri string, ch rune, x, y int) {
+	draw := func(ch rune, x, y int) {
 		pos := term.Coordinates{X: x, Y: y}
 		cell := term.NewCell(ch, 1, f.Attributes)
-		if g == nil || uri == "" {
+		c := frameCellAt(gr, x, y, width, height)
+		if g == nil || c.uri == "" {
 			w.SetCell(pos, cell)
 			return
 		}
@@ -260,23 +417,26 @@ func (g *FrameGraphics) drawBorder(
 		if cw == nil {
 			cw = &cellImageWriter{Writer: w, keep: true}
 		}
-		if !g.drawCell(cw, uri, pos) && !gr.Overlay {
+		if !g.drawFrameCell(cw, c, pos) && !gr.Overlay {
 			w.SetCell(pos, cell)
 		}
 	}
 
 	if !bar {
 		for x := 1; x < limitX; x++ {
-			draw(gr.HorizontalTop, f.HorizontalTop, x, 0)
+			draw(f.HorizontalTop, x, 0)
 		}
 	}
 	for x := 1; x < limitX; x++ {
-		draw(gr.HorizontalBottom, f.HorizontalBottom, x, limitY)
+		draw(f.HorizontalBottom, x, limitY)
+	}
+	// The right side is drawn after the left, as Draw does.
+	for y := 1; y < limitY; y++ {
+		draw(f.VerticalLeft, 0, y)
 	}
 	for y := 1; y < limitY; y++ {
-		draw(gr.VerticalLeft, f.VerticalLeft, 0, y)
 		if !sb || y < sbPos.Y || y >= sbPos.Y+sbHeight {
-			draw(gr.VerticalRight, f.VerticalRight, limitX, y)
+			draw(f.VerticalRight, limitX, y)
 			continue
 		}
 		ch, _ := f.ScrollBarCharSet.At(y-sbPos.Y, sbHeight)
@@ -286,11 +446,11 @@ func (g *FrameGraphics) drawBorder(
 		w.SetCell(term.Coordinates{X: limitX, Y: y}, term.NewCell(ch, 1, f.ScrollBarAttributes))
 	}
 	if !bar {
-		draw(gr.TopLeft, f.TopLeft, 0, 0)
-		draw(gr.TopRight, f.TopRight, limitX, 0)
+		draw(f.TopLeft, 0, 0)
+		draw(f.TopRight, limitX, 0)
 	}
-	draw(gr.BottomLeft, f.BottomLeft, 0, limitY)
-	draw(gr.BottomRight, f.BottomRight, limitX, limitY)
+	draw(f.BottomLeft, 0, limitY)
+	draw(f.BottomRight, limitX, limitY)
 }
 
 // DrawSeparator draws images over an already drawn separator at y inside
@@ -309,13 +469,14 @@ func (g *FrameGraphics) DrawSeparator(
 		under:  term.NewCell(' ', 1, f.Attributes),
 		layer:  term.ImageLayerAboveText,
 	}
-	draw := func(uri string, ch rune, x int, area image.Rectangle, overlay bool) bool {
-		if uri == "" {
+	draw := func(c frameCell, ch rune, x int, area image.Rectangle, overlay bool) bool {
+		if c.uri == "" {
 			return false
 		}
 		cw.keep = overlay
 		cw.fallback = term.NewCell(ch, 1, f.Attributes)
-		return g.drawArea(&cw, uri, term.Coordinates{X: x, Y: y}, area)
+		cw.cell, cw.size = c.cell, c.size
+		return g.drawArea(&cw, c.uri, term.Coordinates{X: x, Y: y}, area)
 	}
 	gr := cs.Graphics
 	for x := 1; x < width-1; x++ {
@@ -326,61 +487,15 @@ func (g *FrameGraphics) DrawSeparator(
 		if x == width-2 {
 			ch = cs.HorizontalRight
 		}
-		draw(gr.Horizontal, ch, x, image.Rect(x, y, x+1, y+1), gr.Overlay)
+		draw(frameCell{uri: gr.Horizontal}, ch, x, image.Rect(x, y, x+1, y+1), gr.Overlay)
 	}
 	// Junctions cover the ends of the repeated bar, including their outsets.
 	top, bottom, inward := max(0, gr.Outset.Top), max(0, gr.Outset.Bottom), max(0, gr.Outset.Inward)
-	if !draw(gr.Left, cs.Left, 0, image.Rect(0, y-top, 1+inward, y+1+bottom), gr.Overlay) {
-		draw(f.Graphics.VerticalLeft, cs.Left, 0, image.Rect(0, y, 1, y+1), f.Graphics.Overlay)
+	if !draw(frameCell{uri: gr.Left}, cs.Left, 0, image.Rect(0, y-top, 1+inward, y+1+bottom), gr.Overlay) {
+		draw(frameCellAt(f.Graphics, 0, y, width, height), cs.Left, 0, image.Rect(0, y, 1, y+1), f.Graphics.Overlay)
 	}
-	if !draw(gr.Right, cs.Right, width-1, image.Rect(width-1-inward, y-top, width, y+1+bottom), gr.Overlay) {
-		draw(f.Graphics.VerticalRight, cs.Right, width-1, image.Rect(width-1, y, width, y+1), f.Graphics.Overlay)
-	}
-}
-
-// DrawDivider draws images over an already drawn divider at x inside the
-// frame, as DrawSeparator does over a separator. The rule's cells inside
-// the frame are in attr, and its junctions in the frame's attributes.
-// Without joinTop, as under a window bar, the top row is left alone and
-// the rule's first cell inside the frame takes Vertical.
-func (g *FrameGraphics) DrawDivider(
-	w term.Writer, f *component.Frame, cs DividerCharSet, attr term.Attributes,
-	width, height, x int, joinTop bool,
-) {
-	if width < 3 || height < 3 || x <= 0 || x >= width-1 {
-		return
-	}
-	w = &component.VirtualWriter{Writer: w, Width: width, Height: height}
-	cw := cellImageWriter{Writer: w, layer: term.ImageLayerAboveText}
-	draw := func(uri string, cell term.Cell, y int, area image.Rectangle, overlay bool) bool {
-		if uri == "" {
-			return false
-		}
-		cw.keep = overlay
-		cw.under = term.NewCell(' ', 1, cell.Attributes())
-		cw.fallback = cell
-		return g.drawArea(&cw, uri, term.Coordinates{X: x, Y: y}, area)
-	}
-	gr := cs.Graphics
-	for y := 1; y < height-1; y++ {
-		ch := cs.Vertical
-		if y == 1 && joinTop {
-			ch = cs.VerticalTop
-		}
-		if y == height-2 {
-			ch = cs.VerticalBottom
-		}
-		draw(gr.Vertical, term.NewCell(ch, 1, attr), y, image.Rect(x, y, x+1, y+1), gr.Overlay)
-	}
-	// Junctions cover the ends of the repeated rule, including their outsets.
-	left, right, inward := max(0, gr.Outset.Left), max(0, gr.Outset.Right), max(0, gr.Outset.Inward)
-	top := term.NewCell(cs.Top, 1, f.Attributes)
-	if joinTop && !draw(gr.Top, top, 0, image.Rect(x-left, 0, x+1+right, 1+inward), gr.Overlay) {
-		draw(f.Graphics.HorizontalTop, top, 0, image.Rect(x, 0, x+1, 1), f.Graphics.Overlay)
-	}
-	bottom := term.NewCell(cs.Bottom, 1, f.Attributes)
-	if !draw(gr.Bottom, bottom, height-1, image.Rect(x-left, height-1-inward, x+1+right, height), gr.Overlay) {
-		draw(f.Graphics.HorizontalBottom, bottom, height-1, image.Rect(x, height-1, x+1, height), f.Graphics.Overlay)
+	if !draw(frameCell{uri: gr.Right}, cs.Right, width-1, image.Rect(width-1-inward, y-top, width, y+1+bottom), gr.Overlay) {
+		draw(frameCellAt(f.Graphics, width-1, y, width, height), cs.Right, width-1, image.Rect(width-1, y, width, y+1), f.Graphics.Overlay)
 	}
 }
 
@@ -424,13 +539,14 @@ func (g *FrameGraphics) DrawScrollBar(
 	}
 }
 
-// DrawCell draws the image of uri over cell, which w shows at pos: over a
-// blank cell with cell's colors and attributes, or over cell itself when
-// overlay is set. The cell keeps its rune while the image is not loaded
-// yet, failed to load or w cannot draw it. It draws nothing when uri is
-// empty.
+// DrawCell draws the image of uri in place of cell at pos of w, over a
+// blank cell with cell's colors and attributes that keeps the background
+// of the cell under it, so that the image's transparent pixels show what
+// was drawn there before. The cell at pos takes cell itself while the
+// image is not loaded yet, failed to load or w cannot draw it. It draws
+// nothing when uri is empty.
 func (g *FrameGraphics) DrawCell(
-	w term.Writer, uri string, pos term.Coordinates, cell term.Cell, overlay bool,
+	w term.Writer, uri string, pos term.Coordinates, cell term.Cell,
 ) {
 	if uri == "" {
 		return
@@ -438,8 +554,11 @@ func (g *FrameGraphics) DrawCell(
 	under := cell
 	under.Ch = ' '
 	under.Extra = nil
-	cw := cellImageWriter{Writer: w, under: under, fallback: cell, keep: overlay}
-	g.drawCell(&cw, uri, pos)
+	under.Attrs |= term.AttrKeepBackground
+	cw := cellImageWriter{Writer: w, under: under, fallback: cell}
+	if !g.drawCell(&cw, uri, pos) {
+		w.SetCell(pos, cell)
+	}
 }
 
 // DrawLine draws the images of lg over the line of length cells that
@@ -468,10 +587,86 @@ func (g *FrameGraphics) DrawLine(
 	}
 }
 
+// DrawBackground draws the images of gr over area of w, under the
+// background of its cells, so that they show only through the cells
+// whose background is the default. It appends to bare the slices of area
+// that show no image, which name none, whose image is not loaded yet or
+// failed to load, or that w cannot draw, and returns it.
+func (g *FrameGraphics) DrawBackground(
+	w term.Writer, gr BackgroundGraphics, area image.Rectangle, bare []image.Rectangle,
+) []image.Rectangle {
+	dw := drawnWriter{Writer: w}
+	for _, s := range gr.slices(area) {
+		if s.area.Empty() {
+			continue
+		}
+		img := g.background(s.uri, gr.Fit)
+		if img == nil {
+			bare = append(bare, s.area)
+			continue
+		}
+		dw.drawn = false
+		img.Resize(s.area.Dx(), s.area.Dy())
+		img.Draw(&component.VirtualWriter{
+			Writer: &dw,
+			Offset: term.Coordinates{X: s.area.Min.X, Y: s.area.Min.Y},
+			Width:  s.area.Dx(),
+			Height: s.area.Dy(),
+		})
+		if !dw.drawn {
+			bare = append(bare, s.area)
+		}
+	}
+	return bare
+}
+
+// background returns the image of a background slice, or nil if uri is
+// empty or cannot be displayed.
+func (g *FrameGraphics) background(uri string, fit term.ImageFit) *imageuri.Component {
+	if uri == "" {
+		return nil
+	}
+	key := backgroundKey{uri: uri, fit: fit}
+	img, ok := g.backgrounds[key]
+	if ok {
+		return img
+	}
+	style := imageuri.Style{Fit: fit, Layer: term.ImageLayerBelowBackground, HideLoading: true}
+	var err error
+	if src, ok := g.reloaded[uri]; ok {
+		img, err = imageuri.NewLoaded(uri, src, style)
+	} else {
+		img, err = imageuri.New(uri, template.DefaultImageTTL, g.storage, g.interrupter, style)
+	}
+	if err != nil {
+		slog.Warn("frame graphics: new background image", "error", err)
+	}
+	g.backgrounds[key] = img
+	return img
+}
+
+// drawnWriter records whether Writer drew any image.
+type drawnWriter struct {
+	term.Writer
+	drawn bool
+}
+
+// DrawImage satisfies term.Writer.
+func (w *drawnWriter) DrawImage(img term.Image) bool {
+	ok := w.Writer.DrawImage(img)
+	w.drawn = w.drawn || ok
+	return ok
+}
+
 // Close closes every image.
 func (g *FrameGraphics) Close() error {
 	var errs []error
 	for _, img := range g.images {
+		if img != nil {
+			errs = append(errs, img.Close())
+		}
+	}
+	for _, img := range g.backgrounds {
 		if img != nil {
 			errs = append(errs, img.Close())
 		}
@@ -481,7 +676,8 @@ func (g *FrameGraphics) Close() error {
 
 // Reload replaces every image g holds with images: g draws each without
 // fetching it, and fetches any other URI again, through storage, the
-// next time it draws it. The images it held are closed.
+// next time it draws it, in frames and backgrounds alike. The images it
+// held are closed.
 func (g *FrameGraphics) Reload(images map[string]image.Image) {
 	old := g.images
 	g.images = make(map[string]*imageuri.Component, len(images))
@@ -497,6 +693,13 @@ func (g *FrameGraphics) Reload(images map[string]image.Image) {
 			_ = img.Close()
 		}
 	}
+	for _, img := range g.backgrounds {
+		if img != nil {
+			_ = img.Close()
+		}
+	}
+	clear(g.backgrounds)
+	g.reloaded = images
 }
 
 // Image returns the image of uri, the one that g draws wherever uri is
@@ -535,6 +738,15 @@ func (g *FrameGraphics) drawCell(
 	return g.drawArea(cw, uri, pos, image.Rect(pos.X, pos.Y, pos.X+1, pos.Y+1))
 }
 
+// drawFrameCell draws over the cell at pos its part of the image of c,
+// and reports whether it drew it.
+func (g *FrameGraphics) drawFrameCell(
+	cw *cellImageWriter, c frameCell, pos term.Coordinates,
+) bool {
+	cw.cell, cw.size = c.cell, c.size
+	return g.drawCell(cw, c.uri, pos)
+}
+
 // drawArea draws the image of uri stretched over the cells of area, in
 // place of the cell at pos.
 func (g *FrameGraphics) drawArea(
@@ -561,6 +773,10 @@ func (g *FrameGraphics) drawArea(
 // or over the cell as it is when keep is set, and fallback back when
 // Writer cannot draw the image. The image is drawn in layer on at's row
 // and above the text of any other row it reaches, whose text is not at's.
+// When deferred is set, the part on at's row under the text goes to it
+// instead, counted as drawn, for the caller to draw later. Only the part
+// at cell of the image's picture cut into size cells is drawn, or all of
+// it when size is at most 1 by 1.
 type cellImageWriter struct {
 	term.Writer
 	under, fallback term.Cell
@@ -568,12 +784,24 @@ type cellImageWriter struct {
 	drawn           bool
 	layer           term.ImageLayer
 	at              term.Coordinates
+	cell, size      image.Point
 	area            component.VirtualWriter
+	deferred        *[]deferredImage
+}
+
+// deferredImage is the part of an image a cellImageWriter left to draw
+// in place of the cell at at, which takes fallback where the writer
+// draws no image.
+type deferredImage struct {
+	img      term.Image
+	at       term.Coordinates
+	fallback term.Cell
 }
 
 // DrawImage satisfies term.Writer. The cell is written before the image
 // because writers treat a cell written after an image as covering it.
 func (w *cellImageWriter) DrawImage(img term.Image) bool {
+	img = croppedToCell(img, w.cell, w.size)
 	if !w.keep {
 		w.Writer.SetCell(w.at, w.under)
 	}
@@ -609,7 +837,30 @@ func (w *cellImageWriter) drawImage(img term.Image) bool {
 			continue
 		}
 		p.Layer = part.layer
+		if w.deferred != nil && part.layer != term.ImageLayerAboveText {
+			*w.deferred = append(*w.deferred, deferredImage{img: p, at: w.at, fallback: w.fallback})
+			drawn = true
+			continue
+		}
 		drawn = w.Writer.DrawImage(p) || drawn
 	}
 	return drawn
+}
+
+// croppedToCell returns img cropped to the part at cell of its picture
+// cut into size cells, or img itself when size is at most 1 by 1.
+func croppedToCell(img term.Image, cell, size image.Point) term.Image {
+	if img.Src == nil || size.X <= 1 && size.Y <= 1 {
+		return img
+	}
+	b := img.Src.Bounds()
+	if !img.Crop.Empty() {
+		b = img.Crop.Intersect(b)
+	}
+	w, h := b.Dx(), b.Dy()
+	img.Crop = image.Rect(
+		b.Min.X+cell.X*w/size.X, b.Min.Y+cell.Y*h/size.Y,
+		b.Min.X+(cell.X+1)*w/size.X, b.Min.Y+(cell.Y+1)*h/size.Y,
+	)
+	return img
 }
