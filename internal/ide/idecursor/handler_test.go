@@ -18,8 +18,11 @@ package idecursor
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,6 +34,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/localstorage/writeasync"
 	"unstable.build/rune/internal/text/texttest"
 	"unstable.build/rune/internal/workspace"
 )
@@ -244,5 +249,118 @@ func TestHandleSkipsURIsUnderSkippedPrefix(t *testing.T) {
 	for _, e := range h.doc.Entries {
 		assert.NotEqual(t, popup.String(), e.URI,
 			"a resource under a skipped namespace must not enter cursor history")
+	}
+}
+
+// heldStorage holds every update made to it while held is set, until
+// release is closed.
+type heldStorage struct {
+	storageapi.Service
+	held    atomic.Bool
+	release chan struct{}
+}
+
+func (s *heldStorage) Update(
+	ctx context.Context, id string, updates []storageapi.Update,
+	preconditions ...storageapi.Precondition,
+) error {
+	if s.held.Load() {
+		<-s.release
+	}
+	return s.Service.Update(ctx, id, updates, preconditions...)
+}
+
+func places(doc historyDocument) []string {
+	var ret []string
+	for i, e := range doc.Entries {
+		current := ""
+		if i == doc.Index {
+			current = "*"
+		}
+		ret = append(ret, fmt.Sprintf("%s%s:%d:%d", current, e.URI, e.Cursor.Y, e.Cursor.X))
+	}
+	return ret
+}
+
+func TestHandlerPersistsBehindTheCaller(t *testing.T) {
+	ws, err := workspaceapi.ParseURI("file:///workspace")
+	require.NoError(t, err)
+	a, err := workspaceapi.ParseURI("file:///workspace/a.go")
+	require.NoError(t, err)
+	b, err := workspaceapi.ParseURI("file:///workspace/b.go")
+	require.NoError(t, err)
+	open := func(uri workspaceapi.URI) textapi.Event {
+		return textapi.Event{Type: textapi.EventTypeOpen, URI: uri}
+	}
+	tests := []struct {
+		name   string
+		events []textapi.Event
+	}{
+		{name: "a jump", events: []textapi.Event{open(a), open(b)}},
+		{
+			name: "a jump amended by moving in the file it opened",
+			events: []textapi.Event{open(a), open(b), {
+				Type: textapi.EventTypeCursor, URI: b, From: term.Coordinates{Y: 30},
+			}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storage := &heldStorage{
+				Service: storagestub.NewInMemoryService(),
+				release: make(chan struct{}),
+			}
+			store := writeasync.New(storage)
+			newHandler := func() (*handler, error) {
+				h := &handler{
+					store:        store,
+					workspaceURI: ws,
+					docID:        documentID(ws),
+					doc:          newHistoryDocument(ws),
+				}
+				return h, h.load(context.Background())
+			}
+			h, err := newHandler()
+			require.NoError(t, err)
+			storage.held.Store(true)
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					close(storage.release)
+				}
+			}
+			defer release()
+
+			handled := make(chan struct{})
+			go debug.CapturePanicReport(func() {
+				defer close(handled)
+				for _, ev := range tt.events {
+					h.Handle(context.Background(), ev)
+				}
+			})
+			select {
+			case <-handled:
+			case <-time.After(time.Second):
+				t.Fatal("the editor event waited for the storage")
+			}
+			require.NotEmpty(t, h.doc.Entries)
+
+			var reopened *handler
+			loaded := make(chan struct{})
+			go debug.CapturePanicReport(func() {
+				defer close(loaded)
+				reopened, err = newHandler()
+			})
+			select {
+			case <-loaded:
+				t.Error("loading did not wait for the history being written")
+			case <-time.After(50 * time.Millisecond):
+			}
+			release()
+			<-loaded
+			require.NoError(t, err)
+			assert.Equal(t, places(h.doc), places(reopened.doc))
+		})
 	}
 }

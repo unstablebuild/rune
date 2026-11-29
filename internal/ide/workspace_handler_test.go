@@ -85,6 +85,7 @@ import (
 	thandler "unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/handlertest"
 	handlermarkdown "unstable.build/rune/internal/handler/markdown"
+	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
 	"unstable.build/rune/internal/ide/ideauthorizer"
 	"unstable.build/rune/internal/ide/idehistory"
@@ -95,6 +96,7 @@ import (
 	"unstable.build/rune/internal/ide/vctrl/testgit"
 	"unstable.build/rune/internal/llm/llamaserver"
 	"unstable.build/rune/internal/localstorage"
+	"unstable.build/rune/internal/localstorage/writeasync"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
@@ -9364,6 +9366,303 @@ func TestPendingWorkspaceBuildFailureEvictsAndReopensFresh(t *testing.T) {
 	require.Equal(t, int32(1), first.closeCalls.Load())
 }
 
+// gatedStorage holds the gets, sets and updates hold picks, by operation
+// and document ID, until open is called, and closes entered when the
+// first one arrives. Its partitions are held the same way.
+type gatedStorage struct {
+	storageapi.Service
+	*storageGate
+}
+
+type storageGate struct {
+	hold      func(op, id string) bool
+	entered   chan struct{}
+	enterOnce sync.Once
+	release   chan struct{}
+	openOnce  sync.Once
+}
+
+func newGatedStorage(
+	s storageapi.Service, hold func(op, id string) bool,
+) *gatedStorage {
+	return &gatedStorage{Service: s, storageGate: &storageGate{
+		hold:    hold,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}}
+}
+
+func (g *storageGate) open() {
+	g.openOnce.Do(func() { close(g.release) })
+}
+
+func (g *storageGate) wait(op, id string) {
+	if g.hold(op, id) {
+		g.enterOnce.Do(func() { close(g.entered) })
+		<-g.release
+	}
+}
+
+func (s *gatedStorage) Partition(name string) (storageapi.Service, error) {
+	p, err := s.Service.Partition(name)
+	if err != nil {
+		return nil, err
+	}
+	return &gatedStorage{Service: p, storageGate: s.storageGate}, nil
+}
+
+func (s *gatedStorage) Get(ctx context.Context, id string, doc any) error {
+	s.wait("get", id)
+	return s.Service.Get(ctx, id, doc)
+}
+
+func (s *gatedStorage) Set(ctx context.Context, id string, doc any) error {
+	s.wait("set", id)
+	return s.Service.Set(ctx, id, doc)
+}
+
+func (s *gatedStorage) Update(
+	ctx context.Context, id string, updates []storageapi.Update,
+	preconditions ...storageapi.Precondition,
+) error {
+	s.wait("update", id)
+	return s.Service.Update(ctx, id, updates, preconditions...)
+}
+
+func TestAddWorkspaceLoadsStateOffTheEventLoop(t *testing.T) {
+	m := newHandlerWithDataDir(t, t.TempDir(), nil)
+	t.Cleanup(func() { _ = m.Close() })
+	m.quiesce()
+
+	gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+		return op == "get" && strings.HasPrefix(id, "workspace-state:")
+	})
+	t.Cleanup(gate.open)
+
+	uri := mustURI(t, "memory://"+t.TempDir())
+	m.mu.Lock()
+	m.state = idehistory.New(gate)
+	err := m.addWorkspace(uri, true, false, -1)
+	m.mu.Unlock()
+	require.NoError(t, err)
+
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("opening a workspace never read its persisted state")
+	}
+
+	loopFree := make(chan struct{})
+	go debug.CapturePanicReport(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		close(loopFree)
+	})
+	select {
+	case <-loopFree:
+	case <-time.After(3 * time.Second):
+		t.Error("the event loop was held while the workspace state was read")
+	}
+
+	gate.open()
+	m.waitForWorkspace(t, uri)
+}
+
+func TestAddWorkspaceReadsItsNoticeOffTheEventLoop(t *testing.T) {
+	m := newHandlerWithDataDir(t, t.TempDir(), nil)
+	t.Cleanup(func() { _ = m.Close() })
+	m.quiesce()
+
+	gate := newGatedStorage(storageapi.WithPartition(m.storage, "ide"), func(op, id string) bool {
+		return op == "get" && strings.HasPrefix(id, "workspace-notice:")
+	})
+	t.Cleanup(gate.open)
+
+	uri := mustURI(t, "memory://"+t.TempDir())
+	var err error
+	m.locked(func() {
+		reload := m.reloadConfig
+		m.reloadConfig = func() (ideConfig, error) {
+			cfg, err := reload()
+			cfg.cfg = maps.Clone(cfg.cfg)
+			workspaceCfg := maps.Clone(cfg.cfg["workspace"].(map[string]any))
+			workspaceCfg["notice"] = map[string]any{"literal": "# Hello"}
+			cfg.cfg["workspace"] = workspaceCfg
+			return cfg, err
+		}
+		m.asyncStorage = writeasync.New(gate)
+		err = m.addWorkspace(uri, false, false, -1)
+	})
+	require.NoError(t, err)
+
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("opening a workspace never read whether its notice was shown")
+	}
+	if !onLoopWhileGated(t, m, gate, func() {}) {
+		return
+	}
+
+	gate.open()
+	m.waitForWorkspace(t, uri)
+	assert.Equal(t, 1, floatingWindows(m), "the notice must be shown")
+}
+
+// newHandlerGatingStateWrites returns a handler showing the workspace it
+// also returns, and the gate that holds every write of workspace state
+// made from then on.
+func newHandlerGatingStateWrites(t *testing.T) (
+	*testWorkspaceManagerHandler, workspaceapi.URI, *gatedStorage,
+) {
+	t.Helper()
+	m := newHandlerWithDataDir(t, t.TempDir(), nil)
+	t.Cleanup(func() { _ = m.Close() })
+	m.quiesce()
+
+	var armed atomic.Bool
+	gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+		return armed.Load() && op == "set" && strings.HasPrefix(id, "workspace-state:")
+	})
+	t.Cleanup(gate.open)
+
+	uri := mustURI(t, "memory://"+t.TempDir())
+	m.mu.Lock()
+	m.state = idehistory.New(writeasync.New(gate))
+	err := m.addWorkspace(uri, false, false, -1)
+	m.mu.Unlock()
+	require.NoError(t, err)
+	m.waitForWorkspace(t, uri)
+	armed.Store(true)
+	return m, uri, gate
+}
+
+// onLoopWhileGated runs fn under the event-loop lock, and reports whether
+// it returned while gate still held the storage: the event loop waiting
+// for what gate holds fails the test.
+func onLoopWhileGated(
+	t *testing.T, m *testWorkspaceManagerHandler, gate *gatedStorage, fn func(),
+) bool {
+	t.Helper()
+	done := make(chan struct{})
+	go debug.CapturePanicReport(func() {
+		defer close(done)
+		m.locked(fn)
+	})
+	select {
+	case <-done:
+		return true
+	case <-time.After(3 * time.Second):
+		t.Error("the event loop waited for the storage")
+		gate.open()
+		<-done
+		return false
+	}
+}
+
+func TestCloseWorkspaceStoresStateOffTheEventLoop(t *testing.T) {
+	m, uri, gate := newHandlerGatingStateWrites(t)
+
+	var err error
+	if !onLoopWhileGated(t, m, gate, func() { err = m.commandReloadWorkspace() }) {
+		return
+	}
+	require.NoError(t, err)
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("closing a workspace never stored its state")
+	}
+	m.locked(func() {
+		_, installed := m.findInstalledSlot(uri)
+		assert.False(t, installed,
+			"a workspace must not reopen before the state its close stores is written")
+	})
+
+	gate.open()
+	m.waitForWorkspace(t, uri)
+}
+
+func TestCloseReopeningWorkspaceClearsTheStateItsCloseStores(t *testing.T) {
+	m, uri, gate := newHandlerGatingStateWrites(t)
+
+	var reloadErr, closeErr error
+	if !onLoopWhileGated(t, m, gate, func() {
+		reloadErr = m.commandReloadWorkspace()
+		_, _, closeErr = m.closeWorkspace()
+	}) {
+		return
+	}
+	require.NoError(t, reloadErr)
+	require.NoError(t, closeErr)
+
+	gate.open()
+	m.quiesce()
+	var state idehistory.State
+	var err error
+	m.locked(func() {
+		state, err = m.state.LoadWorkspaceState(context.Background(), uri)
+	})
+	require.NoError(t, err)
+	assert.Equal(t, idehistory.State{}, state,
+		"closing a workspace that waits to reopen must discard the session "+
+			"its close was still storing")
+}
+
+func TestCommandPromptStoresItsHistoryOffTheEventLoop(t *testing.T) {
+	m := newHandlerWithDataDir(t, t.TempDir(), nil)
+	m.quiesce()
+	m.forceSyncCommandPrompt = true
+
+	storage := m.ideStorage
+	gate := newGatedStorage(storageapi.WithPartition(m.storage, "ide"), func(op, id string) bool {
+		return op == "update" && id == commandHistoryDocumentID
+	})
+	closed := false
+	t.Cleanup(func() {
+		gate.open()
+		if !closed {
+			_ = m.Close()
+		}
+	})
+
+	uri := mustURI(t, "memory://"+t.TempDir())
+	var err error
+	m.locked(func() {
+		m.asyncStorage = writeasync.New(gate)
+		err = m.addWorkspace(uri, false, false, -1)
+	})
+	require.NoError(t, err)
+	m.waitForWorkspace(t, uri)
+
+	keys, err := term.ParseKeys("<c-\\\\>workspacefocus<space>1<enter>")
+	require.NoError(t, err)
+	if !onLoopWhileGated(t, m, gate, func() {
+		for _, key := range keys {
+			m.Handle(term.Event{Type: term.EventKey, Ch: key.Ch, Mod: key.Mod, Key: key.Key})
+		}
+	}) {
+		return
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("running a command never stored the history")
+	}
+
+	// Closing waits for the history, so it returns once the gate opens.
+	opened := time.AfterFunc(200*time.Millisecond, gate.open)
+	defer opened.Stop()
+	closed = true
+	require.NoError(t, m.Close())
+	it, ok := search.NewHistory(storage, commandHistoryDocumentID, 1).
+		HistoryIterator(context.Background(), nil)
+	require.True(t, ok, "the history must be stored once the handler is closed")
+	stored, err := iterator.ToSlice(context.Background(), it)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"workspacefocus 1"}, stored)
+}
+
 type closeUnblocksOpenScheme struct {
 	schemeapi.Scheme
 	openStarted chan struct{}
@@ -12879,6 +13178,40 @@ func TestWorkspaceManagerPersistsLastSession(t *testing.T) {
 		loadLastSession(t, m), "a closed workspace must be dropped")
 
 	require.NoError(t, m.Close())
+}
+
+func TestPersistLastSessionStoresOffTheEventLoop(t *testing.T) {
+	uri := mustURI(t, "memory:///session/moved")
+	m := newHandlerWithDataDir(t, t.TempDir(), &uri)
+	t.Cleanup(func() { _ = m.Close() })
+
+	gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+		return op == "set" && id == "last-session"
+	})
+	t.Cleanup(gate.open)
+	m.locked(func() { m.state = idehistory.New(writeasync.New(gate)) })
+
+	move := func() {
+		t.Helper()
+		var err error
+		if !onLoopWhileGated(t, m, gate, func() { err = m.moveWorkspace("right") }) {
+			t.FailNow()
+		}
+		require.NoError(t, err)
+	}
+	move()
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("moving a workspace never stored the session")
+	}
+	// The workspace keeps moving while the first write is held.
+	move()
+	move()
+
+	gate.open()
+	assert.Equal(t, []idehistory.SessionWorkspace{{URI: uri, Slot: 3}},
+		loadLastSession(t, m), "the session captured last must be the one stored last")
 }
 
 func TestWorkspaceManagerReopensLastSession(t *testing.T) {

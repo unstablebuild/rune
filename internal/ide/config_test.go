@@ -54,6 +54,7 @@ import (
 	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
+	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/ide/ideacp"
 	"unstable.build/rune/internal/ide/idedebug"
 	"unstable.build/rune/internal/ide/idelsp"
@@ -2111,7 +2112,8 @@ func TestConfigSetting(t *testing.T) {
 			Commands: []string{"x"},
 		},
 	}
-	actualCommandAliases := cfg.commandAliases()
+	actualCommandAliases := cfg.commandAliases(search.NewHistory(
+		cfg.storage, commandHistoryDocumentID, cfg.commandMaxHistory()))
 	parcelsAlias := actualCommandAliases["parcels"]
 	require.Len(t, parcelsAlias.Completers, 1)
 	assert.NotNil(t, parcelsAlias.Completers[0])

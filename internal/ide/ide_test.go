@@ -882,7 +882,7 @@ command:
 
 	// Sanity: alias is wired through configuration.
 	wh := i.workspaceHandler
-	aliases := i.ideConfig.commandAliases()
+	aliases := i.ideConfig.commandAliases(wh.commandHistory)
 	wonAlias, ok := aliases["won"]
 	require.True(t, ok, "won alias must be registered from YAML config")
 	require.Len(t, wonAlias.Completers, 2,

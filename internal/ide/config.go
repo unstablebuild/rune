@@ -67,7 +67,6 @@ import (
 	tconfig "unstable.build/rune/internal/config"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
-	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/handler/searchbox"
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp"
@@ -433,11 +432,8 @@ type ideConfig struct {
 	// goroutine. Nil when the IDE was given none.
 	notifyError func(error)
 	// storage is the IDE-wide storage service. It's owned by the IDE
-	// and shared across workspaces; commandAliases consults it to
-	// resolve `{history}` placeholders in alias completer chains by
-	// constructing a search.History against the prompt's history doc.
-	// May be nil during validation paths or in tests that don't need
-	// to actually run completer chains.
+	// and shared across workspaces. May be nil during validation paths
+	// or in tests that don't store anything.
 	storage storageapi.Service
 	// goos overrides runtime.GOOS for the gui.meta_key options; see hostOS.
 	goos string
@@ -2248,18 +2244,13 @@ func (c ideConfig) commandOverlayShowProgressHint() (ret bool) {
 }
 
 // commandAliases returns the parsed command aliases together with their
-// completer chains. It panics when c.storage is nil — building an alias
-// chain requires a storage-backed history accessor to resolve `{history}`
-// placeholders, and that storage is an IDE-wide invariant set by ide.New.
-// Validation paths that only need cycle detection over alias names should
-// use parseAliasCommands directly.
-func (c ideConfig) commandAliases() map[string]text.CommandAlias {
-	if c.storage == nil {
-		panic("ideConfig.commandAliases: storage is nil; must be set " +
-			"before constructing alias completer chains")
-	}
-	history := search.NewHistory(
-		c.storage, commandHistoryDocumentID, c.commandMaxHistory())
+// completer chains, whose `{history}` placeholders history resolves: it
+// must be set for an alias that has a completer. Validation paths that
+// only need cycle detection over alias names should use
+// parseAliasCommands directly.
+func (c ideConfig) commandAliases(
+	history command.HistoryAccessor,
+) map[string]text.CommandAlias {
 	ret, _ := c.parseAliasCommands()
 
 	cfg, ok := c.command()

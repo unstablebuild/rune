@@ -109,6 +109,7 @@ import (
 	"unstable.build/rune/internal/llm/llmrouter"
 	"unstable.build/rune/internal/llm/llmsearch"
 	"unstable.build/rune/internal/localstorage"
+	"unstable.build/rune/internal/localstorage/writeasync"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
 	"unstable.build/rune/internal/text"
@@ -154,13 +155,16 @@ type workspaceManagerHandler struct {
 	// localExecutor runs the llama-servers of local models on this
 	// machine. The IDE owns it, as the servers outlive every workspace:
 	// a workspace's executor is closed with the workspace.
-	localExecutor           *extensionsExecutor
-	exitPromptOpen          bool
-	scheduleNextTick        func(func()) bool
-	confirmedForceExit      bool
-	notifications           *notisManager
-	storage                 storageapi.Service
-	ideStorage              storageapi.Service
+	localExecutor      *extensionsExecutor
+	exitPromptOpen     bool
+	scheduleNextTick   func(func()) bool
+	confirmedForceExit bool
+	notifications      *notisManager
+	storage            storageapi.Service
+	ideStorage         storageapi.Service
+	// asyncStorage is ideStorage writing behind the caller, for what the
+	// event loop stores and only reads back through it.
+	asyncStorage            storageapi.Service
 	workspace               workspace.WorkspaceManager
 	clip                    clipboard.Register
 	macro                   *idemacro.Recorder
@@ -747,11 +751,12 @@ func (h *workspaceManagerHandler) init(
 	}
 	h.storage = storage
 	h.ideStorage = storageapi.WithPartition(h.storage, "ide")
+	h.asyncStorage = writeasync.New(storageapi.WithPartition(h.storage, "ide"))
 	h.workspaceTrust = newWorkspaceTrust(
 		storageapi.WithPartition(h.ideStorage, workspaceTrustPartition),
 		h.trustedWorkspaceConfigs, h.promptWorkspaceTrust)
 	h.commandHistory = search.NewHistory(
-		h.ideStorage, commandHistoryDocumentID, cfg.commandMaxHistory())
+		h.asyncStorage, commandHistoryDocumentID, cfg.commandMaxHistory())
 	cfg.storage = h.ideStorage
 	h.events = newEventRouter(publishEvent)
 	h.frameCharSet = cfg.windowFrameCharset()
@@ -870,7 +875,7 @@ func (h *workspaceManagerHandler) init(
 			return h.newEditor(reloader, homeDirUri, h.homeWorkspace,
 				tm, terminal, cfg, vctrl.NopService(), homeStatusBars)
 		},
-		homeWorkspace, h.ideStorage, h.notifications, h.homeURI,
+		homeWorkspace, h.asyncStorage, h.notifications, h.homeURI,
 		cfg.terminalConfig(), cfg.pluginBarConfig(),
 		h.events.newPublisher(h.homeURI), 0 /* vte capacity */, h.clip, h.macro,
 		h.dispatchOnPreview, tm, homeParser,
@@ -943,7 +948,7 @@ func (h *workspaceManagerHandler) init(
 	h.union.Frame = cfg.frame()
 	h.styleWorkspaceUnion(cfg.windowFrameAttr(), cfg.frameUnionCharset())
 	h.workspaceBarKind = cfg.workspaceBarKind()
-	h.state = idehistory.New(h.ideStorage)
+	h.state = idehistory.New(h.asyncStorage)
 	h.initScavenger(ctx)
 
 	// Read the previous session before any workspace install can
@@ -1041,7 +1046,8 @@ func (h *workspaceManagerHandler) initScavenger(ctx context.Context) {
 	cleaner.AddWorkspaceHook(symboldb.CleanupWorkspaceHook(h.ideStorage))
 	cleaner.AddWorkspaceHook(llmsearch.CleanupWorkspaceHook(h.ideStorage))
 	cleaner.AddWorkspaceHook(codesearch.CleanupWorkspaceHook(h.codesearchDir()))
-	cleaner.AddWorkspaceHook(h.state.ClearWorkspaceState)
+	// A cleanup that fails is tried again, so it must not write behind.
+	cleaner.AddWorkspaceHook(idehistory.New(h.ideStorage).ClearWorkspaceState)
 	h.scavenger = cleaner
 	cleaner.Start(ctx)
 }
@@ -1913,7 +1919,7 @@ func (h *workspaceManagerHandler) textOpts(
 		text.WithIconSet(cfg.icons()),
 		text.WithTabOverrideIcon(cfg.tabOverrideIcon()),
 		text.WithCommandOverlayConfig(cfg.commandOverlayConfig()),
-		text.WithCommandAliases(cfg.commandAliases()),
+		text.WithCommandAliases(cfg.commandAliases(h.commandHistory)),
 		text.WithPromptConfig(promptConfig),
 		text.WithEventPublisher(h.events.newPublisher(uri)),
 		text.WithTabBarOffset(h.tabBarOffset),
@@ -2065,6 +2071,16 @@ func (h *workspaceManagerHandler) launchBuild(
 		if pending.canceled.Load() {
 			h.abortPendingBuild(pending, built, cancel)
 			return
+		}
+		if buildErr == nil {
+			// Terminal snapshots run to megabytes: decoding them on the
+			// event loop stalls the frame that installs the workspace.
+			built.state, built.stateErr = h.state.LoadWorkspaceState(ctx, uri)
+			if built.notice != nil {
+				// Showing the notice reads the workspace and the storage,
+				// either of which may be a network away.
+				built.notice.Preload(ctx)
+			}
 		}
 		scheduled := h.scheduleNextTick(func() {
 			defer h.pendingWG.Done()
@@ -2227,6 +2243,10 @@ func (h *workspaceManagerHandler) reservePendingSlot(
 type builtWorkspace struct {
 	cfg       ideConfig
 	configErr error
+	// state is the session persisted for the workspace, as read once
+	// the build returned.
+	state    idehistory.State
+	stateErr error
 	// hudLoads is the count of HUD loads started when the build read
 	// its config.
 	hudLoads            uint64
@@ -2317,7 +2337,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 			return h.newEditor(reloader, uri, multicwd, tm, terminal,
 				cfg, vctrlService, statusBars)
 		},
-		multicwd, h.ideStorage, h.notifications, uri,
+		multicwd, h.asyncStorage, h.notifications, uri,
 		cfg.terminalConfig(), cfg.pluginBarConfig(), h.events.newPublisher(uri),
 		h.initialVTECapacity, h.clip, h.macro, h.dispatchOnPreview,
 		tm, wsParser,
@@ -2349,7 +2369,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 	apibrowser := newBrowserAdapter(ex.Browser())
 	fexURI, _ := workspaceapi.ParseURI(fileExplorerURI)
 	cursorHistoryCloser, err := idecursor.WithHistory(
-		ex.Editor(), h.ideStorage, apibrowser, apibrowser, ex.workspace,
+		ex.Editor(), h.asyncStorage, apibrowser, apibrowser, ex.workspace,
 		wsParser, visibleManager, uri,
 		h.scheduleNextTick, fexURI, gitshowBaseURI(),
 	)
@@ -2434,7 +2454,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		hostPackages:        hostPkgs,
 		promptStorage:       promptStorage,
 	}
-	if noticeCfg, ok := newNoticeConfig(cfg, h.ideStorage, uri); ok {
+	if noticeCfg, ok := newNoticeConfig(cfg, h.asyncStorage, uri); ok {
 		built.notice = idenotice.New(
 			cwd, apibrowser, wsParser, h.scheduleNextTick,
 			ex.onLinkClick, noticeCfg)
@@ -2763,12 +2783,12 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 
 	h.logNonFatalErrs(wh.Browser(), built.configErr, built.cfg.errors)
 
-	state, err := h.state.LoadWorkspaceState(ctx, uri)
-	if err != nil {
+	if built.stateErr != nil {
 		_, _ = h.notifications.current().Notify(browserapi.LevelError,
-			"load workspace state for %s: %v", uri.String(), err)
+			"load workspace state for %s: %v", uri.String(), built.stateErr)
 		return
 	}
+	state := built.state
 	fexplorerURI, _ := workspaceapi.ParseURI(fileExplorerURI)
 	wh.historyCloser = h.state.SubscribeEvents(
 		ctx, uri, &ex.comp, exSnapshotter{ex: ex, wh: wh, status: h.status},
@@ -4200,6 +4220,9 @@ func (h *workspaceManagerHandler) Close() (ret error) {
 		}
 	}
 	if err := h.empty.Close(); err != nil {
+		ret = multierror.Append(ret, err)
+	}
+	if err := h.asyncStorage.Close(); err != nil {
 		ret = multierror.Append(ret, err)
 	}
 	if h.graphics != nil {
@@ -5691,9 +5714,9 @@ func (h *workspaceManagerHandler) Interrupt(ctx context.Context) error {
 }
 
 // persistLastSession records the currently installed workspaces so the
-// next run can offer to reopen them. It runs synchronously on the event
-// loop: the document is small and the write must not race with the
-// installs and closes that mutate h.workspaces.
+// next run can offer to reopen them. It captures the session on the event
+// loop, so that it does not race with the installs and closes that mutate
+// h.workspaces, and asyncStorage stores it behind the loop.
 func (h *workspaceManagerHandler) persistLastSession() {
 	session := idehistory.Session{FocusSlot: h.focus, SavedAt: time.Now()}
 	for i, w := range h.workspaces {
