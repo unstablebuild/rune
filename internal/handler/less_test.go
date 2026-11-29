@@ -1391,3 +1391,27 @@ func TestLessPointerLeaves(t *testing.T) {
 		handlertest.RunPointerLeaves(t, l, size[0], size[1])
 	}
 }
+
+func TestLessSetSearchText(t *testing.T) {
+	l := NewLess(DefaultLessConfig())
+	l.Resize(20, 5)
+
+	l.SetSearchText("ignored")
+	require.Equal(t, LessNormalMode, l.Mode())
+	require.Equal(t, "", l.SearchText())
+
+	l.SetSearchMode(LessMoveBackward)
+	l.Handle(term.Event{Type: term.EventKey, Ch: 'a'})
+	l.SetSearchText("héllo")
+	require.Equal(t, "héllo", l.SearchText())
+	coords, _, _ := l.Cursor()
+	require.Equal(t, 6, coords.X, "cursor sits after the prompt and the 5 runes")
+
+	l.Handle(term.Event{Type: term.EventKey, Ch: '!'})
+	require.Equal(t, "héllo!", l.SearchText())
+
+	l.SetSearchText("")
+	require.Equal(t, "", l.SearchText())
+	coords, _, _ = l.Cursor()
+	require.Equal(t, 1, coords.X)
+}

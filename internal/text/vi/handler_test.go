@@ -8454,6 +8454,10 @@ func parseSearchOpEvents(seq string) []term.Event {
 				events = append(events, term.Event{Type: term.EventKey, Key: term.KeyBackspace})
 			case "enter":
 				events = append(events, term.Event{Type: term.EventKey, Key: term.KeyEnter})
+			case "up":
+				events = append(events, term.Event{Type: term.EventKey, Key: term.KeyArrowUp})
+			case "down":
+				events = append(events, term.Event{Type: term.EventKey, Key: term.KeyArrowDown})
 			default:
 				// support <c-X> form for ctrl-modified single chars.
 				if strings.HasPrefix(name, "c-") && len([]rune(name)) == 3 {
@@ -13760,4 +13764,199 @@ func TestViHandlerImplPointerLeaves(t *testing.T) {
 			})
 		}
 	}
+}
+
+// withSearchHistory gives a test handler its own history, so tests do not
+// share sharedSearchHistory.
+func withSearchHistory(h *searchHistory) Option {
+	return func(cfg *viConfig) {
+		cfg.searchHistory = h
+	}
+}
+
+func sendSearchEvents(t *testing.T, vi *viHandlerImpl, seq string) {
+	t.Helper()
+	for _, ev := range parseSearchOpEvents(seq) {
+		quit, _ := vi.Handle(ev)
+		require.False(t, quit)
+	}
+}
+
+func TestSearchHistoryRecall(t *testing.T) {
+	const content = "foo\nbar\nfizz\nbaz\n"
+
+	type tc struct {
+		name     string
+		events   string
+		wantText string
+		wantMode viMode
+	}
+	// Each case starts after "/foo\n/bar\n/fizz\n" were submitted.
+	suite := []tc{
+		{
+			name:     "up recalls the newest pattern",
+			events:   "/<up>",
+			wantText: "fizz",
+			wantMode: searchMode,
+		},
+		{
+			name:     "up steps to older patterns and stops at the oldest",
+			events:   "/<up><up><up><up>",
+			wantText: "foo",
+			wantMode: searchMode,
+		},
+		{
+			name:     "down steps back to newer patterns",
+			events:   "/<up><up><up><down>",
+			wantText: "bar",
+			wantMode: searchMode,
+		},
+		{
+			name:     "down past the newest pattern restores the typed text",
+			events:   "/f<up><down>",
+			wantText: "f",
+			wantMode: searchMode,
+		},
+		{
+			name:     "typed text filters the history by prefix",
+			events:   "/f<up><up>",
+			wantText: "foo",
+			wantMode: searchMode,
+		},
+		{
+			name:     "no match keeps the typed text",
+			events:   "/q<up>",
+			wantText: "q",
+			wantMode: searchMode,
+		},
+		{
+			name:     "typing after a recall edits the recalled pattern",
+			events:   "/<up><up>x",
+			wantText: "barx",
+			wantMode: searchMode,
+		},
+		{
+			name:     "backspace after a recall starts a new prefix",
+			events:   "/<up><up><up><bs><bs><up>",
+			wantText: "fizz",
+			wantMode: searchMode,
+		},
+		{
+			name:     "a ctrl key that does not edit keeps browsing",
+			events:   "/<up><c-q><up>",
+			wantText: "bar",
+			wantMode: searchMode,
+		},
+		{
+			name:     "question mark prompt shares the history",
+			events:   "?<up>",
+			wantText: "fizz",
+			wantMode: searchMode,
+		},
+		{
+			name:     "operator search prompt shares the history",
+			events:   "d/<up>",
+			wantText: "fizz",
+			wantMode: deleteMode,
+		},
+	}
+
+	for _, tcase := range suite {
+		t.Run(tcase.name, func(t *testing.T) {
+			h := &searchHistory{}
+			vi := setupVi(t, content, 2, withSearchHistory(h))
+			vi.Resize(20, 10)
+			sendSearchEvents(t, vi, "/foo\n/bar\n/fizz\n")
+			require.Equal(t, []string{"foo", "bar", "fizz"}, h.snapshot())
+
+			sendSearchEvents(t, vi, tcase.events)
+			assert.Equal(t, thandler.LessSearchMode, vi.less.Mode())
+			assert.Equal(t, tcase.wantText, vi.less.SearchText())
+			assert.Equal(t, tcase.wantMode, vi.mode())
+		})
+	}
+}
+
+func TestSearchHistoryRecalledPatternSearches(t *testing.T) {
+	h := &searchHistory{}
+	vi := setupVi(t, "foo\nbar\nfoo\nbar\n", 2, withSearchHistory(h))
+	vi.Resize(20, 10)
+
+	sendSearchEvents(t, vi, "/bar\n")
+	assert.Equal(t, term.Coordinates{Y: 1}, vi.cursorAtScroll())
+
+	sendSearchEvents(t, vi, "/<up>\n")
+	assert.Equal(t, normalMode, vi.mode())
+	assert.Equal(t, term.Coordinates{Y: 3}, vi.cursorAtScroll())
+
+	data, err := vi.readRegister('/')
+	require.NoError(t, err)
+	assert.Equal(t, "bar", data.Text)
+	assert.Equal(t, []string{"bar"}, h.snapshot())
+}
+
+func TestSearchHistoryOperatorMotion(t *testing.T) {
+	t.Run("operator search records its pattern", func(t *testing.T) {
+		h := &searchHistory{}
+		vi := setupVi(t, "alpha END beta\nlast\n", 2, withSearchHistory(h))
+		vi.Resize(40, 10)
+
+		sendSearchEvents(t, vi, "d/END\n")
+		assert.Equal(t, "END beta\nlast\n", vi.less.Buffer().String())
+		assert.Equal(t, []string{"END"}, h.snapshot())
+
+		sendSearchEvents(t, vi, "/<up>")
+		assert.Equal(t, "END", vi.less.SearchText())
+	})
+
+	t.Run("operator runs on a recalled pattern", func(t *testing.T) {
+		h := &searchHistory{}
+		h.add("END")
+		vi := setupVi(t, "alpha END beta\nlast\n", 2, withSearchHistory(h))
+		vi.Resize(40, 10)
+
+		sendSearchEvents(t, vi, "d/<up>\n")
+		assert.Equal(t, "END beta\nlast\n", vi.less.Buffer().String())
+		assert.Equal(t, normalMode, vi.mode())
+	})
+
+	t.Run("escape in an operator search resets browsing", func(t *testing.T) {
+		h := &searchHistory{}
+		h.add("foo")
+		h.add("bar")
+		vi := setupVi(t, "foo\nbar\n", 2, withSearchHistory(h))
+		vi.Resize(20, 10)
+
+		sendSearchEvents(t, vi, "d/<up><up><esc>")
+		require.Equal(t, normalMode, vi.mode())
+		assert.Equal(t, "foo\nbar\n", vi.less.Buffer().String())
+
+		sendSearchEvents(t, vi, "/<up>")
+		assert.Equal(t, "bar", vi.less.SearchText())
+	})
+}
+
+func TestSearchHistorySharedAcrossEditors(t *testing.T) {
+	h := &searchHistory{}
+	first := setupVi(t, "foo\n", 2, withSearchHistory(h))
+	first.Resize(20, 10)
+	second := setupVi(t, "bar\n", 2, withSearchHistory(h))
+	second.Resize(20, 10)
+
+	sendSearchEvents(t, first, "/foo\n")
+	sendSearchEvents(t, second, "/<up>")
+	assert.Equal(t, "foo", second.less.SearchText())
+}
+
+func TestSearchHistoryEscapeResetsBrowsing(t *testing.T) {
+	h := &searchHistory{}
+	vi := setupVi(t, "foo\nbar\n", 2, withSearchHistory(h))
+	vi.Resize(20, 10)
+	sendSearchEvents(t, vi, "/foo\n/bar\n")
+
+	sendSearchEvents(t, vi, "/<up><up><esc>")
+	require.Equal(t, normalMode, vi.mode())
+
+	sendSearchEvents(t, vi, "/<up>")
+	assert.Equal(t, "bar", vi.less.SearchText())
 }
