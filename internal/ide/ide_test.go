@@ -3995,6 +3995,16 @@ func TestIDEOpenDoesNotReadProtectedDirs(t *testing.T) {
 	i.workspaceHandler.mu.Unlock()
 	require.NotNil(t, cwd, "cwd workspace must be installed")
 
+	// Only an OS that guards a directory makes Rune keep out of it;
+	// elsewhere the walks workspace open starts read it like any other.
+	protected := vctrl.ProtectedDirMatcher(cwd)
+	for _, root := range forbidden {
+		if !protected.MatchRelPath(root, true) {
+			require.NoError(t, i.closeResources())
+			t.Skipf("%s is not protected on this platform", root)
+		}
+	}
+
 	// LoadGitignore is the workspace-open tree walk run by the FS
 	// monitor and task manager; drive it directly so the assertion is
 	// deterministic rather than racing those detached goroutines.
