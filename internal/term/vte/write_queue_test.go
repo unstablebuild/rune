@@ -235,26 +235,52 @@ func TestPtyWriteQueueBlocksWhenFullUntilCancel(t *testing.T) {
 
 func TestPtyWriteQueueDiesOnHangup(t *testing.T) {
 	t.Parallel()
-	master, slave := newNonPollableMaster(t)
-
-	q, ok := newPtyWriteQueue(t.Context(), master)
-	require.True(t, ok)
-
-	// Fill the kernel queue so the stage is parked in poll when the
-	// slave goes away, which is where a hangup must be noticed.
-	_, err := q.Write(alphaPayload(ptyQueueOverflow))
-	require.NoError(t, err)
-	time.Sleep(50 * time.Millisecond)
-	require.NoError(t, slave.Close())
-
-	select {
-	case <-q.done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("stage did not stop on hangup")
+	cases := []struct {
+		name string
+		// hangUp closes the slave around the write of an overflowing
+		// payload.
+		hangUp func(t *testing.T, q *ptyWriteQueue, slave *os.File)
+	}{
+		{
+			// Fill the kernel queue so the stage is parked in poll
+			// when the slave goes away.
+			name: "while the stage waits for room",
+			hangUp: func(t *testing.T, q *ptyWriteQueue, slave *os.File) {
+				_, err := q.Write(alphaPayload(ptyQueueOverflow))
+				require.NoError(t, err)
+				time.Sleep(50 * time.Millisecond)
+				require.NoError(t, slave.Close())
+			},
+		},
+		{
+			// On macOS the write itself fails, as it does when the
+			// slave goes away between the poll and the write.
+			name: "before the stage writes",
+			hangUp: func(t *testing.T, q *ptyWriteQueue, slave *os.File) {
+				require.NoError(t, slave.Close())
+				_, err := q.Write(alphaPayload(ptyQueueOverflow))
+				require.NoError(t, err)
+			},
+		},
 	}
-	require.Error(t, q.err)
-	assert.ErrorIs(t, q.err, errPtyHangup)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			master, slave := newNonPollableMaster(t)
+			q, ok := newPtyWriteQueue(t.Context(), master)
+			require.True(t, ok)
 
-	_, err = q.Write([]byte("x"))
-	assert.Equal(t, q.err, err)
+			tc.hangUp(t, q, slave)
+			select {
+			case <-q.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stage did not stop on hangup")
+			}
+			require.Error(t, q.err)
+			assert.ErrorIs(t, q.err, errPtyHangup)
+
+			_, err := q.Write([]byte("x"))
+			assert.Equal(t, q.err, err)
+		})
+	}
 }

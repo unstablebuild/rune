@@ -127,6 +127,11 @@ func (q *ptyWriteQueue) writeAll(p []byte) error {
 		if err == nil {
 			continue
 		}
+		// The write notices the slave closing first when it goes away
+		// between the poll and the write.
+		if errors.Is(err, syscall.EIO) {
+			return errPtyHangup
+		}
 		if !errors.Is(err, unix.EAGAIN) {
 			return err
 		}
