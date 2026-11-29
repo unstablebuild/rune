@@ -29,6 +29,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/component/shader/glslshader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
@@ -551,8 +552,10 @@ func (r *shaderRunner) captureOpenShaderCells() {
 		return
 	}
 	// Drawn as on screen, so that it draws its pictures rather than what
-	// it draws for writers without images.
-	ctx := cell.ContextWithPixelSize(context.Background(), r.pixelSize)
+	// it draws for writers without images, and the frames its shaders
+	// showed rather than their fallbacks: the device that rendered them is
+	// valid only during a draw, and this runs between draws.
+	ctx := gshader.ContextWithReplay(cell.ContextWithPixelSize(context.Background(), r.pixelSize))
 	buf := cell.NewBufferWriter(ctx, r.width, r.height)
 	_ = buf.Clear(term.Attributes{})
 	r.Handler.Draw(buf)

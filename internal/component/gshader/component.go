@@ -101,6 +101,11 @@ type Component struct {
 	// start is when the animation started, zero until it does.
 	start    time.Time
 	reported map[string]bool
+	// last is the picture the last Draw on a device placed, which reached
+	// lastOut cells past every side of c; its Src is nil when that Draw
+	// placed none.
+	last    term.Image
+	lastOut int
 
 	now       func() time.Time
 	afterFunc func(time.Duration, func()) (stop func() bool)
@@ -114,6 +119,24 @@ type Component struct {
 }
 
 var _ tui.Component = (*Component)(nil)
+
+type replayKey struct{}
+
+// ContextWithReplay returns ctx for a writer that captures the screen as
+// it last showed, outside a Draw on a device, where no Device is valid: a
+// Component drawn into it places again the picture its last Draw on a
+// device placed, and draws as without a device when that Draw placed none
+// or the Component was resized since. The picture's Src is valid only
+// until the next Render of its key, so a capture must read its pixels
+// before the next Draw on the device.
+func ContextWithReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, replayKey{}, true)
+}
+
+func replaying(ctx context.Context) bool {
+	replay, _ := ctx.Value(replayKey{}).(bool)
+	return replay
+}
 
 // New returns a Component that shades root, which may be nil for a
 // generator, with sh. It panics when cfg animates without an Interrupter.
@@ -143,6 +166,9 @@ func New(root tui.Component, sh Shader, cfg Config) *Component {
 
 // Resize satisfies tui.Component.
 func (c *Component) Resize(width, height int) {
+	if width != c.width || height != c.height {
+		c.last = term.Image{}
+	}
 	c.width, c.height = width, height
 	if c.root != nil {
 		c.buf = cell.NewBufferWriter(context.Background(), width, height)
@@ -158,11 +184,16 @@ func (c *Component) Draw(w term.Writer) {
 	if c.width <= 0 || c.height <= 0 {
 		return
 	}
+	if replaying(w.Context()) {
+		c.replay(w)
+		return
+	}
 	device, ok := DeviceFromContext(w.Context())
 	if !ok {
 		c.drawFallback(w, nil)
 		return
 	}
+	c.last = term.Image{}
 	var (
 		anim      Animation
 		now, next time.Time
@@ -218,11 +249,28 @@ func (c *Component) Draw(w term.Writer) {
 		c.drawFallback(w, src)
 		return
 	}
+	c.last, c.lastOut = img, out
 	if out > 0 {
 		c.drawBackdrop(w, img)
 	}
 	if c.cfg.Duration > 0 && !over && !plays {
 		c.arm(next)
+	}
+}
+
+// replay draws c as its last Draw on a device did, without the device.
+func (c *Component) replay(w term.Writer) {
+	if c.root != nil && c.finished.Load() {
+		c.root.Draw(w)
+		return
+	}
+	src := c.drawRoot(w)
+	if c.last.Src == nil || !w.DrawImage(c.last) {
+		c.drawFallback(w, src)
+		return
+	}
+	if c.lastOut > 0 {
+		c.drawBackdrop(w, c.last)
 	}
 }
 

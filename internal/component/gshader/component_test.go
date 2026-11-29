@@ -280,6 +280,85 @@ func TestComponentReportsEachErrorOnce(t *testing.T) {
 	assert.Empty(t, w.Images)
 }
 
+func TestComponentReplay(t *testing.T) {
+	tests := []struct {
+		name string
+		// before runs on the component once it was drawn on dev, before the
+		// replay; nil leaves it as it was drawn.
+		before func(c *gshader.Component, dev *gshadertest.Device)
+		// rejectImages makes the replaying writer draw no pictures.
+		rejectImages bool
+		wantPicture  bool
+	}{
+		{name: "places the picture the last draw on a device placed", wantPicture: true},
+		{
+			name:        "a draw without a device leaves the picture to replay",
+			before:      func(c *gshader.Component, _ *gshadertest.Device) { c.Draw(&gshadertest.Writer{}) },
+			wantPicture: true,
+		},
+		{
+			name:        "a resize to the same size keeps the picture",
+			before:      func(c *gshader.Component, _ *gshadertest.Device) { c.Resize(4, 1) },
+			wantPicture: true,
+		},
+		{
+			name:   "a resize drops the picture",
+			before: func(c *gshader.Component, _ *gshadertest.Device) { c.Resize(5, 1) },
+		},
+		{
+			name: "a failed draw on a device drops the picture",
+			before: func(c *gshader.Component, dev *gshadertest.Device) {
+				dev.Err = errors.New("boom")
+				c.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background())})
+			},
+		},
+		{
+			name: "a draw on a writer without pictures drops the picture",
+			before: func(c *gshader.Component, dev *gshadertest.Device) {
+				c.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background()), RejectImages: true})
+			},
+		},
+		{name: "a writer without pictures draws the fallback", rejectImages: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := &gshadertest.Device{}
+			c := gshader.New(nil, gshader.Nop(), gshader.Config{Fallback: component.NewString("fall")})
+			c.Resize(4, 1)
+			shown := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+			c.Draw(shown)
+			require.Len(t, shown.Images, 1)
+			if tt.before != nil {
+				tt.before(c, dev)
+			}
+			calls := len(dev.Calls)
+
+			w := &gshadertest.Writer{
+				Ctx:          gshader.ContextWithReplay(dev.Context(context.Background())),
+				RejectImages: tt.rejectImages,
+			}
+			c.Draw(w)
+			assert.Len(t, dev.Calls, calls, "a replay renders nothing")
+			if tt.wantPicture {
+				assert.Equal(t, shown.Images, w.Images)
+				assert.Empty(t, w.Cells, "the fallback is not drawn")
+				return
+			}
+			assert.Empty(t, w.Images)
+			assert.Equal(t, 'f', w.Cells[term.Coordinates{}].Ch, "the fallback is drawn")
+		})
+	}
+
+	t.Run("a component never drawn on a device draws the fallback", func(t *testing.T) {
+		c := gshader.New(nil, gshader.Nop(), gshader.Config{Fallback: component.NewString("fall")})
+		c.Resize(4, 1)
+		w := &gshadertest.Writer{Ctx: gshader.ContextWithReplay(context.Background())}
+		c.Draw(w)
+		assert.Empty(t, w.Images)
+		assert.Equal(t, 'f', w.Cells[term.Coordinates{}].Ch)
+	})
+}
+
 func TestComponentAnimation(t *testing.T) {
 	start := time.Unix(100, 0)
 	type step struct {
