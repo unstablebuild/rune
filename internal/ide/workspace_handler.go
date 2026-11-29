@@ -5850,6 +5850,30 @@ func (h *workspaceManagerHandler) openURI(file workspaceapi.URI, focus bool) err
 	return err
 }
 
+func (h *workspaceManagerHandler) openURIAt(uri workspaceapi.URI, line, col int) error {
+	ex := h.exHandler(h.focusHandler())
+	// A file:// link that names no file is reported, the way a bare path
+	// is, rather than opening an empty buffer the user did not ask for.
+	if uri.Scheme() == workspace.FileScheme {
+		if _, err := ex.workspace.Stat(uri.Path()); err != nil {
+			return fmt.Errorf("open %s: %w", uri.Path(), err)
+		}
+	}
+	return ex.openFileAt(uri, line, col)
+}
+
+func (h *workspaceManagerHandler) openWorkspacePathAt(path string, line, col int) error {
+	ex := h.exHandler(h.focusHandler())
+	uri, err := ex.workspace.URI(path)
+	if err != nil {
+		return err
+	}
+	if _, err := ex.workspace.Stat(path); err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	return ex.openFileAt(uri, line, col)
+}
+
 func (h *workspaceManagerHandler) openFile(file string, focus bool) error {
 	ex := h.exHandler(h.focusHandler())
 	uri, err := ex.workspace.URI(file)
