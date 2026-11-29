@@ -62,6 +62,9 @@ type commandAdapter struct {
 	// compactFn replaces the messages every view shows after a
 	// successful compact.
 	compactFn func(msgs []llmapi.Message)
+	// holdFn makes the chat busy for the length of a compact and
+	// returns what ends that. It is nil for a chat that runs no turns.
+	holdFn func() (release func(), err error)
 
 	// Model switching support. When agent is non-nil, the /model command
 	// can switch the backing LLM service mid-conversation.
@@ -152,6 +155,7 @@ func newCommandAdapter(deps commandAdapterDeps) *commandAdapter {
 		attachFn:      deps.session.attachToFocused,
 		statusBarFn:   deps.session.setStatusBarState,
 		compactFn:     deps.session.replace,
+		holdFn:        deps.session.hold,
 	}
 }
 
@@ -604,6 +608,7 @@ func (a *commandAdapter) handleCompact(
 			dialogueID: a.dialogueID,
 			model:      model,
 			compactFn:  a.compactFn,
+			hold:       a.holdFn,
 		},
 	}, nil
 }

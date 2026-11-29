@@ -291,8 +291,17 @@ func (s *memDialogueStore) List(
 }
 
 func (s *memDialogueStore) ArchiveAndReplace(
-	context.Context, dialoguemanager.ArchiveAndReplaceParams,
+	_ context.Context, p dialoguemanager.ArchiveAndReplaceParams,
 ) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	archived := p.Dialogue
+	archived.ID = p.ArchivedDialogueID
+	s.dialogues[archived.ID] = archived
+	replaced := p.Dialogue
+	replaced.Messages = slices.Clone(p.Messages)
+	replaced.ApprovedPlan = p.ApprovedPlan
+	s.dialogues[replaced.ID] = replaced
 	return nil
 }
 

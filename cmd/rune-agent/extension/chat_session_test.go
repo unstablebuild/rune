@@ -17,9 +17,11 @@
 package extension
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +32,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 	"unstable.build/rune/internal/text"
@@ -197,6 +201,246 @@ func TestChatSessionQueuesFollowUpsForEveryView(t *testing.T) {
 	require.Len(t, requests, 2)
 	msgs := requests[1].Request.Messages
 	assert.Equal(t, "two", msgs[len(msgs)-1].Content)
+}
+
+func TestChatSessionKeepsFollowUpsQueuedAcrossCompaction(t *testing.T) {
+	toolCall := func(name string) llmtest.Response {
+		return llmtest.Response{ToolCalls: []llmapi.ToolCall{{
+			ID: "c1", Type: llmapi.ToolTypeFunction,
+			Function: llmapi.FunctionCall{Name: name, Arguments: "{}"},
+		}}, FinishReason: llmapi.FinishReasonToolCall}
+	}
+	type gate struct{ reached, release chan struct{} }
+	tests := []struct {
+		name string
+		tool agent.Tool
+		call string
+		auto bool
+	}{
+		{name: "compact tool", tool: compactStubTool{}, call: "compact"},
+		{name: "auto compaction", tool: summaryStubTool{}, call: "bash", auto: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := llmtest.New(sessionTestModels,
+				toolCall(tc.call),
+				llmtest.Response{Chunks: []string{"summary of the work so far"}},
+				llmtest.Response{Chunks: []string{"First reply."}},
+				llmtest.Response{Chunks: []string{"Second reply."}},
+			)
+			// The turn waits before its first inference, and before the
+			// one that follows the compaction.
+			gates := map[int]gate{
+				0: {reached: make(chan struct{}), release: make(chan struct{})},
+				2: {reached: make(chan struct{}), release: make(chan struct{})},
+			}
+			svc.BeforeCompletion = func() {
+				if g, ok := gates[svc.CallCount()]; ok {
+					close(g.reached)
+					<-g.release
+				}
+			}
+			if tc.auto {
+				svc.CountTokensFn = func(llmapi.ModelEntry, []llmapi.Message) (int, error) {
+					if svc.CallCount() == 1 {
+						return 120_000, nil
+					}
+					return 0, nil
+				}
+			}
+			h, _ := newChatTestHandler(t, svc, newMemDialogueStore())
+			h.baseTools = []agent.Tool{tc.tool}
+			const width, height = 60, 24
+			c := openChat(t, h, sessionTestID, width, height)
+			typeInto(t, c, "one<enter>")
+			<-gates[0].reached
+
+			typeInto(t, c, "two<enter>")
+			awaitScreen(t, c, width, height, "two")
+			close(gates[0].release)
+
+			<-gates[2].reached
+			late := openChat(t, h, sessionTestID, width, height)
+			for _, v := range []*chat{c, late} {
+				awaitScreen(t, v, width, height, "Conversation compacted", "two")
+			}
+			close(gates[2].release)
+
+			for _, v := range []*chat{c, late} {
+				screen := awaitScreen(t, v, width, height, "First reply.", "Second reply.")
+				assert.Less(t, strings.Index(screen, "First reply."), strings.Index(screen, "two"), screen)
+			}
+			requests := svc.Requests()
+			require.Len(t, requests, 4)
+			msgs := requests[3].Request.Messages
+			assert.Equal(t, "two", msgs[len(msgs)-1].Content)
+		})
+	}
+}
+
+func TestChatSessionReplaceShowsFollowUpsQueued(t *testing.T) {
+	tests := []struct {
+		name string
+		step func(t *testing.T, s *chatSession)
+		want []string
+		gone []string
+	}{
+		{
+			name: "all queued",
+			step: func(_ *testing.T, s *chatSession) { s.replace(nil) },
+			want: []string{"first", "second"},
+		},
+		{
+			name: "taken back since",
+			step: func(t *testing.T, s *chatSession) {
+				s.replace(nil)
+				_, ok := s.TakeLast()
+				require.True(t, ok)
+			},
+			want: []string{"first"},
+			gone: []string{"second"},
+		},
+		{
+			// The views are told it was taken back only once the
+			// transcript is replaced.
+			name: "taken back before",
+			step: func(t *testing.T, s *chatSession) {
+				s.pubMu.Lock()
+				defer s.pubMu.Unlock()
+				_, ok := s.TakeLast()
+				require.True(t, ok)
+				s.replaceLocked(nil)
+			},
+			want: []string{"first"},
+			gone: []string{"second"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &aiEditorHandler{p: term.NopInterrupter()}
+			s, c := openBareChat(t, h, sessionTestID)
+			const width, height = 60, 12
+			c.content.Resize(width, height)
+			s.mu.Lock()
+			s.busy = true
+			s.mu.Unlock()
+			for _, text := range []string{"first", "second"} {
+				require.NoError(t, s.submit(dialoguetui.SubmitMessage{Text: text}))
+			}
+			awaitScreen(t, c, width, height, "first", "second")
+
+			tc.step(t, s)
+
+			shown := func() bool {
+				screen := drawChat(c, width, height)
+				return !slices.ContainsFunc(tc.want, func(w string) bool { return !strings.Contains(screen, w) }) &&
+					!slices.ContainsFunc(tc.gone, func(g string) bool { return strings.Contains(screen, g) })
+			}
+			require.Eventually(t, shown, 5*time.Second, 10*time.Millisecond,
+				"want %q and not %q in:\n%s", tc.want, tc.gone, drawChat(c, width, height))
+			assert.Never(t, func() bool { return !shown() }, 100*time.Millisecond, 10*time.Millisecond,
+				"the follow-ups shown must stay the ones queued")
+		})
+	}
+}
+
+func TestChatSessionCompactCommandQueuesFollowUps(t *testing.T) {
+	tests := []struct {
+		name    string
+		summary llmtest.Response
+		// wantPrior is what the turn of the follow-up reads before it.
+		wantPrior string
+		wantShown string
+	}{
+		{
+			name:      "compacted",
+			summary:   llmtest.Response{Chunks: []string{"<summary>done</summary>"}},
+			wantPrior: "done",
+			wantShown: "done",
+		},
+		{
+			name:      "compaction failed",
+			summary:   llmtest.Response{Err: errors.New("no summary")},
+			wantPrior: "First reply.",
+			wantShown: "no summary",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			compacting, release := make(chan struct{}), make(chan struct{})
+			svc := llmtest.New(sessionTestModels, tc.summary, llmtest.Response{Chunks: []string{"Second reply."}})
+			var calls atomic.Int32
+			svc.BeforeCompletion = func() {
+				if calls.Add(1) == 1 {
+					close(compacting)
+					<-release
+				}
+			}
+			store := newMemDialogueStore()
+			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+				ID: sessionTestID, Model: "test-model",
+				Messages: []llmapi.Message{
+					{Role: llmapi.RoleSystem, Content: "system"},
+					{Role: llmapi.RoleUser, Content: "one"},
+					{Role: llmapi.RoleAssistant, Content: "First reply."},
+				},
+			}))
+			h, _ := newChatTestHandler(t, svc, store)
+			const width, height = 60, 24
+			c := openChat(t, h, sessionTestID, width, height)
+			typeInto(t, c, "/compact test/test-model<enter>")
+			<-compacting
+
+			typeInto(t, c, "two<enter>")
+			awaitScreen(t, c, width, height, "two")
+			close(release)
+
+			screen := awaitScreen(t, c, width, height, tc.wantShown, "two", "Second reply.")
+			assert.Less(t, strings.Index(screen, "two"), strings.Index(screen, "Second reply."), screen)
+			assert.Equal(t, 1, strings.Count(screen, "two"), "the follow-up sent is not shown queued too:\n%s", screen)
+			requests := svc.Requests()
+			require.Len(t, requests, 2)
+			msgs := requests[1].Request.Messages
+			assert.Equal(t, "two", msgs[len(msgs)-1].Content)
+			assert.Contains(t, msgs[len(msgs)-2].Content, tc.wantPrior)
+			d, err := store.Get(t.Context(), sessionTestID)
+			require.NoError(t, err)
+			assert.Equal(t, "Second reply.", d.Messages[len(d.Messages)-1].Content)
+		})
+	}
+}
+
+func TestChatSessionRejectsCompactCommandWhileBusy(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	svc := llmtest.New(sessionTestModels,
+		llmtest.Response{Chunks: []string{"First reply."}},
+		llmtest.Response{Chunks: []string{"Second reply."}},
+	)
+	svc.BeforeCompletion = func() {
+		once.Do(func() {
+			close(started)
+			<-release
+		})
+	}
+	h, _ := newChatTestHandler(t, svc, newMemDialogueStore())
+	const width, height = 60, 16
+	c := openChat(t, h, sessionTestID, width, height)
+	typeInto(t, c, "one<enter>")
+	<-started
+
+	typeInto(t, c, "/compact test/test-model<enter>")
+	awaitScreen(t, c, width, height, errChatBusy.Error())
+	close(release)
+
+	awaitScreen(t, c, width, height, "First reply.")
+	typeInto(t, c, "two<enter>")
+	awaitScreen(t, c, width, height, "Second reply.")
+	requests := svc.Requests()
+	require.Len(t, requests, 2, "the chat must not be compacted")
+	msgs := requests[1].Request.Messages
+	assert.Equal(t, "two", msgs[len(msgs)-1].Content)
+	assert.Equal(t, "First reply.", msgs[len(msgs)-2].Content)
 }
 
 func TestChatSessionOutlivesItsLastViewWhileBusy(t *testing.T) {

@@ -45,6 +45,10 @@ const (
 // errChatClosed is what a chat session that ended answers with.
 var errChatClosed = errors.New("the agent chat is closed")
 
+// errChatBusy is what a chat session answers work that needs it idle
+// with while a turn, or other such work, runs.
+var errChatBusy = errors.New("the agent chat is busy, try again once it is idle")
+
 // chatSession is a rune-agent chat: its agent, the turn it runs and the
 // log of what it shows, which every view of the chat replays and then
 // follows. Closing its last view ends an idle session, and leaves a busy
@@ -89,6 +93,9 @@ type chatSession struct {
 	previews []*chatView
 	busy     bool
 	queue    []dialoguetui.SubmitMessage
+	// replaced counts the transcripts replaced. It changes holding
+	// both pubMu and mu.
+	replaced int
 	// prompts are the prompts pending, by ID.
 	prompts map[int]sessionPrompt
 	// interruptTurn cancels the running turn.
@@ -217,9 +224,24 @@ func (s *chatSession) showing() []*chatView {
 	return slices.Concat(s.views, s.previews)
 }
 
-// replace replaces the transcript with msgs.
+// replace replaces the transcript with msgs, below which the follow-ups
+// still queued stay shown.
 func (s *chatSession) replace(msgs []llmapi.Message) {
-	s.publish(chatEvent{Kind: chatEventHistory, History: msgs})
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	s.replaceLocked(msgs)
+}
+
+// replaceLocked is replace for callers holding pubMu.
+func (s *chatSession) replaceLocked(msgs []llmapi.Message) {
+	s.mu.Lock()
+	s.replaced++
+	queued := slices.Clone(s.queue)
+	s.mu.Unlock()
+	s.publishLocked(chatEvent{Kind: chatEventHistory, History: msgs})
+	for _, msg := range queued {
+		s.publishLocked(chatEvent{Kind: chatEventQueued, Text: submittedText(msg)})
+	}
 }
 
 // setStatusBarState applies fn to the status bar every view shows.
@@ -251,6 +273,25 @@ func (s *chatSession) submit(msg dialoguetui.SubmitMessage) error {
 	s.mu.Unlock()
 	s.startLocked(msg)
 	return nil
+}
+
+// hold makes the session busy with work that is not a turn, as a
+// compaction is, so that what is submitted meanwhile is queued behind it
+// instead of running against the dialogue the work changes. The work
+// ends when release is called, which starts the follow-up queued first.
+// It fails with errChatBusy while a turn or other such work runs, and
+// with errChatClosed once the session ended.
+func (s *chatSession) hold() (release func(), err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.ended:
+		return nil, errChatClosed
+	case s.busy:
+		return nil, errChatBusy
+	}
+	s.busy = true
+	return s.turnEnded, nil
 }
 
 // startLocked shows msg sent and hands it to the agent loop. It must
@@ -285,11 +326,19 @@ func (s *chatSession) TakeLast() (dialoguetui.SubmitMessage, bool) {
 	}
 	msg := s.queue[n-1]
 	s.queue = s.queue[:n-1]
+	replaced := s.replaced
 	s.mu.Unlock()
 	// The view taking it back holds its lock, which showing it the
 	// event needs.
 	go debug.CapturePanicReport(func() {
-		s.publish(chatEvent{Kind: chatEventUnqueued})
+		s.pubMu.Lock()
+		defer s.pubMu.Unlock()
+		// A transcript replaced since shows the follow-ups queued by
+		// then, which this one no longer was.
+		if s.replaced != replaced {
+			return
+		}
+		s.publishLocked(chatEvent{Kind: chatEventUnqueued})
 	})
 	return msg, true
 }
