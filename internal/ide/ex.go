@@ -1540,7 +1540,6 @@ func (e *ex) editFileOnCursor(_ context.Context, _ ...string) error {
 	if p == "" {
 		return errors.New("no file name under cursor")
 	}
-	coords := linecol.Coord(pos.Line, pos.Col)
 	uri, isDir, ok := e.resolvePathOnCursor(current, p)
 	if !ok {
 		return fmt.Errorf("can't find file %q", token)
@@ -1548,16 +1547,7 @@ func (e *ex) editFileOnCursor(_ context.Context, _ ...string) error {
 	if isDir {
 		return e.openDirectory(uri)
 	}
-	tab, err := e.editFileURI(uri, e.invokeWindow(), false)
-	if err != nil {
-		return err
-	}
-	if coords != (term.Coordinates{}) {
-		if th, ok := tab.Handler().(text.Handler); ok {
-			th.SetCursorAtScroll(coords)
-		}
-	}
-	return nil
+	return e.openFileAt(uri, pos.Line, pos.Col)
 }
 
 // resolvePathOnCursor stats path as given — absolute or ~ — then
