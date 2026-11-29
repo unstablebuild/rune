@@ -211,6 +211,7 @@ command:
 #     duration: 10s                       # one loop of an animated shader
 #     seed:     random                    # or a whole number
 #     uniforms: {Strength: 0.5}
+#     images:   {imageSrc1: ~/Pictures/paper.png}  # for a .kage that reads them
 #   wallpaper_image:
 #     path:   ~/Pictures/wallpaper.png
 #     width:  100%                        # cells, or a percentage of the window

@@ -5114,13 +5114,14 @@ func (c ideConfig) intro() initShaderConfig {
 // workspace.wallpaper_image, else the ASCII art of
 // workspace.wallpaper_image_ascii, else the text of workspace.wallpaper_ascii,
 // else the built-in logo, which it returns too. A shader shows the rest of
-// that chain where shaders cannot run. An empty value turns its wallpaper
+// that chain where shaders cannot run, and reads the image of the picture
+// as imageSrc0. An empty value turns its wallpaper
 // off, as the defaults do, so the logo shows when all four are empty. Its
 // Focus is the wallpaper the focus_ keys resolve to the same way, or nil
 // when none is set. The focus wallpaper takes its shader, picture, art or
 // text from the normal keys unless a focus_ one of them is set, and each
 // attribute and the density characters a focus_ key leaves out from the
-// normal key.
+// normal key. A focus_ shader reads the image of the focus_ picture alone.
 func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
 	wallpaper, logo := c.resolveWallpaperKeys("", "")
 	if c.cfg == nil {
@@ -5157,8 +5158,9 @@ func (c ideConfig) resolveWallpaperKeys(content, style string) (browser.Wallpape
 	var ownBackground bool
 	if c.cfg != nil {
 		cfg := c.workspace()
-		if w, ok := c.wallpaperImage(cfg, content, style); ok {
-			wallpaper = w
+		var picture image.Image
+		if w, img, ok := c.wallpaperImage(cfg, content, style); ok {
+			wallpaper, picture = w, img
 		} else if w, ok := c.wallpaperImageASCII(cfg, content, style); ok {
 			wallpaper = w
 		} else if w, ok := c.wallpaperText(cfg, content, style); ok {
@@ -5168,7 +5170,7 @@ func (c ideConfig) resolveWallpaperKeys(content, style string) (browser.Wallpape
 		}
 		// The rest of the chain is what windows show where shaders cannot
 		// run, such as in the terminal.
-		if w, ok := c.wallpaperShader(cfg, content, wallpaper); ok {
+		if w, ok := c.wallpaperShader(cfg, content, wallpaper, picture); ok {
 			wallpaper, logo, ownBackground = w, Logo{}, false
 		}
 	}
@@ -5201,8 +5203,9 @@ const maxWallpaperImageSize = 8192
 // wallpaperImage returns the picture of workspace.wallpaper_image, named with
 // prefix before it: the path of an image, or a section with the path and how
 // the picture is sized, which a path alone leaves at [defaultWallpaperImage].
-// Its ASCII art takes the density characters of style.
-func (c ideConfig) wallpaperImage(cfg config.Config, prefix, style string) (browser.Wallpaper, bool) {
+// Its ASCII art takes the density characters of style. It returns the image
+// too.
+func (c ideConfig) wallpaperImage(cfg config.Config, prefix, style string) (browser.Wallpaper, image.Image, bool) {
 	key := prefix + "wallpaper_image"
 	pcfg := defaultWallpaperImage
 	path, err := cfg.GetString(key)
@@ -5211,40 +5214,50 @@ func (c ideConfig) wallpaperImage(cfg config.Config, prefix, style string) (brow
 		if section, err = cfg.GetConfig(key); err != nil {
 			c.errors["workspace."+key] = errors.New(
 				"must be the path of an image or a section with its path")
-			return browser.Wallpaper{}, false
+			return browser.Wallpaper{}, nil, false
 		}
 		pcfg = c.wallpaperImageConfig(section, key)
 		if path, err = section.GetString("path"); err != nil {
 			if err != config.ErrNotFound {
 				c.errors["workspace."+key+".path"] = err
 			}
-			return browser.Wallpaper{}, false
+			return browser.Wallpaper{}, nil, false
 		}
 	} else if err != nil {
 		if err != config.ErrNotFound {
 			c.errors["workspace."+key] = err
 		}
-		return browser.Wallpaper{}, false
+		return browser.Wallpaper{}, nil, false
 	}
 	if path == "" {
-		return browser.Wallpaper{}, false
+		return browser.Wallpaper{}, nil, false
 	}
-	img, err := openImage(os.ExpandEnv(path))
+	img, err := openWallpaperImage(path)
 	if err != nil {
 		c.errors["workspace."+key] = err
-		return browser.Wallpaper{}, false
-	}
-	if size := img.Bounds().Size(); size.X > maxWallpaperImageSize || size.Y > maxWallpaperImageSize {
-		c.errors["workspace."+key] = fmt.Errorf("image is %dx%d, larger than %dx%d",
-			size.X, size.Y, maxWallpaperImageSize, maxWallpaperImageSize)
-		return browser.Wallpaper{}, false
+		return browser.Wallpaper{}, nil, false
 	}
 	pcfg.ASCII = c.wallpaperImageASCIIConfig(cfg, style)
 	// Shared by every window, so the screen keeps one copy of the pixels.
 	id := term.NewImageID()
 	return browser.Wallpaper{
 		NewComponent: func() browser.ComponentCloser { return browser.NopCloser(imagecomp.New(img, id, pcfg)) },
-	}, true
+	}, img, true
+}
+
+// openWallpaperImage returns the PNG at path, which may use ~ and
+// environment variables, if no side of it is larger than
+// maxWallpaperImageSize.
+func openWallpaperImage(path string) (image.Image, error) {
+	img, err := openImage(os.ExpandEnv(path))
+	if err != nil {
+		return nil, err
+	}
+	if size := img.Bounds().Size(); size.X > maxWallpaperImageSize || size.Y > maxWallpaperImageSize {
+		return nil, fmt.Errorf("image is %dx%d, larger than %dx%d",
+			size.X, size.Y, maxWallpaperImageSize, maxWallpaperImageSize)
+	}
+	return img, nil
 }
 
 // wallpaperImageConfig returns how the section of the workspace key sizes
@@ -5429,9 +5442,11 @@ const (
 // with prefix before it: a built-in shader, the path of a .kage file, or a
 // section with the shader and how it runs. Where shaders cannot run, it
 // shows fallback. It animates, looping, when the shader reads the time and
-// animate is not false; otherwise it is a still.
+// animate is not false; otherwise it is a still. The shader reads picture,
+// which may be nil, and the images of the section (see
+// [ideConfig.wallpaperShaderInputs]).
 func (c ideConfig) wallpaperShader(
-	cfg config.Config, prefix string, fallback browser.Wallpaper,
+	cfg config.Config, prefix string, fallback browser.Wallpaper, picture image.Image,
 ) (browser.Wallpaper, bool) {
 	key := prefix + "wallpaper_shader"
 	errKey := "workspace." + key
@@ -5455,7 +5470,7 @@ func (c ideConfig) wallpaperShader(
 	gcfg.Start = time.Now()
 	gcfg.Interrupter = tickInterrupter(c.scheduleNextTick)
 	gcfg.OnError = c.wallpaperShaderErrors(errKey)
-	sh := gshader.FromProgram(program, uniforms)
+	sh := gshader.Generator(program, uniforms, c.wallpaperShaderInputs(section, errKey, program, picture)...)
 	return browser.Wallpaper{
 		NewComponent: func() browser.ComponentCloser {
 			cfg := gcfg
@@ -5463,6 +5478,69 @@ func (c ideConfig) wallpaperShader(
 			return gshader.New(nil, sh, cfg)
 		},
 	}, true
+}
+
+// wallpaperShaderInputs returns the images program reads, as resources from
+// imageSrc0 up to the last one it reads: picture, which may be nil, as
+// imageSrc0, and the images the images map of the section of the workspace
+// key errKey sets by input, which replace picture for imageSrc0. An input
+// left without an image has no pixels.
+func (c ideConfig) wallpaperShaderInputs(
+	section config.Config, errKey string, program *gshader.Program, picture image.Image,
+) []gshader.Node {
+	srcs := [gshader.MaxInputs]image.Image{picture}
+	paths, err := section.GetMap("images")
+	if err != nil && err != config.ErrNotFound {
+		c.errors[errKey+".images"] = fmt.Errorf("must map imageSrc0 to imageSrc%d to the paths of images",
+			gshader.MaxInputs-1)
+	}
+	for name, raw := range paths {
+		key := errKey + ".images." + name
+		i, ok := wallpaperShaderInput(name)
+		if !ok {
+			c.errors[key] = fmt.Errorf("is not one of imageSrc0 to imageSrc%d", gshader.MaxInputs-1)
+			continue
+		}
+		if !program.Reads(i) {
+			c.errors[key] = fmt.Errorf("%s does not read %s", program.Name(), name)
+			continue
+		}
+		srcs[i] = nil
+		path, ok := raw.(string)
+		if !ok {
+			c.errors[key] = errors.New("must be the path of an image")
+			continue
+		}
+		if path == "" {
+			continue
+		}
+		var err error
+		if srcs[i], err = openWallpaperImage(path); err != nil {
+			c.errors[key] = err
+		}
+	}
+	last := -1
+	for i := range srcs {
+		if program.Reads(i) {
+			last = i
+		}
+	}
+	inputs := make([]gshader.Node, last+1)
+	for i := range inputs {
+		// Shared by every window, so the GPU keeps one copy of the pixels.
+		inputs[i] = gshader.Resource(srcs[i], term.NewImageID(), 1)
+	}
+	return inputs
+}
+
+// wallpaperShaderInput returns the input that name, such as imageSrc1,
+// names.
+func wallpaperShaderInput(name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, "imageSrc")
+	if !ok || len(rest) != 1 || rest[0] < '0' || int(rest[0]-'0') >= gshader.MaxInputs {
+		return 0, false
+	}
+	return int(rest[0] - '0'), true
 }
 
 // wallpaperShaderName returns the shader the workspace key names, and the

@@ -53,6 +53,15 @@ func TestEqual(t *testing.T) {
 		{name: "picture ids", a: gshader.Picture(pic, id, 1, term.ImageFitFill), b: gshader.Picture(pic, id+1, 1, term.ImageFitFill)},
 		{name: "picture fits", a: gshader.Picture(pic, id, 1, term.ImageFitFill), b: gshader.Picture(pic, id, 1, term.ImageFitContain)},
 		{
+			name: "resources by id and version, not pixels",
+			a:    gshader.Resource(pic, id, 1),
+			b:    gshader.Resource(image.NewRGBA(image.Rect(0, 0, 2, 2)), id, 1),
+			want: true,
+		},
+		{name: "resource versions", a: gshader.Resource(pic, id, 1), b: gshader.Resource(pic, id, 2)},
+		{name: "resource ids", a: gshader.Resource(pic, id, 1), b: gshader.Resource(pic, id+1, 1)},
+		{name: "resource and picture", a: gshader.Resource(pic, id, 1), b: gshader.Picture(pic, id, 1, term.ImageFitFill)},
+		{
 			name: "runs",
 			a:    gshader.Run(p, gshader.Uniforms{"A": float32(1)}, gshader.Source()),
 			b:    gshader.Run(p, gshader.Uniforms{"A": float32(1)}, gshader.Source()),
@@ -104,6 +113,7 @@ func TestSize(t *testing.T) {
 	p := gshader.MustProgram("p", []byte(kage("")))
 	area := image.Pt(20, 10)
 	r := image.Rect(2, 2, 7, 5)
+	resource := gshader.Resource(image.NewRGBA(image.Rect(0, 0, 3, 3)), 1, 1)
 	tests := []struct {
 		name string
 		n    gshader.Node
@@ -114,6 +124,8 @@ func TestSize(t *testing.T) {
 		{name: "picture", n: gshader.Picture(image.NewRGBA(image.Rect(0, 0, 3, 3)), 1, 1, 0), want: area},
 		{name: "run without inputs", n: gshader.Run(p, nil), want: area},
 		{name: "run takes its first input's", n: gshader.Run(p, nil, gshader.Crop(gshader.Source(), r), gshader.Source()), want: r.Size()},
+		{name: "run over resources alone", n: gshader.Run(p, nil, resource, resource), want: area},
+		{name: "run takes its first input but resources'", n: gshader.Run(p, nil, resource, gshader.Crop(gshader.Source(), r)), want: r.Size()},
 		{name: "crop", n: gshader.Crop(gshader.Source(), r), want: r.Size()},
 		{name: "place takes under's", n: gshader.Place(gshader.Source(), gshader.Crop(gshader.Source(), r), image.Rect(0, 0, 1, 1)), want: r.Size()},
 	}
@@ -170,6 +182,27 @@ func TestFromProgram(t *testing.T) {
 	assert.Equal(t, float32(-1), u["Frame"], "the shader's uniforms are left alone")
 	gshadertest.AssertEqual(t, sh.Shade(5, 10, gshader.Source()), sh.Shade(5, 10, gshader.Source()),
 		"equal arguments make equal trees")
+}
+
+func TestGenerator(t *testing.T) {
+	p := gshader.MustProgram("p", []byte(kage("var Progress float")))
+	u := gshader.Uniforms{"Seed": float32(7)}
+	logo := gshader.Resource(image.NewRGBA(image.Rect(0, 0, 3, 2)), 1, 1)
+	empty := gshader.Resource(nil, 2, 1)
+	sh := gshader.Generator(p, u, logo, empty)
+	want := gshader.Run(p, gshader.Uniforms{
+		"Seed": float32(7), "Frame": float32(3), "Total": float32(12), "Progress": float32(0.25),
+	}, logo, empty)
+	gshadertest.AssertEqual(t, want, sh.Shade(3, 12, gshader.Solid(term.ColorRed)),
+		"runs over its inputs, whatever it shades")
+	assert.Equal(t, gshader.Uniforms{"Seed": float32(7)}, u, "the shader's uniforms are left alone")
+	gshadertest.AssertEqual(t, gshader.Run(p, gshader.Uniforms{
+		"Seed": float32(7), "Frame": float32(0), "Total": float32(1), "Progress": float32(0),
+	}), gshader.Generator(p, u).Shade(0, 1, gshader.Source()), "without inputs, over nothing")
+	src := gshader.Source()
+	assert.PanicsWithValue(t, "gshader: p runs over 5 inputs, more than 4", func() {
+		gshader.Generator(p, nil, src, src, src, src, src)
+	})
 }
 
 // timed returns a shader whose trees record the frame and total it shades

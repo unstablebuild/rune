@@ -5582,6 +5582,170 @@ func TestConfigWallpaperShaderRandomSeed(t *testing.T) {
 	assert.Greater(t, len(seeds), 1, "each load picks a seed")
 }
 
+func TestConfigWallpaperShaderImages(t *testing.T) {
+	images, err := filepath.Abs("testdata/wallpaper_images.kage")
+	require.NoError(t, err)
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	// wide writes a PNG of width pixels, which tell the inputs apart.
+	wide := func(width int) string {
+		path := filepath.Join(dir, fmt.Sprintf("%d.png", width))
+		f, err := os.Create(path)
+		require.NoError(t, err)
+		require.NoError(t, png.Encode(f, image.NewGray(image.Rect(0, 0, width, 1))))
+		require.NoError(t, f.Close())
+		return path
+	}
+	one, two, three := wide(1), wide(2), wide(3)
+	shader := func(name string, images map[string]any) map[string]any {
+		return map[string]any{"shader": name, "images": images}
+	}
+	tests := []struct {
+		name      string
+		workspace map[string]any
+		// wantInputs and wantFocusInputs are the widths of the images of the
+		// shader's inputs, 0 for an input without pixels. wantFocusInputs
+		// is nil without a focus wallpaper.
+		wantInputs      []int
+		wantFocusInputs []int
+		wantErrs        map[string]string
+	}{
+		{
+			name:       "the wallpaper image is imageSrc0",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image": one},
+			wantInputs: []int{1, 0, 0},
+		},
+		{
+			name:       "a section of the wallpaper image",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image": map[string]any{"path": two, "fit": "cover"}},
+			wantInputs: []int{2, 0, 0},
+		},
+		{
+			name:       "without a wallpaper image, no input has pixels",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image_ascii": one},
+			wantInputs: []int{0, 0, 0},
+		},
+		{
+			name: "images set the other inputs",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc1": two, "imageSrc2": three}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{1, 2, 3},
+		},
+		{
+			name: "an image replaces the wallpaper image",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc0": three}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{3, 0, 0},
+		},
+		{
+			name: "an empty path leaves its input without pixels",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc0": ""}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{0, 0, 0},
+		},
+		{
+			name:       "a shader that reads no image gets none",
+			workspace:  map[string]any{"wallpaper_shader": still, "wallpaper_image": one},
+			wantInputs: []int{},
+		},
+		{
+			name: "images that cannot be read leave their inputs without pixels",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{
+					"imageSrc0": 42, "imageSrc1": "/nonexistent.png", "imageSrc3": two, "logo": two,
+				}),
+				"wallpaper_image": one,
+			},
+			wantInputs: []int{0, 0, 0},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader.images.imageSrc0": "must be the path of an image",
+				"workspace.wallpaper_shader.images.imageSrc1": `open image "/nonexistent.png": ` +
+					"open /nonexistent.png: no such file or directory",
+				"workspace.wallpaper_shader.images.imageSrc3": "wallpaper_images.kage does not read imageSrc3",
+				"workspace.wallpaper_shader.images.logo":      "is not one of imageSrc0 to imageSrc3",
+			},
+		},
+		{
+			name: "images that are not a map",
+			workspace: map[string]any{
+				"wallpaper_shader": map[string]any{"shader": images, "images": two},
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{1, 0, 0},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader.images": "must map imageSrc0 to imageSrc3 to the paths of images",
+			},
+		},
+		{
+			name: "a focus shader reads neither the wallpaper image nor the images",
+			workspace: map[string]any{
+				"wallpaper_shader":       shader(images, map[string]any{"imageSrc1": two}),
+				"wallpaper_image":        one,
+				"focus_wallpaper_shader": images,
+			},
+			wantInputs:      []int{1, 2, 0},
+			wantFocusInputs: []int{0, 0, 0},
+		},
+		{
+			name: "a focus shader reads the focus wallpaper image and its own images",
+			workspace: map[string]any{
+				"wallpaper_shader":       images,
+				"wallpaper_image":        one,
+				"focus_wallpaper_shader": shader(images, map[string]any{"imageSrc2": two}),
+				"focus_wallpaper_image":  three,
+			},
+			wantInputs:      []int{1, 0, 0},
+			wantFocusInputs: []int{3, 0, 2},
+		},
+	}
+	widths := func(t *testing.T, call gshadertest.Call) []int {
+		t.Helper()
+		run, ok := call.Node.(gshader.RunNode)
+		require.True(t, ok, gshadertest.Format(call.Node))
+		got := []int{}
+		for _, in := range run.Inputs {
+			r, ok := in.(gshader.ResourceNode)
+			require.True(t, ok, gshadertest.Format(in))
+			width := 0
+			if r.Src != nil {
+				width = r.Src.Bounds().Dx()
+			}
+			got = append(got, width)
+		}
+		return got
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &ideConfig{cfg: map[string]any{"workspace": tt.workspace}, errors: map[string]error{}}
+			wallpaper := cfg.wallpaper()
+			wantErrs := tt.wantErrs
+			if wantErrs == nil {
+				wantErrs = map[string]string{}
+			}
+			assert.Equal(t, wantErrs, configErrs(cfg.errors))
+			dev := &gshadertest.Device{}
+			call, _, _ := shadedWallpaper(t, wallpaper, dev)
+			assert.Equal(t, tt.wantInputs, widths(t, call))
+			dev.Calls = nil
+			again, _, _ := shadedWallpaper(t, wallpaper, dev)
+			gshadertest.AssertEqual(t, call.Node, again.Node, "windows share the images")
+			if tt.wantFocusInputs == nil {
+				return
+			}
+			require.NotNil(t, wallpaper.Focus)
+			focus, _, _ := shadedWallpaper(t, *wallpaper.Focus, &gshadertest.Device{})
+			assert.Equal(t, tt.wantFocusInputs, widths(t, focus))
+		})
+	}
+}
+
 func TestConfigWallpaperShaderSharesItsRenderingAcrossWindows(t *testing.T) {
 	still, err := filepath.Abs("testdata/wallpaper_still.kage")
 	require.NoError(t, err)

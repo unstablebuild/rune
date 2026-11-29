@@ -1266,6 +1266,9 @@ config = {
         # animates, looping over duration, when the shader declares Frame or
         # Progress and animate is True.
         # under_frame runs the shader on the frame cells as well.
+        # The shader reads the picture of wallpaper_image as imageSrc0, and
+        # the PNGs images maps imageSrc0 to imageSrc3 to, each at its own
+        # size, to lay out as it chooses.
         "wallpaper_shader": { # this takes a built-in name or .kage file path string, or the following object
             "shader":      "",
             "fps":         30,
@@ -1274,6 +1277,7 @@ config = {
             "under_frame": True,
             # "seed":   0,  # or "random": sets the Seed uniform
             # "uniforms": {"Tint": "blue"},  # numbers, lists or colours
+            # "images": {"imageSrc1": "~/Pictures/paper.png"},
         },
         "wallpaper_image": { # this takes a file path string, or the following object
             "path":   "",
