@@ -3208,6 +3208,146 @@ func TestWindowBarGraphicsOutset(t *testing.T) {
 	}
 }
 
+func TestWindowBarGraphicsCornerWidth(t *testing.T) {
+	pics := newFramePictures(t)
+	attr := term.Attributes{Fg: term.ColorBlue, Bg: term.ColorBlack}
+	tests := []struct {
+		name     string
+		graphics WindowBarGraphics
+		title    string
+		noImages bool
+		expected string
+		// strip are the columns of the horizontal images.
+		strip []int
+		// ends are the cell rectangles of the left and right images.
+		ends []image.Rectangle
+	}{
+		{
+			name:     "the corners replace the strip in their cells",
+			graphics: WindowBarGraphics{Left: "t", Horizontal: "R", Right: "t", CornerWidth: 2},
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CCC●RRRRRRCC│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{5, 6, 7, 8, 9, 10},
+			ends:  []image.Rectangle{image.Rect(3, 2, 5, 3), image.Rect(11, 2, 13, 3)},
+		},
+		{
+			name: "outsets reach past the corners, and inward ones over the strip",
+			graphics: WindowBarGraphics{
+				Left: "L", Horizontal: "R", Right: "L", CornerWidth: 2,
+				Outset: WindowBarOutset{Top: 1, Inward: 1},
+			},
+			expected: `
+┌────────────┐
+│CCLLLCCCCLLL│
+│CCLLLRRRRLLL│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{5, 6, 7, 8, 9, 10},
+			ends:  []image.Rectangle{image.Rect(3, 1, 6, 3), image.Rect(10, 1, 13, 3)},
+		},
+		{
+			name:     "an end without an image leaves its corner to the strip",
+			graphics: WindowBarGraphics{Horizontal: "R", Right: "t", CornerWidth: 2},
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CC█●RRRRRRCC│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{4, 5, 6, 7, 8, 9, 10},
+			ends:  []image.Rectangle{image.Rect(11, 2, 13, 3)},
+		},
+		{
+			name:     "ends that fail to load leave their corners to the strip",
+			graphics: WindowBarGraphics{Left: "missing", Horizontal: "R", Right: "missing", CornerWidth: 2},
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CC█●RRRRRRR█│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{4, 5, 6, 7, 8, 9, 10, 11},
+		},
+		{
+			name:     "a writer that cannot draw images keeps the runes",
+			graphics: WindowBarGraphics{Left: "t", Horizontal: "R", Right: "t", CornerWidth: 2},
+			noImages: true,
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CC█●████████│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+		},
+		{
+			name:     "the title stays out of the corners",
+			graphics: WindowBarGraphics{Left: "t", Horizontal: "R", Right: "t", CornerWidth: 3},
+			title:    "abcdefgh",
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CCC●CRabcCCC│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{6, 7, 8, 9},
+			ends:  []image.Rectangle{image.Rect(3, 2, 6, 3), image.Rect(10, 2, 13, 3)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testWindowManagerConfig()
+			cfg.WindowBar = true
+			cfg.FrameAttr = attr
+			cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(tt.graphics)
+			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			irq := make(interruptCounter, 16)
+			cfg.Interrupter = irq
+			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C'}, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(14, 7)
+			wm.FloatingWindow(
+				component.StaticFloating(&component.TestComponent{Ch: 'B'}, 8, 3),
+				FloatingConfig{Offset: term.Coordinates{X: 3, Y: 2}, Title: tt.title},
+			)
+			wm.Draw(term.NewStringWriter(14, 7))
+			irq.wait(t, pics.loadsWindowBar(tt.graphics))
+
+			s := newImageScreen(14, 7)
+			s.noImages = tt.noImages
+			wm.Draw(s)
+			assert.Equal(t, tt.expected, s.composite(t, pics))
+			var strip []int
+			var ends []image.Rectangle
+			for _, img := range s.images {
+				if pics.name(img) == 'R' {
+					strip = append(strip, img.Pos.X)
+					continue
+				}
+				ends = append(ends, img.Bounds())
+			}
+			slices.Sort(strip)
+			assert.Equal(t, tt.strip, strip)
+			assert.Equal(t, tt.ends, ends)
+		})
+	}
+}
+
 func TestWindowManagerFloatingGraphicsShowWhatIsUnder(t *testing.T) {
 	pics := newFramePictures(t)
 	every := func(name string) component.FrameCharSetGraphics {
@@ -4496,8 +4636,12 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 	images := WindowBarGraphics{Left: "s", Horizontal: "v", Right: "s"}
 	outsets := images
 	outsets.Outset = WindowBarOutset{Top: 1, Bottom: 1, Sides: 1, Inward: 1, HorizontalTop: 1}
+	corners := outsets
+	corners.CornerWidth = 2
 	overlay := images
 	overlay.Overlay = true
+	overlayCorners := overlay
+	overlayCorners.CornerWidth = 2
 	bars := []struct {
 		name     string
 		graphics WindowBarGraphics
@@ -4506,10 +4650,12 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 	}{
 		{name: "images", graphics: images, drawn: true},
 		{name: "images with outsets", graphics: outsets, drawn: true},
+		{name: "images with wide corners", graphics: corners, drawn: true},
 		{name: "overlay images", graphics: overlay, drawn: true},
+		{name: "overlay images with wide corners", graphics: overlayCorners, drawn: true},
 		{
 			name:     "images that fail to load",
-			graphics: WindowBarGraphics{Left: "missing", Horizontal: "missing", Right: "missing"},
+			graphics: WindowBarGraphics{Left: "missing", Horizontal: "missing", Right: "missing", CornerWidth: 2},
 		},
 		{name: "runes"},
 	}
@@ -4583,8 +4729,12 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 
 								pos := float.Position()
 								require.Equal(t, 12, float.Width())
+								corner := max(1, bar.graphics.CornerWidth)
+								// The title fills the bar between the close icon and the
+								// right corner, which cuts its trailing space when wide.
 								text := map[int]rune{WindowBarCloseIconX: wm.config.CloseIcon}
-								for i, r := range " " + title + " " {
+								padded := []rune(" " + title + " ")
+								for i, r := range padded[:min(len(padded), float.Width()-1-corner-3+1)] {
 									text[3+i] = r
 								}
 								keeps := drawn && !bar.graphics.Overlay
@@ -4594,10 +4744,13 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 									cover := imagesOver(images, p)
 									shown := shownOver(images, cover)
 									ch, isText := text[x-pos.X]
-									end := x == pos.X || x == pos.X+float.Width()-1
+									end := x-pos.X < corner || pos.X+float.Width()-1-x < corner
+									middles := slices.DeleteFunc(slices.Clone(cover), func(k int) bool { return !isMiddle(k) })
 									if drawn && !end {
-										middles := slices.DeleteFunc(slices.Clone(cover), func(k int) bool { return !isMiddle(k) })
 										assert.Len(t, middles, 1, "the bar's image is drawn once at %v", p)
+									}
+									if drawn && end {
+										assert.Empty(t, middles, "the bar's image is drawn under its end at %v", p)
 									}
 									if !drawn && shown >= 0 {
 										assert.Fail(t, "the bar's runes leave an image over them",

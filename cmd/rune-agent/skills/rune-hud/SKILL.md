@@ -57,8 +57,10 @@ run diagnostic commands or provide screenshots you can capture yourself.
   cleaner or more modern design.
 - Rounder frame corners, a wider gap between windows with round corners, and
   corner ornaments larger than a cell are a supported config surface:
-  `corner_width` and `corner_height`. Follow "Corners larger than a cell"
-  below rather than squeezing the curve into a one-cell corner sprite.
+  `corner_width` and `corner_height`, and `corner_width` in the floating
+  window bar's `graphics` for floating windows' top corners. Follow "Corners
+  larger than a cell" below rather than squeezing the curve into a one-cell
+  corner sprite.
 - Gradients, grids, textures, glows and animated backgrounds are a supported
   config surface: `workspace.wallpaper_shader` with a `.kage` file you write
   as a theme asset. Follow "Wallpaper" below. Writing the shader is asset
@@ -628,6 +630,7 @@ Abbreviations:
   Command separator junctions use only T, B and I from their own outset. File
   tabs use only S, from theirs. Program status inbox entries use T, B and S,
   from theirs.
+- **C**: the window bar's `corner_width`, 1 by default.
 - **R**: the rows of the tab bar, 2 in the GUI.
 - **N**: the rows of a program status inbox entry, 2 to 4: the workspace name
   and the progress bar each add a row only when the entry has one.
@@ -656,10 +659,10 @@ Abbreviations:
 | Focused agent compose box frame | `extensions.rune-agent.config.focus.input_box_frame_charset.graphics` | same 8 | same as the window frame | fill |
 | Scroll bar | `browser.window_manager.scroll_bar_charset.graphics` | `top_char`, `middle_char` (tiles ↓), `bottom_char`, and the `hover_` version of each | (1+L) × 1 | fill |
 | Focused scroll bar | `browser.window_manager.focus_scroll_bar_charset.graphics` | same as the scroll bar | (1+L) × 1 | fill |
-| Floating window bar | `browser.window_manager.window_bar_charset.graphics` | `left` | (S+1+I) × (T+1+B) | fill |
-| | | `right` | (I+1+S) × (T+1+B) | fill |
+| Floating window bar | `browser.window_manager.window_bar_charset.graphics` | `left` | (S+C+I) × (T+1+B) | fill |
+| | | `right` | (I+C+S) × (T+1+B) | fill |
 | | | `horizontal` (tiles →) | 1 × (H+1) | fill |
-| Focused floating window bar | `browser.window_manager.focus_window_bar_charset.graphics` | same 3 and outsets as the normal window bar | same as above | fill |
+| Focused floating window bar | `browser.window_manager.focus_window_bar_charset.graphics` | same 3, outsets and `corner_width` as the normal window bar | same as above | fill |
 | Prompt buttons | `browser.prompt.images.<idle\|selected\|hover\|pressed>` | `left` | (S+1) × (T+1+B) | fill |
 | | | `middle` (tiles →) | 1 × (T+1+B) | fill |
 | | | `right` | (1+S) × (T+1+B) | fill |
@@ -796,6 +799,13 @@ Semantics:
   them. A corner without an image leaves its cells to the edges: a floating
   window's bar replaces the top corners, and a notification's progress bar
   the bottom ones, so their cells show the edges.
+- For floating windows' top corners, set the same `corner_width` in
+  `window_bar_charset.graphics` (and `focus_window_bar_charset` when it has
+  its own images). Draw its `left` and `right` as the top corners, C cells
+  wide plus any S and I outsets, with the bar's line inside the curve. The
+  bar's `horizontal` image stops where each end starts, so nothing shows
+  through the outside of the curve. The bar has no `corner_height`: reach
+  down the sides with the `bottom` outset.
 
 Work in the pixels of Rune's screenshots, which are at the device scale
 (a `rune_gui` screenshot is at scale 2 unless its `--size` sets another).
@@ -1240,15 +1250,18 @@ Line up rails and seams across slices at these positions.
 
 **Window bar:**
 - In `left`, the bar's first cell is at column S, row T.
-- In `right`, the bar's last cell is at column I, row T.
+- In `right`, the bar's last cell is at column I+C−1, row T.
 - In `horizontal`, the bar is the last row.
 - The close icon and title are drawn over the bar row.
+- Each end covers C cells of the bar in place of `horizontal`, and its
+  inward outset reaches over `horizontal` past them. The title stays out
+  of those C cells. The close icon doesn't: it stays in the bar's second cell.
 - The end images are drawn last. Their outsets cover window content and are
   clipped to the window area. They don't change what the pointer can grab.
-- Because they draw last, the `left` image's inward cells cover the close
-  icon. Keep I at 0, or leave those cells transparent. Colour the icon from
-  the palette with `close_icon_attr`, and check it in a capture with a
-  floating window open.
+- Because they draw last, the `left` image covers the close icon when C is
+  above 1 or I above 0. Keep C at 1 and I at 0, or leave the icon's cell
+  transparent. Colour the icon from the palette with `close_icon_attr`, and
+  check it in a capture with a floating window open.
 
 **Agent compose box frame:**
 - Centre each rail in its cell: halfway across the cell's width at the sides,

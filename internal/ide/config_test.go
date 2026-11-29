@@ -3546,6 +3546,29 @@ func TestConfigWindowBarGraphics(t *testing.T) {
 				"window_manager.window_bar_charset.graphics.outset": config.ErrInvalidType.Error(),
 			},
 		},
+		{
+			name: "a corner width widens the ends",
+			charset: map[string]any{"graphics": map[string]any{
+				"left": "file:///bar/left.png", "corner_width": 2,
+			}},
+			want: tcomponent.WindowBarCharSet{
+				Left: def.Left, Horizontal: def.Horizontal, Right: def.Right,
+				Graphics: tcomponent.WindowBarGraphics{Left: "file:///bar/left.png", CornerWidth: 2},
+			},
+		},
+		{
+			name: "an invalid corner width is reported and skipped",
+			charset: map[string]any{"graphics": map[string]any{
+				"left": "file:///bar/left.png", "corner_width": -1,
+			}},
+			want: tcomponent.WindowBarCharSet{
+				Left: def.Left, Horizontal: def.Horizontal, Right: def.Right,
+				Graphics: tcomponent.WindowBarGraphics{Left: "file:///bar/left.png"},
+			},
+			wantError: map[string]string{
+				"window_manager.window_bar_charset.graphics.corner_width": "expected 0 or more cells, got -1",
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

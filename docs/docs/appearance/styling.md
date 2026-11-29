@@ -384,7 +384,9 @@ command prompt, notifications and the agent composer. A charset that inherits
 its slots, such as the command prompt's from the window frame, inherits the
 corner size too, and `corner_width: 1` with `corner_height: 1` sets it back.
 A floating window's bar replaces its top corners, and a notification's
-progress bar its bottom ones.
+progress bar its bottom ones. For round top corners on floating windows, set
+the bar's own [`corner_width`](#graphical-floating-window-bar) and draw its
+ends as the top corners.
 
 The scroll bar works the same way, with `top_char`, `middle_char`,
 `bottom_char` and their `hover_` versions under
@@ -605,6 +607,42 @@ wm["close_icon"] = "×"
 ```
 
 <Shot name="vl-wbar" alt="A floating terminal window with a flat dark header, a lavender close cross and the command as its title, over the editor" />
+
+The bar's ends replace a floating window's top corners. For corners wider
+than a cell, set `corner_width` in the same `graphics` table, as for
+[frames](#corners-larger-than-a-cell). Each end's image then covers that
+many cells of the bar, and the `horizontal` image stops where the end
+starts. An end with no image, or one that doesn't load, leaves its cells to
+the `horizontal` image. Draw the bar's line inside the curve, and leave the
+outside of the curve transparent.
+
+- The close icon stays in the bar's second cell, under the left end, so
+  leave those pixels transparent. The title stays out of both ends.
+- `inward` still reaches past the ends' cells, over the `horizontal`
+  images, and `top`, `bottom` and `sides` past the bar.
+- Size each end in proportion to the cells it covers: `sides` +
+  `corner_width` + `inward` cells wide, and `top` + 1 + `bottom` rows tall.
+
+```yaml tab
+browser:
+  window_manager:
+    window_bar_charset:
+      graphics:
+        corner_width: 2
+        left: file://$RUNE_DATADIR/hud/round/bar-left.png
+        horizontal: file://$RUNE_DATADIR/hud/round/bar-middle.png
+        right: file://$RUNE_DATADIR/hud/round/bar-right.png
+```
+
+```python tab
+art = "file://$RUNE_DATADIR/hud/round/"
+config["browser"]["window_manager"]["window_bar_charset"] = {"graphics": {
+    "corner_width": 2,
+    "left": art + "bar-left.png",
+    "horizontal": art + "bar-middle.png",
+    "right": art + "bar-right.png",
+}}
+```
 
 #### Floating-only frames and focused headers
 
@@ -873,7 +911,7 @@ theme's surroundings.
 | Window backgrounds | `browser.window_manager.background_graphics`, `focus_background_graphics` | The eight frame slots and `center`, with `fit`. | |
 | Floating-only frames | `browser.window_manager.floating_frame_charset.graphics`, `focus_floating_frame_charset.graphics` | The eight frame slots; tiled frames stay unchanged. | |
 | Scroll bar | `browser.window_manager.scroll_bar_charset.graphics`, `focus_scroll_bar_charset.graphics` | `top_char`, `middle_char`, `bottom_char` and their `hover_` versions. | `left` |
-| Floating window bar | `browser.window_manager.window_bar_charset.graphics`, `focus_window_bar_charset.graphics` | `left`, `horizontal` and `right`. | `top`, `bottom`, `sides`, `inward`, `horizontal_top` |
+| Floating window bar | `browser.window_manager.window_bar_charset.graphics`, `focus_window_bar_charset.graphics` | `left`, `horizontal` and `right`, and `corner_width`. | `top`, `bottom`, `sides`, `inward`, `horizontal_top` |
 | Tabs | `browser.tab_images`, `workspace.tab_images` | `left`, `middle` and `right` for `focus`, `focus_window`, `non_focus`, `hover` and `pressed`. | `top`, `bottom`, `sides` |
 | Tab highlight | `browser.focus_tab_highlight_graphics`, `workspace.focus_tab_highlight_graphics` | `left`, `horizontal` and `right`. | |
 | Command prompt | `command.frame_charset.graphics`, `command.separator_charset.graphics` | The eight frame slots; the separator's `left`, `horizontal` and `right`. | separator: `top`, `bottom`, `inward` |
@@ -886,7 +924,9 @@ theme's surroundings.
 | Wallpaper, app icon | `workspace.wallpaper_image`, `focus_wallpaper_image`, `gui.app_icon` | One image each. | |
 
 The surfaces that take the eight frame slots, other than window backgrounds,
-also take [`corner_width` and `corner_height`](#corners-larger-than-a-cell).
+also take [`corner_width` and `corner_height`](#corners-larger-than-a-cell),
+and the floating window bar takes
+[`corner_width`](#graphical-floating-window-bar).
 
 ### Tips from Violet Ledger
 

@@ -3354,9 +3354,11 @@ func (c ideConfig) windowBarCharsetWithDefault(key string, def tcomponent.Window
 		outsetSide{&g.Outset.Inward, "inward"},
 		outsetSide{&g.Outset.HorizontalTop, "horizontal_top"},
 	)
+	c.cellSides(sub, "graphics", name, outsetSide{&g.CornerWidth, "corner_width"})
 	cs.Graphics = g
 	for errorKey := range c.errors {
-		if strings.HasPrefix(errorKey, name+".graphics.outset") {
+		if strings.HasPrefix(errorKey, name+".graphics.outset") ||
+			errorKey == name+".graphics.corner_width" {
 			valid = false
 		}
 	}

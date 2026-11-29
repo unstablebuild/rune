@@ -1100,14 +1100,18 @@ config = {
             #         "left":       "file:///path/to/bar-left.png",
             #         "horizontal": "file:///path/to/bar-middle.png",
             #         "right":      "file:///path/to/bar-right.png",
+            #         "corner_width": 1,
             #         "outset":     {"top": 0, "bottom": 0, "sides": 0, "inward": 0, "horizontal_top": 0},
             #     },
             #
             # With "mode" "replace", the icon and title sit on the frame's
-            # background; with "overlay", on the bar's colors. "outset"
-            # stretches the left and right images "top" rows up, "bottom"
-            # rows down, "sides" cells outward and "inward" cells inward,
-            # and the horizontal images "horizontal_top" rows up.
+            # background; with "overlay", on the bar's colors.
+            # "corner_width" is how many cells of the bar the left and
+            # right images cover, as the window's top corners, in place of
+            # the horizontal images. "outset" stretches the left and right
+            # images "top" rows up, "bottom" rows down, "sides" cells
+            # outward and "inward" cells inward, and the horizontal images
+            # "horizontal_top" rows up.
             "window_bar":            True,
             "window_bar_charset":    {
                 "left":       "█",

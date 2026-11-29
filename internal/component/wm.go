@@ -91,6 +91,13 @@ type WindowBarCharSet struct {
 type WindowBarGraphics struct {
 	Left, Horizontal, Right string
 
+	// CornerWidth is how many cells of the bar each end's image covers,
+	// from the end inward, in place of the Horizontal images there,
+	// which an end that names no image or does not draw leaves to them.
+	// The close icon keeps its cell under the left end, and the title
+	// stays out of both. Outset reaches past those cells. 0 means 1.
+	CornerWidth int
+
 	// Outset stretches the Left and Right images past their cells.
 	Outset WindowBarOutset
 
@@ -101,8 +108,8 @@ type WindowBarGraphics struct {
 	Overlay bool
 }
 
-// Empty reports whether g names no image, whatever its Outset and
-// Overlay.
+// Empty reports whether g names no image, whatever its CornerWidth,
+// Outset and Overlay.
 func (g WindowBarGraphics) Empty() bool {
 	return g.Left == "" && g.Horizontal == "" && g.Right == ""
 }
@@ -1354,19 +1361,23 @@ func (wm *WindowManager) drawWindowBar(f *floatingNode, w term.Writer) {
 		return
 	}
 	frame := f.Content().(*component.Frame)
-	text := wm.windowBarText(f, frame.Attributes)
 	gr := wm.windowBarCharSet(f).Graphics
 	if wm.graphics == nil {
 		gr = WindowBarGraphics{}
 	}
+	left, right := gr.corners()
+	text := wm.windowBarText(f, frame.Attributes, left, right)
 	limitX := f.realWidth - 1
+	textAt := func(x int) int {
+		return slices.IndexFunc(text, func(c windowBarCell) bool { return c.x == x })
+	}
 	// cw escapes, so it is allocated by the first image only.
 	var cw *cellImageWriter
-	draw := func(uri string, ch rune, x int, area image.Rectangle) {
+	draw := func(uri string, ch rune, x int, area image.Rectangle) (drawn bool) {
 		at := term.Coordinates{X: f.realOffset.X + x, Y: f.realOffset.Y}
 		area = area.Add(image.Pt(at.X, at.Y))
 		cell := term.NewCell(ch, 1, frame.Attributes)
-		i := slices.IndexFunc(text, func(c windowBarCell) bool { return c.x == x })
+		i := textAt(x)
 		if uri != "" && cw == nil {
 			cw = &cellImageWriter{Writer: w, deferred: &wm.barText}
 		}
@@ -1382,7 +1393,7 @@ func (wm *WindowManager) drawWindowBar(f *floatingNode, w term.Writer) {
 			}
 			cw.keep = false
 			cw.layer = term.ImageLayerBelowText
-			if !wm.graphics.drawArea(cw, uri, at, area) {
+			if drawn = wm.graphics.drawArea(cw, uri, at, area); !drawn {
 				w.SetCell(at, text[i].solid)
 			}
 		default:
@@ -1393,21 +1404,58 @@ func (wm *WindowManager) drawWindowBar(f *floatingNode, w term.Writer) {
 			}
 			cw.keep = true
 			cw.layer = term.ImageLayerAboveText
-			if !wm.graphics.drawArea(cw, uri, at, area) && !gr.Overlay {
+			if drawn = wm.graphics.drawArea(cw, uri, at, area); !drawn && !gr.Overlay {
 				w.SetCell(at, cell)
 			}
 		}
+		return drawn
 	}
 	o := gr.Outset
 	column := image.Rect(0, -max(0, o.HorizontalTop), 1, 1)
+	inLeft := func(x int) bool { return x < left }
+	inRight := func(x int) bool { return limitX-x < right }
 	for x := 1; x < limitX; x++ {
-		draw(gr.Horizontal, frame.HorizontalTop, x, column)
+		if !inLeft(x) && !inRight(x) {
+			draw(gr.Horizontal, frame.HorizontalTop, x, column)
+			continue
+		}
+		// A corner's cell takes what the strip leaves under its image,
+		// for the end to go over.
+		at := term.Coordinates{X: f.realOffset.X + x, Y: f.realOffset.Y}
+		switch i := textAt(x); {
+		case i >= 0 && gr.Overlay:
+			w.SetCell(at, text[i].solid)
+		case i >= 0:
+			w.SetCell(at, text[i].onImage)
+		case gr.Overlay:
+			under := term.NewCell(frame.HorizontalTop, 1, frame.Attributes)
+			under.Attrs |= term.AttrKeepBackground
+			w.SetCell(at, under)
+		}
 	}
 	// The ends go last so that no cell of the bar covers their outsets.
 	top, bottom := max(0, o.Top), max(0, o.Bottom)
 	sides, inward := max(0, o.Sides), max(0, o.Inward)
-	draw(gr.Left, frame.TopLeft, 0, image.Rect(-sides, -top, 1+inward, 1+bottom))
-	draw(gr.Right, frame.TopRight, limitX, image.Rect(-inward, -top, 1+sides, 1+bottom))
+	leftDrawn := draw(gr.Left, frame.TopLeft, 0, image.Rect(-sides, -top, left+inward, 1+bottom))
+	rightDrawn := draw(gr.Right, frame.TopRight, limitX, image.Rect(1-right-inward, -top, 1+sides, 1+bottom))
+	for x := 1; x < limitX; x++ {
+		if (inLeft(x) || inRight(x)) && !(inLeft(x) && leftDrawn) && !(inRight(x) && rightDrawn) {
+			draw(gr.Horizontal, frame.HorizontalTop, x, column)
+		}
+	}
+}
+
+// corners returns how many cells of the bar its left and right ends
+// cover: CornerWidth for an end that names an image, and 1 otherwise.
+func (g WindowBarGraphics) corners() (left, right int) {
+	left, right = 1, 1
+	if g.Left != "" {
+		left = max(1, g.CornerWidth)
+	}
+	if g.Right != "" {
+		right = max(1, g.CornerWidth)
+	}
+	return left, right
 }
 
 // drawBarText draws through w the images drawWindowBar left under the
@@ -1438,9 +1486,10 @@ type windowBarCell struct {
 }
 
 // windowBarText returns the cells of f's close icon and title, from left
-// to right.
+// to right, the title out of the left and right cells of the bar that
+// its ends cover.
 func (wm *WindowManager) windowBarText(
-	f *floatingNode, barAttr term.Attributes,
+	f *floatingNode, barAttr term.Attributes, left, right int,
 ) (ret []windowBarCell) {
 	if wm.config.CloseIcon != 0 {
 		solid, onImage := wm.config.CloseIconAttr, wm.config.CloseIconAttr
@@ -1457,8 +1506,8 @@ func (wm *WindowManager) windowBarText(
 	}
 	// interior bar cells span [1, realWidth-2]; keep one bar cell
 	// after the close icon so the icon stays distinguishable.
-	minX := WindowBarCloseIconX + 2
-	maxX := f.realWidth - 2
+	minX := max(WindowBarCloseIconX+2, left)
+	maxX := f.realWidth - 1 - right
 	avail := maxX - minX + 1
 	if avail < 3 {
 		return ret
