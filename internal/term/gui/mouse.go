@@ -31,6 +31,9 @@ type mouseState struct {
 	right  bool
 	middle bool
 	x, y   int
+	// outside reports that the pointer is not this window's to report: it
+	// is not over the window and no button is held since a press on it.
+	outside bool
 }
 
 type mouse struct {
@@ -55,6 +58,12 @@ type mouseManager interface {
 	Wheel() (float64, float64)
 	CursorPosition() (int, int)
 	IsMouseButtonPressed(ebiten.MouseButton) bool
+	// IsWindowHovered reports whether the cursor is over the window with
+	// no other window above it there. CursorPosition does not tell: where
+	// the cursor is not over the window it follows the cursor or goes
+	// stale, depending on the platform, unless a button pressed on the
+	// window is still held.
+	IsWindowHovered() bool
 }
 
 // defaultScrollMultiplier matches Alacritty's default scrolling.multiplier.
@@ -67,6 +76,11 @@ const defaultScrollMultiplier = 3
 // avoids a makeslice panic without affecting normal scrolling.
 const maxWheelLinesPerFrame = 1024
 
+// leftWindow is where the pointer is reported once it is no longer over
+// the window. Containers subtract a child's offset to translate a position
+// for the child, which keeps it off every child.
+var leftWindow = term.Coordinates{X: -1, Y: -1}
+
 func newMouse(fontManager *font.Manager) *mouse {
 	return &mouse{
 		fontManager: fontManager,
@@ -78,13 +92,20 @@ func newMouse(fontManager *font.Manager) *mouse {
 // processMouse polls the mouse state and returns the events produced since the
 // last call. A single frame may yield multiple events: button transitions
 // produce at most one event, while wheel movement can emit several discrete
-// wheel events depending on the accumulated scroll distance.
+// wheel events depending on the accumulated scroll distance. Once the pointer
+// is not over the window and no button is held, it reports one motion at
+// leftWindow and no other motion until the pointer is back over the window.
 func (m *mouse) processMouse() []term.Event {
 	state := m.state
 	m.state.left = m.mouse.IsMouseButtonPressed(ebiten.MouseButtonLeft)
 	m.state.right = m.mouse.IsMouseButtonPressed(ebiten.MouseButtonRight)
 	m.state.middle = m.mouse.IsMouseButtonPressed(ebiten.MouseButtonMiddle)
 	m.state.x, m.state.y = m.mouse.CursorPosition()
+	// The cursor position is reported even where another window covers
+	// this one. A press on this window keeps the pointer its own until the
+	// release, so a drag can follow it past the edges.
+	m.state.outside = !m.state.left && !m.state.right && !m.state.middle &&
+		!m.mouse.IsWindowHovered()
 	_, wheelY := m.mouse.Wheel()
 
 	if m.state == state && wheelY == 0 {
@@ -96,41 +117,41 @@ func (m *mouse) processMouse() []term.Event {
 	// is; carry it so consumers can snap positions to the nearer cell edge.
 	ctx := tterm.ContextWithSubCellFraction(context.Background(), m.subCellFraction(pos))
 
+	var events []term.Event
 	// Wheel events are accumulated and emitted as discrete line events,
 	// preserving the fractional remainder for the next frame.
 	if wheelY != 0 {
-		return m.wheelEvents(ctx, pos, wheelY)
+		events = m.wheelEvents(ctx, pos, wheelY)
+	} else if ev, ok := m.pointerEvent(state, pos, ctx); ok {
+		events = []term.Event{ev}
 	}
+	if m.state.outside && !state.outside {
+		events = append(events, term.Event{
+			Type: term.EventMouse, MouseX: leftWindow.X, MouseY: leftWindow.Y,
+		})
+	}
+	return events
+}
 
+// pointerEvent returns the event for the buttons and the position of
+// m.state, at pos, after those of state, if there is one.
+func (m *mouse) pointerEvent(state mouseState, pos term.Coordinates, ctx context.Context) (term.Event, bool) {
 	ev := term.Event{Type: term.EventMouse, MouseX: pos.X, MouseY: pos.Y, Context: ctx}
-
-	if m.state.left {
+	switch {
+	case m.state.left:
 		ev.Key = term.MouseLeft
-		return []term.Event{ev}
-	}
-
-	if m.state.right {
+	case m.state.right:
 		ev.Key = term.MouseRight
-		return []term.Event{ev}
-	}
-
-	if m.state.middle {
+	case m.state.middle:
 		ev.Key = term.MouseMiddle
-		return []term.Event{ev}
-	}
-
-	if (state.left && !m.state.left) ||
-		(state.right && !m.state.right) ||
-		(state.middle && !m.state.middle) {
+	case state.left || state.right || state.middle:
 		ev.Key = term.MouseRelease
-		return []term.Event{ev}
+	case m.state.outside:
+		return term.Event{}, false
+	case m.state.x == state.x && m.state.y == state.y && !state.outside:
+		return term.Event{}, false
 	}
-
-	if m.state.x != state.x || m.state.y != state.y {
-		return []term.Event{ev}
-	}
-
-	return nil
+	return ev, true
 }
 
 // wheelEvents accumulates the fractional wheel delta and returns one discrete

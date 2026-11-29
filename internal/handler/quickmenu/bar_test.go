@@ -83,6 +83,12 @@ func TestBar(t *testing.T) {
 .......cc.
 .......dd.
 .......dd.`
+	secondClicked := `
+..........
+.......aa.
+.......aa.
+.......ee.
+.......ee.`
 
 	tests := []struct {
 		name      string
@@ -105,18 +111,23 @@ func TestBar(t *testing.T) {
 			expected: secondHovered,
 		},
 		{
-			name:     "the window's last column never hovers",
+			name:     "the window's last column is the button's",
 			steps:    []step{{move(9, 1), false}},
-			expected: idle,
+			expected: firstHovered,
 		},
 		{
-			name:     "the window's last row never hovers",
+			name:     "the window's last row is the button's",
 			steps:    []step{{move(8, 4), false}},
-			expected: idle,
+			expected: secondHovered,
 		},
 		{
 			name:     "moving off a button leaves it idle",
 			steps:    []step{{move(8, 1), false}, {move(2, 1), false}},
+			expected: idle,
+		},
+		{
+			name:     "the pointer leaving the window leaves the button idle",
+			steps:    []step{{move(8, 1), false}, {move(-1, -1), false}},
 			expected: idle,
 		},
 		{
@@ -160,7 +171,7 @@ func TestBar(t *testing.T) {
 				{mouse(term.MouseLeft, 9, 3), true}, {mouse(term.MouseRelease, 9, 3), true},
 			},
 			activated: []int{1},
-			expected:  idle,
+			expected:  secondClicked,
 		},
 		{
 			name: "dragging off the pressed button shows every button idle",
@@ -554,7 +565,22 @@ func TestBarPlaysSounds(t *testing.T) {
 		},
 		{
 			name:   "moving off the buttons plays nothing",
-			events: []term.Event{move(2, 1), move(9, 1)},
+			events: []term.Event{move(2, 1), move(-1, -1)},
+		},
+		{
+			name:   "moving onto a button on the last column plays hover",
+			events: []term.Event{move(9, 1)},
+			played: []string{"tick"},
+		},
+		{
+			name:   "moving within a button onto the last column plays nothing more",
+			events: []term.Event{move(8, 1), move(9, 1), move(8, 1)},
+			played: []string{"tick"},
+		},
+		{
+			name:   "coming back after the pointer left the window plays hover again",
+			events: []term.Event{move(8, 1), move(-1, -1), move(8, 1)},
+			played: []string{"tick", "tick"},
 		},
 		{
 			name: "a click plays click",
