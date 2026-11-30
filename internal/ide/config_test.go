@@ -1940,6 +1940,19 @@ func TestLogOutputPathExpandsEnv(t *testing.T) {
 	assert.Empty(t, cfg.errors)
 }
 
+func TestLogOutputPathExpandsDataDirWithoutEnv(t *testing.T) {
+	// The default config's log_path is "$RUNE_DATADIR/debug.log".
+	// main() exports RUNE_DATADIR to the environment, but the IDE is
+	// also constructed without it (tests, embedding), where leaving the
+	// variable to os.ExpandEnv would root the log at "/debug.log".
+	t.Setenv("RUNE_DATADIR", "")
+	cfg := &ideConfig{cfg: map[string]any{
+		"log_path": "$RUNE_DATADIR/debug.log",
+	}, dataDir: "/data", errors: map[string]error{}}
+	assert.Equal(t, "/data/debug.log", cfg.logOutputPath())
+	assert.Empty(t, cfg.errors)
+}
+
 func TestConfigDecodeError(t *testing.T) {
 	f, err := os.CreateTemp("", "")
 	require.NoError(t, err)
