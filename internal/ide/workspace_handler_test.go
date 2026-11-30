@@ -28,6 +28,7 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9643,6 +9644,91 @@ func TestCloseWorkspaceStoresStateOffTheEventLoop(t *testing.T) {
 	m.waitForWorkspace(t, uri)
 }
 
+func TestOpeningWorkspacesFocusesTheLastOpened(t *testing.T) {
+	tests := []struct {
+		name string
+		// holdFirst holds back the build of the workspace opened first
+		// rather than the one opened last, so that it opens last.
+		holdFirst bool
+	}{
+		{name: "the first opened finishes first"},
+		{name: "the first opened finishes last", holdFirst: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			boot := mustURI(t, "memory://"+t.TempDir())
+			m := newHandlerWithDataDir(t, t.TempDir(), &boot)
+			t.Cleanup(func() { _ = m.Close() })
+			m.quiesce()
+
+			first := mustURI(t, "memory://"+t.TempDir())
+			last := mustURI(t, "memory://"+t.TempDir())
+			held, other := last, first
+			if tc.holdFirst {
+				held, other = first, last
+			}
+			gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+				return op == "get" && id == "workspace-state:"+url.QueryEscape(held.String())
+			})
+			t.Cleanup(gate.open)
+
+			var bootSlot int
+			var loading *shader.Component
+			m.locked(func() {
+				m.Resize(80, 24)
+				bootSlot = m.focus
+				m.shaderRunner.loadingShaderCfg = loadingShaderConfig{
+					shader: fakeLoadingShader(), fps: 30,
+				}
+				m.shaderRunner.openShaderCfg = openShaderConfig{
+					shader: func(attr term.Attributes, _ shader.Snapshot) shader.Shader {
+						return fakeLoadingShader()(attr)
+					},
+					fps: 30,
+				}
+				m.state = idehistory.New(gate)
+				require.NoError(t, m.addWorkspace(first, false, false, -1))
+				require.NoError(t, m.addWorkspace(last, false, false, -1))
+				loading = m.shaderRunner.shader
+			})
+			require.Eventually(t, func() bool {
+				var ok bool
+				m.locked(func() { _, ok = m.findInstalledSlot(other) })
+				return ok
+			}, 10*time.Second, 10*time.Millisecond)
+
+			var transition *shader.Component
+			m.locked(func() {
+				transition = m.shaderRunner.shader
+				if tc.holdFirst {
+					lastSlot, _ := m.findInstalledSlot(last)
+					assert.Equal(t, lastSlot, m.focus, "the last opened takes focus")
+					assert.NotSame(t, loading, transition, "taking focus, it plays the open transition")
+					return
+				}
+				assert.Equal(t, bootSlot, m.focus,
+					"a workspace opened before another still loading must not take focus")
+				assert.Same(t, loading, transition,
+					"the loading transition must go on while the last opened loads")
+			})
+
+			gate.open()
+			m.waitForWorkspace(t, held)
+			m.locked(func() {
+				lastSlot, _ := m.findInstalledSlot(last)
+				assert.Equal(t, lastSlot, m.focus, "the last opened has focus")
+				if tc.holdFirst {
+					assert.Same(t, transition, m.shaderRunner.shader,
+						"a workspace opening without focus must not restart the open transition")
+					return
+				}
+				assert.NotSame(t, loading, m.shaderRunner.shader,
+					"taking focus, the last opened plays the open transition")
+			})
+		})
+	}
+}
+
 func TestSymbolScanDelay(t *testing.T) {
 	var h workspaceManagerHandler
 	assert.Equal(t, 5*time.Second, h.symbolScanDelay(), "the first workspace")
@@ -13179,16 +13265,13 @@ func newHandlerWithDataDir(
 
 // seedLastSession writes the last-session document a previous run would
 // have left behind in dataDir.
-func seedLastSession(
-	t *testing.T, dataDir string, workspaces ...idehistory.SessionWorkspace,
-) {
+func seedLastSession(t *testing.T, dataDir string, session idehistory.Session) {
 	t.Helper()
 	storage := localstorage.New(
 		context.Background(), dataDir, docbson.Marshaler())
 	defer func() { require.NoError(t, storage.Close()) }()
 	store := idehistory.New(storageapi.WithPartition(storage, "ide"))
-	require.NoError(t, store.StoreLastSession(context.Background(),
-		idehistory.Session{Workspaces: workspaces}))
+	require.NoError(t, store.StoreLastSession(context.Background(), session))
 }
 
 func loadLastSession(
@@ -13308,9 +13391,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("prompt declined leaves only the launched workspace", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
 		m.quiesce()
@@ -13341,9 +13424,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("prompt accepted reopens the workspaces", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
 		m.quiesce()
@@ -13366,6 +13449,44 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 		require.NoError(t, m.Close())
 	})
 
+	uriC := mustURI(t, "memory:///reopen/c")
+	for _, tc := range []struct {
+		name      string
+		focusSlot int
+		want      workspaceapi.URI
+	}{
+		{name: "the workspace focused last session reopens with focus", focusSlot: 1, want: uriB},
+		{name: "the workspace focused last session keeps focus", focusSlot: 0, want: uriA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			seedLastSession(t, dataDir, idehistory.Session{
+				Workspaces: []idehistory.SessionWorkspace{
+					{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1}, {URI: uriC, Slot: 2},
+				},
+				FocusSlot: tc.focusSlot,
+			})
+			m := newHandlerWithDataDir(t, dataDir, &uriA)
+			t.Cleanup(func() { _ = m.Close() })
+			m.quiesce()
+			require.Equal(t, 1, floatingWindows(m), "a reopen prompt must be offered")
+
+			m.locked(func() {
+				m.Resize(80, 24)
+				m.workspaceManagerHandler.Handle(term.Event{Type: term.EventKey, Ch: 'y'})
+			})
+			m.quiesce()
+
+			m.locked(func() {
+				_, okB := m.findInstalledSlot(uriB)
+				_, okC := m.findInstalledSlot(uriC)
+				require.True(t, okB && okC, "the prompt must reopen the workspaces")
+				want, _ := m.findInstalledSlot(tc.want)
+				assert.Equal(t, want, m.focus)
+			})
+		})
+	}
+
 	t.Run("no previous session makes no offer", func(t *testing.T) {
 		dataDir := t.TempDir()
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
@@ -13382,9 +13503,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("a secondary window makes no offer", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA,
 			func(h *workspaceManagerHandler) { h.sessionReopenDisabled = true })

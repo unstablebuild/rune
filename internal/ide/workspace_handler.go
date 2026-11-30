@@ -291,6 +291,7 @@ type pendingWorkspace struct {
 	canceled          atomic.Bool
 	buildPhase        atomic.Uint32
 	onReady           []readyJob
+	background        bool
 	cwd               workspace.Workspace
 	teardownBegin     sync.Once
 	teardownStart     sync.Once
@@ -318,6 +319,14 @@ func (p *pendingWorkspace) failReady(err error) {
 		}
 	}
 	p.onReady = nil
+}
+
+// takesFocus reports whether p takes focus when it opens: unless it was
+// put in the background, it opens into the slot in sight, or a command
+// workspaceready queued on it expects it in focus.
+func (p *pendingWorkspace) takesFocus(focus int) bool {
+	return !p.background || p.slot == focus ||
+		slices.ContainsFunc(p.onReady, func(job readyJob) bool { return len(job.cmd) > 0 })
 }
 
 // resultWaitKey marks a dispatch whose caller waits for the result of
@@ -1983,6 +1992,7 @@ func (h *workspaceManagerHandler) addWorkspace(
 	uri workspaceapi.URI, shouldRestore, promptRecommended bool, slot int,
 ) error {
 	if i, ok := h.findInstalledSlot(uri); ok {
+		h.backgroundPending()
 		h.switchToWorkspace(i)
 		return nil
 	}
@@ -2029,7 +2039,7 @@ func (h *workspaceManagerHandler) addWorkspace(
 		}
 		scheduled := h.scheduleNextTick(func() {
 			if pending.canceled.Load() || h.pending[uri.String()] != pending {
-				h.shaderRunner.stopLoading()
+				h.settleLoading()
 				cancel()
 				h.pendingWG.Done()
 				return
@@ -2041,7 +2051,7 @@ func (h *workspaceManagerHandler) addWorkspace(
 					h.lastReservedPending = nil
 				}
 				pending.failReady(fmt.Errorf("load workspace %s: %w", uri.String(), err))
-				h.shaderRunner.stopLoading()
+				h.settleLoading()
 				cancel()
 				log.Errorf("load workspace %s: %v", uri.String(), err)
 				_, _ = h.notifications.current().Notify(browserapi.LevelError,
@@ -2058,6 +2068,22 @@ func (h *workspaceManagerHandler) addWorkspace(
 		}
 	})
 	return nil
+}
+
+// backgroundPending keeps the workspaces still loading from taking focus
+// when they open, for the workspace asked for last to have it.
+func (h *workspaceManagerHandler) backgroundPending() {
+	for _, p := range h.pending {
+		p.background = true
+	}
+}
+
+// settleLoading ends the loading transition once no workspace is left
+// loading.
+func (h *workspaceManagerHandler) settleLoading() {
+	if len(h.pending) == 0 {
+		h.shaderRunner.stopLoading()
+	}
 }
 
 // launchBuild runs the async workspace build for an already-reserved
@@ -2101,7 +2127,7 @@ func (h *workspaceManagerHandler) abortPendingBuild(
 ) {
 	h.mu.Lock()
 	h.beginPendingWorkspaceTeardown(pending)
-	h.shaderRunner.stopLoading()
+	h.settleLoading()
 	h.mu.Unlock()
 	if built != nil {
 		h.discardBuiltWorkspace(built)
@@ -2233,6 +2259,7 @@ func (h *workspaceManagerHandler) reservePendingSlot(
 	if h.workspaces[slot] != nil {
 		return nil, fmt.Errorf("workspace slot %d is occupied", slot)
 	}
+	h.backgroundPending()
 	pending := &pendingWorkspace{
 		uri:       uri,
 		slot:      slot,
@@ -2682,7 +2709,19 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 	buildErr error,
 	shouldRestore, promptRecommended bool,
 ) {
-	defer h.shaderRunner.stopLoading()
+	// Taking focus ends the loading transition whatever else loads. Short
+	// of that, the last workspace to load ends it, revealing the screen
+	// as it is.
+	var focused bool
+	defer func() {
+		if !focused && len(h.pending) > 0 {
+			return
+		}
+		if !focused {
+			h.shaderRunner.captureOpenShaderCells()
+		}
+		h.shaderRunner.stopLoading()
+	}()
 	// One-shot: only the first install of the session consumes the
 	// previous session's snapshot.
 	defer h.maybeReopenLastSession()
@@ -2775,14 +2814,25 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 		})
 	}
 
-	// Capture the current root before switching slots so the open shader can
-	// burn away the previous screen. Capturing inside the shader would be too
-	// late: by its first Draw, the newly opened workspace is already focused.
-	h.shaderRunner.captureOpenShaderCells()
-
+	focused = pending.takesFocus(h.focus)
+	if focused {
+		// Capture the current root before switching slots so the open
+		// shader can burn away the previous screen. Capturing inside the
+		// shader would be too late: by its first Draw, the newly opened
+		// workspace is already focused.
+		h.shaderRunner.captureOpenShaderCells()
+	}
 	h.workspaces[pending.slot] = wh
 	h.workspaceCount++
-	h.switchToWorkspace(pending.slot)
+	if focused {
+		h.switchToWorkspace(pending.slot)
+	} else {
+		h.Resize(h.width, h.height)
+		// At the size it shows at once in focus, for the session it
+		// restores to lay out as it would in focus.
+		fx := h.focusEx()
+		wh.Resize(fx.width, fx.height)
+	}
 	h.persistLastSession()
 
 	if built.notice != nil {
@@ -5780,16 +5830,31 @@ func (h *workspaceManagerHandler) maybeReopenLastSession() {
 	}
 	h.reopenPending = false
 	targets := h.lastSessionReopenTargets()
+	var focused workspaceapi.URI
+	for _, w := range h.lastSession.Workspaces {
+		if w.Slot == h.lastSession.FocusSlot {
+			focused = w.URI
+		}
+	}
 	h.lastSession = idehistory.Session{}
 	if len(targets) == 0 {
 		return
 	}
-	h.openReopenSessionPrompt(h.focusEx(), targets)
+	h.openReopenSessionPrompt(h.focusEx(), targets, focused)
 }
 
+// reopenSessionWorkspaces opens targets, and focuses the workspace focused
+// in the previous session, focused, whether it is among them or open.
 func (h *workspaceManagerHandler) reopenSessionWorkspaces(
-	targets []idehistory.SessionWorkspace,
+	targets []idehistory.SessionWorkspace, focused workspaceapi.URI,
 ) {
+	// The workspace opened last takes focus.
+	last := slices.IndexFunc(targets, func(w idehistory.SessionWorkspace) bool {
+		return w.URI.Equal(focused)
+	})
+	if last >= 0 {
+		targets = append(slices.Delete(slices.Clone(targets), last, last+1), targets[last])
+	}
 	for _, w := range targets {
 		slot := w.Slot
 		if slot < 0 || slot >= len(h.workspaces) || !h.slotIsFree(slot) {
@@ -5799,6 +5864,10 @@ func (h *workspaceManagerHandler) reopenSessionWorkspaces(
 			_, _ = h.notifications.current().Notify(browserapi.LevelError,
 				"Failed to reopen workspace %s: %v", w.URI.String(), err)
 		}
+	}
+	if i, ok := h.findInstalledSlot(focused); ok {
+		h.backgroundPending()
+		h.switchToWorkspace(i)
 	}
 }
 

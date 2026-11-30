@@ -124,9 +124,9 @@ func (h *openRestorePromptHandler) OnClose() error {
 }
 
 func (h *workspaceManagerHandler) openReopenSessionPrompt(
-	ex *ex, targets []idehistory.SessionWorkspace,
+	ex *ex, targets []idehistory.SessionWorkspace, focused workspaceapi.URI,
 ) {
-	promptHandler := &reopenSessionPromptHandler{wm: h, targets: targets}
+	promptHandler := &reopenSessionPromptHandler{wm: h, targets: targets, focused: focused}
 	promptHandler.promptWindow = ex.comp.Prompt(
 		h.reopenSessionPromptMessage(targets),
 		[]string{yesOpt, noOpt},
@@ -151,6 +151,9 @@ type reopenSessionPromptHandler struct {
 	wm           *workspaceManagerHandler
 	promptWindow browser.Window
 	targets      []idehistory.SessionWorkspace
+	// focused is the workspace focused in the previous session, which
+	// may be open already.
+	focused workspaceapi.URI
 }
 
 func (h *reopenSessionPromptHandler) OnSelect(idx int, option string) {
@@ -158,7 +161,7 @@ func (h *reopenSessionPromptHandler) OnSelect(idx int, option string) {
 		_ = h.promptWindow.Close()
 	}
 	if option == yesOpt {
-		h.wm.reopenSessionWorkspaces(h.targets)
+		h.wm.reopenSessionWorkspaces(h.targets, h.focused)
 		return
 	}
 	// Overwrite the declined snapshot with what is actually open, so the
