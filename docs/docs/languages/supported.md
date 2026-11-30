@@ -26,6 +26,7 @@ so every supported capability remains available as a language moves up.
 | [Zig](./zig.md) | Beta |
 | [TypeScript and JavaScript](./typescript.md) | Beta |
 | [C and C++](./ccpp.md) | Beta |
+| [Lua](./lua.md) | Beta |
 
 Beta means the language is complete enough for daily work and shipped
 by default, while its commands and defaults may still change between
@@ -68,85 +69,85 @@ with `markdown_inline`.
 
 | | | | |
 | --- | --- | --- | --- |
-| `ada` | `git_config` | `matlab` | `sflog` |
-| `agda` | `git_rebase` | `mdx` | `slang` |
-| `angular` | `gitattributes` | `menhir` | `slim` |
-| `apex` | `gitcommit` | `mermaid` | `slint` |
-| `arduino` | `gitignore` | `meson` | `smali` |
-| `asm` | `gleam` | `mlir` | `smithy` |
-| `astro` | `glimmer` | `nasm` | `snakemake` |
-| `authzed` | `glimmer_javascript` | `nginx` | `snl` |
-| `awk` | `glimmer_typescript` | `nickel` | `solidity` |
-| `bash` | `glsl` | `nim` | `soql` |
-| `bass` | `gn` | `nim_format_string` | `sosl` |
-| `beancount` | `gnuplot` | `ninja` | `sourcepawn` |
-| `bibtex` | `go` | `nix` | `sparql` |
-| `bicep` | `goctl` | `nqc` | `sproto` |
-| `bitbake` | `godot_resource` | `nu` | `sql` |
-| `blade` | `gomod` | `objc` | `squirrel` |
-| `bp` | `gosum` | `objdump` | `ssh_config` |
-| `bpftrace` | `gotmpl` | `ocaml` | `starlark` |
-| `brightscript` | `gowork` | `ocaml_interface` | `strace` |
-| `c` | `gpg` | `ocamllex` | `styled` |
-| `c_sharp` | `graphql` | `odin` | `superhtml` |
-| `c3` | `gren` | `pascal` | `surface` |
-| `caddy` | `groovy` | `passwd` | `svelte` |
-| `cairo` | `groq` | `pem` | `sway` |
-| `capnp` | `gstlaunch` | `perl` | `swift` |
-| `chatito` | `hack` | `php` | `sxhkdrc` |
-| `circom` | `hare` | `php_only` | `systemtap` |
-| `clojure` | `haskell` | `phpdoc` | `systemverilog` |
-| `cmake` | `haskell_persistent` | `pioasm` | `t32` |
-| `comment` | `hcl` | `pkl` | `tablegen` |
-| `commonlisp` | `heex` | `po` | `tact` |
-| `cooklang` | `helm` | `pod` | `tcl` |
-| `corn` | `hjson` | `poe_filter` | `teal` |
-| `cpon` | `hlsl` | `pony` | `templ` |
-| `cpp` | `hocon` | `powershell` | `tera` |
-| `css` | `hoon` | `printf` | `terraform` |
-| `csv` | `html` | `prisma` | `textproto` |
-| `cuda` | `htmldjango` | `problog` | `thrift` |
-| `cue` | `http` | `prolog` | `tiger` |
-| `cylc` | `hurl` | `promql` | `tlaplus` |
-| `d` | `hyprlang` | `properties` | `todotxt` |
-| `dart` | `idl` | `proto` | `toml` |
-| `desktop` | `idris` | `prql` | `tsv` |
-| `devicetree` | `ini` | `psv` | `turtle` |
-| `dhall` | `inko` | `pug` | `twig` |
-| `diff` | `ispc` | `puppet` | `typescript` |
-| `disassembly` | `janet_simple` | `purescript` | `typespec` |
-| `djot` | `java` | `pymanifest` | `typoscript` |
-| `dockerfile` | `javadoc` | `python` | `typst` |
-| `dot` | `jinja` | `ql` | `udev` |
-| `doxygen` | `jinja_inline` | `qmldir` | `ungrammar` |
-| `dtd` | `jq` | `qmljs` | `unison` |
-| `earthfile` | `jsdoc` | `query` | `usd` |
-| `ebnf` | `json` | `r` | `uxntal` |
-| `editorconfig` | `json5` | `racket` | `v` |
-| `eds` | `jsonnet` | `rasi` | `vala` |
-| `eex` | `julia` | `razor` | `vento` |
-| `elixir` | `just` | `rbs` | `vhdl` |
-| `elm` | `kcl` | `re2c` | `vhs` |
-| `elsa` | `kconfig` | `readline` | `vim` |
-| `elvish` | `kdl` | `regex` | `vimdoc` |
-| `embedded_template` | `kos` | `rego` | `vrl` |
-| `enforce` | `kotlin` | `requirements` | `vue` |
-| `erlang` | `koto` | `rescript` | `wgsl` |
-| `facility` | `kusto` | `rifleconf` | `wgsl_bevy` |
-| `faust` | `lalrpop` | `rnoweb` | `wing` |
-| `fennel` | `latex` | `robot` | `wit` |
-| `fidl` | `ledger` | `robots_txt` | `wxml` |
-| `firrtl` | `linkerscript` | `roc` | `xcompose` |
-| `fish` | `liquid` | `ron` | `xml` |
-| `forth` | `llvm` | `rst` | `xresources` |
-| `fortran` | `lua` | `ruby` | `yaml` |
-| `fsh` | `luadoc` | `runescript` | `yang` |
-| `fsharp` | `luap` | `rust` | `yuck` |
-| `func` | `luau` | `scala` | `zig` |
-| `gap` | `m68k` | `scfg` | `ziggy` |
-| `gaptst` | `make` | `scheme` | `ziggy_schema` |
-| `gdscript` | `markdown` | `scss` | `zsh` |
-| `gdshader` | `markdown_inline` |  |  |
+| `ada` | `git_config` | `mdx` | `slim` |
+| `agda` | `git_rebase` | `menhir` | `slint` |
+| `angular` | `gitattributes` | `mermaid` | `smali` |
+| `apex` | `gitcommit` | `meson` | `smithy` |
+| `arduino` | `gitignore` | `mlir` | `snakemake` |
+| `asm` | `gleam` | `nasm` | `snl` |
+| `astro` | `glimmer` | `nginx` | `solidity` |
+| `authzed` | `glimmer_javascript` | `nickel` | `soql` |
+| `awk` | `glimmer_typescript` | `nim` | `sosl` |
+| `bash` | `glsl` | `nim_format_string` | `sourcepawn` |
+| `bass` | `gn` | `ninja` | `sparql` |
+| `beancount` | `gnuplot` | `nix` | `sproto` |
+| `bibtex` | `go` | `nqc` | `sql` |
+| `bicep` | `goctl` | `nu` | `squirrel` |
+| `bitbake` | `godot_resource` | `objc` | `ssh_config` |
+| `blade` | `gomod` | `objdump` | `starlark` |
+| `bp` | `gosum` | `ocaml` | `strace` |
+| `bpftrace` | `gotmpl` | `ocaml_interface` | `styled` |
+| `brightscript` | `gowork` | `ocamllex` | `superhtml` |
+| `c` | `gpg` | `odin` | `surface` |
+| `c_sharp` | `graphql` | `pascal` | `svelte` |
+| `c3` | `gren` | `passwd` | `sway` |
+| `caddy` | `groovy` | `pem` | `swift` |
+| `cairo` | `groq` | `perl` | `sxhkdrc` |
+| `capnp` | `gstlaunch` | `php` | `systemtap` |
+| `chatito` | `hack` | `php_only` | `systemverilog` |
+| `circom` | `hare` | `phpdoc` | `t32` |
+| `clojure` | `haskell` | `pioasm` | `tablegen` |
+| `cmake` | `haskell_persistent` | `pkl` | `tact` |
+| `comment` | `hcl` | `po` | `tcl` |
+| `commonlisp` | `heex` | `pod` | `teal` |
+| `cooklang` | `helm` | `poe_filter` | `templ` |
+| `corn` | `hjson` | `pony` | `tera` |
+| `cpon` | `hlsl` | `powershell` | `terraform` |
+| `cpp` | `hocon` | `printf` | `textproto` |
+| `css` | `hoon` | `prisma` | `thrift` |
+| `csv` | `html` | `problog` | `tiger` |
+| `cuda` | `htmldjango` | `prolog` | `tlaplus` |
+| `cue` | `http` | `promql` | `todotxt` |
+| `cylc` | `hurl` | `properties` | `toml` |
+| `d` | `hyprlang` | `proto` | `tsv` |
+| `dart` | `idl` | `prql` | `turtle` |
+| `desktop` | `idris` | `psv` | `twig` |
+| `devicetree` | `ini` | `pug` | `typescript` |
+| `dhall` | `inko` | `puppet` | `typespec` |
+| `diff` | `ispc` | `purescript` | `typoscript` |
+| `disassembly` | `janet_simple` | `pymanifest` | `typst` |
+| `djot` | `java` | `python` | `udev` |
+| `dockerfile` | `javadoc` | `ql` | `ungrammar` |
+| `dot` | `jinja` | `qmldir` | `unison` |
+| `doxygen` | `jinja_inline` | `qmljs` | `usd` |
+| `dtd` | `jq` | `query` | `uxntal` |
+| `earthfile` | `jsdoc` | `r` | `v` |
+| `ebnf` | `json` | `racket` | `vala` |
+| `editorconfig` | `json5` | `rasi` | `vento` |
+| `eds` | `jsonnet` | `razor` | `vhdl` |
+| `eex` | `julia` | `rbs` | `vhs` |
+| `elixir` | `just` | `re2c` | `vim` |
+| `elm` | `kcl` | `readline` | `vimdoc` |
+| `elsa` | `kconfig` | `regex` | `vrl` |
+| `elvish` | `kdl` | `rego` | `vue` |
+| `embedded_template` | `kos` | `requirements` | `wgsl` |
+| `enforce` | `kotlin` | `rescript` | `wgsl_bevy` |
+| `erlang` | `koto` | `rifleconf` | `wing` |
+| `facility` | `kusto` | `rnoweb` | `wit` |
+| `faust` | `lalrpop` | `robot` | `wxml` |
+| `fennel` | `latex` | `robots_txt` | `xcompose` |
+| `fidl` | `ledger` | `roc` | `xml` |
+| `firrtl` | `linkerscript` | `ron` | `xresources` |
+| `fish` | `liquid` | `rst` | `yaml` |
+| `forth` | `llvm` | `ruby` | `yang` |
+| `fortran` | `luadoc` | `runescript` | `yuck` |
+| `fsh` | `luap` | `rust` | `zig` |
+| `fsharp` | `luau` | `scala` | `ziggy` |
+| `func` | `m68k` | `scfg` | `ziggy_schema` |
+| `gap` | `make` | `scheme` | `zsh` |
+| `gaptst` | `markdown` | `scss` |  |
+| `gdscript` | `markdown_inline` | `sflog` |  |
+| `gdshader` | `matlab` | `slang` |  |
 
 ### Installing a language package
 

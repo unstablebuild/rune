@@ -67,13 +67,17 @@ type testCallback struct {
 	onProgress     func(semanticapi.ProgressParams)
 	onApplyEdit    func(semanticapi.ApplyWorkspaceEditParams)
 	onShowDocument func(semanticapi.ShowDocumentParams)
-	diagnostics    []semanticapi.PublishDiagnosticsParams
-	messages       []semanticapi.ShowMessageParams
-	logMessages    []semanticapi.LogMessageParams
-	progress       []semanticapi.ProgressParams
-	applyEdits     []semanticapi.ApplyWorkspaceEditParams
-	showDocuments  []semanticapi.ShowDocumentParams
-	onDiagnostics  func(semanticapi.PublishDiagnosticsParams)
+	// onShowMessageRequest picks the answer to a server's question;
+	// without it every question is dismissed.
+	onShowMessageRequest func(semanticapi.ShowMessageRequestParams) *semanticapi.MessageActionItem
+	diagnostics          []semanticapi.PublishDiagnosticsParams
+	messages             []semanticapi.ShowMessageParams
+	requests             []semanticapi.ShowMessageRequestParams
+	logMessages          []semanticapi.LogMessageParams
+	progress             []semanticapi.ProgressParams
+	applyEdits           []semanticapi.ApplyWorkspaceEditParams
+	showDocuments        []semanticapi.ShowDocumentParams
+	onDiagnostics        func(semanticapi.PublishDiagnosticsParams)
 
 	invalidateAllPendingCount int
 	diagnosticRefreshCount    int
@@ -165,9 +169,16 @@ func (c *testCallback) ShowDocument(
 }
 
 func (c *testCallback) ShowMessageRequest(
-	_ context.Context, _ semanticapi.ShowMessageRequestParams,
+	_ context.Context, params semanticapi.ShowMessageRequestParams,
 ) (*semanticapi.MessageActionItem, error) {
-	return nil, nil
+	c.mu.Lock()
+	c.requests = append(c.requests, params)
+	cb := c.onShowMessageRequest
+	c.mu.Unlock()
+	if cb == nil {
+		return nil, nil
+	}
+	return cb(params), nil
 }
 
 func (c *testCallback) WorkDoneProgressCreate(
