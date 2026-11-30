@@ -17,13 +17,17 @@
 package extension
 
 import (
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
+	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 )
 
 func TestChatViewSendDropsWhatComesOnceClosed(t *testing.T) {
@@ -54,4 +58,42 @@ func TestChatViewSendDropsWhatComesOnceClosed(t *testing.T) {
 		require.NoError(t, c.content.Close())
 		wg.Wait()
 	})
+}
+
+func TestChatViewCtrlCGoesBackFromPromptInputWithoutCancelingTheTurn(t *testing.T) {
+	svc := llmtest.New(sessionTestModels,
+		llmtest.Response{
+			ToolCalls: []llmapi.ToolCall{{
+				ID: "call-1", Type: llmapi.ToolTypeFunction,
+				Function: llmapi.FunctionCall{
+					Name:      "exit_plan_mode",
+					Arguments: mustJSON(t, map[string]any{"title": "Fix", "plan": "Fix it"}),
+				},
+			}},
+			FinishReason: llmapi.FinishReasonToolCall,
+		},
+		llmtest.Response{Chunks: []string{"Implementing."}},
+	)
+	h, _ := newChatTestHandler(t, svc, newMemDialogueStore())
+	h.plansDir = t.TempDir()
+	const width, height = 60, 24
+	c := openChat(t, h, sessionTestID, width, height)
+	typeInto(t, c, "plan it<enter>")
+	awaitScreen(t, c, width, height, "Plan ready for review", "> Approve")
+
+	typeInto(t, c, "<down><enter>wip")
+	awaitScreen(t, c, width, height, "Plan: Give feedback", "wip")
+	typeInto(t, c, "<c-c>")
+	screen := awaitScreen(t, c, width, height, "Plan ready for review", "> Give feedback")
+	assert.NotContains(t, screen, "wip", "the typed answer waits for the option to be picked again")
+
+	typeInto(t, c, "<up><enter>")
+	awaitScreen(t, c, width, height, "Implementing.")
+	requests := svc.Requests()
+	require.Len(t, requests, 2, "the turn went on after Ctrl-C")
+	_, dismissed := findToolResult(requests[1].Request.Messages, "call-1")
+	assert.False(t, dismissed, "approval clears the context instead of answering the call")
+	assert.True(t, slices.ContainsFunc(requests[1].Request.Messages, func(m llmapi.Message) bool {
+		return strings.HasPrefix(m.Content, "Plan approved")
+	}), "the plan was approved")
 }
