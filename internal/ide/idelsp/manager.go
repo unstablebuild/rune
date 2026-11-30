@@ -1075,7 +1075,8 @@ func (m *Manager) installRestarted(key serverKey, old, restarted *langServer) bo
 // when their URI is contained in key.rootURI, or when they live outside
 // the workspace root entirely (no root can ever contain them, so the
 // first same-language server claims them); the rest stay in
-// pendingOpens for a future server init.
+// pendingOpens for a future server init. It then adopts the open files
+// the new server now owns.
 func (m *Manager) sendPendingOpens(key serverKey, srv server) {
 	m.mu.Lock()
 	var opens []textapi.Event
@@ -1113,6 +1114,47 @@ func (m *Manager) sendPendingOpens(key serverKey, srv server) {
 					Text:       f.content,
 				},
 			})
+	}
+	m.adoptOpenFiles(ctx, key, srv)
+}
+
+// adoptOpenFiles moves to srv the open files of its language that its
+// root contains but that a broader server took because the root had no
+// server when they opened. Requests for them already route to srv,
+// which would otherwise never see their didOpen, while the broader
+// server kept diagnosing them under its own project's settings.
+func (m *Manager) adoptOpenFiles(ctx context.Context, key serverKey, srv server) {
+	type adoption struct {
+		from server
+		open semanticapi.TextDocumentItem
+	}
+	m.mu.Lock()
+	var adopted []adoption
+	for uri, f := range m.files {
+		owner := f.serverKey
+		if owner == key || owner.languageID != key.languageID || !rootContains(key.rootURI, uri) {
+			continue
+		}
+		if rootContains(owner.rootURI, uri) && len(owner.rootURI) > len(key.rootURI) {
+			continue
+		}
+		f.serverKey = key
+		adopted = append(adopted, adoption{
+			from: m.servers[owner],
+			open: semanticapi.TextDocumentItem{
+				URI: f.docID.URI, LanguageID: f.languageID, Version: f.version, Text: f.content,
+			},
+		})
+	}
+	m.mu.Unlock()
+
+	for _, a := range adopted {
+		if a.from != nil {
+			_ = a.from.notify(ctx, "textDocument/didClose", semanticapi.DidCloseTextDocumentParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: a.open.URI},
+			})
+		}
+		_ = srv.notify(ctx, "textDocument/didOpen", semanticapi.DidOpenTextDocumentParams{TextDocument: a.open})
 	}
 }
 

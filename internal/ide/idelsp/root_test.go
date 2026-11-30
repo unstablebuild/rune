@@ -188,6 +188,47 @@ func TestSendPendingOpensRootScoped(t *testing.T) {
 		"nested file must be consumed by the nested-root server")
 }
 
+func TestSendPendingOpensAdoptsOpenFilesOfTheNewRoot(t *testing.T) {
+	t.Parallel()
+	m := New(makeURI(t, "file:///workspace"), nil, nil, nil, nil, nil, Config{NoInitializeServer: true})
+	t.Cleanup(func() { _ = m.Close() })
+
+	rootKey := serverKey{languageID: "python", rootURI: "file:///workspace"}
+	deepKey := serverKey{languageID: "python", rootURI: "file:///workspace/sub/deep"}
+	nestedKey := serverKey{languageID: "python", rootURI: "file:///workspace/sub"}
+	rootSrv := &fakeChild{childName: "python", rootURI: rootKey.rootURI}
+	deepSrv := &fakeChild{childName: "python", rootURI: deepKey.rootURI}
+	nestedSrv := &fakeChild{childName: "python", rootURI: nestedKey.rootURI}
+	open := func(uri string, content string, key serverKey) {
+		f := newFile(makeURI(t, uri), content, "python", key)
+		f.version = 3
+		m.files[uri] = f
+	}
+	m.mu.Lock()
+	m.servers[rootKey] = rootSrv
+	m.servers[deepKey] = deepSrv
+	m.servers[nestedKey] = nestedSrv
+	open("file:///workspace/sub/app.py", "x = 1\n", rootKey)
+	open("file:///workspace/top.py", "y = 2\n", rootKey)
+	open("file:///workspace/sub/deep/z.py", "z = 3\n", deepKey)
+	m.mu.Unlock()
+
+	m.sendPendingOpens(nestedKey, nestedSrv)
+
+	assert.Equal(t, []string{"file:///workspace/sub/app.py"}, rootSrv.didCloses(),
+		"the broader server must stop serving the file its nested root owns")
+	assert.Empty(t, deepSrv.didCloses(), "a more specific root keeps its files")
+	assert.Equal(t, []semanticapi.DidOpenTextDocumentParams{{
+		TextDocument: semanticapi.TextDocumentItem{
+			URI: "file:///workspace/sub/app.py", LanguageID: "python", Version: 3, Text: "x = 1\n",
+		},
+	}}, nestedSrv.didOpens())
+	files := m.filesOf(nestedKey)
+	require.Len(t, files, 1)
+	assert.Equal(t, "file:///workspace/sub/app.py", files[0].docID.URI,
+		"a restart of the nested server must reopen the adopted file")
+}
+
 func TestInstallRestartedIsRootScoped(t *testing.T) {
 	t.Parallel()
 	uri := makeURI(t, "file:///workspace")

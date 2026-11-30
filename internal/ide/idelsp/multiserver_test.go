@@ -41,6 +41,7 @@ type fakeChild struct {
 	notifs  []string
 	events  []string
 	opens   []semanticapi.DidOpenTextDocumentParams
+	closes  []string
 	started bool
 	stopped bool
 	closed  bool
@@ -93,6 +94,9 @@ func (f *fakeChild) notify(_ context.Context, method string, params any) error {
 	f.events = append(f.events, "notify:"+method)
 	if p, ok := params.(semanticapi.DidOpenTextDocumentParams); ok {
 		f.opens = append(f.opens, p)
+	}
+	if p, ok := params.(semanticapi.DidCloseTextDocumentParams); ok {
+		f.closes = append(f.closes, p.TextDocument.URI)
 	}
 	return nil
 }
@@ -175,6 +179,13 @@ func (f *fakeChild) didOpens() []semanticapi.DidOpenTextDocumentParams {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]semanticapi.DidOpenTextDocumentParams(nil), f.opens...)
+}
+
+// didCloses returns the URI of every textDocument/didClose notify.
+func (f *fakeChild) didCloses() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.closes...)
 }
 
 func TestServerConformance(t *testing.T) {
