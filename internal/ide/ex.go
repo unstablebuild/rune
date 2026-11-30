@@ -43,6 +43,7 @@ import (
 	"github.com/unstablebuild/blue/logging"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
@@ -221,6 +222,9 @@ type ex struct {
 	// acpChatImages caches the images of the acp chats' status bars and
 	// compose box frames.
 	acpChatImages storageapi.Service
+	// renameSubscribers hear of the files the file explorer renames or
+	// moves.
+	renameSubscribers []fileRenameSubscriber
 	// statusBars styles the status bars of the editors e opens. It is
 	// nil where they are not restyled.
 	statusBars *text.StatusBarStyles
@@ -287,6 +291,13 @@ type ex struct {
 
 type commandObserver interface {
 	observeCommand(typed, resolved string, args []string, err error)
+}
+
+// fileRenameSubscriber is told about files renamed or moved in the
+// workspace, so it can update the references to them by path. It is
+// called on the event loop and must not block.
+type fileRenameSubscriber interface {
+	FilesRenamed(renames []semanticapi.FileRename)
 }
 
 // previewFunc is a function used to preview commands.
@@ -2486,6 +2497,18 @@ func (e *ex) toggleCompanionTerminal() error {
 	}
 	e.companionTerminalWin = win
 	return nil
+}
+
+// subscribeFileRenames makes s hear of the files the file explorer
+// renames or moves from now on.
+func (e *ex) subscribeFileRenames(s fileRenameSubscriber) {
+	e.renameSubscribers = append(e.renameSubscribers, s)
+}
+
+func (e *ex) notifyFileRenames(renames []semanticapi.FileRename) {
+	for _, s := range e.renameSubscribers {
+		s.FilesRenamed(renames)
+	}
 }
 
 func (e *ex) initFileExplorer() error {

@@ -3188,6 +3188,7 @@ func (h *workspaceManagerHandler) buildExtensions(
 	if err != nil {
 		log.Errorf("subscribe LSP manager: %v", err)
 	}
+	ex.subscribeFileRenames(lsp)
 	// Register the top-level "debugger" REPL command and its
 	// command-prompt handler. debugshell.Handler owns the active
 	// debug session lifecycle (initialize, launch, attach,

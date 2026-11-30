@@ -1167,6 +1167,18 @@ func TestWorkspaceBarShadesActiveWorkspaces(t *testing.T) {
 	require.NoError(t, m.Close())
 }
 
+func TestWorkspaceLanguageServersHearFileExplorerRenames(t *testing.T) {
+	m, slot := newActivityTestManager(t, defaultConfigWithWrap(false))
+
+	m.mu.Lock()
+	w := m.workspaces[slot]
+	require.NotNil(t, w.lspManager)
+	assert.Contains(t, w.ex.renameSubscribers, fileRenameSubscriber(w.lspManager))
+	m.mu.Unlock()
+
+	require.NoError(t, m.Close())
+}
+
 func TestWorkspaceBarNotificationBadge(t *testing.T) {
 	m, slot := newActivityTestManager(t, defaultConfigWithWrap(false))
 	chat, err := workspaceapi.ParseURI("rune-agent://model/rolling-fox")

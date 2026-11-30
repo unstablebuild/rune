@@ -49,6 +49,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
@@ -1021,6 +1022,35 @@ func TestFileExplorerTabSwitchNoOp(t *testing.T) {
 	contentIsExplorer()
 
 	require.NotNil(t, b.fileExplorerWin, "explorer window should still be open")
+}
+
+func TestFileExplorerRenamesReachSubscribers(t *testing.T) {
+	renames := []semanticapi.FileRename{{OldURI: "file:///ws/util.lua", NewURI: "file:///ws/helpers.lua"}}
+	for _, subscribers := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("%d subscribers", subscribers), func(t *testing.T) {
+			b := newExForTesting(t, texttest.NopEditor())
+			defer b.Close()
+			recorders := make([]*fileRenameRecorder, subscribers)
+			for i := range recorders {
+				recorders[i] = &fileRenameRecorder{}
+				b.subscribeFileRenames(recorders[i])
+			}
+
+			exFileExplorerHost{ex: b.ex}.FilesRenamed(renames)
+
+			for _, r := range recorders {
+				assert.Equal(t, [][]semanticapi.FileRename{renames}, r.got)
+			}
+		})
+	}
+}
+
+type fileRenameRecorder struct {
+	got [][]semanticapi.FileRename
+}
+
+func (r *fileRenameRecorder) FilesRenamed(renames []semanticapi.FileRename) {
+	r.got = append(r.got, renames)
 }
 
 func TestTabSwitchUnaffectedByExplorerGuard(t *testing.T) {

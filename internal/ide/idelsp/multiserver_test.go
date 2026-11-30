@@ -42,10 +42,15 @@ type fakeChild struct {
 	events  []string
 	opens   []semanticapi.DidOpenTextDocumentParams
 	closes  []string
+	renames []semanticapi.RenameFilesParams
 	started bool
 	stopped bool
 	closed  bool
 	alive   bool
+
+	// release, when set, holds every notify until it is closed, like a
+	// server that is not reading its input.
+	release chan struct{}
 
 	// callResult, when set, is written into the raw result of call so
 	// response-shape decoding can be exercised without a real server.
@@ -88,6 +93,9 @@ func (f *fakeChild) pullDiagnostics(
 }
 
 func (f *fakeChild) notify(_ context.Context, method string, params any) error {
+	if f.release != nil {
+		<-f.release
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.notifs = append(f.notifs, method)
@@ -97,6 +105,9 @@ func (f *fakeChild) notify(_ context.Context, method string, params any) error {
 	}
 	if p, ok := params.(semanticapi.DidCloseTextDocumentParams); ok {
 		f.closes = append(f.closes, p.TextDocument.URI)
+	}
+	if p, ok := params.(semanticapi.RenameFilesParams); ok {
+		f.renames = append(f.renames, p)
 	}
 	return nil
 }
@@ -186,6 +197,14 @@ func (f *fakeChild) didCloses() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.closes...)
+}
+
+// didRenames returns the params of every workspace/didRenameFiles
+// notify.
+func (f *fakeChild) didRenames() []semanticapi.RenameFilesParams {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]semanticapi.RenameFilesParams(nil), f.renames...)
 }
 
 func TestServerConformance(t *testing.T) {

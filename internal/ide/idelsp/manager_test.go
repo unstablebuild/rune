@@ -35,6 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/debug"
 )
 
 const lifecycleRoot = "file:///workspace"
@@ -475,6 +476,43 @@ func TestInstallRestartedRefusesServerNoLongerRegistered(t *testing.T) {
 	_, registered := m.servers[key]
 	m.mu.Unlock()
 	assert.False(t, registered)
+}
+
+func TestFilesRenamedQueueBehindEditorEvents(t *testing.T) {
+	t.Parallel()
+	m := New(makeURI(t, lifecycleRoot), nil, nil, nil, nil, nil,
+		Config{Callback: &testCallback{}, NoInitializeServer: true})
+	t.Cleanup(func() { _ = m.Close() })
+	srv := &fakeChild{childName: "lua", rootURI: lifecycleRoot, alive: true, release: make(chan struct{})}
+	m.mu.Lock()
+	m.servers[srv.key()] = srv
+	m.mu.Unlock()
+	renames := []semanticapi.FileRename{{
+		OldURI: "file:///workspace/util.lua", NewURI: "file:///workspace/helpers.lua",
+	}}
+
+	// The editor reports the renamed buffer first, and the server is not
+	// reading it yet when the file explorer reports the rename.
+	m.Handle(context.Background(), textapi.Event{
+		Type: textapi.EventTypeRename, URI: makeURI(t, "file:///workspace/helpers.lua"),
+	})
+	returned := make(chan struct{})
+	go debug.CapturePanicReport(func() {
+		m.FilesRenamed(renames)
+		close(returned)
+	})
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FilesRenamed waited for a server that is not reading")
+	}
+	close(srv.release)
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, []string{"workspace/didChangeWatchedFiles", "workspace/didRenameFiles"},
+			srv.notifyMethods())
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []semanticapi.RenameFilesParams{{Files: renames}}, srv.didRenames())
 }
 
 func TestEventTypeClose_evictsFilesCache(t *testing.T) {
