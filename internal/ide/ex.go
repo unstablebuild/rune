@@ -264,10 +264,16 @@ type ex struct {
 	commandObserver     commandObserver
 	consoleCfg          consoleConfig
 	extReady            map[string]chan extReadyJob
-	bgCtx               context.Context
-	bgCancel            context.CancelFunc
-	runInFlight         *aliasRun
-	runQueue            []queuedDispatch
+	// extensions are those of the workspace, whose commands a dispatch
+	// waits for while they start. Nil runs none.
+	extensions *extensionStartup
+	bgCtx      context.Context
+	bgCancel   context.CancelFunc
+	// runInFlight is set while a dispatch ends off the event loop: an
+	// alias run that detached, or a command waiting for an extension to
+	// register it. Later dispatches queue in runQueue behind it.
+	runInFlight bool
+	runQueue    []queuedDispatch
 	// asyncPluginLoads tracks in-flight asyncPlugin factory goroutines.
 	// Test-only synchronization point.
 	asyncPluginLoads sync.WaitGroup
@@ -1201,7 +1207,7 @@ func (e *ex) dispatchCommandCtx(
 func (e *ex) dispatchSerialized(
 	ctx context.Context, dispatch func(context.Context) error,
 ) error {
-	if e.runInFlight != nil {
+	if e.runInFlight {
 		var w *textrpc.Waiter
 		if cw, ok := textrpc.WaiterFromContext(ctx); ok {
 			cw.Claimed = true
@@ -1216,12 +1222,18 @@ func (e *ex) dispatchSerialized(
 }
 
 // drainRunQueue dispatches queued commands in arrival order until the
-// queue empties or one of them takes the dispatch slot in turn.
+// queue empties or one of them takes the dispatch slot in turn. It runs
+// once the dispatch in flight ended, off the keystroke that started it.
 func (e *ex) drainRunQueue() {
-	for e.runInFlight == nil && len(e.runQueue) > 0 {
+	for !e.runInFlight && len(e.runQueue) > 0 {
 		q := e.runQueue[0]
 		e.runQueue = e.runQueue[1:]
 		e.dispatchQueued(q)
+	}
+	if e.exit && e.publishEvent != nil {
+		// Handle already returned for the keystroke that asked to quit,
+		// so nothing would observe e.exit without a new event.
+		e.publishEvent(term.Event{Type: term.EventNone})
 	}
 }
 
@@ -1256,8 +1268,20 @@ func (e *ex) dispatchQueued(q queuedDispatch) {
 }
 
 // dispatchResolved expands cmd and dispatches it, bypassing the
-// serialisation dispatchCommandCtx applies.
+// serialisation dispatchCommandCtx applies. A command no handler serves
+// that the extensions of the workspace may yet register waits for them.
 func (e *ex) dispatchResolved(
+	ctx context.Context, cmd string, args ...string,
+) (err error) {
+	if e.awaitsCommand(cmd) {
+		e.awaitCommand(ctx, cmd, args)
+		return nil
+	}
+	return e.dispatchNow(ctx, cmd, args...)
+}
+
+// dispatchNow expands cmd and dispatches it to whatever serves it now.
+func (e *ex) dispatchNow(
 	ctx context.Context, cmd string, args ...string,
 ) (err error) {
 	scmd, ok := e.focusCommand(cmd, args)
@@ -1288,6 +1312,61 @@ func (e *ex) dispatchResolved(
 		return fmt.Errorf("unknown command or command alias %q", cmd)
 	}
 	return fmt.Errorf("%s is aliased to an unknown command %v", cmd, target.Commands)
+}
+
+// awaitsCommand reports whether cmd is one the extensions of the
+// workspace may yet register as they start: no handler or alias serves
+// it, and it is not the command of an extension that is not installed,
+// whose fallback offers to install it at once.
+func (e *ex) awaitsCommand(cmd string) bool {
+	if !e.extensions.starting() || e.comp.HasCommand(cmd) {
+		return false
+	}
+	if _, isAlias := e.aliasExpander.ResolveAlias(cmd); isAlias {
+		return false
+	}
+	if p, ok := commandProvider(cmd); ok {
+		return e.extensions.installed(p.id)
+	}
+	return true
+}
+
+// awaitCommand dispatches cmd once an extension registered it, or once
+// the extensions of the workspace started without registering it, when
+// it fails as it would have at once. It holds the dispatch slot
+// meanwhile, for the commands after it to keep their order, and reports
+// on the waiter of ctx as a dispatch that queued does.
+func (e *ex) awaitCommand(ctx context.Context, cmd string, args []string) {
+	var w *textrpc.Waiter
+	if cw, ok := textrpc.WaiterFromContext(ctx); ok {
+		cw.Claimed = true
+		w = cw
+	}
+	e.runInFlight = true
+	e.afterCommand(cmd, func() {
+		e.runInFlight = false
+		e.dispatchQueued(queuedDispatch{ctx: ctx, waiter: w, dispatch: func(ctx context.Context) error {
+			return e.dispatchNow(ctx, cmd, args...)
+		}})
+		e.drainRunQueue()
+	})
+}
+
+// afterCommand runs f on the event loop once an extension registered
+// cmd, or once the extensions of the workspace started without
+// registering it. f does not run if e closes first.
+func (e *ex) afterCommand(cmd string, f func()) {
+	go debug.CapturePanicReport(func() {
+		e.extensions.waitCommand(e.bgCtx, e.editorObserver, cmd)
+		if e.bgCtx.Err() != nil {
+			return
+		}
+		e.sched(func() {
+			if !e.closed {
+				f()
+			}
+		})
+	})
 }
 
 // focusCommand returns name and args as a command aimed at the handler in

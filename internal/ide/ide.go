@@ -773,6 +773,7 @@ func (i *IDE) init(
 	i.workspaceHandler.trustedWorkspaceConfigs = op.trustedWorkspaceConfigs
 	i.workspaceHandler.tutorialsInstalled = i.onTutorialsInstalled
 	i.workspaceHandler.sessionReopenDisabled = op.disableSessionReopen
+	i.workspaceHandler.extensionStartDelay = randomExtensionStartDelay
 	i.workspaceHandler.sponsorsURL = op.sponsorsURL
 	i.workspaceHandler.onboardingActive = func() bool {
 		return op.startingTutorial != "" || i.tutorial.running()

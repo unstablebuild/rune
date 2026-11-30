@@ -69,6 +69,7 @@ import (
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/extension"
 	thandler "unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/handler/handlertest"
@@ -86,6 +87,7 @@ import (
 	"unstable.build/rune/internal/text/helix"
 	"unstable.build/rune/internal/text/registerset"
 	"unstable.build/rune/internal/text/standard"
+	"unstable.build/rune/internal/text/textrpc"
 	"unstable.build/rune/internal/text/texttest"
 	"unstable.build/rune/internal/text/vi"
 	"unstable.build/rune/internal/workspace"
@@ -1766,6 +1768,174 @@ func TestShowFallbackPromptNoDoesNothing(t *testing.T) {
 	assert.True(t, handled)
 	assert.Equal(t, 0, b.comp.Browser().FloatingWindows())
 	assert.Nil(t, b.ex.companionConsole)
+}
+
+func TestDispatchAwaitsTheCommandsOfStartingExtensions(t *testing.T) {
+	agentInstalled := map[string]any{"extensions": map[string]any{
+		"rune-agent": map[string]any{"path": "rune-agent"},
+	}}
+	tests := []struct {
+		name string
+		// cfg is the config of the workspace.
+		cfg map[string]any
+		// noExtensions has the workspace run none.
+		noExtensions bool
+		// started has the extensions of the workspace started already,
+		// commandWait before their startup ends.
+		started     bool
+		commandWait time.Duration
+		dispatch    [][]string
+		// register are the commands extensions register once those of
+		// dispatch were.
+		register []string
+		wantRan  []string
+		// wantErrs are what the dispatches end with, "" for no error.
+		wantErrs []string
+		// wantPrompt is whether the user is offered to install an
+		// extension at once.
+		wantPrompt   bool
+		wantNotified string
+	}{
+		{
+			name:     "a command runs once an extension registers it",
+			dispatch: [][]string{{"extcmd", "a"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd a"},
+			wantErrs: []string{""},
+		},
+		{
+			name:     "the commands after it wait for it",
+			dispatch: [][]string{{"extcmd", "a"}, {"sink", "b"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd a", "sink b"},
+			wantErrs: []string{"", ""},
+		},
+		{
+			name:     "an alias step runs once an extension registers it",
+			dispatch: [][]string{{"ag"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd fromalias", "sink after"},
+			wantErrs: []string{""},
+		},
+		{
+			name:        "a command fails once the extensions started without registering it",
+			started:     true,
+			commandWait: 20 * time.Millisecond,
+			dispatch:    [][]string{{"extcmd"}},
+			wantErrs:    []string{"unknown command"},
+		},
+		{
+			name:         "a command fails at once without extensions",
+			noExtensions: true,
+			dispatch:     [][]string{{"extcmd"}},
+			wantErrs:     []string{"unknown command"},
+		},
+		{
+			name:       "a command of an extension that is not installed offers to install it at once",
+			dispatch:   [][]string{{"agent"}},
+			wantErrs:   []string{""},
+			wantPrompt: true,
+		},
+		{
+			name:     "a command of an installed extension runs once the extension registers it",
+			cfg:      agentInstalled,
+			dispatch: [][]string{{"agent"}},
+			register: []string{"agent"},
+			wantRan:  []string{"agent"},
+			wantErrs: []string{""},
+		},
+		{
+			name:         "a command of an installed extension that never registers it says the extension is not running",
+			cfg:          agentInstalled,
+			started:      true,
+			commandWait:  20 * time.Millisecond,
+			dispatch:     [][]string{{"agent"}},
+			wantErrs:     []string{""},
+			wantNotified: "rune-agent",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newExForAliasRun(t, map[string]text.CommandAlias{
+				"ag": {Commands: []string{"extcmd fromalias", "sink after"}},
+			})
+			defer b.Close()
+			notes := &recordingNotifications{inner: b.ex.notifications}
+			b.ex.notifications = notes
+			if !tt.noExtensions {
+				commandWait := tt.commandWait
+				if commandWait == 0 {
+					commandWait = time.Minute
+				}
+				b.ex.extensions = newExtensionStartup(nil, extension.NewLiveConfig(tt.cfg), commandWait)
+				if tt.started {
+					b.ex.extensions.end(true)
+				}
+			}
+			var ran []string
+			recorder := text.FuncCommandHandler(func(_ context.Context, cmd textapi.Command) error {
+				ran = append(ran, formatStep(cmd))
+				return nil
+			}, nil)
+			unlock := b.lock()
+			require.NoError(t, b.comp.SubscribeCommand(textapi.CommandManual{Name: "sink"}, recorder))
+			unlock()
+
+			waiters := make([]*textrpc.Waiter, len(tt.dispatch))
+			for i, d := range tt.dispatch {
+				w := &textrpc.Waiter{Ch: make(chan error, 1)}
+				unlock := b.lock()
+				err := b.ex.dispatchCommandCtx(textrpc.ContextWithWaiter(context.Background(), w), d[0], d[1:]...)
+				unlock()
+				if !w.Claimed {
+					w.Ch <- err
+				}
+				waiters[i] = w
+			}
+			assert.Equal(t, tt.wantPrompt, b.comp.Browser().FloatingWindows() == 1,
+				"whether the user is offered to install an extension at once")
+			if len(tt.register) > 0 {
+				b.flushScheduled()
+				require.Empty(t, ran, "a command ran before an extension registered it")
+				unlock := b.lock()
+				for _, name := range tt.register {
+					require.NoError(t, b.ex.editorObserver.SubscribeCommand(textapi.CommandManual{Name: name}, recorder))
+				}
+				unlock()
+			}
+
+			for i, w := range waiters {
+				require.Eventually(t, func() bool {
+					b.flushScheduled()
+					return len(w.Ch) > 0
+				}, 5*time.Second, time.Millisecond, "dispatch %v did not end", tt.dispatch[i])
+				err := <-w.Ch
+				if tt.wantErrs[i] == "" {
+					assert.NoError(t, err, "dispatch %v", tt.dispatch[i])
+				} else {
+					assert.ErrorContains(t, err, tt.wantErrs[i], "dispatch %v", tt.dispatch[i])
+				}
+			}
+			b.drainAliasRuns()
+			assert.Equal(t, tt.wantRan, ran)
+			if !tt.wantPrompt {
+				assert.Zero(t, b.comp.Browser().FloatingWindows(), "the user was offered to install an extension")
+			}
+			var notified []string
+			for _, n := range notes.snapshot() {
+				if n.level == browserapi.LevelError {
+					notified = append(notified, n.msg)
+				}
+			}
+			if tt.wantNotified == "" {
+				assert.Empty(t, notified)
+			} else {
+				require.Len(t, notified, 1)
+				assert.Contains(t, notified[0], tt.wantNotified)
+				assert.Contains(t, notified[0], "not running")
+			}
+		})
+	}
 }
 
 func TestShowFallbackPromptOverSelfClosingFloatingWindowDoesNotPanic(t *testing.T) {
@@ -4084,7 +4254,7 @@ func (t testEx) drainAliasRuns() {
 	for {
 		t.flushScheduled()
 		unlock := t.lock()
-		quiet := t.ex.runInFlight == nil && len(t.ex.runQueue) == 0
+		quiet := !t.ex.runInFlight && len(t.ex.runQueue) == 0
 		unlock()
 		if quiet || time.Now().After(deadline) {
 			return

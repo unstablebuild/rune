@@ -560,8 +560,9 @@ func (e *ex) openReplaceTaskPrompt(t idetask.Task) error {
 }
 
 // ShowFallbackPrompt satisfies text.FallbackPrompter. It is invoked when a
-// command was dispatched but no handler is registered for it (e.g. the
-// providing extension is not installed).
+// command was dispatched but no handler is registered for it: it offers
+// to install the extension that provides it, unless it is installed, as
+// it then failed to register it.
 func (e *ex) ShowFallbackPrompt(_ context.Context, command string, _ ...string) {
 	// The home/empty workspace deliberately starts no extensions, so the
 	// commands they provide are never registered there. Tell the user to
@@ -572,16 +573,35 @@ func (e *ex) ShowFallbackPrompt(_ context.Context, command string, _ ...string) 
 			command)
 		return
 	}
-	switch command {
-	case "agent", "?":
-		e.openInstallExtensionPrompt("rune-agent",
-			"This command requires the **rune-agent** extension. "+
-				"Do you want to install it now?")
-	case "searchfile", "searchtext", "searchast":
-		e.openInstallExtensionPrompt("fuzzy-search",
-			"This command requires the **fuzzy-search** extension. "+
-				"Do you want to install it now?")
+	p, ok := commandProvider(command)
+	if !ok {
+		return
 	}
+	if e.extensions.installed(p.id) {
+		_, _ = e.notifications.Notify(browserapi.LevelError,
+			"%q needs the %s extension, which is installed but not running: "+
+				"see `extensions status` in the console.", command, p.id)
+		return
+	}
+	e.openInstallExtensionPrompt(p.pkg, fmt.Sprintf(
+		"This command requires the **%s** extension. Do you want to install it now?", p.pkg))
+}
+
+// extensionPackage is an extension and the package that installs it.
+type extensionPackage struct {
+	id, pkg string
+}
+
+// commandProvider returns the extension that provides cmd, for the
+// commands whose fallback offers to install it.
+func commandProvider(cmd string) (extensionPackage, bool) {
+	switch cmd {
+	case "agent", "?":
+		return extensionPackage{id: "rune-agent", pkg: "rune-agent"}, true
+	case "searchfile", "searchtext", "searchast":
+		return extensionPackage{id: "fuzzy_search", pkg: "fuzzy-search"}, true
+	}
+	return extensionPackage{}, false
 }
 
 // markHome flags this ex as the home/empty workspace and routes every

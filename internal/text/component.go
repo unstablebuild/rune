@@ -1598,6 +1598,12 @@ func (c *Component) Commands() (ret []command.Manual) {
 	return ret
 }
 
+// HasCommand reports whether a CommandHandler is installed for name.
+func (c *Component) HasCommand(name string) bool {
+	_, ok := c.cmdSubscribers[name]
+	return ok
+}
+
 // SubscribeCommand installs cm as a command handler of cmd or returns
 // an error if there's already a CommandHandler installed for this cmd.
 func (c *Component) SubscribeCommand(cmd textapi.CommandManual, cm CommandHandler) error {

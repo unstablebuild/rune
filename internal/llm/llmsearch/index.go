@@ -83,6 +83,10 @@ type IndexConfig struct {
 	Notify   browserapi.Notifications
 	Schedule func(func()) bool
 	Options  Options
+	// Delay is how long the index waits when opened before it reads DB
+	// and scans the workspace, so that workspaces opened together need
+	// not do either together. A search or Reindex has it read DB at once.
+	Delay time.Duration
 }
 
 // Status describes an Index.
@@ -190,6 +194,10 @@ type Index struct {
 	updated chan struct{}
 	wake    chan struct{}
 	done    chan struct{}
+	// due is closed once the index is to be read without waiting for
+	// IndexConfig.Delay any longer.
+	due     chan struct{}
+	dueOnce sync.Once
 }
 
 var _ io.Closer = (*Index)(nil)
@@ -208,6 +216,7 @@ func newIndex(svc *Service, cfg IndexConfig) *Index {
 		updated: make(chan struct{}),
 		wake:    make(chan struct{}, 1),
 		done:    make(chan struct{}),
+		due:     make(chan struct{}),
 	}
 }
 
@@ -219,7 +228,10 @@ type job struct {
 
 func (i *Index) run() {
 	defer close(i.done)
-	i.loadErr = i.open()
+	i.loadErr = i.await()
+	if i.loadErr == nil {
+		i.loadErr = i.open()
+	}
 	close(i.loaded)
 	if i.loadErr != nil {
 		if i.ctx.Err() == nil {
@@ -249,6 +261,25 @@ func (i *Index) run() {
 			return
 		}
 	}
+}
+
+// await waits out IndexConfig.Delay, or less once the index is needed. It
+// fails once the index is closed.
+func (i *Index) await() error {
+	timer := time.NewTimer(i.cfg.Delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-i.due:
+	case <-i.ctx.Done():
+		return i.ctx.Err()
+	}
+	return nil
+}
+
+// hurry has the index read without waiting for IndexConfig.Delay.
+func (i *Index) hurry() {
+	i.dueOnce.Do(func() { close(i.due) })
 }
 
 func (i *Index) open() error {
@@ -547,6 +578,7 @@ func (i *Index) Reindex() error {
 	if i.closed {
 		return errClosed
 	}
+	i.hurry()
 	i.full, i.reset = true, true
 	i.nudgeLocked()
 	return nil
@@ -621,6 +653,7 @@ func (i *Index) Remove(ctx context.Context) error {
 func (i *Index) search(
 	ctx context.Context, req searchapi.SemanticRequest,
 ) ([]searchapi.SemanticResult, searchapi.SemanticStatus, error) {
+	i.hurry()
 	select {
 	case <-i.loaded:
 	case <-ctx.Done():

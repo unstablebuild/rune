@@ -150,10 +150,12 @@ type Config struct {
 	// Progress returns what reports a scan the index starts by itself.
 	// Nil reports nothing.
 	Progress func() Progress
-	// Delay is how long the scan the index starts by itself when opened
-	// waits, so that workspaces opened together need not scan together.
-	// The files changed meanwhile are read nonetheless, and a scan asked
-	// for by Rescan or Reindex starts it at once.
+	// Delay is how long the index waits when opened before it reads
+	// Config.DB and scans the workspace, so that workspaces opened
+	// together need not do either together. A definitions search reads
+	// the database at once, the files changed meanwhile are read
+	// nonetheless, and a scan asked for by Rescan or Reindex starts it
+	// at once.
 	Delay time.Duration
 }
 
@@ -242,6 +244,9 @@ type Parser struct {
 	// has yet to look at.
 	pending map[string]struct{}
 	scans   []scanJob
+	// loadNow is set once something cannot wait for Config.Delay to
+	// have the database read.
+	loadNow bool
 	loaded  bool
 	// scanned is set once this session's scan completed.
 	scanned bool
@@ -290,9 +295,9 @@ type work struct {
 	mtime              int64
 }
 
-// New opens the index of cfg.Root. Indexing starts in the background
-// after cfg.Delay; queries are served from whatever state the database
-// is in.
+// New opens the index of cfg.Root. Reading cfg.DB and indexing start in
+// the background after cfg.Delay; queries are served from whatever state
+// the database is in.
 func New(cfg Config) (*Parser, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Parser{
@@ -844,6 +849,9 @@ func (p *Parser) openNameSource(
 func (p *Parser) run() {
 	defer close(p.done)
 	if p.cfg.DB != nil {
+		if !p.awaitLoad() {
+			return
+		}
 		p.load()
 	}
 	p.mu.Lock()
@@ -884,6 +892,58 @@ func (p *Parser) run() {
 		p.wakeLocked()
 		p.mu.Unlock()
 	}
+}
+
+// awaitLoad waits until the database is to be read: once the scan the
+// index opened with is due, or sooner when the worker or a search needs
+// it. It reports false once the index is closed.
+func (p *Parser) awaitLoad() bool {
+	for {
+		p.mu.Lock()
+		if p.closed || p.ctx.Err() != nil {
+			p.mu.Unlock()
+			return false
+		}
+		wait, scanning := p.scanWaitLocked()
+		if !scanning || wait == 0 || p.loadNow || len(p.pending) > 0 {
+			p.mu.Unlock()
+			return true
+		}
+		p.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-p.wake:
+		case <-timer.C:
+		case <-p.ctx.Done():
+		}
+		timer.Stop()
+	}
+}
+
+// awaitLoaded has the database read without waiting for Config.Delay,
+// and returns once it was.
+func (p *Parser) awaitLoaded(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.loadNow {
+		p.loadNow = true
+		p.poke()
+	}
+	for !p.loaded {
+		if p.closed {
+			return errClosed
+		}
+		updated := p.updated
+		p.mu.Unlock()
+		select {
+		case <-updated:
+		case <-ctx.Done():
+			p.mu.Lock()
+			return ctx.Err()
+		}
+		p.mu.Lock()
+	}
+	return nil
 }
 
 // load reads the persisted file records into the catalog.
@@ -1473,6 +1533,9 @@ func (p *Parser) Definitions(
 	}
 	var files []entry
 	if len(indexed) > 0 {
+		if err := p.awaitLoaded(ctx); err != nil {
+			return nil, err
+		}
 		files = p.cat.snapshot(searchfilter.Outermost(indexed))
 	}
 	if len(direct) > 0 {

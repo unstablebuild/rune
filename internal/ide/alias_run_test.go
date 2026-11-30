@@ -185,7 +185,7 @@ func TestAliasRunCancelledOnClose(t *testing.T) {
 	subscribeStepRecorder(t, b, "sink", &steps)
 
 	require.NoError(t, b.ex.dispatchCommand("slowalias"))
-	require.NotNil(t, b.ex.runInFlight, "the !! step must have detached")
+	require.True(t, b.ex.runInFlight, "the !! step must have detached")
 
 	require.NoError(t, b.Close())
 	time.Sleep(500 * time.Millisecond)
@@ -272,7 +272,7 @@ func TestAliasStepClaimedWithErrorAbortsChain(t *testing.T) {
 
 	err := b.ex.dispatchCommand("failing")
 	require.ErrorContains(t, err, "claimfail: send failed")
-	assert.Nil(t, b.ex.runInFlight, "a failed step must not hold the dispatch slot")
+	assert.False(t, b.ex.runInFlight, "a failed step must not hold the dispatch slot")
 	assert.Empty(t, steps, "a failed step must abort the rest of the chain")
 }
 
@@ -291,12 +291,12 @@ func TestAliasStepWaiterTimeoutReleasesDispatch(t *testing.T) {
 		textapi.CommandManual{Name: "claimsilent"}, claimThenSilentHandler{}))
 
 	require.NoError(t, b.ex.dispatchCommand("wedged"))
-	require.NotNil(t, b.ex.runInFlight, "the step must have taken the slot")
+	require.True(t, b.ex.runInFlight, "the step must have taken the slot")
 
 	require.NoError(t, b.ex.dispatchCommand("sink", "queued"))
 	b.drainAliasRuns()
 
-	assert.Nil(t, b.ex.runInFlight,
+	assert.False(t, b.ex.runInFlight,
 		"the dispatch slot must be released once the step times out")
 	assert.Equal(t, []string{"queued"}, steps,
 		"the chain must abort but the queue behind it must still drain")

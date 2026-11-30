@@ -4916,6 +4916,74 @@ func TestWorkspaceExtensions(t *testing.T) {
 	})
 }
 
+func TestWorkspaceStartsExtensionsAfterItsDelay(t *testing.T) {
+	tests := []struct {
+		name  string
+		delay time.Duration
+		// closes closes the workspaces once they are installed.
+		closes      bool
+		wantStarted bool
+	}{
+		{
+			name:  "waits its delay before it starts its extensions",
+			delay: time.Hour,
+		},
+		{
+			name:        "starts its extensions once its delay passed",
+			delay:       50 * time.Millisecond,
+			wantStarted: true,
+		},
+		{
+			name:   "does not start the extensions of a workspace closed while it waits",
+			delay:  500 * time.Millisecond,
+			closes: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultCfg()
+			cfg.cfg = map[string]any{}
+			mu, sched, drain := buildTestSchedulerForCfg(t, &cfg)
+			manager := workspace.NewManager(cfg.workspace(), sched)
+			manager.RegisterScheme(workspace.MemoryScheme, workspace.NewMemoryScheme)
+			uri, err := workspaceapi.ParseURI("memory:///tmp")
+			require.NoError(t, err)
+
+			var started atomic.Int32
+			runner := FuncExtensionsRunner(
+				func(workspaceapi.URI, map[extensionapi.Permission]extension.ResourceRegistrar,
+					string, string, browser.Notifications, schemeapi.Executor, schemeapi.Executor,
+					extension.Grantor, text.Editor, ideauthorizer.PromptOpener, storageapi.Service,
+					func(func()) bool,
+				) (extension.Runner, error) {
+					return fnRunner{fn: func(string, string, config.Config) error {
+						started.Add(1)
+						return nil
+					}}, nil
+				})
+			extensions := map[string]Extension{"myID": {ID: "myID", CmdAndArgs: "myPath"}}
+			m := newTestWorkspaceManagerHandlerWithManagerMu(t, manager, mu, drain,
+				&uri, cfg, runner, extensions, t.TempDir(), nil, nopShutdownShaderConfig(),
+				func(h *workspaceManagerHandler) {
+					h.extensionStartDelay = func() time.Duration { return tt.delay }
+				})
+			if tt.closes {
+				require.NoError(t, m.Close())
+			} else {
+				defer m.Close()
+			}
+
+			if tt.wantStarted {
+				assert.Eventually(t, func() bool { return started.Load() == 1 },
+					5*time.Second, time.Millisecond)
+				return
+			}
+			assert.Never(t, func() bool { return started.Load() > 0 },
+				time.Second, 5*time.Millisecond, "the workspace started its extensions")
+		})
+	}
+}
+
 func TestWorkspaceManagerHandlerDraw(t *testing.T) {
 	fn := func(t *testing.T) tui.Handler {
 		m := newTestWorkspaceManagerHandler(t, defaultCfg(), nil, nopShutdownShaderConfig())
@@ -9729,17 +9797,30 @@ func TestOpeningWorkspacesFocusesTheLastOpened(t *testing.T) {
 	}
 }
 
-func TestSymbolScanDelay(t *testing.T) {
+func TestIndexDelays(t *testing.T) {
 	var h workspaceManagerHandler
-	assert.Equal(t, 5*time.Second, h.symbolScanDelay(), "the first workspace")
+	first := h.indexDelays()
+	assert.Equal(t, 5*time.Second, first(), "the indexes of the first workspace")
+	later := h.indexDelays()
 	delays := map[time.Duration]bool{}
 	for range 100 {
-		d := h.symbolScanDelay()
+		d := later()
 		assert.GreaterOrEqual(t, d, 30*time.Second)
 		assert.Less(t, d, time.Minute)
 		delays[d] = true
 	}
-	assert.Greater(t, len(delays), 1, "the workspaces after the first scan at random")
+	assert.Greater(t, len(delays), 1, "the indexes of the workspaces after the first wait at random")
+}
+
+func TestExtensionStartDelay(t *testing.T) {
+	delays := map[time.Duration]bool{}
+	for range 100 {
+		d := randomExtensionStartDelay()
+		assert.GreaterOrEqual(t, d, time.Second)
+		assert.Less(t, d, 2*time.Second)
+		delays[d] = true
+	}
+	assert.Greater(t, len(delays), 1, "workspaces start their extensions at random")
 }
 
 func TestCloseReopeningWorkspaceClearsTheStateItsCloseStores(t *testing.T) {
@@ -10735,6 +10816,72 @@ func TestWorkspaceReadyCommand(t *testing.T) {
 		}, 2*time.Second, 10*time.Millisecond,
 			"extensionready must dispatch the follow-up command once it "+
 				"has been registered")
+	})
+
+	t.Run("follow-up commands of extensions", func(t *testing.T) {
+		cases := []struct {
+			name string
+			// extensions are those the workspaces run, which never
+			// complete their handshake.
+			extensions map[string]any
+			// wantErr is a substring of the result before extcmd is
+			// registered; empty means it waits for it.
+			wantErr string
+		}{
+			{
+				name:       "wait for an extension that is starting to register them",
+				extensions: map[string]any{"ext": map[string]any{"path": "ext-bin"}},
+			},
+			{
+				name:    "fail at once without extensions",
+				wantErr: "unknown command",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cc := defaultConfigWithWrap(false)
+				if tc.extensions != nil {
+					cc.cfg["extensions"] = tc.extensions
+				}
+				m := newTestWorkspaceManagerHandlerWithRunner(t, cc, t.TempDir(), newWaitReadyRunner())
+				t.Cleanup(func() { _ = m.Close() })
+				m.quiesce()
+				uri, err := workspaceapi.ParseURI("memory://" + t.TempDir())
+				require.NoError(t, err)
+
+				ctx, w := resultWaitCtx()
+				m.mu.Lock()
+				require.NoError(t, m.workspaceManagerHandler.addOrCreateWorkspace(uri))
+				require.NoError(t, m.commandWorkspaceReady(ctx, "extcmd", "a"))
+				m.mu.Unlock()
+
+				if tc.wantErr != "" {
+					require.ErrorContains(t, awaitWaiter(t, m, w), tc.wantErr)
+					return
+				}
+				// Not quiesce, which waits for the dispatch the command
+				// holds while it waits.
+				drive := func() {
+					m.pendingWG.Wait()
+					m.schedDrain()
+				}
+				require.Never(t, func() bool {
+					drive()
+					return len(w.Ch) > 0
+				}, 200*time.Millisecond, 10*time.Millisecond,
+					"the command must wait for the extension to register it")
+
+				var ran atomic.Value
+				require.NoError(t, m.subscribeCommand(
+					textapi.CommandManual{Name: "extcmd"},
+					text.FuncCommandHandler(func(_ context.Context, cmd textapi.Command) error {
+						ran.Store(cmd.Args)
+						return nil
+					}, nil)))
+				require.NoError(t, awaitWaiter(t, m, w))
+				assert.Equal(t, []string{"a"}, ran.Load())
+			})
+		}
 	})
 	t.Run("defers until pending workspace is installed", func(t *testing.T) {
 		dir1 := t.TempDir()
