@@ -568,6 +568,12 @@ config["gui"]["app_icon"] = "~/.rune/icon.png"
   `lsp` already exists in the default config with its `icons`, so add the
   `servers` key to it rather than replacing the whole table.
 
-  Keys gopls reads only at startup, such as `fileWatcher`, are not answered
-  here. Set those under `extensions.go.config.gopls` instead; changing them
-  needs `workspacereload` before they take effect.
+  Rune answers any key under `lsp.servers.<section>`, including keys a server
+  reads only at startup, such as gopls's `fileWatcher`. A server may ignore a
+  key in `workspace/configuration` that it reads from its own config file
+  instead, and gopls does that for `fileWatcher`. To set such a key the way
+  the server expects it, use `extensions.go.config.gopls`; see
+  [Go](./languages/go.md#gopls-server-settings). Changing an extension's
+  config takes effect without a reload, because Rune re-reads it and signals
+  the running extension, but a server that only reads a key when it starts
+  still needs `workspacereload` to see the new value.

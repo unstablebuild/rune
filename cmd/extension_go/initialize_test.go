@@ -161,6 +161,34 @@ func TestGoplsInitializeParamsUserSettings(t *testing.T) {
 			},
 		},
 		{
+			description: "a nested scalar is passed through, not merged",
+			settings: map[string]any{
+				"hints": map[string]any{
+					"parameterNames": "maybe",
+				},
+			},
+			check: func(t *testing.T, initOpts map[string]any) {
+				hints, ok := initOpts["hints"].(map[string]any)
+				require.True(t, ok, "hints must stay a map")
+				// Only the top level is merged; a nested value is the user's.
+				assert.Equal(t, "maybe", hints["parameterNames"])
+				assert.Equal(t, true, hints["assignVariableTypes"])
+			},
+		},
+		{
+			description: "a nested map replaces the default entry",
+			settings: map[string]any{
+				"analyses": map[string]any{
+					"fieldalignment": true,
+				},
+			},
+			check: func(t *testing.T, initOpts map[string]any) {
+				analyses, ok := initOpts["analyses"].(map[string]any)
+				require.True(t, ok, "analyses must stay a map")
+				assert.Equal(t, true, analyses["fieldalignment"])
+			},
+		},
+		{
 			description: "reserved keys are never taken from user config",
 			settings: map[string]any{
 				"langID":  "rust",

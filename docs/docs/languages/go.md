@@ -254,12 +254,17 @@ extensions:
 |---------|--------|-------|
 | `renameMovesSubpackages` | `true`/`false` | Renaming a package also moves its subdirectories. Off by default. |
 
-Rune sends `workspace/didChangeWatchedFiles` for edits made through its own
-tools, such as `apply_patch`, so those reach gopls without `fileWatcher`. For
-edits Rune does not see, through a formatter or a build script that rewrites
-files, set `fileWatcher` to `"poll"` or `"fsnotify"`. With `"off"`, the
-default, gopls relies on the editor's notifications. Use `"poll"` over a
-remote or network filesystem, or when an external tool rewrites files.
+Rune watches the workspace and sends `workspace/didChangeWatchedFiles` for the
+edits it sees, whether they come from its own tools, such as `apply_patch`, or
+from a formatter or build script writing to the same tree. It sends them
+without advertising the capability, so a server that only listens when it
+advertised it hears nothing. gopls listens anyway, so those edits reach it
+without `fileWatcher`.
+
+`fileWatcher` covers the edits Rune cannot see: a workspace on a remote or
+network filesystem, or one another machine writes to. Set it to `"poll"` or
+`"fsnotify"` there. With `"off"`, the default, gopls relies on the editor's
+notifications. Use `"poll"` over a remote or network filesystem.
 `"fsnotify"` uses OS watchers and can exhaust file descriptors on macOS.
 
 See the [gopls settings reference](https://github.com/golang/tools/blob/gopls/v0.23.0/gopls/doc/settings.md)
