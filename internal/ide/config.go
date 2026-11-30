@@ -372,6 +372,10 @@ type ideConfig struct {
 	logo *Logo
 
 	configPath string
+	// dataDir is the Rune data directory this IDE runs on. Config values
+	// that name it ($RUNE_DATADIR) expand to it, so a config load that
+	// skipped main()'s environment export still resolves them.
+	dataDir string
 	// includedFiles holds the absolute path of every file the config is
 	// read from, configPath first, then the files it includes in the
 	// order they were read, whether or not they exist, so a watcher can
@@ -5862,7 +5866,13 @@ func (c ideConfig) logOutputPath() string {
 		}
 		return ""
 	}
-	return os.ExpandEnv(path)
+	// $RUNE_DATADIR names this IDE's data directory; main() also exports
+	// it to the environment for child processes. Resolving it here keeps
+	// the default "$RUNE_DATADIR/debug.log" working when the IDE is
+	// constructed without main() — a test or an embedding — whose
+	// environment lacks the variable, which would otherwise root the log
+	// at "/debug.log".
+	return os.ExpandEnv(hostenv.ExpandDataDir(path, c.dataDir))
 }
 
 func (c ideConfig) logLevel() (log.Level, slog.Level) {
