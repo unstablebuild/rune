@@ -512,6 +512,8 @@ type env struct {
 	// Notifications implementation.
 	notifyOverride browserapi.Notifications
 	schedule       func(func()) bool
+	// delay is the Config.Delay the index starts with.
+	delay time.Duration
 }
 
 func newEnv(t *testing.T) *env {
@@ -543,6 +545,7 @@ func (e *env) start(t *testing.T) *Parser {
 	p, err := New(Config{
 		Root: e.root, FS: e.fs, Backing: e.fake, Indexer: e.fake, DB: e.db,
 		Progress: func() Progress { return NotifyProgress(notify, e.schedule) },
+		Delay:    e.delay,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = p.Close() })
@@ -736,6 +739,83 @@ func TestCloseDuringInitialScanJoinsWorkers(t *testing.T) {
 	<-p.ctx.Done()
 	close(gate.release)
 	require.NoError(t, <-closed)
+}
+
+func TestDelay(t *testing.T) {
+	tests := []struct {
+		name  string
+		delay time.Duration
+		// act runs once the index was read.
+		act func(t *testing.T, ctx context.Context, e *env, p *Parser)
+		// wantScanned is whether the scan the index opened with ran.
+		wantScanned bool
+	}{
+		{
+			name:  "the index waits its delay before it scans",
+			delay: time.Hour,
+		},
+		{
+			name:  "the index scans once its delay passed",
+			delay: 50 * time.Millisecond,
+			act: func(t *testing.T, ctx context.Context, _ *env, p *Parser) {
+				require.NoError(t, p.Wait(ctx))
+			},
+			wantScanned: true,
+		},
+		{
+			name:  "a rescan does not wait for the delay",
+			delay: time.Hour,
+			act: func(t *testing.T, ctx context.Context, _ *env, p *Parser) {
+				p.Rescan()
+				require.NoError(t, p.Wait(ctx))
+			},
+			wantScanned: true,
+		},
+		{
+			name:  "a reindex does not wait for the delay",
+			delay: time.Hour,
+			act: func(t *testing.T, ctx context.Context, _ *env, p *Parser) {
+				require.NoError(t, p.Reindex(ctx, nopProgress{}))
+			},
+			wantScanned: true,
+		},
+		{
+			name:  "the index reads the files changed while it waits",
+			delay: time.Hour,
+			act: func(t *testing.T, _ context.Context, e *env, p *Parser) {
+				uri := e.writeFile(t, "b.go")
+				e.fake.setGoFile(uri, goFile{pkg: "mypkg", defs: []string{"Gadget"}})
+				p.Handle(context.Background(), textapi.Event{Type: textapi.EventTypeFlush, URI: uri})
+				require.Eventually(t, func() bool { return len(resolve(t, p, "mypkg.Gadget")) == 1 },
+					5*time.Second, time.Millisecond)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			e := newEnv(t)
+			e.delay = tt.delay
+			uri := e.writeFile(t, "a.go")
+			e.fake.setGoFile(uri, goFile{pkg: "mypkg", defs: []string{"Widget"}})
+			p := e.start(t)
+			require.Eventually(t, func() bool { return p.Status().Loaded }, 5*time.Second, time.Millisecond)
+
+			if tt.act != nil {
+				tt.act(t, ctx, e, p)
+			}
+
+			if tt.wantScanned {
+				assert.Positive(t, e.fake.callsFor(uri))
+				assert.True(t, p.Status().Scanned)
+				return
+			}
+			assert.Never(t, func() bool { return e.fake.callsFor(uri) > 0 },
+				100*time.Millisecond, 5*time.Millisecond, "the index scanned before its delay")
+			assert.False(t, p.Status().Scanned)
+		})
+	}
 }
 
 func TestFlushReindexesFile(t *testing.T) {

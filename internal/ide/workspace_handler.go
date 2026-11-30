@@ -23,6 +23,7 @@ import (
 	"image"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"os"
@@ -164,7 +165,9 @@ type workspaceManagerHandler struct {
 	ideStorage         storageapi.Service
 	// asyncStorage is ideStorage writing behind the caller, for what the
 	// event loop stores and only reads back through it.
-	asyncStorage            storageapi.Service
+	asyncStorage storageapi.Service
+	// symbolIndexOpened is set once a workspace opened its symbol index.
+	symbolIndexOpened       atomic.Bool
 	workspace               workspace.WorkspaceManager
 	clip                    clipboard.Register
 	macro                   *idemacro.Recorder
@@ -2563,6 +2566,7 @@ func (h *workspaceManagerHandler) openSymbolIndex(
 			storageapi.WithPartition(h.ideStorage, symboldb.PartitionName), uri.String())
 		notify, schedule := h.notifications.current(), h.scheduleNextTick
 		scfg.Progress = func() symboldb.Progress { return symboldb.NotifyProgress(notify, schedule) }
+		scfg.Delay = h.symbolScanDelay()
 		idx, err := symboldb.New(scfg)
 		if err == nil {
 			return idx, true
@@ -2573,6 +2577,24 @@ func (h *workspaceManagerHandler) openSymbolIndex(
 	// Without a database New does not fail.
 	idx, _ := symboldb.New(scfg)
 	return idx, false
+}
+
+const (
+	firstSymbolScanDelay = 5 * time.Second
+	laterSymbolScanDelay = 30 * time.Second
+	symbolScanJitter     = 30 * time.Second
+)
+
+// symbolScanDelay is how long the symbol index of a workspace waits before
+// it scans the workspace. Scans compete with the opening of workspaces for
+// the CPU: the first workspace waits only for its opening, and those after
+// it spread their scans over half a minute so that opening many at once
+// does not start as many scans.
+func (h *workspaceManagerHandler) symbolScanDelay() time.Duration {
+	if h.symbolIndexOpened.CompareAndSwap(false, true) {
+		return firstSymbolScanDelay
+	}
+	return laterSymbolScanDelay + rand.N(symbolScanJitter)
 }
 
 // subscribeSearchDefs registers the searchfunc, searchvar and searchtype

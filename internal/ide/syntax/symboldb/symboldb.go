@@ -150,6 +150,11 @@ type Config struct {
 	// Progress returns what reports a scan the index starts by itself.
 	// Nil reports nothing.
 	Progress func() Progress
+	// Delay is how long the scan the index starts by itself when opened
+	// waits, so that workspaces opened together need not scan together.
+	// The files changed meanwhile are read nonetheless, and a scan asked
+	// for by Rescan or Reindex starts it at once.
+	Delay time.Duration
 }
 
 // Status describes the index.
@@ -269,12 +274,14 @@ type grammarMemo struct {
 }
 
 // scanJob is a scan of the whole workspace. done, when set, receives how
-// it ended.
+// it ended. at, when set, is when it may start, unless a scan is asked for
+// after it.
 type scanJob struct {
 	ctx   context.Context
 	reset bool
 	prog  Progress
 	done  chan error
+	at    time.Time
 }
 
 // work is a file to read.
@@ -283,8 +290,9 @@ type work struct {
 	mtime              int64
 }
 
-// New opens the index of cfg.Root. Indexing starts immediately in the
-// background; queries are served from whatever state the database is in.
+// New opens the index of cfg.Root. Indexing starts in the background
+// after cfg.Delay; queries are served from whatever state the database
+// is in.
 func New(cfg Config) (*Parser, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Parser{
@@ -330,7 +338,7 @@ func (p *Parser) open(db storageapi.Service) error {
 	if err := db.Get(p.ctx, metaScanID, &m); err == nil && m.Version == schemaVersion {
 		p.scannedEver = m.Complete
 	}
-	p.scans = []scanJob{{ctx: p.ctx, prog: p.progress()}}
+	p.scans = []scanJob{{ctx: p.ctx, prog: p.progress(), at: time.Now().Add(p.cfg.Delay)}}
 	return nil
 }
 
@@ -923,7 +931,8 @@ func (p *Parser) next() (*scanJob, []string, bool) {
 			p.mu.Unlock()
 			return nil, nil, false
 		}
-		if len(p.scans) > 0 {
+		wait, scanning := p.scanWaitLocked()
+		if scanning && wait == 0 {
 			job := p.scans[0]
 			p.scans = p.scans[1:]
 			p.busy = true
@@ -939,7 +948,7 @@ func (p *Parser) next() (*scanJob, []string, bool) {
 				return nil, nil, false
 			}
 			p.mu.Lock()
-			if len(p.scans) > 0 {
+			if wait, scanning := p.scanWaitLocked(); scanning && wait == 0 {
 				p.mu.Unlock()
 				continue
 			}
@@ -949,11 +958,29 @@ func (p *Parser) next() (*scanJob, []string, bool) {
 			p.mu.Unlock()
 			return nil, paths, true
 		}
+		var due <-chan time.Time
+		if scanning {
+			due = time.After(wait)
+		}
 		select {
 		case <-p.wake:
+		case <-due:
 		case <-p.ctx.Done():
 			return nil, nil, false
 		}
+	}
+}
+
+// scanWaitLocked reports whether a scan was asked for, and how long the
+// first has yet to wait. Callers must hold p.mu.
+func (p *Parser) scanWaitLocked() (time.Duration, bool) {
+	switch len(p.scans) {
+	case 0:
+		return 0, false
+	case 1:
+		return max(time.Until(p.scans[0].at), 0), true
+	default:
+		return 0, true
 	}
 }
 

@@ -9583,6 +9583,19 @@ func TestCloseWorkspaceStoresStateOffTheEventLoop(t *testing.T) {
 	m.waitForWorkspace(t, uri)
 }
 
+func TestSymbolScanDelay(t *testing.T) {
+	var h workspaceManagerHandler
+	assert.Equal(t, 5*time.Second, h.symbolScanDelay(), "the first workspace")
+	delays := map[time.Duration]bool{}
+	for range 100 {
+		d := h.symbolScanDelay()
+		assert.GreaterOrEqual(t, d, 30*time.Second)
+		assert.Less(t, d, time.Minute)
+		delays[d] = true
+	}
+	assert.Greater(t, len(delays), 1, "the workspaces after the first scan at random")
+}
+
 func TestCloseReopeningWorkspaceClearsTheStateItsCloseStores(t *testing.T) {
 	m, uri, gate := newHandlerGatingStateWrites(t)
 

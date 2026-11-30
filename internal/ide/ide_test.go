@@ -2596,6 +2596,10 @@ func TestWorkspaceSymbolIndexing(t *testing.T) {
 			require.NotNil(t, wh)
 			idx := wh.symbolIndex
 			require.NotNil(t, idx)
+			if tt.indexed {
+				assert.Never(t, func() bool { return idx.Status().Scanned }, time.Second, 10*time.Millisecond,
+					"the index waits before it scans the workspace")
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
