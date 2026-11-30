@@ -66,6 +66,7 @@ import (
 	hmarkdown "unstable.build/rune/internal/handler/markdown"
 	"unstable.build/rune/internal/ide/console/ideconsole"
 	"unstable.build/rune/internal/ide/console/ideconsole/workspaceshell"
+	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
 	"unstable.build/rune/internal/ide/idecmd"
 	"unstable.build/rune/internal/ide/idetask"
@@ -1519,6 +1520,75 @@ func (e *ex) editFilesReadOnly(readOnly bool, args ...string) error {
 	}
 
 	return nil
+}
+
+// editFileOnCursor implements gf: it opens the file whose path is under
+// the cursor, honoring a :line[:column] suffix and expanding workspace
+// variables such as $RUNE_DATADIR. When there is a visual selection its
+// text is used verbatim.
+func (e *ex) editFileOnCursor(_ context.Context, _ ...string) error {
+	current, h, ok := e.handlerInFocus()
+	if !ok {
+		return errors.New("no file name under cursor")
+	}
+	token := ""
+	if sel, sok := h.Selection(); sok {
+		token = strings.TrimSpace(sel)
+	}
+	if token == "" {
+		token = text.PathAtCursor(h.CellView(), h.CursorAtScroll())
+	}
+	p, pos, _, _ := linecol.Cut(token)
+	if p == "" {
+		return errors.New("no file name under cursor")
+	}
+	uri, isDir, ok := e.resolvePathOnCursor(current, e.expandPathVars(p))
+	if !ok {
+		return fmt.Errorf("can't find file %q", token)
+	}
+	if isDir {
+		return e.openDirectory(uri)
+	}
+	return e.openFileAt(uri, pos.Line, pos.Col)
+}
+
+// resolvePathOnCursor stats path as given — absolute or ~ — then
+// relative to the current file's directory, then relative to the
+// workspace root, in vim's gf order, and returns the first candidate
+// that exists. Stat and URI go through the workspace's file system so
+// remote workspaces resolve on their own host.
+func (e *ex) resolvePathOnCursor(
+	current workspaceapi.URI, p string,
+) (uri workspaceapi.URI, isDir, ok bool) {
+	var candidates []string
+	if path.IsAbs(p) || strings.HasPrefix(p, "~") {
+		candidates = []string{p}
+	} else if dir := path.Dir(current.Path()); dir != "." && dir != "" {
+		candidates = []string{path.Join(dir, p), p}
+	} else {
+		candidates = []string{p}
+	}
+	for _, c := range candidates {
+		fi, err := e.workspace.Stat(c)
+		if err != nil {
+			continue
+		}
+		if uri, err = e.workspace.URI(c); err == nil {
+			return uri, fi.IsDir(), true
+		}
+	}
+	return workspaceapi.URI{}, false, false
+}
+
+// expandPathVars expands the workspace variables in p, such as
+// $RUNE_DATADIR and $WORKSPACE_PATH, so they name directories on the
+// workspace host. Any other $VAR is left literal: the editor's process
+// environment says nothing about the host that resolves p.
+func (e *ex) expandPathVars(p string) string {
+	if e.config.EnvSource == nil {
+		return p
+	}
+	return hostenv.ExpandVars(p, e.config.EnvSource)
 }
 
 var _ browser.ResourceOpener = (*ex)(nil)

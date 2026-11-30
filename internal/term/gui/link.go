@@ -683,7 +683,9 @@ var pathRuneTable = func() (t [utf8.RuneSelf]bool) {
 	for c := '0'; c <= '9'; c++ {
 		t[c] = true
 	}
-	for _, c := range []byte("/._-~+@") {
+	// $ keeps a variable such as $RUNE_DATADIR attached to the path it
+	// starts; the IDE expands it when it opens the link.
+	for _, c := range []byte("/._-~+@$") {
 		t[c] = true
 	}
 	return t
