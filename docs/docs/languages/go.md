@@ -189,24 +189,23 @@ The two routes behave differently. Under `extensions.go.config.gopls`, the
 `codelenses` and `hints` maps merge key by key with Rune's defaults, so
 setting one key leaves the rest alone.
 
-Under `lsp.servers.gopls` the map is passed to gopls as it is written, so
-setting `codelenses` or `hints` there replaces Rune's whole default map for
-that folder. To change one lens that way, write out every key you want to
-keep:
+Under `lsp.servers.gopls` the map goes to gopls as it is written. `codelenses`
+merges key by key into the options gopls already holds, so one lens can be set
+there without listing the rest. `hints` replaces the whole map, so that one
+drops every hint Rune enables unless you write them all out:
 
 ```yaml tab
 lsp:
   servers:
     gopls:
-      codelenses:
-        gc_details: false
-        generate: true
-        regenerate_cgo: true
-        run_govulncheck: true
-        test: true
-        tidy: true
-        upgrade_dependency: true
-        vendor: true
+      hints:
+        assignVariableTypes: true
+        compositeLiteralFields: true
+        compositeLiteralTypes: true
+        constantValues: true
+        functionTypeParameters: true
+        parameterNames: true
+        rangeVariableTypes: true
 ```
 
 #### Analyzers
@@ -217,16 +216,17 @@ match exactly.
 
 | Analyzer | Notes |
 |----------|-------|
-| `fieldalignment` | Reports structs whose fields could be reordered to use less memory. Off by default. The name is `fieldalignment`, and an unknown name is ignored silently. |
+| `fieldalignment` | Reports structs whose fields could be reordered to use less memory. Off by default. |
 | `atomictypes` | Suggests typed atomics such as `atomic.Int32` instead of the `sync/atomic` functions. On by default. |
 | `embedlit` | Drops redundant embedded-struct literals under Go 1.27. On by default. |
 | `scannererr` | Flags missing `Err()` after a `bufio.Scanner` loop. On by default. |
 | `writestring` | Flags `WriteString(a+b)`. On by default. |
 | `sqlrowserr` | Flags missing `Err()` after a `sql.Rows` loop. On by default. |
 
-Renamed analyzers: the `waitgroup` modernizer is now `waitgroupgo`
+Renamed analyzers: the `waitgroup` modernizer became `waitgroupgo` in v0.22
 (`waitgroup` remains the misuse checker), and the `errorsastype` shadowing
-analyzer is now `errorsastypeshadow` (`errorsastype` remains the modernizer).
+analyzer became `errorsastypeshadow` in v0.23 (`errorsastype` remains the
+modernizer).
 
 Go 1.27 brings editing features that need no config: completion of promoted
 fields in struct literals, `compositeLiteralFields` hints showing the promoted
@@ -412,8 +412,8 @@ created or saved with changed require/exclude/replace directives:
 > "Dependencies changed in ... Run govulncheck to check for vulnerabilities?"
 
 You can answer **Yes**, **No**, **Always**, or **Never**. After a scan that
-finds issues, a second prompt offers **Upgrade All** (runs `go get`, then
-`go mod tidy`) or **Ignore**.
+finds issues, a second prompt always offers **Ignore**, and adds **Upgrade
+All** (runs `go get`, then `go mod tidy`) when some module has an upgrade.
 
 Always/Never is persisted in `gopls/vulncheck/settings.json` under your user
 config directory:
