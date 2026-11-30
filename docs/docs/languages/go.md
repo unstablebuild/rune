@@ -156,6 +156,11 @@ group: `fileWatcher`, and the `vulncheck` prompt (`"Prompt"`, the default).
 Changing either takes effect after `workspacereload`, which restarts the
 server.
 
+Rune's extension config reaches a running extension as a `SIGUSR2` that tells
+it to fetch its config again. The Go extension does not listen for that
+signal, so a change under `extensions.go.config.gopls` is read only when the
+extension next starts. `workspacereload` is what starts it.
+
 Everything else is read per folder: `analyses`, `codelenses`, `hints`,
 `renameMovesSubpackages`, and the `vulncheck` diagnostics modes `"Imports"`
 and `"Off"`. gopls asks for those with `workspace/configuration`, once per
