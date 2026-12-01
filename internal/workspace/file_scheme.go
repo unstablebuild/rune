@@ -494,7 +494,7 @@ func (p *fileScheme) StartCommand(ctx context.Context, cmd workspaceapi.Cmd) (
 	// is appended after and wins on duplicates.
 	stdcmd.Env = gitenv.Sanitize(stdcmd.Environ())
 	stdcmd.Env = append(stdcmd.Env, cmd.Env...)
-	stdcmd.SysProcAttr = cmd.SysProcAttr
+	stdcmd.SysProcAttr = procattr.HideConsole(cmd.SysProcAttr)
 	// Intermediaries like `go run` exec the real program as a grandchild
 	// that SIGKILL cannot be forwarded to, so a group leader's tree is
 	// torn down with it.
