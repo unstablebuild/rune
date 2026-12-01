@@ -158,8 +158,10 @@ func (v *chatView) reportTab() {
 
 // handle makes Ctrl-C cancel the running turn once the chat had its say:
 // it first dismisses a prompt or clears the compose input. An open '#'
-// completion band owns Ctrl-C. The view of a session that ended closes
-// its tab on the next event, as an extension cannot close a tab itself.
+// completion band owns Ctrl-C, and so does a prompt answered in the
+// compose input, where Ctrl-C goes back to the options the turn awaits.
+// The view of a session that ended closes its tab on the next event, as
+// an extension cannot close a tab itself.
 func (v *chatView) handle(ev term.Event) (exit, handled bool) {
 	s := v.s
 	if s.isEnded() {
@@ -175,10 +177,10 @@ func (v *chatView) handle(ev term.Event) (exit, handled bool) {
 		return v.handler.Handle(ev)
 	}
 	v.mu.Lock()
-	completing := v.comp.CompletionOpen()
+	owned := v.comp.CompletionOpen() || v.comp.PromptInputMode()
 	v.mu.Unlock()
 	exit, _ = v.handler.Handle(ev)
-	if completing {
+	if owned {
 		return exit, true
 	}
 	if s.interrupt() {

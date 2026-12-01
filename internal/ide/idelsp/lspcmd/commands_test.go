@@ -124,7 +124,7 @@ func TestRouterNilResource(t *testing.T) {
 	require.NoError(t, err)
 
 	// Cursor-only commands should return an error when no file is open.
-	cursorOnly := []string{"format", "complete", "signature-help", "rename"}
+	cursorOnly := []string{"format", "complete", "signature-help", "rename", "list", "quickfix"}
 	for _, sub := range cursorOnly {
 		t.Run(sub+" no file", func(t *testing.T) {
 			cmd := textapi.Command{
@@ -165,6 +165,14 @@ func TestRouterNilResource(t *testing.T) {
 			require.NoError(t, err, "%s with symbol arg should proceed without error", sub)
 		})
 	}
+
+	t.Run("completion lists the code action subcommands", func(t *testing.T) {
+		iter, err := router.Complete(context.Background(), "lsp", []string{"q"})
+		require.NoError(t, err)
+		names := collectIter(t, iter)
+		assert.Contains(t, names, "list")
+		assert.Contains(t, names, "quickfix")
+	})
 }
 
 func TestRouterCompleteReferencedSymbolFallback(t *testing.T) {

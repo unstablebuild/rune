@@ -96,6 +96,13 @@ func TestLiveConfigSet(t *testing.T) {
 	}, fetchLiveConfig(t, c, "rune-agent"))
 }
 
+func TestLiveConfigConfig(t *testing.T) {
+	c := NewLiveConfig(map[string]any{"theme": "old"})
+	assert.Equal(t, map[string]any{"theme": "old"}, c.Config())
+	c.Set(map[string]any{"theme": "new"})
+	assert.Equal(t, map[string]any{"theme": "new"}, c.Config())
+}
+
 func TestLiveConfigConcurrentGetAndSet(t *testing.T) {
 	c := NewLiveConfig(map[string]any{"n": "0"})
 	var wg sync.WaitGroup

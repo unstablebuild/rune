@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/handler/handlertest"
@@ -229,6 +230,74 @@ workspaceopen ▐pa
 				{InputSequence: tcase.sequence, Expected: tcase.expectedDraw[1:]},
 			}
 			handlertest.RunHandlerSequence(t, testCommandHandler{b}, tcase.width, 5, cases)
+		})
+	}
+}
+
+func TestCommandHandlerArgHintAttributes(t *testing.T) {
+	elementBg := term.NewRGBColor(0x1c, 0x1c, 0x1f)
+	hintBg := term.NewRGBColor(0x10, 0x20, 0x30)
+	tsuite := []struct {
+		desc        string
+		elementAttr term.Attributes
+		hintAttr    term.Attributes
+		want        term.Attributes
+	}{
+		{
+			desc:     "default backgrounds",
+			hintAttr: term.Attributes{Fg: term.ColorGray},
+			want:     term.Attributes{Fg: term.ColorGray},
+		},
+		{
+			desc:        "hint inherits the prompt background",
+			elementAttr: term.Attributes{Fg: term.ColorWhite, Bg: elementBg},
+			hintAttr:    term.Attributes{Fg: term.ColorGray},
+			want:        term.Attributes{Fg: term.ColorGray, Bg: elementBg},
+		},
+		{
+			desc:        "explicit hint background wins",
+			elementAttr: term.Attributes{Fg: term.ColorWhite, Bg: elementBg},
+			hintAttr:    term.Attributes{Fg: term.ColorGray, Bg: hintBg},
+			want:        term.Attributes{Fg: term.ColorGray, Bg: hintBg},
+		},
+	}
+	for _, tcase := range tsuite {
+		t.Run(tcase.desc, func(t *testing.T) {
+			t.Parallel()
+			cfg := testDefaultConfig()
+			cfg.Sync = true
+			cfg.ShowManual = false
+			cfg.ShowArgHint = true
+			cfg.ElementAttr = tcase.elementAttr
+			cfg.ArgHintAttr = tcase.hintAttr
+
+			dispatchFn, cleanup := nopDispatch()
+			defer cleanup(t)
+			completeFn, cleanupComplete := nopComplete()
+			defer cleanupComplete(t)
+
+			p := NewPrompt(
+				storagestub.NewInMemoryService(), FuncCompleter(completeFn),
+				FuncDispatcher(dispatchFn), term.NopInterrupter(),
+				argHintTestCommands, cfg,
+			)
+			defer p.Close()
+
+			const width, height = 30, 5
+			p.Resize(width, height)
+			for _, ch := range "tasknew " {
+				p.Handle(term.Event{Type: term.EventKey, Ch: ch})
+			}
+			w := term.NewStringWriter(width, height)
+			p.Draw(w)
+			require.NoError(t, w.Flush())
+
+			pos, _, ok := p.Cursor()
+			require.True(t, ok)
+			hint := w.Cells()[pos.Y*width+pos.X]
+			require.Equal(t, '<', hint.Ch)
+			assert.Equal(t, tcase.want.Fg, hint.Fg, "hint fg")
+			assert.Equal(t, tcase.want.Bg, hint.Bg, "hint bg")
 		})
 	}
 }

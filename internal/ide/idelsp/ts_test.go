@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
+	"unstable.build/rune/internal/ide/idelsp/jsonrpc2"
 )
 
 // findTsgo locates a TypeScript 7 native compiler, which serves LSP,
@@ -510,6 +511,23 @@ func TestE2ETypeScript(t *testing.T) {
 					}
 				}
 				assert.Contains(t, kinds, "source.organizeImports")
+			},
+		},
+		{
+			name: "ExecuteCommand reaches tsgo, which advertises no commands",
+			fn: func(t *testing.T) {
+				// With no server advertising the command, it must still be
+				// sent rather than dropped, and tsgo's own answer must come
+				// back. tsgo handles no workspace/executeCommand and answers
+				// it as an invalid request.
+				for _, srv := range mgr.allServers() {
+					require.Nil(t, srv.initResult().Capabilities.ExecuteCommandProvider,
+						"tsgo now advertises commands; this case no longer covers the fallback")
+				}
+				_, err := mgr.ExecuteCommand(ctx, semanticapi.ExecuteCommandParams{
+					Command: "rune.e2e.unadvertised",
+				})
+				require.ErrorIs(t, err, jsonrpc2.ErrInvalidRequest)
 			},
 		},
 		{

@@ -745,21 +745,27 @@ func TestDelay(t *testing.T) {
 	tests := []struct {
 		name  string
 		delay time.Duration
-		// act runs once the index was read.
+		// seeded opens the index over the database a scan of the
+		// workspace left.
+		seeded bool
+		// act runs once the index started.
 		act func(t *testing.T, ctx context.Context, e *env, p *Parser)
+		// wantLoaded is whether the index read what the database held.
+		wantLoaded bool
 		// wantScanned is whether the scan the index opened with ran.
 		wantScanned bool
 	}{
 		{
-			name:  "the index waits its delay before it scans",
+			name:  "the index waits its delay before it reads the database and scans",
 			delay: time.Hour,
 		},
 		{
-			name:  "the index scans once its delay passed",
+			name:  "the index reads the database and scans once its delay passed",
 			delay: 50 * time.Millisecond,
 			act: func(t *testing.T, ctx context.Context, _ *env, p *Parser) {
 				require.NoError(t, p.Wait(ctx))
 			},
+			wantLoaded:  true,
 			wantScanned: true,
 		},
 		{
@@ -769,6 +775,7 @@ func TestDelay(t *testing.T) {
 				p.Rescan()
 				require.NoError(t, p.Wait(ctx))
 			},
+			wantLoaded:  true,
 			wantScanned: true,
 		},
 		{
@@ -777,6 +784,7 @@ func TestDelay(t *testing.T) {
 			act: func(t *testing.T, ctx context.Context, _ *env, p *Parser) {
 				require.NoError(t, p.Reindex(ctx, nopProgress{}))
 			},
+			wantLoaded:  true,
 			wantScanned: true,
 		},
 		{
@@ -789,6 +797,16 @@ func TestDelay(t *testing.T) {
 				require.Eventually(t, func() bool { return len(resolve(t, p, "mypkg.Gadget")) == 1 },
 					5*time.Second, time.Millisecond)
 			},
+			wantLoaded: true,
+		},
+		{
+			name:   "a definitions search does not wait for the delay to read the database",
+			delay:  time.Hour,
+			seeded: true,
+			act: func(t *testing.T, _ context.Context, _ *env, p *Parser) {
+				assert.Equal(t, []string{"Widget"}, defNames(definitions(t, p, DefinitionQuery{})))
+			},
+			wantLoaded: true,
 		},
 	}
 	for _, tt := range tests {
@@ -796,24 +814,31 @@ func TestDelay(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			e := newEnv(t)
-			e.delay = tt.delay
 			uri := e.writeFile(t, "a.go")
 			e.fake.setGoFile(uri, goFile{pkg: "mypkg", defs: []string{"Widget"}})
+			if tt.seeded {
+				seed := e.start(t)
+				require.NoError(t, seed.Wait(ctx))
+				require.NoError(t, seed.Close())
+			}
+			seededCalls := e.fake.callsFor(uri)
+			scanned := func() bool { return e.fake.callsFor(uri) > seededCalls }
+			e.delay = tt.delay
 			p := e.start(t)
-			require.Eventually(t, func() bool { return p.Status().Loaded }, 5*time.Second, time.Millisecond)
 
 			if tt.act != nil {
 				tt.act(t, ctx, e, p)
 			}
 
+			assert.Equal(t, tt.wantLoaded, p.Status().Loaded)
 			if tt.wantScanned {
-				assert.Positive(t, e.fake.callsFor(uri))
+				assert.True(t, scanned())
 				assert.True(t, p.Status().Scanned)
 				return
 			}
-			assert.Never(t, func() bool { return e.fake.callsFor(uri) > 0 },
-				100*time.Millisecond, 5*time.Millisecond, "the index scanned before its delay")
+			assert.Never(t, scanned, 100*time.Millisecond, 5*time.Millisecond, "the index scanned before its delay")
 			assert.False(t, p.Status().Scanned)
+			assert.Equal(t, tt.wantLoaded, p.Status().Loaded)
 		})
 	}
 }

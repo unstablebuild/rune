@@ -28,6 +28,7 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1161,6 +1162,18 @@ func TestWorkspaceBarShadesActiveWorkspaces(t *testing.T) {
 	assert.False(t, m.shadedBar.Running(),
 		"closing the active tab stops the effect")
 	assert.Empty(t, m.activeWorkspaceBarIndices())
+	m.mu.Unlock()
+
+	require.NoError(t, m.Close())
+}
+
+func TestWorkspaceLanguageServersHearFileExplorerRenames(t *testing.T) {
+	m, slot := newActivityTestManager(t, defaultConfigWithWrap(false))
+
+	m.mu.Lock()
+	w := m.workspaces[slot]
+	require.NotNil(t, w.lspManager)
+	assert.Contains(t, w.ex.renameSubscribers, fileRenameSubscriber(w.lspManager))
 	m.mu.Unlock()
 
 	require.NoError(t, m.Close())
@@ -4913,6 +4926,74 @@ func TestWorkspaceExtensions(t *testing.T) {
 		wg.Wait()
 		assert.ElementsMatch(t, []string{"memory:///home", "memory:///tmp"}, uris)
 	})
+}
+
+func TestWorkspaceStartsExtensionsAfterItsDelay(t *testing.T) {
+	tests := []struct {
+		name  string
+		delay time.Duration
+		// closes closes the workspaces once they are installed.
+		closes      bool
+		wantStarted bool
+	}{
+		{
+			name:  "waits its delay before it starts its extensions",
+			delay: time.Hour,
+		},
+		{
+			name:        "starts its extensions once its delay passed",
+			delay:       50 * time.Millisecond,
+			wantStarted: true,
+		},
+		{
+			name:   "does not start the extensions of a workspace closed while it waits",
+			delay:  500 * time.Millisecond,
+			closes: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultCfg()
+			cfg.cfg = map[string]any{}
+			mu, sched, drain := buildTestSchedulerForCfg(t, &cfg)
+			manager := workspace.NewManager(cfg.workspace(), sched)
+			manager.RegisterScheme(workspace.MemoryScheme, workspace.NewMemoryScheme)
+			uri, err := workspaceapi.ParseURI("memory:///tmp")
+			require.NoError(t, err)
+
+			var started atomic.Int32
+			runner := FuncExtensionsRunner(
+				func(workspaceapi.URI, map[extensionapi.Permission]extension.ResourceRegistrar,
+					string, string, browser.Notifications, schemeapi.Executor, schemeapi.Executor,
+					extension.Grantor, text.Editor, ideauthorizer.PromptOpener, storageapi.Service,
+					func(func()) bool,
+				) (extension.Runner, error) {
+					return fnRunner{fn: func(string, string, config.Config) error {
+						started.Add(1)
+						return nil
+					}}, nil
+				})
+			extensions := map[string]Extension{"myID": {ID: "myID", CmdAndArgs: "myPath"}}
+			m := newTestWorkspaceManagerHandlerWithManagerMu(t, manager, mu, drain,
+				&uri, cfg, runner, extensions, t.TempDir(), nil, nopShutdownShaderConfig(),
+				func(h *workspaceManagerHandler) {
+					h.extensionStartDelay = func() time.Duration { return tt.delay }
+				})
+			if tt.closes {
+				require.NoError(t, m.Close())
+			} else {
+				defer m.Close()
+			}
+
+			if tt.wantStarted {
+				assert.Eventually(t, func() bool { return started.Load() == 1 },
+					5*time.Second, time.Millisecond)
+				return
+			}
+			assert.Never(t, func() bool { return started.Load() > 0 },
+				time.Second, 5*time.Millisecond, "the workspace started its extensions")
+		})
+	}
 }
 
 func TestWorkspaceManagerHandlerDraw(t *testing.T) {
@@ -9643,17 +9724,115 @@ func TestCloseWorkspaceStoresStateOffTheEventLoop(t *testing.T) {
 	m.waitForWorkspace(t, uri)
 }
 
-func TestSymbolScanDelay(t *testing.T) {
+func TestOpeningWorkspacesFocusesTheLastOpened(t *testing.T) {
+	tests := []struct {
+		name string
+		// holdFirst holds back the build of the workspace opened first
+		// rather than the one opened last, so that it opens last.
+		holdFirst bool
+	}{
+		{name: "the first opened finishes first"},
+		{name: "the first opened finishes last", holdFirst: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			boot := mustURI(t, "memory://"+t.TempDir())
+			m := newHandlerWithDataDir(t, t.TempDir(), &boot)
+			t.Cleanup(func() { _ = m.Close() })
+			m.quiesce()
+
+			first := mustURI(t, "memory://"+t.TempDir())
+			last := mustURI(t, "memory://"+t.TempDir())
+			held, other := last, first
+			if tc.holdFirst {
+				held, other = first, last
+			}
+			gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+				return op == "get" && id == "workspace-state:"+url.QueryEscape(held.String())
+			})
+			t.Cleanup(gate.open)
+
+			var bootSlot int
+			var loading *shader.Component
+			m.locked(func() {
+				m.Resize(80, 24)
+				bootSlot = m.focus
+				m.shaderRunner.loadingShaderCfg = loadingShaderConfig{
+					shader: fakeLoadingShader(), fps: 30,
+				}
+				m.shaderRunner.openShaderCfg = openShaderConfig{
+					shader: func(attr term.Attributes, _ shader.Snapshot) shader.Shader {
+						return fakeLoadingShader()(attr)
+					},
+					fps: 30,
+				}
+				m.state = idehistory.New(gate)
+				require.NoError(t, m.addWorkspace(first, false, false, -1))
+				require.NoError(t, m.addWorkspace(last, false, false, -1))
+				loading = m.shaderRunner.shader
+			})
+			require.Eventually(t, func() bool {
+				var ok bool
+				m.locked(func() { _, ok = m.findInstalledSlot(other) })
+				return ok
+			}, 10*time.Second, 10*time.Millisecond)
+
+			var transition *shader.Component
+			m.locked(func() {
+				transition = m.shaderRunner.shader
+				if tc.holdFirst {
+					lastSlot, _ := m.findInstalledSlot(last)
+					assert.Equal(t, lastSlot, m.focus, "the last opened takes focus")
+					assert.NotSame(t, loading, transition, "taking focus, it plays the open transition")
+					return
+				}
+				assert.Equal(t, bootSlot, m.focus,
+					"a workspace opened before another still loading must not take focus")
+				assert.Same(t, loading, transition,
+					"the loading transition must go on while the last opened loads")
+			})
+
+			gate.open()
+			m.waitForWorkspace(t, held)
+			m.locked(func() {
+				lastSlot, _ := m.findInstalledSlot(last)
+				assert.Equal(t, lastSlot, m.focus, "the last opened has focus")
+				if tc.holdFirst {
+					assert.Same(t, transition, m.shaderRunner.shader,
+						"a workspace opening without focus must not restart the open transition")
+					return
+				}
+				assert.NotSame(t, loading, m.shaderRunner.shader,
+					"taking focus, the last opened plays the open transition")
+			})
+		})
+	}
+}
+
+func TestIndexDelays(t *testing.T) {
 	var h workspaceManagerHandler
-	assert.Equal(t, 5*time.Second, h.symbolScanDelay(), "the first workspace")
+	first := h.indexDelays()
+	assert.Equal(t, 5*time.Second, first(), "the indexes of the first workspace")
+	later := h.indexDelays()
 	delays := map[time.Duration]bool{}
 	for range 100 {
-		d := h.symbolScanDelay()
+		d := later()
 		assert.GreaterOrEqual(t, d, 30*time.Second)
 		assert.Less(t, d, time.Minute)
 		delays[d] = true
 	}
-	assert.Greater(t, len(delays), 1, "the workspaces after the first scan at random")
+	assert.Greater(t, len(delays), 1, "the indexes of the workspaces after the first wait at random")
+}
+
+func TestExtensionStartDelay(t *testing.T) {
+	delays := map[time.Duration]bool{}
+	for range 100 {
+		d := randomExtensionStartDelay()
+		assert.GreaterOrEqual(t, d, time.Second)
+		assert.Less(t, d, 2*time.Second)
+		delays[d] = true
+	}
+	assert.Greater(t, len(delays), 1, "workspaces start their extensions at random")
 }
 
 func TestCloseReopeningWorkspaceClearsTheStateItsCloseStores(t *testing.T) {
@@ -10649,6 +10828,72 @@ func TestWorkspaceReadyCommand(t *testing.T) {
 		}, 2*time.Second, 10*time.Millisecond,
 			"extensionready must dispatch the follow-up command once it "+
 				"has been registered")
+	})
+
+	t.Run("follow-up commands of extensions", func(t *testing.T) {
+		cases := []struct {
+			name string
+			// extensions are those the workspaces run, which never
+			// complete their handshake.
+			extensions map[string]any
+			// wantErr is a substring of the result before extcmd is
+			// registered; empty means it waits for it.
+			wantErr string
+		}{
+			{
+				name:       "wait for an extension that is starting to register them",
+				extensions: map[string]any{"ext": map[string]any{"path": "ext-bin"}},
+			},
+			{
+				name:    "fail at once without extensions",
+				wantErr: "unknown command",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cc := defaultConfigWithWrap(false)
+				if tc.extensions != nil {
+					cc.cfg["extensions"] = tc.extensions
+				}
+				m := newTestWorkspaceManagerHandlerWithRunner(t, cc, t.TempDir(), newWaitReadyRunner())
+				t.Cleanup(func() { _ = m.Close() })
+				m.quiesce()
+				uri, err := workspaceapi.ParseURI("memory://" + t.TempDir())
+				require.NoError(t, err)
+
+				ctx, w := resultWaitCtx()
+				m.mu.Lock()
+				require.NoError(t, m.workspaceManagerHandler.addOrCreateWorkspace(uri))
+				require.NoError(t, m.commandWorkspaceReady(ctx, "extcmd", "a"))
+				m.mu.Unlock()
+
+				if tc.wantErr != "" {
+					require.ErrorContains(t, awaitWaiter(t, m, w), tc.wantErr)
+					return
+				}
+				// Not quiesce, which waits for the dispatch the command
+				// holds while it waits.
+				drive := func() {
+					m.pendingWG.Wait()
+					m.schedDrain()
+				}
+				require.Never(t, func() bool {
+					drive()
+					return len(w.Ch) > 0
+				}, 200*time.Millisecond, 10*time.Millisecond,
+					"the command must wait for the extension to register it")
+
+				var ran atomic.Value
+				require.NoError(t, m.subscribeCommand(
+					textapi.CommandManual{Name: "extcmd"},
+					text.FuncCommandHandler(func(_ context.Context, cmd textapi.Command) error {
+						ran.Store(cmd.Args)
+						return nil
+					}, nil)))
+				require.NoError(t, awaitWaiter(t, m, w))
+				assert.Equal(t, []string{"a"}, ran.Load())
+			})
+		}
 	})
 	t.Run("defers until pending workspace is installed", func(t *testing.T) {
 		dir1 := t.TempDir()
@@ -13179,16 +13424,13 @@ func newHandlerWithDataDir(
 
 // seedLastSession writes the last-session document a previous run would
 // have left behind in dataDir.
-func seedLastSession(
-	t *testing.T, dataDir string, workspaces ...idehistory.SessionWorkspace,
-) {
+func seedLastSession(t *testing.T, dataDir string, session idehistory.Session) {
 	t.Helper()
 	storage := localstorage.New(
 		context.Background(), dataDir, docbson.Marshaler())
 	defer func() { require.NoError(t, storage.Close()) }()
 	store := idehistory.New(storageapi.WithPartition(storage, "ide"))
-	require.NoError(t, store.StoreLastSession(context.Background(),
-		idehistory.Session{Workspaces: workspaces}))
+	require.NoError(t, store.StoreLastSession(context.Background(), session))
 }
 
 func loadLastSession(
@@ -13308,9 +13550,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("prompt declined leaves only the launched workspace", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
 		m.quiesce()
@@ -13341,9 +13583,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("prompt accepted reopens the workspaces", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
 		m.quiesce()
@@ -13366,6 +13608,44 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 		require.NoError(t, m.Close())
 	})
 
+	uriC := mustURI(t, "memory:///reopen/c")
+	for _, tc := range []struct {
+		name      string
+		focusSlot int
+		want      workspaceapi.URI
+	}{
+		{name: "the workspace focused last session reopens with focus", focusSlot: 1, want: uriB},
+		{name: "the workspace focused last session keeps focus", focusSlot: 0, want: uriA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			seedLastSession(t, dataDir, idehistory.Session{
+				Workspaces: []idehistory.SessionWorkspace{
+					{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1}, {URI: uriC, Slot: 2},
+				},
+				FocusSlot: tc.focusSlot,
+			})
+			m := newHandlerWithDataDir(t, dataDir, &uriA)
+			t.Cleanup(func() { _ = m.Close() })
+			m.quiesce()
+			require.Equal(t, 1, floatingWindows(m), "a reopen prompt must be offered")
+
+			m.locked(func() {
+				m.Resize(80, 24)
+				m.workspaceManagerHandler.Handle(term.Event{Type: term.EventKey, Ch: 'y'})
+			})
+			m.quiesce()
+
+			m.locked(func() {
+				_, okB := m.findInstalledSlot(uriB)
+				_, okC := m.findInstalledSlot(uriC)
+				require.True(t, okB && okC, "the prompt must reopen the workspaces")
+				want, _ := m.findInstalledSlot(tc.want)
+				assert.Equal(t, want, m.focus)
+			})
+		})
+	}
+
 	t.Run("no previous session makes no offer", func(t *testing.T) {
 		dataDir := t.TempDir()
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
@@ -13382,9 +13662,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("a secondary window makes no offer", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA,
 			func(h *workspaceManagerHandler) { h.sessionReopenDisabled = true })

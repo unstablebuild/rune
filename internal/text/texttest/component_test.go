@@ -2454,6 +2454,16 @@ func TestComponentCommands(t *testing.T) {
 		expectedMan := command.Manual{Name: "myCmd", Summary: "mySummary", Synopsis: "mySynopsis"}
 		assert.Equal(t, expectedMan, cmds[0])
 	})
+	t.Run("tells the registered commands", func(t *testing.T) {
+		c, _ := newTestComponent(t, NopEditor())
+		assert.False(t, c.HasCommand("myCmd"))
+		require.NoError(t, c.SubscribeCommand(testCommand("myCmd", "mySummary", "mySynopsis"),
+			text.FuncCommandHandler(func(context.Context, textapi.Command) error {
+				return nil
+			}, nil)))
+		assert.True(t, c.HasCommand("myCmd"))
+		assert.False(t, c.HasCommand("other"))
+	})
 	t.Run("returns configured aliases", func(t *testing.T) {
 		cfg := text.DefaultConfig()
 		cfg.ScheduleNextTick = func(fn func()) bool { fn(); return true }

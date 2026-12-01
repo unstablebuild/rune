@@ -35,6 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/debug"
 )
 
 const lifecycleRoot = "file:///workspace"
@@ -320,6 +321,146 @@ func TestPendingOpenReachesEveryMultiServerChild(t *testing.T) {
 	}
 }
 
+func TestExecuteCommandRoutesToAdvertisingServer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		command string
+		// wantSent counts the executeCommand requests each peer, by
+		// pid, receives.
+		wantSent map[workspaceapi.Pid]int
+		want     string
+		wantErr  bool
+	}{
+		{
+			name:     "reaches only the first server's command",
+			command:  "a.fix",
+			wantSent: map[workspaceapi.Pid]int{1: 1, 2: 0},
+			want:     `"done a.fix"`,
+		},
+		{
+			name:     "reaches only the second server's command",
+			command:  "b.fix",
+			wantSent: map[workspaceapi.Pid]int{1: 0, 2: 1},
+			want:     `"done b.fix"`,
+		},
+		{
+			name:     "broadcasts a command no server advertises",
+			command:  "c.hidden",
+			wantSent: map[workspaceapi.Pid]int{1: 1, 2: 1},
+			wantErr:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			exec := newFakeProcExecutor()
+			m := newLifecycleTestManager(t, exec, &mockNotifications{}, Config{})
+			for _, peer := range []struct{ root, command string }{
+				{lifecycleRoot + "/a", "a.fix"},
+				{lifecycleRoot + "/b", "b.fix"},
+			} {
+				exec.mu.Lock()
+				exec.initResult = json.RawMessage(
+					`{"capabilities":{"executeCommandProvider":{"commands":["` + peer.command + `"]}}}`)
+				exec.mu.Unlock()
+				params := goInitParams(t, "/bin/gopls serve")
+				params.RootURI = peer.root
+				_, err := m.Initialize(t.Context(), params)
+				require.NoError(t, err)
+			}
+
+			got, err := m.ExecuteCommand(t.Context(), semanticapi.ExecuteCommandParams{Command: tt.command})
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err, "a server not sent the command must not contribute an error")
+				assert.Equal(t, tt.want, got)
+			}
+			for pid, want := range tt.wantSent {
+				methods, _ := exec.proc(pid).received()
+				sent := 0
+				for _, method := range methods {
+					if method == "workspace/executeCommand" {
+						sent++
+					}
+				}
+				assert.Equal(t, want, sent, "executeCommand requests received by pid %d", pid)
+			}
+		})
+	}
+}
+
+func TestExecuteRequestTargetsServer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		serverID string
+		// wantPids are the peers that may receive the request; every
+		// other peer must receive none.
+		wantPids []workspaceapi.Pid
+		wantErr  bool
+	}{
+		{name: "language id reaches its servers", serverID: "go", wantPids: []workspaceapi.Pid{1, 2}},
+		{name: "root narrows to one server", serverID: "go@" + lifecycleRoot + "/b", wantPids: []workspaceapi.Pid{2}},
+		{name: "language id reaches a multi-server's primary", serverID: "python", wantPids: []workspaceapi.Pid{3}},
+		{name: "primary name still matches", serverID: "ty", wantPids: []workspaceapi.Pid{3}},
+		{name: "language id and root", serverID: "python@" + lifecycleRoot + "/c", wantPids: []workspaceapi.Pid{3}},
+		{name: "root without that server", serverID: "go@" + lifecycleRoot + "/c", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			exec := newFakeProcExecutor()
+			exec.mu.Lock()
+			exec.initResult = json.RawMessage(
+				`{"capabilities":{"executeCommandProvider":{"commands":["x.fix"]}}}`)
+			exec.mu.Unlock()
+			m := newLifecycleTestManager(t, exec, &mockNotifications{}, Config{})
+			for _, root := range []string{lifecycleRoot + "/a", lifecycleRoot + "/b"} {
+				params := goInitParams(t, "/bin/gopls serve")
+				params.RootURI = root
+				_, err := m.Initialize(t.Context(), params)
+				require.NoError(t, err)
+			}
+			opts, err := json.Marshal(map[string]any{
+				"langID":  "python",
+				"command": "/bin/ty server",
+				"alternate_commands": map[string]string{
+					"textDocument/formatting": "/bin/ruff server",
+				},
+			})
+			require.NoError(t, err)
+			_, err = m.Initialize(t.Context(), semanticapi.InitializeParams{
+				RootURI: lifecycleRoot + "/c", InitializeOptions: opts,
+			})
+			require.NoError(t, err)
+
+			got, err := m.ExecuteRequest(t.Context(), semanticapi.ExecuteRequestParams{
+				Method:   "workspace/executeCommand",
+				Params:   json.RawMessage(`{"command":"x.fix"}`),
+				ServerID: tt.serverID,
+			})
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrNoServer)
+			} else {
+				require.NoError(t, err)
+				assert.JSONEq(t, `"done x.fix"`, string(got))
+			}
+			for pid := workspaceapi.Pid(1); pid <= 4; pid++ {
+				if slices.Contains(tt.wantPids, pid) {
+					continue
+				}
+				methods, _ := exec.proc(pid).received()
+				assert.NotContains(t, methods, "workspace/executeCommand",
+					"pid %d must not receive the request", pid)
+			}
+		})
+	}
+}
+
 func TestInstallRestartedRefusesServerNoLongerRegistered(t *testing.T) {
 	t.Parallel()
 	m := New(makeURI(t, lifecycleRoot), nil, nil, nil, nil, nil,
@@ -335,6 +476,43 @@ func TestInstallRestartedRefusesServerNoLongerRegistered(t *testing.T) {
 	_, registered := m.servers[key]
 	m.mu.Unlock()
 	assert.False(t, registered)
+}
+
+func TestFilesRenamedQueueBehindEditorEvents(t *testing.T) {
+	t.Parallel()
+	m := New(makeURI(t, lifecycleRoot), nil, nil, nil, nil, nil,
+		Config{Callback: &testCallback{}, NoInitializeServer: true})
+	t.Cleanup(func() { _ = m.Close() })
+	srv := &fakeChild{childName: "lua", rootURI: lifecycleRoot, alive: true, release: make(chan struct{})}
+	m.mu.Lock()
+	m.servers[srv.key()] = srv
+	m.mu.Unlock()
+	renames := []semanticapi.FileRename{{
+		OldURI: "file:///workspace/util.lua", NewURI: "file:///workspace/helpers.lua",
+	}}
+
+	// The editor reports the renamed buffer first, and the server is not
+	// reading it yet when the file explorer reports the rename.
+	m.Handle(context.Background(), textapi.Event{
+		Type: textapi.EventTypeRename, URI: makeURI(t, "file:///workspace/helpers.lua"),
+	})
+	returned := make(chan struct{})
+	go debug.CapturePanicReport(func() {
+		m.FilesRenamed(renames)
+		close(returned)
+	})
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FilesRenamed waited for a server that is not reading")
+	}
+	close(srv.release)
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, []string{"workspace/didChangeWatchedFiles", "workspace/didRenameFiles"},
+			srv.notifyMethods())
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []semanticapi.RenameFilesParams{{Files: renames}}, srv.didRenames())
 }
 
 func TestEventTypeClose_evictsFilesCache(t *testing.T) {

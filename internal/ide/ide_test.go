@@ -2510,13 +2510,13 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			require.NotNil(t, wh)
 			_, homeIndexed := router.SearchService().Index(home)
 			assert.False(t, homeIndexed, "the home workspace is never indexed")
+			assert.False(t, wh.regexIndex.Status().Ready, "the regex index waits before it reads the index")
+			if idx, ok := wh.searchIndexCloser.(*llmsearch.Index); ok {
+				assert.False(t, idx.Status().Loaded, "the semantic index waits before it reads its storage")
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			require.NoError(t, wh.regexIndex.Wait(ctx))
-			assert.Equal(t, tt.regexIndexed, wh.regexIndex.Status().Ready)
-			_, err = os.Stat(codesearch.IndexFile(filepath.Join(dataDir, "codesearch"), wh.uri))
-			assert.Equal(t, tt.regexIndexed, err == nil, "the regex index persists only when regexp indexing is enabled")
 			regexIt, err := wh.regexIndex.RegexpSearch(ctx, searchapi.RegexpRequest{Pattern: `func Invoice\w+`})
 			require.NoError(t, err)
 			lines, err := sdkiterator.ToSlice(ctx, regexIt)
@@ -2524,6 +2524,10 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			assert.Equal(t, []searchapi.RegexpResult{{
 				Path: "invoice.go", Line: 4, Text: "func InvoiceTotal() {}", Spans: [][2]int{{0, 17}},
 			}}, lines, "searchregex works with or without an index")
+			require.NoError(t, wh.regexIndex.Wait(ctx), "a search has the regex index read without waiting")
+			assert.Equal(t, tt.regexIndexed, wh.regexIndex.Status().Ready)
+			_, err = os.Stat(codesearch.IndexFile(filepath.Join(dataDir, "codesearch"), wh.uri))
+			assert.Equal(t, tt.regexIndexed, err == nil, "the regex index persists only when regexp indexing is enabled")
 
 			idx, ok := wh.searchIndexCloser.(*llmsearch.Index)
 			require.Equal(t, tt.semanticIndexed, ok)
@@ -2532,8 +2536,11 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, idx.Wait(ctx))
-			it, _, err := router.SemanticSearch(ctx, wh.uri, searchapi.SemanticRequest{Query: "invoice sales tax"})
+			query := searchapi.SemanticRequest{Query: "invoice sales tax"}
+			_, _, err = router.SemanticSearch(ctx, wh.uri, query)
+			require.NoError(t, err)
+			require.NoError(t, idx.Wait(ctx), "a search has the semantic index read without waiting")
+			it, _, err := router.SemanticSearch(ctx, wh.uri, query)
 			require.NoError(t, err)
 			hits, err := sdkiterator.ToSlice(ctx, it)
 			require.NoError(t, err)

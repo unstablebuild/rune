@@ -119,6 +119,11 @@ type Config struct {
 	// through Schedule, which runs a closure on the editor event loop.
 	Notify   browserapi.Notifications
 	Schedule func(func()) bool
+	// Delay is how long the index waits when opened before it reads or
+	// builds the index, so that workspaces opened together need not do
+	// so together. Searches meanwhile read every file and have the index
+	// read at once, as does Reindex.
+	Delay time.Duration
 }
 
 // Status describes an Index.
@@ -141,10 +146,10 @@ type Status struct {
 
 // Index searches one workspace. It keeps a trigram index of the
 // workspace's files in Config.File, which it reads, or builds in the
-// background, when opened. The files that change after are read by
-// every search until enough of them changed that the index is built
-// again. It implements text.EventHandler to learn of the changes, and
-// io.Closer.
+// background, once opened for Config.Delay. The files that change after
+// are read by every search until enough of them changed that the index
+// is built again. It implements text.EventHandler to learn of the
+// changes, and io.Closer.
 type Index struct {
 	cfg    Config
 	ctx    context.Context
@@ -181,6 +186,10 @@ type Index struct {
 	updated chan struct{}
 	wake    chan struct{}
 	done    chan struct{}
+	// due is closed once the index is to be read without waiting for
+	// Config.Delay any longer.
+	due     chan struct{}
+	dueOnce sync.Once
 }
 
 var _ io.Closer = (*Index)(nil)
@@ -201,6 +210,7 @@ func Open(cfg Config) *Index {
 		updated: make(chan struct{}),
 		wake:    make(chan struct{}, 1),
 		done:    make(chan struct{}),
+		due:     make(chan struct{}),
 	}
 	go debug.CapturePanicReport(i.run)
 	return i
@@ -213,7 +223,7 @@ func (i *Index) filter() *searchfilter.Filter {
 
 func (i *Index) run() {
 	defer close(i.done)
-	if i.cfg.File != "" {
+	if i.cfg.File != "" && i.await() {
 		i.load()
 	}
 	i.mu.Lock()
@@ -236,6 +246,25 @@ func (i *Index) run() {
 		}
 		i.update()
 	}
+}
+
+// await waits out Config.Delay, or less once the index is needed. It
+// reports false once the index is closed or removed.
+func (i *Index) await() bool {
+	timer := time.NewTimer(i.cfg.Delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-i.due:
+	case <-i.ctx.Done():
+		return false
+	}
+	return true
+}
+
+// hurry has the index read without waiting for Config.Delay.
+func (i *Index) hurry() {
+	i.dueOnce.Do(func() { close(i.due) })
 }
 
 // load reads the index, or builds it when there is none.
@@ -658,6 +687,7 @@ func (i *Index) RegexpSearch(
 	if err != nil {
 		return nil, err
 	}
+	i.hurry()
 	var indexed, direct []string
 	for _, root := range searchfilter.CleanRoots(req.Roots) {
 		if i.filter().LeavesOut(root) {
@@ -817,6 +847,7 @@ func (i *Index) Reindex() error {
 	case i.cfg.File == "":
 		return nil
 	}
+	i.hurry()
 	i.rebuild = true
 	i.busy = true
 	i.wakeLocked()

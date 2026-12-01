@@ -458,6 +458,10 @@ type promptHandlerOpts struct {
 	// to install a RequiresInput option that ask_user_question itself
 	// never produces.
 	extraPrompt *dialoguetui.MessageEvent
+	// toolName is the tool the scripted llmapi.Service calls with
+	// toolArgs; ask_user_question when empty. exit_plan_mode is
+	// registered too, saving plans in a temporary directory.
+	toolName string
 }
 
 // newPromptHandler wires a stub llmapi.Service through agent.Agent →
@@ -469,6 +473,10 @@ func newPromptHandler(t *testing.T, opts promptHandlerOpts) tui.Handler {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	toolName := opts.toolName
+	if toolName == "" {
+		toolName = "ask_user_question"
+	}
 	// Stub llmapi.Service: one scripted tool-call response, followed by
 	// a stop reply so the agent loop terminates after the tool returns
 	// "prompt dismissed".
@@ -479,7 +487,7 @@ func newPromptHandler(t *testing.T, opts promptHandlerOpts) tui.Handler {
 				ID:   "call-1",
 				Type: llmapi.ToolTypeFunction,
 				Function: llmapi.FunctionCall{
-					Name:      "ask_user_question",
+					Name:      toolName,
 					Arguments: opts.toolArgs,
 				},
 			}},
@@ -512,7 +520,7 @@ func newPromptHandler(t *testing.T, opts promptHandlerOpts) tui.Handler {
 
 	prompter := &tuiPrompter{tx: tx, chat: syncComp}
 	askUser := agentools.NewAskUser(prompter)
-	registry := agent.NewRegistry(askUser)
+	registry := agent.NewRegistry(askUser, agentools.NewExitPlan(t.TempDir(), prompter, nil))
 	skillReg := skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil)
 	store := newMemDialogueStore()
 	ag := agent.NewAgent(svc, registry, skillReg, store, agent.NoMemory(), agent.Config{

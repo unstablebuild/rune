@@ -82,9 +82,10 @@ func TestShaderRunnerLoadingNoOpWithoutConfig(t *testing.T) {
 		"stopLoading must not swap the shader when no loading config is set")
 }
 
-func TestShaderRunnerStartLoadingRestarts(t *testing.T) {
+func TestShaderRunnerStartLoadingKeepsTheLoadingShader(t *testing.T) {
 	loading := loadingShaderConfig{shader: fakeLoadingShader(), fps: 30}
-	r := newTestShaderRunner(loading, loadingShaderConfig{})
+	open := loadingShaderConfig{shader: fakeLoadingShader(), fps: 30}
+	r := newTestShaderRunner(loading, open)
 	initial := r.shader
 
 	r.startLoading()
@@ -93,9 +94,52 @@ func TestShaderRunnerStartLoadingRestarts(t *testing.T) {
 		"first startLoading must swap in a loading shader")
 
 	r.startLoading()
-	second := r.shader
-	assert.NotSame(t, first, second,
-		"second startLoading must replace the previous loading shader")
+	assert.Same(t, first, r.shader,
+		"a workspace opening while another loads must not restart the loading shader")
+
+	r.stopLoading()
+	r.startLoading()
+	assert.NotSame(t, first, r.shader,
+		"a workspace opening after the others opened must start a loading shader")
+}
+
+func TestShaderRunnerStopLoadingOncePerLoad(t *testing.T) {
+	loading := loadingShaderConfig{shader: fakeLoadingShader(), fps: 30}
+	open := loadingShaderConfig{shader: fakeLoadingShader(), fps: 30}
+	r := newTestShaderRunner(loading, open)
+
+	r.stopLoading()
+	assert.False(t, r.loading())
+	initial := r.shader
+	r.startLoading()
+	assert.True(t, r.loading())
+	r.stopLoading()
+	assert.False(t, r.loading())
+	opened := r.shader
+	assert.NotSame(t, initial, opened, "stopLoading must swap in the open shader")
+
+	r.stopLoading()
+	assert.Same(t, opened, r.shader,
+		"stopLoading with nothing loading must not restart the open shader")
+}
+
+func TestShaderRunnerCapturesTheScreenOnlyWhileLoading(t *testing.T) {
+	screen := &filled{ch: 'O'}
+	r := new(shaderRunner)
+	r.init(handler.NopFromComponent(screen), term.NopInterrupter(), term.Attributes{},
+		nopShutdownShaderConfig(),
+		loadingShaderConfig{shader: fakeLoadingShader(), fps: 30},
+		openShaderConfig{},
+		component.FrameCharSetDefault())
+	t.Cleanup(func() { _ = r.shader.Close() })
+	r.Resize(4, 2)
+
+	r.captureOpenShaderCells()
+	assert.Nil(t, r.openShaderCells, "with nothing loading, no transition uses the screen")
+
+	r.startLoading()
+	r.captureOpenShaderCells()
+	assert.NotNil(t, r.openShaderCells)
 }
 
 func TestShaderRunnerStopLoadingFiresOpenShader(t *testing.T) {

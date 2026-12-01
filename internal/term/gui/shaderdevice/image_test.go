@@ -60,6 +60,16 @@ func TestImageCopiesPixelsBackOncePerRender(t *testing.T) {
 		img.At(1, 1)
 	})
 	assert.Equal(t, 2, img.reads, "a new rendering invalidates the copy")
+
+	var pixels *image.RGBA
+	frame(t, d, px, black, func() {
+		render(t, d, key, area, gshader.Solid(term.ColorRed))
+		pixels = img.RGBAPixels()
+		img.At(1, 1)
+	})
+	assert.Equal(t, 3, img.reads, "handing the pixels over copies them back once")
+	assert.Equal(t, img.Bounds(), pixels.Rect)
+	assert.Equal(t, img.At(79, 79), pixels.At(79, 79), "the pixels At reads")
 }
 
 func TestTexture(t *testing.T) {
