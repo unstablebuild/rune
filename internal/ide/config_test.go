@@ -37,6 +37,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
@@ -191,6 +192,9 @@ lsp:
         bounds: B
         nilcheck: '0'
         compiler: C
+    attrs:
+        error: {fg: black, bg: maroon}
+        warning: {fg: black, bg: olive, flags: bold}
 
 command:
   show_manual: false
@@ -458,6 +462,7 @@ func assertDefaultConfig(t *testing.T, cfg *ideConfig) {
 	assert.True(t, cfg.frameUnion())
 	assert.Equal(t, text.DefaultConfig().Icons, cfg.icons())
 	assert.Equal(t, idelsp.DefaultIconSet(), cfg.lspIcons())
+	assert.Equal(t, idelsp.DefaultAttrSet(), cfg.lspAttrs())
 
 	assert.Equal(t, workspaceBarKindNumbers, cfg.workspaceBarKind())
 
@@ -2076,6 +2081,14 @@ func TestConfigSetting(t *testing.T) {
 		idelsp.IconCompilerDefault:       "C",
 	}
 	assert.Equal(t, expectedLSPIcons, cfg.lspIcons())
+	expectedLSPAttrs := idelsp.DefaultAttrSet()
+	expectedLSPAttrs[semanticapi.DiagnosticSeverityError] = term.Attributes{
+		Fg: term.ColorBlack, Bg: term.ColorMaroon,
+	}
+	expectedLSPAttrs[semanticapi.DiagnosticSeverityWarning] = term.Attributes{
+		Fg: term.ColorBlack, Bg: term.ColorOlive, Attrs: term.AttrBold,
+	}
+	assert.Equal(t, expectedLSPAttrs, cfg.lspAttrs())
 
 	assert.Equal(t, workspaceBarKindDisabled, cfg.workspaceBarKind())
 
@@ -5310,6 +5323,83 @@ func configErrs(errors map[string]error) map[string]string {
 		errs[key] = err.Error()
 	}
 	return errs
+}
+
+func TestConfigLSPAttrs(t *testing.T) {
+	def := idelsp.DefaultAttrSet()
+	with := func(overrides idelsp.AttrSet) idelsp.AttrSet {
+		ret := idelsp.DefaultAttrSet()
+		maps.Copy(ret, overrides)
+		return ret
+	}
+	tests := []struct {
+		name     string
+		cfg      map[string]any
+		want     idelsp.AttrSet
+		wantErrs []string
+	}{
+		{name: "no config", cfg: nil, want: def},
+		{name: "no lsp attrs", cfg: map[string]any{"lsp": map[string]any{}}, want: def},
+		{
+			name: "all severities",
+			cfg: map[string]any{"lsp": map[string]any{"attrs": map[string]any{
+				"error":       map[string]any{"fg": "black", "bg": "red"},
+				"warning":     map[string]any{"fg": "black", "bg": "yellow", "flags": "bold"},
+				"information": map[string]any{"fg": "white", "bg": "navy"},
+				"hint":        map[string]any{"bg": "gray"},
+			}}},
+			want: idelsp.AttrSet{
+				semanticapi.DiagnosticSeverityError: {
+					Fg: term.ColorBlack, Bg: term.ColorRed,
+				},
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorYellow, Attrs: term.AttrBold,
+				},
+				semanticapi.DiagnosticSeverityInformation: {
+					Fg: term.ColorWhite, Bg: term.ColorNavy,
+				},
+				semanticapi.DiagnosticSeverityHint: {Bg: term.ColorGray},
+			},
+		},
+		{
+			name: "omitted severities keep their default",
+			cfg: map[string]any{"lsp": map[string]any{"attrs": map[string]any{
+				"warning": map[string]any{"fg": "black", "bg": "yellow"},
+			}}},
+			want: with(idelsp.AttrSet{
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorYellow,
+				},
+			}),
+		},
+		{
+			name: "an invalid entry is reported and skipped",
+			cfg: map[string]any{"lsp": map[string]any{"attrs": map[string]any{
+				"error":       "red",
+				"warning":     map[string]any{"fg": "black", "bg": "yellow"},
+				"information": map[string]any{"flags": "sparkle"},
+			}}},
+			want: with(idelsp.AttrSet{
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorYellow,
+				},
+			}),
+			wantErrs: []string{"lsp.attrs.error", "lsp.attrs.information"},
+		},
+		{
+			name:     "attrs that is not a map",
+			cfg:      map[string]any{"lsp": map[string]any{"attrs": "red"}},
+			want:     def,
+			wantErrs: []string{"lsp.attrs"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := ideConfig{cfg: tt.cfg, errors: map[string]error{}}
+			assert.Equal(t, tt.want, cfg.lspAttrs())
+			assert.ElementsMatch(t, tt.wantErrs, slices.Collect(maps.Keys(cfg.errors)))
+		})
+	}
 }
 
 func TestConfigIconsLeavesTheConfigUntouched(t *testing.T) {

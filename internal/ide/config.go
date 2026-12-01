@@ -47,6 +47,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
@@ -2762,6 +2763,45 @@ func (c ideConfig) lspIcons() idelsp.IconSet {
 		} else {
 			ret[idelsp.IconDiagnosticInformation] = iconStr
 		}
+	}
+	return ret
+}
+
+// lspAttrs returns the highlight of each diagnostic severity. An entry of
+// lsp.attrs that is not an attribute map is reported and skipped, so the
+// other severities still apply.
+func (c ideConfig) lspAttrs() idelsp.AttrSet {
+	ret := idelsp.DefaultAttrSet()
+	lsp, ok := c.lsp()
+	if !ok {
+		return ret
+	}
+	attrs, err := lsp.GetConfig("attrs")
+	if err != nil {
+		if err != config.ErrNotFound {
+			c.errors["lsp.attrs"] = err
+		}
+		return ret
+	}
+
+	severities := []struct {
+		name     string
+		severity semanticapi.DiagnosticSeverity
+	}{
+		{"error", semanticapi.DiagnosticSeverityError},
+		{"warning", semanticapi.DiagnosticSeverityWarning},
+		{"information", semanticapi.DiagnosticSeverityInformation},
+		{"hint", semanticapi.DiagnosticSeverityHint},
+	}
+	for _, s := range severities {
+		attr, err := config.GetAttributes(attrs, s.name)
+		if err != nil {
+			if err != config.ErrNotFound {
+				c.errors["lsp.attrs."+s.name] = err
+			}
+			continue
+		}
+		ret[s.severity] = attr
 	}
 	return ret
 }

@@ -113,6 +113,9 @@ without the picker, use:
 These are aliases for `jumptolocation next lsp-diagnostics` and
 `jumptolocation previous lsp-diagnostics`.
 
+The highlight of each severity is set with `lsp.attrs`; see
+[Diagnostics](../appearance/styling.md#diagnostics).
+
 ### Highlighting occurrences
 
 There is no command for this: Rune automatically highlights other
