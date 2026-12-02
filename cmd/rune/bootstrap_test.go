@@ -614,7 +614,7 @@ func TestBootstrapCapsLockRoundTrip(t *testing.T) {
 }
 
 func TestBootstrapMetaPromptOptionsFollowTheTable(t *testing.T) {
-	for _, goos := range []string{"linux", "darwin"} {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
 		for _, editor := range []string{editorVim, editorHelix, editorStandard, editorEmacs} {
 			b := &bootstrapHandler{goos: goos, chosenEditor: editor}
 			require.Equal(t, keymeta.Options(goos, editor), b.metaOptions())

@@ -91,18 +91,26 @@ func (m Meta) index() int {
 }
 
 // Options returns the Metas offered for editorMode on goos, the first
-// being the default. Only Linux offers a choice: macOS keeps <meta> on
-// Command, which desktops do not grab. On Linux the emacs editor already
-// owns Alt as its own Meta, so it is offered Super combined with another
-// modifier instead.
+// being the default. macOS keeps <meta> on Command, which desktops do not
+// grab. The emacs editor already owns Alt as its own Meta, so it is offered
+// Super combined with another modifier instead. Windows reserves most
+// Windows-key chords, some of which no application can receive, so there
+// Super is offered last.
 func Options(goos, editorMode string) []Meta {
-	if goos != "linux" {
-		return []Meta{Super}
+	emacs := editorMode == "emacs"
+	switch goos {
+	case "linux":
+		if emacs {
+			return []Meta{Super, CtrlSuper, AltSuper}
+		}
+		return []Meta{Super, Alt}
+	case "windows":
+		if emacs {
+			return []Meta{AltSuper, CtrlSuper, Super}
+		}
+		return []Meta{Alt, Super}
 	}
-	if editorMode == "emacs" {
-		return []Meta{Super, CtrlSuper, AltSuper}
-	}
-	return []Meta{Super, Alt}
+	return []Meta{Super}
 }
 
 // Apply replaces term.ModMeta in k with m's modifiers and returns k
