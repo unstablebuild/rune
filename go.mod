@@ -54,7 +54,7 @@ require (
 	github.com/unstablebuild/blue v1.85.2
 	github.com/unstablebuild/notify v0.10.4
 	github.com/unstablebuild/pty v1.3.1
-	github.com/unstablebuild/rune-go-sdk v0.29.1
+	github.com/unstablebuild/rune-go-sdk v0.30.1
 	github.com/unstablebuild/tcell/v3 v3.6.6
 	github.com/yuin/goldmark v1.7.17
 	github.com/zalando/go-keyring v0.2.8
