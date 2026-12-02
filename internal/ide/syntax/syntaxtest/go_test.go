@@ -2463,13 +2463,13 @@ func newInstalledPkgManagerWithFiles(t testing.TB, files ...string) *mockPkgMana
 }
 
 // resolveFixture turns a "<lang>/<file>" fixture reference into an
-// absolute path. Callers name the parser as "<lang>/tree-sitter.so",
-// which is only where the darwin fixture lives.
+// absolute path. Callers name the parser as "<lang>/tree-sitter.so" on
+// every platform, which is only where the darwin fixture lives.
 func resolveFixture(t testing.TB, wd, file string) string {
 	if filepath.IsAbs(file) {
 		return file
 	}
-	if filepath.Base(file) == treesitter.ParserFilename {
+	if filepath.Base(file) == "tree-sitter.so" {
 		return grammarfixture.ParserPath(t, filepath.Join(wd, filepath.Dir(file)))
 	}
 	return filepath.Join(wd, file)

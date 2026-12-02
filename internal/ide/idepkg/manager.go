@@ -157,7 +157,8 @@ func translateListErr(err error, pkgID string) error {
 
 // NewManager allocates storage for a new Manager and initializes it.
 // The dataDir argument will be used to store downloaded bundles
-// and manage executables.
+// and manage executables. A relative dataDir is taken from the working
+// directory at the time of the call.
 func NewManager(
 	n browserapi.Notifications, m release.Manager,
 	storage storageapi.Service, trust *pkgtrust.Store,
@@ -174,6 +175,11 @@ func NewManager(
 	}
 	if configPath == "" {
 		panic("config path must not be empty")
+	}
+	// lib/<pkg> links to the version in use by its full path: a relative
+	// one would resolve from lib/, and a Windows junction needs it absolute.
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dataDir = abs
 	}
 	schemeURI, _ := scheme.URI(".")
 	binDir := makeBinDirname(dataDir)
@@ -1042,16 +1048,7 @@ func (m *Manager) linkLibVersion(pkgID string, version release.Version) error {
 	if err := os.MkdirAll(filepath.Dir(libdirname), 0777); err != nil {
 		return fmt.Errorf("mkdir lib parent dirs: %w", err)
 	}
-	tmpLink := libdirname + ".tmp"
-	_ = os.Remove(tmpLink)
-	if err := os.Symlink(dirname, tmpLink); err != nil {
-		return fmt.Errorf("symlink lib dir: %w", err)
-	}
-	if err := os.Rename(tmpLink, libdirname); err != nil {
-		_ = os.Remove(tmpLink)
-		return fmt.Errorf("rename lib symlink: %w", err)
-	}
-	return nil
+	return swapDirLink(dirname, libdirname)
 }
 
 func (m *Manager) linkLibCopyBin(
@@ -1928,12 +1925,23 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		}
 	}
 
-	// Phase 3: Clean stale .tmp symlinks in lib/.
+	// Phase 3: Clean the links in lib/ that a crash in swapDirLink left:
+	// the new link is dropped, and an old one moved aside is put back
+	// unless its replacement made it.
 	libRoot := makeLibDirname(m.dataDir)
 	if libEntries, err := os.ReadDir(libRoot); err == nil {
 		for _, entry := range libEntries {
-			if strings.HasSuffix(entry.Name(), ".tmp") {
-				_ = os.Remove(filepath.Join(libRoot, entry.Name()))
+			name := filepath.Join(libRoot, entry.Name())
+			switch {
+			case strings.HasSuffix(name, tmpLinkSuffix):
+				_ = os.Remove(name)
+			case strings.HasSuffix(name, oldLinkSuffix):
+				link := strings.TrimSuffix(name, oldLinkSuffix)
+				if _, err := os.Lstat(link); os.IsNotExist(err) {
+					_ = os.Rename(name, link)
+				} else {
+					_ = os.Remove(name)
+				}
 			}
 		}
 	}
