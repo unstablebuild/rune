@@ -32,6 +32,11 @@ func NewGroup() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setpgid: true}
 }
 
+// HideConsole returns attr itself: unix processes have no console window.
+func HideConsole(attr *syscall.SysProcAttr) *syscall.SysProcAttr {
+	return attr
+}
+
 // NewSession returns attributes that start the process in a new session and,
 // with setctty, make its stdin pty the controlling terminal. It returns nil
 // when neither is requested.
