@@ -1110,7 +1110,7 @@ func (l *loadedLanguage) close() {
 		l.parser.Close()
 	}
 	if l.lib != 0 {
-		_ = purego.Dlclose(l.lib)
+		_ = dlclose(l.lib)
 	}
 }
 
@@ -1166,9 +1166,9 @@ func loadLanguage(
 	}
 
 	parserID := fmt.Sprintf("tree_sitter_%s", langID)
-	sym, err := purego.Dlsym(lib, parserID)
+	sym, err := dlsym(lib, parserID)
 	if err != nil {
-		_ = purego.Dlclose(lib)
+		_ = dlclose(lib)
 		return nil, "", fmt.Errorf("load symbol %q: %w", parserID, err)
 	}
 	var langFn func() uintptr
@@ -1177,7 +1177,7 @@ func loadLanguage(
 	language := sitter.NewLanguage(unsafe.Pointer(langFn()))
 	sitterParser := sitter.NewParser()
 	if err = sitterParser.SetLanguage(language); err != nil {
-		_ = purego.Dlclose(lib)
+		_ = dlclose(lib)
 		sitterParser.Close()
 		return nil, "", fmt.Errorf("set parser language: %v", err)
 	}
@@ -1200,7 +1200,7 @@ func (t *parser) Close() (ret error) {
 	t.closed = true
 	t.parser.Close()
 	t.query.Close()
-	ret = purego.Dlclose(t.lib)
+	ret = dlclose(t.lib)
 	return
 }
 
