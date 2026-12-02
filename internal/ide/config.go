@@ -2767,19 +2767,19 @@ func (c ideConfig) lspIcons() idelsp.IconSet {
 	return ret
 }
 
-// lspAttrs returns the highlight of each diagnostic severity. An entry of
-// lsp.attrs that is not an attribute map is reported and skipped, so the
-// other severities still apply.
-func (c ideConfig) lspAttrs() idelsp.AttrSet {
+// lspDiagnosticsAttrs returns the highlight of each diagnostic severity. An
+// entry of lsp.diagnostics_attrs that is not an attribute map is reported and
+// skipped, so the other severities still apply.
+func (c ideConfig) lspDiagnosticsAttrs() idelsp.AttrSet {
 	ret := idelsp.DefaultAttrSet()
 	lsp, ok := c.lsp()
 	if !ok {
 		return ret
 	}
-	attrs, err := lsp.GetConfig("attrs")
+	attrs, err := lsp.GetConfig("diagnostics_attrs")
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["lsp.attrs"] = err
+			c.errors["lsp.diagnostics_attrs"] = err
 		}
 		return ret
 	}
@@ -2797,7 +2797,7 @@ func (c ideConfig) lspAttrs() idelsp.AttrSet {
 		attr, err := config.GetAttributes(attrs, s.name)
 		if err != nil {
 			if err != config.ErrNotFound {
-				c.errors["lsp.attrs."+s.name] = err
+				c.errors["lsp.diagnostics_attrs."+s.name] = err
 			}
 			continue
 		}

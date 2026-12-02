@@ -113,7 +113,7 @@ without the picker, use:
 These are aliases for `jumptolocation next lsp-diagnostics` and
 `jumptolocation previous lsp-diagnostics`.
 
-The highlight of each severity is set with `lsp.attrs`; see
+The highlight of each severity is set with `lsp.diagnostics_attrs`; see
 [Diagnostics](../appearance/styling.md#diagnostics).
 
 ### Highlighting occurrences

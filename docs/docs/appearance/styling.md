@@ -1901,7 +1901,7 @@ config["editor"]["vim"]["search_attr"] = {"fg": "black", "bg": "teal", "flags": 
 
 ## Diagnostics
 
-`lsp.attrs` sets the highlight of each severity of language server
+`lsp.diagnostics_attrs` sets the highlight of each severity of language server
 diagnostic. By default Rune sets only a background, `red` for errors,
 `yellow` for warnings, `blue` for information and `gray` for hints, and the
 text keeps its syntax color. On a theme with light `red`, `yellow` or `blue`
@@ -1911,7 +1911,7 @@ would also dim every other place they are used as text:
 
 ```yaml tab
 lsp:
-  attrs:
+  diagnostics_attrs:
     error: {fg: black, bg: red}
     warning: {fg: black, bg: yellow}
     information: {fg: black, bg: blue}
@@ -1919,7 +1919,7 @@ lsp:
 ```
 
 ```python tab
-config.setdefault("lsp", {})["attrs"] = {
+config.setdefault("lsp", {})["diagnostics_attrs"] = {
     "error": {"fg": "black", "bg": "red"},
     "warning": {"fg": "black", "bg": "yellow"},
     "information": {"fg": "black", "bg": "blue"},

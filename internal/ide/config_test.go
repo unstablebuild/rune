@@ -192,7 +192,7 @@ lsp:
         bounds: B
         nilcheck: '0'
         compiler: C
-    attrs:
+    diagnostics_attrs:
         error: {fg: black, bg: maroon}
         warning: {fg: black, bg: olive, flags: bold}
 
@@ -462,7 +462,7 @@ func assertDefaultConfig(t *testing.T, cfg *ideConfig) {
 	assert.True(t, cfg.frameUnion())
 	assert.Equal(t, text.DefaultConfig().Icons, cfg.icons())
 	assert.Equal(t, idelsp.DefaultIconSet(), cfg.lspIcons())
-	assert.Equal(t, idelsp.DefaultAttrSet(), cfg.lspAttrs())
+	assert.Equal(t, idelsp.DefaultAttrSet(), cfg.lspDiagnosticsAttrs())
 
 	assert.Equal(t, workspaceBarKindNumbers, cfg.workspaceBarKind())
 
@@ -2088,7 +2088,7 @@ func TestConfigSetting(t *testing.T) {
 	expectedLSPAttrs[semanticapi.DiagnosticSeverityWarning] = term.Attributes{
 		Fg: term.ColorBlack, Bg: term.ColorOlive, Attrs: term.AttrBold,
 	}
-	assert.Equal(t, expectedLSPAttrs, cfg.lspAttrs())
+	assert.Equal(t, expectedLSPAttrs, cfg.lspDiagnosticsAttrs())
 
 	assert.Equal(t, workspaceBarKindDisabled, cfg.workspaceBarKind())
 
@@ -5325,7 +5325,7 @@ func configErrs(errors map[string]error) map[string]string {
 	return errs
 }
 
-func TestConfigLSPAttrs(t *testing.T) {
+func TestConfigLSPDiagnosticsAttrs(t *testing.T) {
 	def := idelsp.DefaultAttrSet()
 	with := func(overrides idelsp.AttrSet) idelsp.AttrSet {
 		ret := idelsp.DefaultAttrSet()
@@ -5339,10 +5339,10 @@ func TestConfigLSPAttrs(t *testing.T) {
 		wantErrs []string
 	}{
 		{name: "no config", cfg: nil, want: def},
-		{name: "no lsp attrs", cfg: map[string]any{"lsp": map[string]any{}}, want: def},
+		{name: "no lsp diagnostics_attrs", cfg: map[string]any{"lsp": map[string]any{}}, want: def},
 		{
 			name: "all severities",
-			cfg: map[string]any{"lsp": map[string]any{"attrs": map[string]any{
+			cfg: map[string]any{"lsp": map[string]any{"diagnostics_attrs": map[string]any{
 				"error":       map[string]any{"fg": "black", "bg": "red"},
 				"warning":     map[string]any{"fg": "black", "bg": "yellow", "flags": "bold"},
 				"information": map[string]any{"fg": "white", "bg": "navy"},
@@ -5363,7 +5363,7 @@ func TestConfigLSPAttrs(t *testing.T) {
 		},
 		{
 			name: "omitted severities keep their default",
-			cfg: map[string]any{"lsp": map[string]any{"attrs": map[string]any{
+			cfg: map[string]any{"lsp": map[string]any{"diagnostics_attrs": map[string]any{
 				"warning": map[string]any{"fg": "black", "bg": "yellow"},
 			}}},
 			want: with(idelsp.AttrSet{
@@ -5374,7 +5374,7 @@ func TestConfigLSPAttrs(t *testing.T) {
 		},
 		{
 			name: "an invalid entry is reported and skipped",
-			cfg: map[string]any{"lsp": map[string]any{"attrs": map[string]any{
+			cfg: map[string]any{"lsp": map[string]any{"diagnostics_attrs": map[string]any{
 				"error":       "red",
 				"warning":     map[string]any{"fg": "black", "bg": "yellow"},
 				"information": map[string]any{"flags": "sparkle"},
@@ -5384,19 +5384,19 @@ func TestConfigLSPAttrs(t *testing.T) {
 					Fg: term.ColorBlack, Bg: term.ColorYellow,
 				},
 			}),
-			wantErrs: []string{"lsp.attrs.error", "lsp.attrs.information"},
+			wantErrs: []string{"lsp.diagnostics_attrs.error", "lsp.diagnostics_attrs.information"},
 		},
 		{
-			name:     "attrs that is not a map",
-			cfg:      map[string]any{"lsp": map[string]any{"attrs": "red"}},
+			name:     "diagnostics_attrs that is not a map",
+			cfg:      map[string]any{"lsp": map[string]any{"diagnostics_attrs": "red"}},
 			want:     def,
-			wantErrs: []string{"lsp.attrs"},
+			wantErrs: []string{"lsp.diagnostics_attrs"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := ideConfig{cfg: tt.cfg, errors: map[string]error{}}
-			assert.Equal(t, tt.want, cfg.lspAttrs())
+			assert.Equal(t, tt.want, cfg.lspDiagnosticsAttrs())
 			assert.ElementsMatch(t, tt.wantErrs, slices.Collect(maps.Keys(cfg.errors)))
 		})
 	}
