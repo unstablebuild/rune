@@ -1479,6 +1479,37 @@ func metaOptionLabel(m keymeta.Meta) string {
 	return " " + strings.ToLower(m.Name()) + " "
 }
 
+// metaPromptMessage explains the <meta> choices offered to editor on goos.
+// It names the desktop that competes for the keys: on Windows the Windows
+// key chords, elsewhere the Super chords of Linux desktops.
+func metaPromptMessage(goos, editor string) string {
+	msg := "## Choose your `<meta>` key\n\n" +
+		"Rune keeps its own commands, such as windows, tabs, workspaces and " +
+		"pickers, on one `<meta>` layer. Your editor and terminal keep their " +
+		"own keys, and they still get every key first.\n\n"
+	switch {
+	case goos == "windows" && editor == editorEmacs:
+		msg += "Emacs already uses Alt as its Meta. Windows reserves many " +
+			"Windows key chords, alone or with Alt or Ctrl, such as `L`, `D` " +
+			"or the arrows. Pick **alt+super** or **ctrl+super**, whichever " +
+			"clashes least with the Windows shortcuts you use.\n\n"
+	case goos == "windows":
+		msg += "Windows reserves most Windows key chords, such as the digits, " +
+			"`L`, `D` or the arrows, so **alt** is the default: Rune then " +
+			"takes the Alt chords your editor leaves free.\n\n"
+	case editor == editorEmacs:
+		msg += "Emacs already uses Alt as its Meta. Many Linux desktops grab " +
+			"Super with the digits, `L` or the arrows, so if yours does, pick " +
+			"**ctrl+super** or **alt+super** to move Rune out of their way.\n\n"
+	default:
+		msg += "Many Linux desktops grab Super with the digits, `L` or the " +
+			"arrows. If yours does, pick **alt**: Rune then takes the Alt " +
+			"chords your editor leaves free.\n\n"
+	}
+	return msg + "You can change this later with `gui.meta_key` in your config.\n\n" +
+		"**Which key should `<meta>` be?**"
+}
+
 func (b *bootstrapHandler) openMetaPrompt() {
 	metas := b.metaOptions()
 	labels := make([]string, len(metas))
@@ -1487,24 +1518,9 @@ func (b *bootstrapHandler) openMetaPrompt() {
 		labels[i] = metaOptionLabel(m)
 		keys[i] = term.KeyComb{Ch: rune(strings.TrimSpace(labels[i])[0])}
 	}
-	msg := "## Choose your `<meta>` key\n\n" +
-		"Rune keeps its own commands, such as windows, tabs, workspaces and " +
-		"pickers, on one `<meta>` layer. Your editor and terminal keep their " +
-		"own keys, and they still get every key first.\n\n"
-	if b.chosenEditor == editorEmacs {
-		msg += "Emacs already uses Alt as its Meta. Many Linux desktops grab " +
-			"Super with the digits, `L` or the arrows, so if yours does, pick " +
-			"**ctrl+super** or **alt+super** to move Rune out of their way.\n\n"
-	} else {
-		msg += "Many Linux desktops grab Super with the digits, `L` or the " +
-			"arrows. If yours does, pick **alt**: Rune then takes the Alt " +
-			"chords your editor leaves free.\n\n"
-	}
-	msg += "You can change this later with `gui.meta_key` in your config.\n\n" +
-		"**Which key should `<meta>` be?**"
 	guard := b.promptGuard()
 	b.prompt(
-		msg,
+		metaPromptMessage(b.hostOS(), b.chosenEditor),
 		labels,
 		keys,
 		sdkhandler.FuncPromptHandler(

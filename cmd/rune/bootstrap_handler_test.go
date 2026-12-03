@@ -1343,3 +1343,40 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	require.NoError(t, err)
 	return u
 }
+
+func TestMetaPromptMessage(t *testing.T) {
+	for _, tc := range []struct {
+		goos, editor string
+		contains     []string
+		excludes     []string
+	}{
+		{
+			goos: "linux", editor: editorStandard,
+			contains: []string{"Linux desktops", "**alt**"},
+		},
+		{
+			goos: "linux", editor: editorEmacs,
+			contains: []string{"Linux desktops", "**ctrl+super**", "**alt+super**"},
+		},
+		{
+			goos: "windows", editor: editorVim,
+			contains: []string{"Windows key chords", "**alt** is the default"},
+			excludes: []string{"Linux"},
+		},
+		{
+			goos: "windows", editor: editorEmacs,
+			contains: []string{"Windows key chords", "**alt+super**", "**ctrl+super**"},
+			excludes: []string{"Linux"},
+		},
+	} {
+		t.Run(tc.goos+"/"+tc.editor, func(t *testing.T) {
+			msg := metaPromptMessage(tc.goos, tc.editor)
+			for _, s := range tc.contains {
+				require.Contains(t, msg, s)
+			}
+			for _, s := range tc.excludes {
+				require.NotContains(t, msg, s)
+			}
+		})
+	}
+}
