@@ -25,21 +25,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// makeLinkFixture makes the versions v1 and v2, each holding a file naming
-// it, and returns their dirs and the path of a link to them.
-func makeLinkFixture(t *testing.T) (v1, v2, link string) {
+// linkFixture is a link to swap between the versions v1 and v2, each
+// holding a file naming it, and the aside path to stage the swap at.
+type linkFixture struct {
+	v1, v2, link, aside string
+}
+
+func makeLinkFixture(t *testing.T) linkFixture {
 	t.Helper()
 	dir := t.TempDir()
-	v1 = filepath.Join(dir, "pkg", "go", "v1")
-	v2 = filepath.Join(dir, "pkg", "go", "v2")
-	for _, v := range []string{v1, v2} {
+	f := linkFixture{
+		v1:    filepath.Join(dir, "pkg", "go", "v1"),
+		v2:    filepath.Join(dir, "pkg", "go", "v2"),
+		link:  filepath.Join(dir, "lib", "go"),
+		aside: filepath.Join(dir, "libswap", "go"),
+	}
+	for _, v := range []string{f.v1, f.v2} {
 		require.NoError(t, os.MkdirAll(v, 0o755))
 		require.NoError(t, os.WriteFile(
 			filepath.Join(v, "version"), []byte(filepath.Base(v)), 0o644))
 	}
-	link = filepath.Join(dir, "lib", "go")
-	require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
-	return v1, v2, link
+	require.NoError(t, os.MkdirAll(filepath.Dir(f.link), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(f.aside), 0o755))
+	return f
+}
+
+func (f linkFixture) swap(target string) error {
+	return swapDirLink(target, f.link, f.aside)
 }
 
 // assertLinksTo checks every way the package manager and the grammar
@@ -54,9 +66,12 @@ func assertLinksTo(t *testing.T, link, target string) {
 	require.NoError(t, err)
 	assert.Equal(t, target, readlink)
 
+	// The temp dir may itself be below a symlink, such as /var on macOS.
+	wantResolved, err := filepath.EvalSymlinks(target)
+	require.NoError(t, err)
 	resolved, err := filepath.EvalSymlinks(filepath.Join(link, "version"))
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(target, "version"), resolved)
+	assert.Equal(t, filepath.Join(wantResolved, "version"), resolved)
 
 	linkInfo, err := os.Stat(link)
 	require.NoError(t, err)
@@ -65,12 +80,20 @@ func assertLinksTo(t *testing.T, link, target string) {
 	assert.True(t, os.SameFile(linkInfo, targetInfo))
 }
 
-func assertNoLeftovers(t *testing.T, link string) {
+// assertNoLeftovers checks that the swap left nothing staged and created
+// nothing next to the link.
+func assertNoLeftovers(t *testing.T, f linkFixture) {
 	t.Helper()
-	for _, suffix := range []string{tmpLinkSuffix, oldLinkSuffix} {
-		_, err := os.Lstat(link + suffix)
-		assert.True(t, os.IsNotExist(err), "no leftover %s link", suffix)
+	staged, err := os.ReadDir(filepath.Dir(f.aside))
+	require.NoError(t, err)
+	assert.Empty(t, staged)
+	libEntries, err := os.ReadDir(filepath.Dir(f.link))
+	require.NoError(t, err)
+	var names []string
+	for _, e := range libEntries {
+		names = append(names, e.Name())
 	}
+	assert.Equal(t, []string{filepath.Base(f.link)}, names)
 }
 
 func TestSwapDirLink(t *testing.T) {
@@ -86,16 +109,16 @@ func TestSwapDirLink(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			v1, v2, link := makeLinkFixture(t)
-			dirs := map[string]string{"v1": v1, "v2": v2}
+			f := makeLinkFixture(t)
+			dirs := map[string]string{"v1": f.v1, "v2": f.v2}
 			if tt.before != "" {
-				require.NoError(t, swapDirLink(dirs[tt.before], link))
+				require.NoError(t, f.swap(dirs[tt.before]))
 			}
 
-			require.NoError(t, swapDirLink(dirs[tt.target], link))
+			require.NoError(t, f.swap(dirs[tt.target]))
 
-			assertLinksTo(t, link, dirs[tt.target])
-			assertNoLeftovers(t, link)
+			assertLinksTo(t, f.link, dirs[tt.target])
+			assertNoLeftovers(t, f)
 			for _, v := range dirs {
 				_, err := os.Stat(filepath.Join(v, "version"))
 				assert.NoError(t, err, "replacing the link keeps %s", v)
@@ -106,25 +129,25 @@ func TestSwapDirLink(t *testing.T) {
 
 func TestSwapDirLinkRemoveAllKeepsTarget(t *testing.T) {
 	t.Parallel()
-	v1, _, link := makeLinkFixture(t)
-	require.NoError(t, swapDirLink(v1, link))
+	f := makeLinkFixture(t)
+	require.NoError(t, f.swap(f.v1))
 
-	require.NoError(t, os.RemoveAll(link))
+	require.NoError(t, os.RemoveAll(f.link))
 
-	_, err := os.Lstat(link)
+	_, err := os.Lstat(f.link)
 	assert.True(t, os.IsNotExist(err), "the link is removed")
-	_, err = os.Stat(filepath.Join(v1, "version"))
+	_, err = os.Stat(filepath.Join(f.v1, "version"))
 	assert.NoError(t, err, "removing the link keeps its target")
 }
 
 func TestReplaceDirLinkFailureKeepsLink(t *testing.T) {
 	t.Parallel()
-	v1, _, link := makeLinkFixture(t)
-	require.NoError(t, swapDirLink(v1, link))
+	f := makeLinkFixture(t)
+	require.NoError(t, f.swap(f.v1))
 
-	err := replaceDirLink(link+tmpLinkSuffix, link)
+	err := replaceDirLink(f.aside+tmpLinkSuffix, f.link, f.aside+oldLinkSuffix)
 
 	require.Error(t, err, "there is no new link to put in place")
-	assertLinksTo(t, link, v1)
-	assertNoLeftovers(t, link)
+	assertLinksTo(t, f.link, f.v1)
+	assertNoLeftovers(t, f)
 }

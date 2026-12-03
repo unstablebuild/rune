@@ -26,8 +26,8 @@ func createDirLink(target, link string) error {
 }
 
 // replaceDirLink renames newLink over link, so readers of link see the old
-// target or the new one, never a missing link. When it fails, link is left
-// as it was.
-func replaceDirLink(newLink, link string) error {
+// target or the new one, never a missing link, and old is never used. When
+// it fails, link is left as it was.
+func replaceDirLink(newLink, link, _ string) error {
 	return os.Rename(newLink, link)
 }

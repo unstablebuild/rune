@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -53,6 +54,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/markdown"
+	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/idepkg/idepkgtest"
 	"unstable.build/rune/internal/ide/idepkg/pkgtrust"
 	"unstable.build/rune/internal/localstorage"
@@ -771,6 +773,46 @@ func TestInstallPackageVersionRelativeDataDir(t *testing.T) {
 	assert.Equal(t, release.Version("1"), version)
 }
 
+func TestLinkLibVersionConcurrentSwaps(t *testing.T) {
+	m, _, _, datadir := newTestManager(t, idepkgtest.MakePackages(), idepkgtest.MakeBundles())
+	versions := []release.Version{"1", "2"}
+	for _, v := range versions {
+		require.NoError(t, os.MkdirAll(makePackageVersionDirname(datadir, "go", v), 0o755))
+	}
+
+	const swaps = 50
+	errs := make(chan error, len(versions)*swaps)
+	var wg sync.WaitGroup
+	for _, v := range versions {
+		wg.Add(1)
+		go debug.CapturePanicReport(func() {
+			defer wg.Done()
+			for range swaps {
+				errs <- m.linkLibVersion("go", v)
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	target, err := os.Readlink(makePackageLibDirname(datadir, "go"))
+	require.NoError(t, err)
+	assert.Contains(t, []string{
+		makePackageVersionDirname(datadir, "go", "1"),
+		makePackageVersionDirname(datadir, "go", "2"),
+	}, target)
+	staged, err := os.ReadDir(makeLibSwapDirname(datadir))
+	require.NoError(t, err)
+	assert.Empty(t, staged)
+	libEntries, err := os.ReadDir(makeLibDirname(datadir))
+	require.NoError(t, err)
+	require.Len(t, libEntries, 1, "nothing is staged in lib/")
+	assert.Equal(t, "go", libEntries[0].Name())
+}
+
 func TestPackageVersionInUse(t *testing.T) {
 	t.Parallel()
 	t.Run("returns installed package version in use", func(t *testing.T) {
@@ -1361,6 +1403,15 @@ type mockWindow struct{}
 
 func (m *mockWindow) WindowID() uint64 { return 0 }
 
+// failingListStorage is a storage whose listing always fails.
+type failingListStorage struct {
+	storageapi.Service
+}
+
+func (failingListStorage) List(context.Context, []storageapi.Filter) (storageapi.Iterator, error) {
+	return nil, errors.New("storage unavailable")
+}
+
 // localScheme implements schemeapi.Scheme using os package functions for testing.
 type localScheme struct {
 	root string
@@ -1371,6 +1422,7 @@ func newLocalScheme(root string) *localScheme {
 }
 
 func (s *localScheme) resolve(path string) string {
+	path = workspaceapi.LocalPath(path)
 	if filepath.IsAbs(path) {
 		return path
 	}
@@ -1378,7 +1430,7 @@ func (s *localScheme) resolve(path string) string {
 }
 
 func (s *localScheme) URI(path string) (workspaceapi.URI, error) {
-	return workspaceapi.ParseURI("file://" + s.resolve(path))
+	return workspaceapi.FileURI(s.resolve(path))
 }
 
 func (s *localScheme) Root() string { return s.root }
@@ -1743,7 +1795,8 @@ func TestReconcile(t *testing.T) {
 		m, _, _, datadir, _ := newTestManagerWithStorage(t, pkgs, versions)
 		require.NoError(t, makePkgDirs(datadir))
 
-		tmpLink := filepath.Join(datadir, "lib", "go"+tmpLinkSuffix)
+		require.NoError(t, os.MkdirAll(makeLibSwapDirname(datadir), 0o755))
+		tmpLink := makePackageLibSwapName(datadir, "go") + tmpLinkSuffix
 		require.NoError(t, createDirLink(filepath.Join(datadir, "nonexistent"), tmpLink))
 
 		err := m.Reconcile(context.Background())
@@ -1756,11 +1809,23 @@ func TestReconcile(t *testing.T) {
 	t.Run("stale_old_link", func(t *testing.T) {
 		tests := []struct {
 			name        string
+			pkgID       string
 			linkPresent bool
 			wantTarget  string
 		}{
-			{name: "is put back when the link is missing", wantTarget: "1"},
-			{name: "is dropped when the link was replaced", linkPresent: true, wantTarget: "2"},
+			{name: "is put back when the link is missing", pkgID: "go", wantTarget: "1"},
+			{
+				name: "is dropped when the link was replaced", pkgID: "go",
+				linkPresent: true, wantTarget: "2",
+			},
+			{
+				name:  "of a nested package is put back when the link is missing",
+				pkgID: "github.com/owner/repo", wantTarget: "1",
+			},
+			{
+				name:  "of a nested package is dropped when the link was replaced",
+				pkgID: "github.com/owner/repo", linkPresent: true, wantTarget: "2",
+			},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -1768,13 +1833,16 @@ func TestReconcile(t *testing.T) {
 				m, _, _, datadir, _ := newTestManagerWithStorage(t,
 					idepkgtest.MakePackages(), idepkgtest.MakeBundles())
 				require.NoError(t, makePkgDirs(datadir))
-				v1 := makePackageVersionDirname(datadir, "go", "1")
-				v2 := makePackageVersionDirname(datadir, "go", "2")
+				require.NoError(t, os.MkdirAll(makeLibSwapDirname(datadir), 0o755))
+				v1 := makePackageVersionDirname(datadir, tt.pkgID, "1")
+				v2 := makePackageVersionDirname(datadir, tt.pkgID, "2")
 				require.NoError(t, os.MkdirAll(v1, 0o755))
 				require.NoError(t, os.MkdirAll(v2, 0o755))
-				link := makePackageLibDirname(datadir, "go")
-				require.NoError(t, createDirLink(v1, link+oldLinkSuffix))
+				oldLink := makePackageLibSwapName(datadir, tt.pkgID) + oldLinkSuffix
+				require.NoError(t, createDirLink(v1, oldLink))
+				link := makePackageLibDirname(datadir, tt.pkgID)
 				if tt.linkPresent {
+					require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
 					require.NoError(t, createDirLink(v2, link))
 				}
 
@@ -1782,12 +1850,82 @@ func TestReconcile(t *testing.T) {
 
 				target, err := os.Readlink(link)
 				require.NoError(t, err)
-				assert.Equal(t, makePackageVersionDirname(datadir, "go", release.Version(tt.wantTarget)), target)
-				_, err = os.Lstat(link + oldLinkSuffix)
+				assert.Equal(t, makePackageVersionDirname(datadir, tt.pkgID,
+					release.Version(tt.wantTarget)), target)
+				_, err = os.Lstat(oldLink)
 				assert.True(t, os.IsNotExist(err))
 				_, err = os.Stat(v1)
 				assert.NoError(t, err, "the version the old link named is kept")
 			})
+		}
+	})
+
+	t.Run("stale_old_link_is_put_back_when_storage_fails", func(t *testing.T) {
+		t.Parallel()
+		temp := t.TempDir()
+		m := NewManager(idepkgtest.NewNotifications(t),
+			idepkgtest.NewReleaseManager(idepkgtest.MakePackages(), idepkgtest.MakeBundles()),
+			failingListStorage{storagestub.NewInMemoryService()}, idepkgtest.TrustStore(),
+			newLocalScheme(temp), temp, filepath.Join(temp, "config.yaml"),
+			newAllowingPrompter(), syncTick, term.NopInterrupter())
+		require.NoError(t, os.MkdirAll(makeLibSwapDirname(temp), 0o755))
+		v1 := makePackageVersionDirname(temp, "go", "1")
+		require.NoError(t, os.MkdirAll(v1, 0o755))
+		require.NoError(t, createDirLink(v1, makePackageLibSwapName(temp, "go")+oldLinkSuffix))
+
+		require.Error(t, m.Reconcile(context.Background()))
+
+		target, err := os.Readlink(makePackageLibDirname(temp, "go"))
+		require.NoError(t, err)
+		assert.Equal(t, v1, target)
+	})
+
+	t.Run("staged_link_named_out_of_lib_is_dropped", func(t *testing.T) {
+		t.Parallel()
+		m, _, _, datadir, _ := newTestManagerWithStorage(t,
+			idepkgtest.MakePackages(), idepkgtest.MakeBundles())
+		require.NoError(t, makePkgDirs(datadir))
+		require.NoError(t, os.MkdirAll(makeLibSwapDirname(datadir), 0o755))
+		v1 := makePackageVersionDirname(datadir, "go", "1")
+		require.NoError(t, os.MkdirAll(v1, 0o755))
+		// %5C unescapes to a separator on Windows only, so this name climbs
+		// out of lib/ there and is a plain file name in lib/ elsewhere.
+		staged := filepath.Join(makeLibSwapDirname(datadir), "..%5Cescaped"+oldLinkSuffix)
+		require.NoError(t, createDirLink(v1, staged))
+
+		require.NoError(t, m.Reconcile(context.Background()))
+
+		_, err := os.Lstat(staged)
+		assert.True(t, os.IsNotExist(err), "the staged link is consumed")
+		_, err = os.Lstat(filepath.Join(datadir, "escaped"))
+		assert.True(t, os.IsNotExist(err), "nothing is linked outside lib/")
+	})
+
+	t.Run("packages named like staged links are kept", func(t *testing.T) {
+		t.Parallel()
+		ids := []string{"go", "go" + oldLinkSuffix, "go" + tmpLinkSuffix}
+		pkgs := idepkgtest.MakePackages()
+		var bundles [][]release.Bundle
+		for _, id := range ids {
+			bundles = append(bundles, []release.Bundle{{Package: id, Version: "1"}})
+		}
+		m, _, rm, datadir, _ := newTestManagerWithStorage(t, pkgs,
+			idepkgtest.MakeBundles(bundles...))
+		for _, id := range ids {
+			rm.SetTarball(id, idepkgtest.MakeTarball(t, map[string]string{
+				"lib/highlights.scm": id,
+			}))
+			require.NoError(t, m.InstallPackageVersion(context.Background(), id, "1",
+				repl.NopProgressWriter()))
+		}
+
+		require.NoError(t, m.Reconcile(context.Background()))
+
+		for _, id := range ids {
+			got, err := os.ReadFile(filepath.Join(
+				makePackageLibDirname(datadir, id), "lib", "highlights.scm"))
+			require.NoError(t, err, "lib/%s is kept", id)
+			assert.Equal(t, id, string(got))
 		}
 	})
 
@@ -2413,8 +2551,14 @@ func TestCopyExecutablesAtomicSwap(t *testing.T) {
 
 	target := filepath.Join(dstDir, "ext")
 	require.NoError(t, os.WriteFile(target, []byte("old-binary"), 0o755))
-	oldInfo, err := os.Stat(target)
+	// On Windows, the FileInfo of os.Stat looks the file ID up only when
+	// os.SameFile needs it, which would be after the swap; that of an open
+	// file holds it already.
+	old, err := os.Open(target)
 	require.NoError(t, err)
+	oldInfo, err := old.Stat()
+	require.NoError(t, err)
+	require.NoError(t, old.Close())
 
 	files := []executableEntry{{Name: "bin/ext", Mode: 0o755}}
 	require.NoError(t, copyExecutables(files, srcDir, dstDir))
@@ -2425,7 +2569,9 @@ func TestCopyExecutablesAtomicSwap(t *testing.T) {
 
 	info, err := os.Stat(target)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+	}
 
 	assert.False(t, os.SameFile(oldInfo, info),
 		"executable should be swapped via rename, not truncated in place")

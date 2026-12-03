@@ -47,11 +47,10 @@ func createDirLink(target, link string) error {
 }
 
 // replaceDirLink renames newLink over link. Windows cannot rename a
-// directory over another, so an existing link is moved aside first and put
+// directory over another, so an existing link is moved to old first and put
 // back when newLink cannot take its place: readers may briefly find link
 // missing, but a failure leaves it as it was.
-func replaceDirLink(newLink, link string) error {
-	old := link + oldLinkSuffix
+func replaceDirLink(newLink, link, old string) error {
 	_ = os.Remove(old)
 	if err := os.Rename(link, old); err != nil {
 		if !os.IsNotExist(err) {

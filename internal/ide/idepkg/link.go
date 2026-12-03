@@ -29,16 +29,20 @@ const (
 )
 
 // swapDirLink points link at target, an absolute directory path,
-// replacing whatever link already names. When it fails, link is left as it
-// was. A crash midway leaves link<tmpLinkSuffix> or link<oldLinkSuffix>
-// behind for Reconcile.
-func swapDirLink(target, link string) error {
-	tmpLink := link + tmpLinkSuffix
+// replacing whatever link already names. The new link is made at
+// aside<tmpLinkSuffix> and, where the platform needs it, the old one is
+// moved to aside<oldLinkSuffix>; aside must be on the volume of link and
+// outside the tree of links it belongs to, so that no name staged at it
+// can be another link.
+// When it fails, link is left as it was. A crash midway leaves those
+// staged links behind for Reconcile.
+func swapDirLink(target, link, aside string) error {
+	tmpLink := aside + tmpLinkSuffix
 	_ = os.Remove(tmpLink)
 	if err := createDirLink(target, tmpLink); err != nil {
 		return fmt.Errorf("link lib dir: %w", err)
 	}
-	if err := replaceDirLink(tmpLink, link); err != nil {
+	if err := replaceDirLink(tmpLink, link, aside+oldLinkSuffix); err != nil {
 		_ = os.Remove(tmpLink)
 		return fmt.Errorf("replace lib link: %w", err)
 	}
