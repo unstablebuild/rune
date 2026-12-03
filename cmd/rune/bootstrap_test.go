@@ -390,19 +390,13 @@ func (f *fakeBootstrapPrompter) Prompt(message string, options []string, binding
 }
 
 func TestBootstrapPromptProgression(t *testing.T) {
-	for _, tc := range []struct {
-		goos   string
-		askAlt bool
-	}{
-		{"darwin", true},
-		{"windows", false},
-	} {
-		t.Run(tc.goos, func(t *testing.T) {
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		t.Run(goos, func(t *testing.T) {
 			prompter := &fakeBootstrapPrompter{}
 			b := &bootstrapHandler{
 				prompter:     prompter,
 				publishEvent: func(term.Event) bool { return true },
-				goos:         tc.goos,
+				goos:         goos,
 			}
 
 			b.openWelcomePrompt()
@@ -419,8 +413,8 @@ func TestBootstrapPromptProgression(t *testing.T) {
 			prompter.prompts[1].handler.OnSelect(0, optStandard)
 			require.Equal(t, editorStandard, b.chosenEditor)
 
-			if tc.askAlt {
-				require.Len(t, prompter.prompts, 3)
+			require.Len(t, prompter.prompts, 3)
+			if goos == "darwin" {
 				altPrompt := prompter.prompts[2]
 				require.Contains(t, altPrompt.message, "## Choose your Alt/Option (\u2325) key")
 				require.Equal(t, []string{optAltRight, optAltLeft, optAltNone}, altPrompt.options)
@@ -430,8 +424,16 @@ func TestBootstrapPromptProgression(t *testing.T) {
 				require.Equal(t, gui.AltModifierLeft, b.chosenAltModifier)
 				require.Len(t, prompter.prompts, 4)
 			} else {
-				require.Len(t, prompter.prompts, 3, "only macOS asks for the Option key")
 				require.Equal(t, gui.AltModifierNone, b.chosenAltModifier)
+				if len(keymeta.Options(goos, editorStandard)) > 1 {
+					metaPrompt := prompter.prompts[2]
+					require.Contains(t, metaPrompt.message, "## Choose your `<meta>` key")
+					alt := slices.Index(metaPrompt.options, " alt ")
+					require.NotEqual(t, -1, alt)
+					metaPrompt.handler.OnSelect(alt, metaPrompt.options[alt])
+					require.Equal(t, keymeta.Alt, b.chosenMeta)
+					require.Len(t, prompter.prompts, 4)
+				}
 			}
 
 			telPrompt := prompter.prompts[len(prompter.prompts)-1]
