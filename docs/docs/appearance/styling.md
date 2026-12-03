@@ -1032,7 +1032,7 @@ how a change applies depends on the key:
 | Keys | How they apply |
 | --- | --- |
 | Window frames, the scroll bar and window bar, tab bar colors and images, the command prompt frame, dialogs, the editor status bar, notifications, the program status inbox, the quick menu, the wallpaper, themes and sounds. Rune Agent's status bar and composer. | Save the config, or run `configreload`, which also reads again an image you overwrote at the same path. Either updates every open workspace in place. See [Appearance keys](../config.md#appearance-keys). |
-| Code colors, the gutter, the end-of-file hatch, search matches, the command prompt list, dirty-tab colors, tab icons, dimming, `frame`, the terminal program bar, and Rune Agent's messages. | Run `workspacereload`. |
+| Code colors, the gutter, the end-of-file hatch, search matches, diagnostic highlights, the command prompt list, dirty-tab colors, tab icons, dimming, `frame`, the terminal program bar, and Rune Agent's messages. | Run `workspacereload`. |
 | Fonts and cell spacing, the workspace bar, `notifications.auto_close`, and every animation. | Restart Rune, or open a fresh process with `guiwindownew`. |
 
 Some GUI settings also have commands that change them for the current
@@ -1898,6 +1898,49 @@ config["editor"]["vim"]["search_attr"] = {"fg": "black", "bg": "teal", "flags": 
 ```
 
 <Shot name="search-custom" alt="The same matches in bold black on teal" />
+
+## Diagnostics
+
+`lsp.diagnostics_attrs` sets the highlight of each severity of language server
+diagnostic. By default Rune sets only a background, `red` for errors,
+`yellow` for warnings, `blue` for information and `gray` for hints, and the
+text keeps its syntax color. On a theme with light `red`, `yellow` or `blue`
+colors that leaves light text on a light background. Give those severities a
+foreground that reads on them instead of darkening the theme's colors, which
+would also dim every other place they are used as text:
+
+```yaml tab
+lsp:
+  diagnostics_attrs:
+    error: {fg: black, bg: red}
+    warning: {fg: black, bg: yellow}
+    information: {fg: black, bg: blue}
+    hint: {bg: gray}
+```
+
+```python tab
+config.setdefault("lsp", {})["diagnostics_attrs"] = {
+    "error": {"fg": "black", "bg": "red"},
+    "warning": {"fg": "black", "bg": "yellow"},
+    "information": {"fg": "black", "bg": "blue"},
+    "hint": {"bg": "gray"},
+}
+```
+
+| Key | Diagnostics |
+| --- | --- |
+| `error` | Errors. |
+| `warning` | Warnings. |
+| `information` | Information. |
+| `hint` | Hints. |
+
+Every key is optional, and a severity you leave out keeps its default. An
+entry replaces the default of its severity as a whole, so one that sets only
+`fg` drops the default background. An entry that is not a valid
+[attribute](#attributes) is reported as a config error and skipped, and the
+others still apply. The gutter glyph of each severity is `lsp.icons`.
+Compiler optimizer diagnostics, such as inlining and escape analysis, keep
+their own colors.
 
 ## Command prompt
 

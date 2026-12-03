@@ -3130,6 +3130,7 @@ func (h *workspaceManagerHandler) buildExtensions(
 		Config:           lspConfig(cfg),
 		ScheduleNextTick: cfg.scheduleNextTick,
 		Icons:            cfg.lspIcons(),
+		Attrs:            cfg.lspDiagnosticsAttrs(),
 	}
 	// Resolve the workspace root once, expanding ~ on the workspace host so
 	// the LSP/DAP managers agree with the RootURI the language extensions
