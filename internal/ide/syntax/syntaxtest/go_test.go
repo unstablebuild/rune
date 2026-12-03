@@ -929,6 +929,48 @@ func TestTreeHighlightsMissingHighlightsFile(t *testing.T) {
 	goleak.VerifyNone(t)
 }
 
+func TestInstalledGrammarHighlightsIntegration(t *testing.T) {
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	grammar := grammarfixture.PackageFiles(t, filepath.Join(wd, "go"))
+	pkgs := grammarfixture.NewPackages(t, map[string][]string{"go": {"1", "2"}})
+	file, err := workspaceapi.ParseURI("memory:///main.go")
+	require.NoError(t, err)
+
+	steps := []struct {
+		version  string
+		switchTo func()
+	}{
+		{version: "1", switchTo: func() { pkgs.Install(t, "go", "1", grammar) }},
+		{version: "2", switchTo: func() { pkgs.Install(t, "go", "2", grammar) }},
+		{version: "1", switchTo: func() { pkgs.Use(t, "go", "1") }},
+	}
+	for _, step := range steps {
+		step.switchTo()
+		// Both versions hold the same grammar, so only the path the link
+		// resolves to tells which one the parser loads.
+		var parsers []string
+		for _, f := range pkgs.Files(t, "go") {
+			if filepath.Base(f) == treesitter.ParserFilename {
+				resolved, err := filepath.EvalSymlinks(f)
+				require.NoError(t, err)
+				parsers = append(parsers, resolved)
+			}
+		}
+		require.Len(t, parsers, 1)
+		assert.True(t, strings.HasSuffix(filepath.ToSlash(parsers[0]),
+			"/pkg/go/"+step.version+"/"+treesitter.ParserFilename), parsers[0])
+
+		parser := treesitter.NewParser(nil, pkgs, workspaceapi.URI{})
+		it, err := parser.Highlight(file, "package main\n\nfunc main() {}\n")
+		require.NoError(t, err)
+		highlights, err := iterator.ToSlice(context.Background(), it)
+		_ = it.Close()
+		require.NoError(t, err, "version %s", step.version)
+		assert.NotEmpty(t, highlights, "version %s", step.version)
+	}
+}
+
 func TestTreeHighlightsIntegration(t *testing.T) {
 	var wg sync.WaitGroup
 	ready := func(context.Context) error {

@@ -1,0 +1,92 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: windows-2025 build
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-build
+
+      # The Makefile assumes a unix host, so call go build directly, with
+      # cgo where the Makefile uses it (the runner's MinGW gcc): rune, with
+      # the GUI's tag, and extension_rtc. runectl and xsandbox are unix-only
+      # development tools.
+      - name: Build binaries
+        shell: bash
+        run: |
+          CGO_ENABLED=1 go build -tags=ebitensinglethread -o bin/ ./cmd/rune
+          CGO_ENABLED=1 go build -o bin/ ./cmd/extension_rtc
+          CGO_ENABLED=0 go build -o bin/ $(go list ./cmd/... |
+            grep -vE '/cmd/(rune|extension_rtc|runectl|xsandbox)(/|$)')
+
+      - name: Smoke test the built binary
+        shell: bash
+        run: ./bin/rune.exe --version
+
+  test:
+    name: windows-2025 test
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-build
+
+      # Only the suites that pass on Windows so far: the package manager,
+      # whose lib links are junctions there, less the tests of unix modes
+      # and extension entrypoints; and a Go grammar installed and switched
+      # through those junctions, whose DLL is loaded to parse and
+      # highlight. The other syntax suites stay out: they need the memory
+      # scheme, whose MkdirAll does not terminate on Windows paths.
+      #
+      # A missing fixture skips the grammar test and a renamed test matches
+      # nothing, so either fails the job rather than passing it unseen.
+      - name: Test the package manager and the Go grammar
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+          KNOWN_FAILURES: >-
+            TestInstallPackageVersionNonUTF8PAXXattr
+            TestVerifyExtensionEntrypoint
+            TestVerifyExtensionEntrypointEmbeddedSigners
+            TestVerifyExtensionEntrypointAfterUpgrade
+          REQUIRED: >-
+            TestSwapDirLink
+            TestReplaceDirLinkFailureKeepsLink
+            TestReconcile
+            TestLinkLibVersionConcurrentSwaps
+            TestInstalledGrammarHighlightsIntegration
+        run: |
+          alt() { echo "$1" | tr ' ' '|'; }
+          {
+            go test -race -count=1 -v -skip "^($(alt "$KNOWN_FAILURES"))\$" \
+              ./internal/ide/idepkg/
+            go test -race -count=1 -v -run '^TestInstalledGrammarHighlightsIntegration$' \
+              ./internal/ide/syntax/syntaxtest/
+          } | tee test.log
+          for name in $REQUIRED; do
+            if grep -E -- "^ *--- SKIP: $name( |/)" test.log; then
+              echo "::error::$name was skipped" >&2
+              exit 1
+            fi
+            if ! grep -q -- "^--- PASS: $name " test.log; then
+              echo "::error::$name did not pass" >&2
+              exit 1
+            fi
+          done
