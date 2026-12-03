@@ -125,6 +125,7 @@ func (p *Prompt) makeManualComponent(
 		Fg: term.ColorSilver,
 		Bg: term.ColorGray,
 	}
+	cfg = cfg.OnBackground(attr.Bg)
 	markdown, err := markdown.NewWithConfig(str, cfg)
 	if err != nil || p.config.NoMarkdown {
 		// this could be either a programmer error or

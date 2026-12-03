@@ -186,7 +186,7 @@ type Config struct {
 // It implements semanticapi.LSP and textapi.EventHandler.
 type Manager struct {
 	cfg           Config
-	evs           chan textapi.Event
+	evs           chan queuedEvent
 	mu            sync.Mutex
 	tokenSeq      int64
 	rootURI       string
@@ -206,6 +206,14 @@ type Manager struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	log           *slog.Logger
+}
+
+// queuedEvent is an editor event, or the files a rename moved when
+// renames is set. They share one queue so servers hear of them in the
+// order they happened.
+type queuedEvent struct {
+	ev      textapi.Event
+	renames []semanticapi.FileRename
 }
 
 // tokenFor returns existing if non-nil, or generates a new
@@ -271,7 +279,7 @@ func New(
 		pullTimers:    make(map[string]*time.Timer),
 		ctx:           ctx,
 		cancel:        cancel,
-		evs:           make(chan textapi.Event, eventsBufferSize),
+		evs:           make(chan queuedEvent, eventsBufferSize),
 	}
 	go debug.CapturePanicReport(func() {
 		ret.handleEvs()
@@ -320,8 +328,27 @@ func (m *Manager) Handle(
 	_ context.Context, ev textapi.Event,
 ) bool {
 	m.log.Debug("received event", "type", ev.Type, "file", ev.URI)
+	return m.enqueue(queuedEvent{ev: ev})
+}
+
+// FilesRenamed tells the servers, as workspace/didRenameFiles, that
+// files or directories were renamed or moved, in order with the events
+// given to Handle. Like Handle, it returns once the renames are queued
+// rather than waiting for the servers, and it drops them once the
+// Manager is closed. Unlike DidRenameFiles, it only logs the servers'
+// failures.
+func (m *Manager) FilesRenamed(renames []semanticapi.FileRename) {
+	if len(renames) == 0 {
+		return
+	}
+	m.enqueue(queuedEvent{renames: renames})
+}
+
+// enqueue reports whether the Manager is closed, in which case qe is
+// dropped.
+func (m *Manager) enqueue(qe queuedEvent) bool {
 	select {
-	case m.evs <- ev:
+	case m.evs <- qe:
 		return false
 	case <-m.ctx.Done():
 		return true
@@ -336,13 +363,24 @@ func (m *Manager) handleEvs() {
 		select {
 		case <-m.ctx.Done():
 			return
-		case ev := <-m.evs:
-			err := m.handle(ev)
+		case qe := <-m.evs:
+			var err error
+			if qe.renames != nil {
+				err = m.handleRenames(qe.renames)
+			} else {
+				err = m.handle(qe.ev)
+			}
 			if err != nil {
 				m.log.Error("handle event", "error", err)
 			}
 		}
 	}
+}
+
+func (m *Manager) handleRenames(renames []semanticapi.FileRename) error {
+	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.EventHandleTimeout)
+	defer cancel()
+	return m.DidRenameFiles(ctx, semanticapi.RenameFilesParams{Files: renames})
 }
 
 func (m *Manager) handle(ev textapi.Event) error {
@@ -1075,7 +1113,8 @@ func (m *Manager) installRestarted(key serverKey, old, restarted *langServer) bo
 // when their URI is contained in key.rootURI, or when they live outside
 // the workspace root entirely (no root can ever contain them, so the
 // first same-language server claims them); the rest stay in
-// pendingOpens for a future server init.
+// pendingOpens for a future server init. It then adopts the open files
+// the new server now owns.
 func (m *Manager) sendPendingOpens(key serverKey, srv server) {
 	m.mu.Lock()
 	var opens []textapi.Event
@@ -1113,6 +1152,47 @@ func (m *Manager) sendPendingOpens(key serverKey, srv server) {
 					Text:       f.content,
 				},
 			})
+	}
+	m.adoptOpenFiles(ctx, key, srv)
+}
+
+// adoptOpenFiles moves to srv the open files of its language that its
+// root contains but that a broader server took because the root had no
+// server when they opened. Requests for them already route to srv,
+// which would otherwise never see their didOpen, while the broader
+// server kept diagnosing them under its own project's settings.
+func (m *Manager) adoptOpenFiles(ctx context.Context, key serverKey, srv server) {
+	type adoption struct {
+		from server
+		open semanticapi.TextDocumentItem
+	}
+	m.mu.Lock()
+	var adopted []adoption
+	for uri, f := range m.files {
+		owner := f.serverKey
+		if owner == key || owner.languageID != key.languageID || !rootContains(key.rootURI, uri) {
+			continue
+		}
+		if rootContains(owner.rootURI, uri) && len(owner.rootURI) > len(key.rootURI) {
+			continue
+		}
+		f.serverKey = key
+		adopted = append(adopted, adoption{
+			from: m.servers[owner],
+			open: semanticapi.TextDocumentItem{
+				URI: f.docID.URI, LanguageID: f.languageID, Version: f.version, Text: f.content,
+			},
+		})
+	}
+	m.mu.Unlock()
+
+	for _, a := range adopted {
+		if a.from != nil {
+			_ = a.from.notify(ctx, "textDocument/didClose", semanticapi.DidCloseTextDocumentParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: a.open.URI},
+			})
+		}
+		_ = srv.notify(ctx, "textDocument/didOpen", semanticapi.DidOpenTextDocumentParams{TextDocument: a.open})
 	}
 }
 

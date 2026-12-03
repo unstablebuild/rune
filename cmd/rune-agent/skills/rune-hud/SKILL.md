@@ -9,7 +9,9 @@ description: >
   instead of a frame, for a smoother or more modern look), scroll bars,
   command prompts, editor
   and agent status-bar layouts, the quick menu, prompt buttons, wallpaper (an
-  image, or a shader for gradients, grids, textures and animated backgrounds),
+  image, a shader for gradients, grids, textures and animated backgrounds, or
+  a shader that draws a logo or picture with effects such as a shimmer, glow,
+  ripple or tint),
   the app icon and sounds. Discover the configuration, stage a new version of
   the theme, check it in a private Rune instance with rune_gui and inspect the
   result yourself, then add it as the last entry of the user's config include
@@ -65,6 +67,10 @@ run diagnostic commands or provide screenshots you can capture yourself.
   config surface: `workspace.wallpaper_shader` with a `.kage` file you write
   as a theme asset. Follow "Wallpaper" below. Writing the shader is asset
   work, not a change to Rune.
+- Effects on a logo, figure or photo (a shimmer, glow, ripple, tint, duotone
+  or glitch), and a figure over a gradient or texture, are a supported config
+  surface too: a wallpaper shader that reads the images the config hands it.
+  Follow "Images in a shader" below.
 
 ## Checking your work
 Take a baseline screenshot before editing, and another after each revision.
@@ -218,6 +224,7 @@ hud/<theme>/
   manifest.yaml
   wallpaper.png
   wallpaper.kage
+  textures/<name>.png                    (more images for the shader)
   sources/<name>.png, <name>.prompt.txt
   sounds/<cue>.wav
 etc/hud-<theme>-v<N>/
@@ -242,19 +249,25 @@ would need percent-encoding in a `file://` URI.
    values are `file:///absolute/path.png` or `https://...`, with no `~` and no
    `$VARS`, except `$RUNE_DATADIR` in a `file://` URI, as in
    `file://$RUNE_DATADIR/etc/hud-<theme>-v1/frame/normal/topleft.png`.
-   `workspace.wallpaper_image` and `gui.app_icon` are the exceptions: they
-   take a plain path, which may use `~` and environment variables.
+   `workspace.wallpaper_image`, the `images` of `workspace.wallpaper_shader`
+   and `gui.app_icon` are the exceptions: they take a plain path, which may
+   use `~` and environment variables.
 2. **Overwrite an image in place only if a key under Checking your work names
    it.** Rune caches images by URI for 24 hours by default, but
    screenshots read those images again, so you can overwrite them while you
    iterate on a staged version. Once the user's config selects a version,
    leave it alone: make the next change in a new `etc/hud-<theme>-v<N>/`
    directory and keep the previous one for rollback.
-   - The wallpaper and the app icon are not cached: overwrite them in place.
+   - The wallpaper, the shader's images and the app icon are not cached:
+     overwrite them in place.
 3. **Formats:** PNG with alpha is preferred. JPEG, GIF and WebP also load, except
-   for the wallpaper, which must be a PNG. Each side is at most 8192 px.
+   for the wallpaper and the shader's images, which must be PNGs. Each side is
+   at most 8192 px.
 4. **Images are drawn as they are.** Attrs, dimming, b&w and the theme do not
    tint them, so bake the colours in.
+   - The images a wallpaper shader reads are the exception: the shader can
+     recolour them from uniforms, so one white figure on transparent pixels
+     serves both states, tinted per state.
    - A theme is two matched states, normal and focused. Each has one
      background, a colour and optionally a panel image, and every sprite set
      of that state is painted against it: frames, scroll bar, status bars,
@@ -425,6 +438,9 @@ bevels, buttons, the scroll bar and icons.
   cross the editor or chat component's outer bounds.
 - Wallpaper: remove the background to alpha too, so the window's background
   shows around the figure. Don't paint a backdrop behind it or fade its edges.
+- A picture a shader draws: also leave out the glow, shadow, grain or colour
+  the shader adds, and resize it to the size it shows at (see "Images in a
+  shader"). Textures must tile seamlessly.
 
 ## Wallpaper
 The wallpaper fills every window with nothing open: an empty tile, or the
@@ -439,6 +455,8 @@ gets there:
 | A plain colour | `browser.window_manager.background_attr` and `focus_background_attr`. No wallpaper key. |
 | A figure, logo or emblem on that colour | `workspace.wallpaper_image`: a PNG with a transparent background and `fit: contain`. Its transparent pixels show the window's background, so there is nothing to match and no edge to fade. |
 | Anything that covers the whole window: a gradient, a grid, dots, lines, noise, a texture, a vignette or a glow, or anything animated | `workspace.wallpaper_shader`: a shader the GPU runs for every pixel of the window. |
+| A figure, logo or photo with an effect or motion: a shimmer, glow, ripple, tint, duotone or glitch | `workspace.wallpaper_image` for the picture, and a `workspace.wallpaper_shader` that reads it and draws it with the effect. See "Images in a shader". |
+| A figure over a gradient, grid or texture | The same: one shader draws the background and the figure over it. |
 
 Never use a whole-window PNG for any of the looks in the last row. Windows
 come in every shape: `cover` crops the picture, `fill` stretches it, its edges
@@ -446,9 +464,10 @@ would have to fade into the background, and it cannot move. A shader is
 computed at each window's size, so a gradient spans the window, a grid keeps
 its spacing at any size and an animation loops.
 
-A shader and an image don't stack: while `wallpaper_shader` is set,
-`wallpaper_image` doesn't show. When the brief wants a figure over a
-gradient, ask which of the two matters more.
+A shader draws the whole window, so while `wallpaper_shader` is set,
+`wallpaper_image` shows only where the shader draws it. Rune hands the image
+to the shader, and a shader that doesn't read it hides it. When the brief
+wants a figure over a gradient, write one shader that draws both.
 
 ### Shader wallpapers
 A shader is a theme asset like a sprite: a text file you write,
@@ -622,6 +641,126 @@ Animate with care:
 - Capture an animation twice, a few seconds apart, and compare. Zoom into a
   crop of a gradient and look for bands.
 
+### Images in a shader
+A shader can draw pictures: a logo that shimmers, a photo in duotone, a
+figure that ripples or glows, a figure over a gradient. Kage cannot open
+files, so Rune hands the shader up to four images, `imageSrc0` to
+`imageSrc3`:
+
+```yaml
+workspace:
+  wallpaper_image: $RUNE_DATADIR/hud/<theme>/wallpaper.png
+  wallpaper_shader:
+    shader: $RUNE_DATADIR/hud/<theme>/wallpaper.kage
+    duration: 30s
+    images:
+      imageSrc1: $RUNE_DATADIR/hud/<theme>/textures/paper.png
+    uniforms: {Scale: 0.5, Grain: 0.15, Ink: "#d34728", Top: "#0f1011", Bottom: "#171922"}
+  focus_wallpaper_image: $RUNE_DATADIR/hud/<theme>/wallpaper.png
+  focus_wallpaper_shader:
+    shader: $RUNE_DATADIR/hud/<theme>/wallpaper.kage
+    duration: 30s
+    images:
+      imageSrc1: $RUNE_DATADIR/hud/<theme>/textures/paper.png
+    uniforms: {Scale: 0.5, Grain: 0.15, Ink: "#e8603e", Top: "#191a1b", Bottom: "#21232c"}
+```
+
+- `imageSrc0` is the picture of `wallpaper_image`. `images` sets
+  `imageSrc1` to `imageSrc3`, and can replace `imageSrc0`; `""` leaves an
+  input without an image.
+- The focused state inherits nothing: `focus_wallpaper_shader` reads
+  `focus_wallpaper_image` as `imageSrc0`, and its own `images` alone. Decide
+  which images each state needs, which may differ, and set them in both
+  sections, as you set `uniforms` in both.
+- Paths are plain, like `wallpaper_image`'s. Rune reads the images at each
+  load, so overwrite them in place while you iterate.
+- An input other than `imageSrc0` to `imageSrc3`, an image that doesn't load
+  and an image given to an input the shader doesn't read are config errors.
+
+**What the shader sees:**
+- Each image as it is, at its own size. `imageSrc0Size()` is its size in
+  pixels, and `imageSrc0At(p)` its premultiplied colour at `p`, a position
+  in the image's own pixels from its top-left corner, transparent outside
+  the image. Map `dstPos.xy` to `p`; don't use `srcPos` for images.
+- An input without an image is one transparent pixel: the maths never
+  divides by zero, and nothing shows.
+- The shader lays the images out. The `width`, `height` and `fit` of
+  `wallpaper_image` don't apply to it: put the layout in uniforms, such as
+  `Scale`, and set them in config.
+- `imageSrc0At` reads the nearest pixel, so a scaled image stair-steps
+  unless the shader blends the four nearest, as `at0` below does. Kage
+  cannot pass an image to a function, so write one such function per input
+  you scale: `at1` reads `imageSrc1At`.
+- Composite premultiplied colours: `figure + base*(1-figure.a)`. To recolour
+  a figure, use its alpha alone: `Ink*shape`.
+
+**Make every image close to the size it shows at.** The shader reads at most
+the four pixels nearest a point, so it cannot average a large image down:
+shrunk to less than half its size, an image turns grainy and flickers once it
+moves, and enlarged past twice its size, it blurs. Measure the size it shows
+at on a `rune_gui` screenshot, which is in device pixels, twice the logical
+ones on a high-density display: a figure in half of a window 1600 px wide
+wants to be about 800 px wide. Resize the source to that before the shader
+sees it, `magick in.png -filter Lanczos -resize 800x out.png`, rather than
+scaling it down in the shader. Tile textures at their own size.
+
+**Example: a figure over a grained gradient**, in `Ink`, centred in `Scale`
+of the window, with a band of light passing over it once a loop. `imageSrc1`
+is a seamless paper texture:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var Progress float
+var Scale float
+var Grain float
+var Ink vec4
+var Top vec4
+var Bottom vec4
+
+// at0 returns imageSrc0 at p, in its pixels, blending the four nearest.
+func at0(p vec2) vec4 {
+	p -= 0.5
+	f := fract(p)
+	p = floor(p) + 0.5
+	top := mix(imageSrc0At(p), imageSrc0At(p+vec2(1, 0)), f.x)
+	bottom := mix(imageSrc0At(p+vec2(0, 1)), imageSrc0At(p+vec2(1, 1)), f.x)
+	return mix(top, bottom, f.y)
+}
+
+// contain maps a window pixel to the pixel of an image of size centred in
+// the window, as large as fits in Scale of it. Use max for cover.
+func contain(p, size vec2) vec2 {
+	scale := min(Resolution.x*Scale/size.x, Resolution.y*Scale/size.y)
+	return (p-Resolution/2)/scale + size/2
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	paper := imageSrc1At(mod(dstPos.xy, imageSrc1Size()))
+	base := mix(Top, Bottom, dstPos.y/Resolution.y)
+	base = vec4(base.rgb*(1-Grain*(1-paper.r)), base.a)
+	shape := at0(contain(dstPos.xy, imageSrc0Size())).a
+	band := 1 - smoothstep(0, 0.08, abs(dstPos.x/Resolution.x-(Progress*1.4-0.2)))
+	figure := mix(Ink, vec4(1), band*0.4) * shape
+	return figure + base*(1-figure.a)
+}
+```
+
+The band starts and ends off the window, so the loop is seamless.
+
+**Checking it**, besides the checks above:
+- A capture without the figure: the shader doesn't read `imageSrc0`, which is
+  no error, or the image didn't load, which a notification reports.
+- Crop the figure's edges at 4× or more. Stair-steps mean it's read without
+  blending; a dark or light fringe means colour maths that ignores the
+  alpha.
+- Compare the figure's crisp edges with the source at 1×: grain or blur
+  means it's far from the size it shows at, so resize the source.
+- Capture the focused state too: it reads only its own images.
+
 ## Surfaces
 Abbreviations:
 - **L**: the scroll bar outset `left`.
@@ -691,7 +830,7 @@ Abbreviations:
 | Quick menu | `gui.quick_menu[i].sprite` | `idle` `hover` `pressed` | square, each side as wide as 4 text columns | contain |
 | Wallpaper | `workspace.wallpaper_image` | a path, or `{path, width, height, fit}` | `width`/`height` in cells or `N%`, default 60% | `contain` (default), `cover` or `fill` |
 | Focused wallpaper | `workspace.focus_wallpaper_image` | same as the wallpaper | same | same |
-| Shader wallpaper | `workspace.wallpaper_shader`, `workspace.focus_wallpaper_shader` | a built-in (`gradient`, `inferno`) or a `.kage` path, or `{shader, uniforms, duration, fps, animate, seed, under_frame}` | the whole window, frame included unless `under_frame` is `false` | computed at the window's size; replaces `wallpaper_image` |
+| Shader wallpaper | `workspace.wallpaper_shader`, `workspace.focus_wallpaper_shader` | a built-in (`gradient`, `inferno`) or a `.kage` path, or `{shader, uniforms, images, duration, fps, animate, seed, under_frame}` | the whole window, frame included unless `under_frame` is `false` | computed at the window's size; draws `wallpaper_image` only by reading it as `imageSrc0` |
 | App icon | `gui.app_icon` | a path | none: a square image, 256 px or larger | `contain`, centered on a transparent square |
 
 ### Floating-only styling

@@ -383,6 +383,7 @@ func newCommandEventHandler(
 	ret.p = w.Interrupter(ctx)
 	ret.o = w.ResourceOpener(ctx)
 	ret.wm = w.WindowManager(ctx)
+	ret.planEditor = planEditor{events: ed, o: ret.o, wm: ret.wm}
 	// Wrap Notifications so every Notify call fans out to configured
 	// Notification hooks. The wrapper is purely observational; the
 	// hook return value is ignored.
@@ -664,6 +665,7 @@ type aiEditorHandler struct {
 	config         configedit.Config
 	skillRegistry  *skills.SkillRegistry
 	plansDir       string
+	planEditor     agentools.PlanEditor
 	browserDir     string
 	userDataDir    string
 	imagesDir      string
@@ -1699,7 +1701,7 @@ func (h *aiEditorHandler) startChat(
 	prompter := &tuiPrompter{chat: syncComp}
 	askUser := agentools.NewAskUser(prompter)
 	requestSkill := agentools.NewRequestSkill(prompter)
-	exitPlan := agentools.NewExitPlan(h.plansDir, prompter)
+	exitPlan := agentools.NewExitPlan(h.plansDir, prompter, h.planEditor)
 	if h.generatePlanPath != nil {
 		exitPlan.GeneratePlanPath = h.generatePlanPath
 	}
@@ -2156,7 +2158,9 @@ func (h *aiEditorHandler) wrapDialogueHandler(
 		if ev.Ch == 'c' && ev.Mod == term.ModCtrl {
 			// An open '#' completion band owns Ctrl-C: it dismisses the
 			// band without cancelling the in-flight completion request.
-			completing := comp.completionOpen()
+			// So does a prompt answered in the compose input, where it
+			// goes back to the prompt's options, which the turn awaits.
+			completing := comp.completionOpen() || comp.answeringPrompt()
 			// Let the dialogue handler dismiss any active prompt first.
 			// Otherwise the prompt UI would stay visible while only the
 			// underlying completion context is cancelled.

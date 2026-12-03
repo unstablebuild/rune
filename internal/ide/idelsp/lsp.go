@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1312,13 +1313,18 @@ func (m *Manager) WorkspaceSymbol(
 	return merged, errors.Join(errs...)
 }
 
-// ExecuteCommand broadcasts to all servers, returns
-// first non-empty result.
+// ExecuteCommand sends the command to the servers whose
+// executeCommandProvider advertises it and returns the first non-null
+// result. When no server advertises the command it is broadcast to all
+// servers instead, since some servers accept commands they do not list.
+// A server that is not sent the command cannot contribute an error. The
+// joined errors of the servers it was sent to are returned only when
+// none of them answered with a non-null result.
 func (m *Manager) ExecuteCommand(
 	ctx context.Context,
 	params semanticapi.ExecuteCommandParams,
 ) (string, error) {
-	servers := m.allServers()
+	servers := commandServers(m.allServers(), params.Command)
 	var errs []error
 	for _, srv := range servers {
 		p := params
@@ -1336,18 +1342,52 @@ func (m *Manager) ExecuteCommand(
 	return "", errors.Join(errs...)
 }
 
+// commandServers narrows servers to those advertising command, or
+// returns all of them when none does.
+func commandServers(servers []server, command string) []server {
+	var advertising []server
+	for _, srv := range servers {
+		if p := srv.initResult().Capabilities.ExecuteCommandProvider; p != nil &&
+			slices.Contains(p.Commands, command) {
+			advertising = append(advertising, srv)
+		}
+	}
+	if len(advertising) == 0 {
+		return servers
+	}
+	return advertising
+}
+
 // serversForID returns the running servers targeted by an escape-hatch
-// request. When id is empty, all servers are returned. Otherwise only
-// servers whose name matches id are returned (there may be more than
-// one when the same backend is rooted at several project roots).
+// request. When id is empty, all servers are returned. Otherwise id is
+// a server name or language id, optionally followed by "@<rootURI>" to
+// target the server of one project root; without a root there may be
+// several matches, one per root. A language id reaches a multi-server
+// through its primary backend, whose name depends on whether alternate
+// commands are configured.
 func (m *Manager) serversForID(id string) []server {
 	all := m.allServers()
 	if id == "" {
 		return all
 	}
+	matches := func(srv server, id string) bool {
+		return srv.name() == id || srv.config().id == id
+	}
 	var matched []server
 	for _, srv := range all {
-		if srv.name() == id {
+		if matches(srv, id) {
+			matched = append(matched, srv)
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	name, root, ok := strings.Cut(id, "@")
+	if !ok {
+		return nil
+	}
+	for _, srv := range all {
+		if matches(srv, name) && srv.key().rootURI == root {
 			matched = append(matched, srv)
 		}
 	}
@@ -1359,7 +1399,9 @@ func (m *Manager) serversForID(id string) []server {
 // literal JSON null when every server answers with null. A successful
 // call always returns a non-nil RawMessage. It is the escape hatch for
 // LSP extensions such as rust-analyzer's experimental/* and
-// rust-analyzer/* requests.
+// rust-analyzer/* requests. ServerID is a server name or language id,
+// optionally suffixed with "@<rootURI>" to reach only that root's
+// server.
 func (m *Manager) ExecuteRequest(
 	ctx context.Context,
 	params semanticapi.ExecuteRequestParams,

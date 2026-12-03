@@ -127,6 +127,72 @@ func TestHarnessDrawsNodesOnTheGPU(t *testing.T) {
 
 func channel(v float64) uint8 { return uint8(v*255 + 0.5) }
 
+func TestHarnessReadsResourcesAtTheirOwnSize(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	red := color.RGBA{R: 0xff, A: 0xff}
+	blue := color.RGBA{B: 0xff, A: 0xff}
+	// 2x3, red at its top-left pixel and blue below it.
+	pic := image.NewRGBA(image.Rect(0, 0, 2, 3))
+	pic.SetRGBA(0, 0, red)
+	pic.SetRGBA(0, 1, blue)
+	resource := gshader.Resource(pic, term.NewImageID(), 1)
+	program := func(body string) *gshader.Program {
+		return gshader.MustProgram("resources.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+
+			"func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\t"+body+"\n}\n"))
+	}
+	tests := []struct {
+		name string
+		sh   gshader.Shader
+		at   image.Point
+		want color.RGBA
+	}{
+		{
+			name: "in its own pixels",
+			sh:   gshader.Generator(program("return imageSrc1At(dstPos.xy)"), nil, gshader.Resource(nil, 1, 1), resource),
+			at:   image.Pt(0, 1), want: blue,
+		},
+		{
+			name: "transparent outside it",
+			sh:   gshader.Generator(program("return imageSrc1At(dstPos.xy)"), nil, gshader.Resource(nil, 1, 1), resource),
+			at:   image.Pt(2, 0), want: color.RGBA{},
+		},
+		{
+			name: "with its size, and a pixel for an empty one",
+			sh: gshader.Generator(program("return vec4(imageSrc0Size(), imageSrc1Size()) / 16"), nil,
+				gshader.Resource(nil, 1, 1), resource),
+			at: image.Pt(5, 5), want: color.RGBA{R: 16, G: 16, B: 32, A: 48},
+		},
+		{
+			name: "beside an input the size of the run",
+			sh: shaderFunc(func() gshader.Node {
+				return gshader.Run(program("return imageSrc0At(srcPos) + imageSrc1At(srcPos)"), nil, solid(term.ColorBlue).Shade(0, 1, nil), resource)
+			}),
+			at: image.Pt(0, 0), want: color.RGBA{R: 0xff, B: 0xff, A: 0xff},
+		},
+		{
+			name: "beside an input the size of the run, past the resource",
+			sh: shaderFunc(func() gshader.Node {
+				return gshader.Run(program("return imageSrc0At(srcPos) + imageSrc1At(srcPos)"), nil, solid(term.ColorBlue).Shade(0, 1, nil), resource)
+			}),
+			at: image.Pt(20, 20), want: blue,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := shaderdevicetest.New(t)
+			h.Theme.Resolve = func(term.Color) color.RGBA { return blue }
+			pixels, err := h.Render(tt.sh, 0, 1, image.Pt(8, 4))
+			require.NoError(t, err)
+			assertNear(t, tt.want, pixels.RGBAAt(tt.at.X, tt.at.Y))
+		})
+	}
+}
+
+// shaderFunc is a shader of the tree a function returns.
+type shaderFunc func() gshader.Node
+
+func (f shaderFunc) Shade(int, int, gshader.Node) gshader.Node { return f() }
+
 func assertNear(t *testing.T, want, got color.RGBA, msgAndArgs ...any) {
 	t.Helper()
 	for _, d := range []int{

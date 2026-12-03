@@ -1509,7 +1509,7 @@ func TestE2ECtrlCDismissesFreeFormPrompt(t *testing.T) {
 				"hi",
 				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
 				"   ┌───────────────────────────────┐    ",
-				"   │Ali▐                           │    ",
+				"   │▐                              │    ",
 				"   └───────────────────────────────┘    ",
 			),
 		},
@@ -1531,19 +1531,33 @@ func TestE2ECtrlCDismissesRequiresInputPrompt(t *testing.T) {
 	handlertest.RunHandlerSequence(t, h, frameWidth, frameHeight, []handlertest.SequenceTestCase{
 		{
 			// Enter selects "Other" which has RequiresInput=true,
-			// switching the dialogue handler into PromptInputMode.
-			InputSequence: "<enter>",
+			// switching the dialogue handler into PromptInputMode,
+			// where the answer is typed into the compose input.
+			InputSequence: "<enter>wip",
 			Expected: frame(
-				"▐ype your feedback and press Enter to   ",
-				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
+				"Choice: Other (type below, Enter to     ",
+				"send, Ctrl-C to go back)                ",
+				blanks(), blanks(), blanks(), blanks(), blanks(),
+				"   ┌───────────────────────────────┐    ",
+				"   │wip▐                           │    ",
+				"   └───────────────────────────────┘    ",
+			),
+		},
+		{
+			// Ctrl-C in PromptInputMode goes back to the options.
+			InputSequence: "<c-c>",
+			Expected: frame(
+				"Choose                          [Choice]",
+				blanks(),
+				"> Other",
+				blanks(), blanks(), blanks(), blanks(),
 				"   ┌───────────────────────────────┐    ",
 				"   │                               │    ",
 				"   └───────────────────────────────┘    ",
 			),
 		},
 		{
-			// Ctrl-C in PromptInputMode must dismiss the whole
-			// prompt, not just exit text input.
+			// Ctrl-C on the options dismisses the prompt.
 			InputSequence: "<c-c>",
 			Expected: frame(
 				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
@@ -1551,6 +1565,54 @@ func TestE2ECtrlCDismissesRequiresInputPrompt(t *testing.T) {
 				"   │▐                              │    ",
 				"   └───────────────────────────────┘    ",
 			),
+		},
+	})
+}
+
+func TestE2ECtrlCGoesBackFromPlanFeedbackWithoutCancelingTheTurn(t *testing.T) {
+	h := newPromptHandler(t, promptHandlerOpts{
+		toolName: "exit_plan_mode",
+		toolArgs: mustJSON(t, map[string]any{"title": "Fix", "plan": "Fix it"}),
+	})
+	options := func(cursor string) string {
+		approve, feedback := "  Approve", "> Give feedback"
+		if cursor == "Approve" {
+			approve, feedback = "> Approve", "  Give feedback"
+		}
+		return frame(
+			"Plan ready for review             [Plan]",
+			blanks(),
+			approve,
+			"      Accept the plan and start implemen",
+			"      ting",
+			feedback,
+			"      Suggest changes to the plan",
+			"   ┌───────────────────────────────┐    ",
+			"   │                               │    ",
+			"   └───────────────────────────────┘    ",
+		)
+	}
+	handlertest.RunHandlerSequence(t, h, frameWidth, frameHeight, []handlertest.SequenceTestCase{
+		{InputSequence: "hi<enter>", Expected: options("Approve")},
+		{
+			InputSequence: "<down><enter>wip",
+			Expected: frame(
+				"hi",
+				"Fix it",
+				blanks(),
+				"Plan: Give feedback (type below, Enter",
+				"to send, Ctrl-C to go back)",
+				blanks(), blanks(),
+				"   ┌───────────────────────────────┐    ",
+				"   │wip▐                           │    ",
+				"   └───────────────────────────────┘    ",
+			),
+		},
+		{
+			// A cancelled turn would withdraw the prompt; going back
+			// leaves the turn waiting on it.
+			InputSequence: "<c-c>",
+			Expected:      options("Give feedback"),
 		},
 	})
 }

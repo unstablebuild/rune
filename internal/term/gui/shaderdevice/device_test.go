@@ -199,6 +199,16 @@ func TestDeviceErrors(t *testing.T) {
 		{name: "a huge area", size: image.Pt(2000, 1), tree: gshader.Source(), wantErr: "20000x20 pixels is larger than 16384x16384"},
 		{name: "an empty crop", size: area, tree: gshader.Crop(gshader.Source(), image.Rect(2, 2, 2, 3)), wantErr: "cannot render 0x20 pixels"},
 		{name: "a source with nothing to render it", size: area, src: &gshader.Snapshot{}, tree: gshader.Source(), wantIs: gshader.ErrUnsupported},
+		{
+			name: "a resource outside a run", size: area,
+			tree:    gshader.Crop(gshader.Resource(image.NewRGBA(image.Rect(0, 0, 2, 2)), 1, 1), image.Rect(0, 0, 1, 1)),
+			wantErr: "a resource is only an input of a run",
+		},
+		{
+			name: "a huge resource", size: area,
+			tree:    gshader.Run(blend, nil, gshader.Resource(image.NewRGBA(image.Rect(0, 0, 16385, 1)), 1, 1)),
+			wantErr: "16385x1 pixels is larger than 16384x16384",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -338,6 +348,7 @@ func TestDeviceRenderOutsideADraw(t *testing.T) {
 
 func TestDeviceEvaluatesEveryNode(t *testing.T) {
 	pic := image.NewRGBA(image.Rect(0, 0, 3, 5))
+	logo := image.NewRGBA(image.Rect(0, 0, 400, 7))
 	small := image.Rect(1, 1, 4, 3)
 	tests := []struct {
 		name       string
@@ -363,6 +374,21 @@ func TestDeviceEvaluatesEveryNode(t *testing.T) {
 			name:       "nested runs",
 			tree:       gshader.Run(blend, nil, gshader.Run(gen, tintRed), gshader.Run(gen, tintRed, gshader.Crop(gshader.Source(), small))),
 			wantPasses: 3,
+		},
+		{
+			name:       "resources of other sizes than the run and each other",
+			tree:       gshader.Run(blend, nil, gshader.Resource(pic, 1, 1), gshader.Resource(logo, 2, 1)),
+			wantPasses: 1,
+		},
+		{
+			name:       "a resource without pixels",
+			tree:       gshader.Run(blend, nil, gshader.Resource(nil, 1, 1), gshader.Resource(pic, 2, 1)),
+			wantPasses: 1,
+		},
+		{
+			name:       "a resource beside an input scaled to the run",
+			tree:       gshader.Run(blend, nil, gshader.Run(gen, tintRed, gshader.Crop(gshader.Source(), small)), gshader.Resource(logo, 1, 1)),
+			wantPasses: 2,
 		},
 	}
 	for _, tt := range tests {
@@ -527,6 +553,7 @@ func TestDeviceSkipsInputsAProgramDoesNotRead(t *testing.T) {
 		{name: "the source of a generator", tree: gshader.Run(gen, tintRed, gshader.Source()), wantPasses: 1},
 		{name: "a run", tree: gshader.Run(gen, tintRed, gshader.Run(gen, tintRed)), wantPasses: 1},
 		{name: "a picture", tree: gshader.Run(gen, tintRed, gshader.Picture(pic, 1, 1, term.ImageFitFill)), wantPasses: 1},
+		{name: "a resource", tree: gshader.Run(gen, tintRed, gshader.Resource(pic, 1, 1)), wantPasses: 1},
 		{
 			name:       "an input that only gives the run its size",
 			tree:       gshader.Run(gen, tintRed, gshader.Crop(gshader.Source(), small)),
@@ -540,6 +567,13 @@ func TestDeviceSkipsInputsAProgramDoesNotRead(t *testing.T) {
 			wantPasses:  2,
 			wantUploads: 1,
 			wantScratch: 2,
+		},
+		{
+			name:        "a resource it reads is uploaded, and never scaled",
+			tree:        gshader.Run(blend, nil, gshader.Run(gen, tintRed), gshader.Resource(pic, 1, 1)),
+			wantPasses:  2,
+			wantUploads: 1,
+			wantScratch: 1,
 		},
 	}
 	for _, tt := range tests {
@@ -579,6 +613,18 @@ func TestDeviceUploadsPicturesOnce(t *testing.T) {
 		render(t, d, 4, area, gshader.Picture(gpu.Src, gpu.ID, gpu.Version, term.ImageFitFill))
 	})
 	assert.Equal(t, 2, d.stats.uploads, "a rendering is drawn from the GPU")
+
+	frame(t, d, px, black, func() {
+		render(t, d, 5, area, gshader.Picture(pic, id, 3, term.ImageFitFill))
+		render(t, d, 6, area, gshader.Run(blend, nil, gshader.Resource(pic, id, 3)))
+	})
+	assert.Equal(t, 3, d.stats.uploads, "a resource shares the pixels of the picture of its id")
+	renders := d.stats.renders
+	frame(t, d, px, black, func() {
+		render(t, d, 6, area, gshader.Run(blend, nil, gshader.Resource(pic, id, 3)))
+	})
+	assert.Equal(t, renders, d.stats.renders, "the rendering is reused")
+	assert.Contains(t, d.pictures, id, "a rendering that is reused keeps its resources")
 }
 
 func TestDeviceDefaults(t *testing.T) {

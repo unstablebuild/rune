@@ -351,12 +351,18 @@ func (h *Prompt) drawArgHint(w term.Writer, wrapWidth int) {
 	if !ok {
 		return
 	}
+	attr := h.config.ArgHintAttr
+	// SetCell replaces the whole cell, so without this the hint punches
+	// a hole in a themed prompt background.
+	if attr.Bg == term.ColorDefault {
+		attr.Bg = h.config.ElementAttr.Bg
+	}
 	x := pos.X
 	for _, ch := range hint {
 		if x >= wrapWidth {
 			return
 		}
-		w.SetCell(term.Coordinates{X: x, Y: pos.Y}, term.NewCell(ch, 1, h.config.ArgHintAttr))
+		w.SetCell(term.Coordinates{X: x, Y: pos.Y}, term.NewCell(ch, 1, attr))
 		x++
 	}
 }

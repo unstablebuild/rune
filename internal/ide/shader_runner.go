@@ -29,6 +29,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/component/shader/glslshader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
@@ -544,15 +545,20 @@ func (r *shaderRunner) runShader(s shader.Shader, fps int, duration time.Duratio
 	r.shader.Resize(r.width, r.height)
 }
 
+// captureOpenShaderCells keeps the screen as it shows for the open shader
+// to start from. It keeps nothing unless the loading shader plays: only the
+// end of a load starts the open shader, and the capture costs a draw.
 func (r *shaderRunner) captureOpenShaderCells() {
-	if r.width <= 0 || r.height <= 0 || r.Handler == nil {
+	if !r.loading() || r.width <= 0 || r.height <= 0 || r.Handler == nil {
 		r.openShaderCells = nil
 		r.openShaderImages = nil
 		return
 	}
 	// Drawn as on screen, so that it draws its pictures rather than what
-	// it draws for writers without images.
-	ctx := cell.ContextWithPixelSize(context.Background(), r.pixelSize)
+	// it draws for writers without images, and the frames its shaders
+	// showed rather than their fallbacks: the device that rendered them is
+	// valid only during a draw, and this runs between draws.
+	ctx := gshader.ContextWithReplay(cell.ContextWithPixelSize(context.Background(), r.pixelSize))
 	buf := cell.NewBufferWriter(ctx, r.width, r.height)
 	_ = buf.Clear(term.Attributes{})
 	r.Handler.Draw(buf)
@@ -562,6 +568,12 @@ func (r *shaderRunner) captureOpenShaderCells() {
 
 func (r *shaderRunner) cancel() {
 	r.runShader(shader.Nop(), defaultShaderFPS, 100*time.Millisecond)
+}
+
+// loading reports whether the loading shader plays, from startLoading
+// until stopLoading.
+func (r *shaderRunner) loading() bool {
+	return r.loadingShaderInst != nil
 }
 
 // runInitShader runs the init shader, reporting false when there is none.
@@ -580,10 +592,14 @@ func (r *shaderRunner) runShutdownShader() {
 		r.shutdownShaderCfg.duration)
 }
 
+// startLoading plays the loading shader, unless it plays already: the
+// workspaces that open while others load share their transition.
 func (r *shaderRunner) startLoading() {
+	if r.loading() {
+		return
+	}
 	r.openShaderCells = nil
 	r.openShaderImages = nil
-	r.loadingShaderInst = nil
 	if r.loadingShaderCfg.shader == nil {
 		return
 	}
@@ -596,16 +612,19 @@ func (r *shaderRunner) startLoading() {
 	r.runShader(loading, r.loadingShaderCfg.fps, duration)
 }
 
+// stopLoading ends the loading shader with the open shader, from the
+// screen captureOpenShaderCells kept. It does nothing unless the loading
+// shader plays.
 func (r *shaderRunner) stopLoading() {
+	if !r.loading() {
+		return
+	}
 	openShaderCells := r.openShaderCells
 	openShaderImages := r.openShaderImages
 	r.openShaderCells = nil
 	r.openShaderImages = nil
 	loadingShaderInst := r.loadingShaderInst
 	r.loadingShaderInst = nil
-	if r.loadingShaderCfg.shader == nil {
-		return
-	}
 	if r.openShaderCfg.shader == nil {
 		r.cancel()
 		return

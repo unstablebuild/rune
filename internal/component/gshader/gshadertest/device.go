@@ -179,6 +179,8 @@ func format(b *strings.Builder, n gshader.Node, depth int) {
 		fmt.Fprintf(b, "Solid(%v)\n", n.Color)
 	case gshader.PictureNode:
 		fmt.Fprintf(b, "Picture(id=%d version=%d fit=%d)\n", n.ID, n.Version, n.Fit)
+	case gshader.ResourceNode:
+		fmt.Fprintf(b, "Resource(id=%d version=%d)\n", n.ID, n.Version)
 	case gshader.RunNode:
 		name := "<nil>"
 		if n.Program != nil {

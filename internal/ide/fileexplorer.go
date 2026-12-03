@@ -23,6 +23,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
@@ -32,6 +33,7 @@ import (
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
 	fileexplorercomp "unstable.build/rune/internal/component/fileexplorer"
+	"unstable.build/rune/internal/ide/idelsp/lspcmd"
 	"unstable.build/rune/internal/text"
 )
 
@@ -94,6 +96,10 @@ type fileExplorerHost interface {
 	OpenFile(uri workspaceapi.URI, win browser.Window) error
 	SetError(error)
 	FrameEnabled() bool
+	// FilesRenamed reports the renames and moves an applied change set
+	// performed, so language servers can update references to them. It
+	// must not block the event loop.
+	FilesRenamed(renames []semanticapi.FileRename)
 }
 
 type fileExplorerHandler struct {
@@ -637,9 +643,13 @@ func (h *fileExplorerHandler) openApplyPrompt(ops []fileexplorercomp.Operation) 
 			if option != yesOpt {
 				return
 			}
-			if _, err := h.comp.Flush(); err != nil {
+			cs, err := h.comp.Flush()
+			if err != nil {
 				h.host.SetError(err)
 				return
+			}
+			if renames := fileRenames(cs.Operations); len(renames) > 0 {
+				h.host.FilesRenamed(renames)
 			}
 			// A pending refresh queued while the user was
 			// editing has now been resolved; replay it so the
@@ -653,6 +663,23 @@ func (h *fileExplorerHandler) openApplyPrompt(ops []fileexplorercomp.Operation) 
 			return nil
 		}))
 	return nil
+}
+
+// fileRenames returns the renames and moves among ops as the file://
+// URIs language servers, which run on the workspace host, know the
+// files by.
+func fileRenames(ops []fileexplorercomp.Operation) []semanticapi.FileRename {
+	var renames []semanticapi.FileRename
+	for _, op := range ops {
+		if op.Type != fileexplorercomp.OpRename && op.Type != fileexplorercomp.OpMove {
+			continue
+		}
+		renames = append(renames, semanticapi.FileRename{
+			OldURI: lspcmd.URIToLSP(op.URI),
+			NewURI: lspcmd.URIToLSP(op.NewURI),
+		})
+	}
+	return renames
 }
 
 // confirmMessage renders the set of pending operations as a markdown
@@ -836,4 +863,8 @@ func (h exFileExplorerHost) SetError(err error) {
 
 func (h exFileExplorerHost) FrameEnabled() bool {
 	return h.ex.config.Frame
+}
+
+func (h exFileExplorerHost) FilesRenamed(renames []semanticapi.FileRename) {
+	h.ex.notifyFileRenames(renames)
 }

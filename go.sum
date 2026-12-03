@@ -513,8 +513,8 @@ github.com/unstablebuild/blue v1.85.2 h1:J2pBH6G1Y7twNU3CBuKsKZBGTDfqjFi/V9JUIYu
 github.com/unstablebuild/blue v1.85.2/go.mod h1:9yTwjlRwKO9rBPFiHCPb91jwM1GKf/+x5MJXS6tRN5I=
 github.com/unstablebuild/codesearch v1.4.0-ub.1 h1:ut6VtJjlZDatqoR/cg+x/ctYa4KXnWwwkuFM6wxz3pM=
 github.com/unstablebuild/codesearch v1.4.0-ub.1/go.mod h1:hKdpx7wOsvk2WLT/D6NLPxFeLT8jKCehZu21JpA2rIY=
-github.com/unstablebuild/ebiten/v2 v2.7.5-ub.37 h1:J2LyzOXNF2OSAaRcH/J8JV0iuSdVF7IYByC6Ra/rz6k=
-github.com/unstablebuild/ebiten/v2 v2.7.5-ub.37/go.mod h1:ktenNSafDcraZPupfeBBts/GZ9uP9oDbB4IXMJweNwk=
+github.com/unstablebuild/ebiten/v2 v2.7.5-ub.39 h1:hv4A5oq+6A8EU6+svky26vCp5MhXi4qvWJoa1PZRA7U=
+github.com/unstablebuild/ebiten/v2 v2.7.5-ub.39/go.mod h1:ktenNSafDcraZPupfeBBts/GZ9uP9oDbB4IXMJweNwk=
 github.com/unstablebuild/go-billy/v6 v6.0.0-ub.1 h1:pPmxLsBLNuZv+LWeytIcvwzxeUAMYzeY2MDKmSWXMTA=
 github.com/unstablebuild/go-billy/v6 v6.0.0-ub.1/go.mod h1:E3VhlS+AKkrq6ZNn1axE2/nDRJ87l1FJk9r5HT2vPX0=
 github.com/unstablebuild/go-git/v6 v6.0.1-ub.1 h1:xBomYWGQkSIm023lhJxu+F1uU4YjZlIZaKpnm+7nIak=
@@ -525,10 +525,10 @@ github.com/unstablebuild/notify v0.10.4 h1:AStjrILfwMmW8RxnN656wtnTTAtXodVdyWdoQ
 github.com/unstablebuild/notify v0.10.4/go.mod h1:Q1U21KXundJt7qEvc4z4fFtzuDTZOTrhvCIJDZp5SBk=
 github.com/unstablebuild/pty v1.3.1 h1:GQSjqGKSOkOCu+X/F5yFUSuwp7Fi08xXn28DcuXhu/k=
 github.com/unstablebuild/pty v1.3.1/go.mod h1:BpzWw5G39oyDqoJhusXyOiTk9/bsAblSD4Js9K462Pw=
-github.com/unstablebuild/rune-go-sdk v0.29.1 h1:DbaYtUDeE3UKagC+rA1gIYkY365ueVXuP4UKO4vyXIs=
-github.com/unstablebuild/rune-go-sdk v0.29.1/go.mod h1:EdlmGJky8A4aSdtCpEdf290Sxt0mk1XMQpAYXbAVsBU=
-github.com/unstablebuild/tcell/v3 v3.6.5 h1:ZokqnobK5xMQud8uqRI0PjcWWnlWb2zR5kyhrhMpuW4=
-github.com/unstablebuild/tcell/v3 v3.6.5/go.mod h1:nfcmtlSfOVfBq07+ZeP4vcEmBRMDgYnPV1Yo67gORvw=
+github.com/unstablebuild/rune-go-sdk v0.30.1 h1:hrQun0/yOiCNwQMsxBo4DY9WDDi0Uyh9WDES3zqrY1A=
+github.com/unstablebuild/rune-go-sdk v0.30.1/go.mod h1:EdlmGJky8A4aSdtCpEdf290Sxt0mk1XMQpAYXbAVsBU=
+github.com/unstablebuild/tcell/v3 v3.6.6 h1:ljrS4CiEDjoOO0EYreqU87V3PONvUETnEuLA/5wFLoU=
+github.com/unstablebuild/tcell/v3 v3.6.6/go.mod h1:nfcmtlSfOVfBq07+ZeP4vcEmBRMDgYnPV1Yo67gORvw=
 github.com/vishvananda/netns v0.0.0-20200728191858-db3c7e526aae/go.mod h1:DD4vA1DwXk04H54A1oHXtwZmA0grkVMdPxx/VGLCah0=
 github.com/vishvananda/netns v0.0.5 h1:DfiHV+j8bA32MFM7bfEunvT8IAqQ/NzSJHtcmW5zdEY=
 github.com/vishvananda/netns v0.0.5/go.mod h1:SpkAiCQRtJ6TvvxPnOSyH3BMl6unz3xZlaprSwhNNJM=

@@ -54,8 +54,8 @@ require (
 	github.com/unstablebuild/blue v1.85.2
 	github.com/unstablebuild/notify v0.10.4
 	github.com/unstablebuild/pty v1.3.1
-	github.com/unstablebuild/rune-go-sdk v0.29.1
-	github.com/unstablebuild/tcell/v3 v3.6.5
+	github.com/unstablebuild/rune-go-sdk v0.30.1
+	github.com/unstablebuild/tcell/v3 v3.6.6
 	github.com/yuin/goldmark v1.7.17
 	github.com/zalando/go-keyring v0.2.8
 	go.starlark.net v0.0.0-20260326113308-fadfc96def35
@@ -262,6 +262,6 @@ replace github.com/go-git/go-git/v6 => github.com/unstablebuild/go-git/v6 v6.0.1
 
 replace github.com/tree-sitter/go-tree-sitter => github.com/unstablebuild/go-tree-sitter v0.25.0-ub.3
 
-replace github.com/hajimehoshi/ebiten/v2 => github.com/unstablebuild/ebiten/v2 v2.7.5-ub.37
+replace github.com/hajimehoshi/ebiten/v2 => github.com/unstablebuild/ebiten/v2 v2.7.5-ub.39
 
 replace github.com/google/codesearch => github.com/unstablebuild/codesearch v1.4.0-ub.1

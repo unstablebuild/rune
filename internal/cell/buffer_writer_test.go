@@ -134,6 +134,48 @@ func TestBufferWriterSetCellKeepsBackground(t *testing.T) {
 		assert.Equal(t, term.NewCell('C', 1, term.Attributes{Fg: white, Bg: teal}), writer.RawCells()[pos.Y][pos.X])
 	})
 
+	for _, tt := range []struct {
+		name     string
+		existing term.AttrMask
+		written  term.Cell
+		want     term.AttrMask
+	}{
+		{
+			name:     "a blank cell keeps the background moved down",
+			existing: term.AttrVerticalRenderOffset,
+			written:  term.NewCell(' ', 1, term.Attributes{Attrs: term.AttrKeepBackground}),
+			want:     term.AttrVerticalRenderOffset,
+		},
+		{
+			name:     "an empty cell keeps the background moved up",
+			existing: term.AttrNegativeVerticalRenderOffset,
+			written:  term.NewCell(0, 1, term.Attributes{Attrs: term.AttrKeepBackground}),
+			want:     term.AttrNegativeVerticalRenderOffset,
+		},
+		{
+			name:     "a cell with text stays in its row",
+			existing: term.AttrVerticalRenderOffset,
+			written:  term.NewCell('x', 1, term.Attributes{Attrs: term.AttrKeepBackground}),
+		},
+		{
+			name:     "a blank cell moved its own way keeps its way",
+			existing: term.AttrVerticalRenderOffset,
+			written: term.NewCell(' ', 1, term.Attributes{
+				Attrs: term.AttrKeepBackground | term.AttrNegativeVerticalRenderOffset,
+			}),
+			want: term.AttrNegativeVerticalRenderOffset,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			writer := NewBufferWriter(context.Background(), 3, 3)
+			writer.SetCell(pos, term.NewCell('C', 1, term.Attributes{Bg: teal, Attrs: tt.existing}))
+			writer.SetCell(pos, tt.written)
+			got := writer.RawCells()[pos.Y][pos.X]
+			assert.Equal(t, teal, got.Bg)
+			assert.Equal(t, tt.want, got.Attrs)
+		})
+	}
+
 	t.Run("out of bounds", func(t *testing.T) {
 		writer := NewBufferWriter(context.Background(), 3, 3)
 		assert.NotPanics(t, func() { writer.SetCell(term.Coordinates{X: 3, Y: 3}, keep) })

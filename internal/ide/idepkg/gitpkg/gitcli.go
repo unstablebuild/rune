@@ -169,7 +169,7 @@ func runGit(ctx context.Context, gitBin, dir string, args ...string) (string, er
 	}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(gitenv.Sanitize(cmd.Environ()), "GIT_TERMINAL_PROMPT=0")
-	cmd.SysProcAttr = procattr.NewSession(true, false)
+	cmd.SysProcAttr = procattr.HideConsole(procattr.NewSession(true, false))
 	// git hands transfers to helpers (git-remote-https, ssh) that
 	// killing git alone would leave running.
 	cmd.Cancel = func() error { return procattr.KillGroup(cmd.Process) }

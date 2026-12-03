@@ -23,7 +23,6 @@ import (
 
 	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
-	"github.com/unstablebuild/rune-go-sdk/term"
 
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/text/textrpc"
@@ -80,52 +79,85 @@ func newAliasRun(
 // step runs on the event loop and dispatches steps until one of them
 // completes off-loop, one fails, or the alias is exhausted.
 func (r *aliasRun) step() {
-	e := r.ex
 	for {
 		next, ok := r.it.Next(r.ctx)
 		if !ok {
 			r.finish(r.it.Err())
 			return
 		}
-		w := &textrpc.Waiter{Ch: make(chan error, 1)}
-		stepCtx := textrpc.ContextWithWaiter(r.ctx, w)
+		if !r.dispatch(next, true) {
+			return
+		}
+	}
+}
 
-		var (
-			handled bool
-			err     error
-		)
-		alias, isStepAlias := e.aliasExpander.ResolveAlias(next.Name)
-		if isStepAlias {
-			// Expanded here rather than dispatched: the leaf dispatcher
-			// only resolves subscribed commands, and sharing ctx keeps
-			// the chain alive across nesting levels.
-			if r.stack[next.Name] {
-				err = fmt.Errorf("alias cycle through %q", next.Name)
-			} else if it, xerr := e.aliasExpander.ExpandAlias(
-				stepCtx, next, alias); xerr != nil {
-				err = xerr
-			} else {
-				child := newAliasRun(e, stepCtx, next.Name, it, r.stack, w, true)
-				child.step()
-				handled, err = child.handled, child.err
-			}
+// dispatch dispatches next and reports whether the run goes on to the
+// step after it rather than having detached or ended. Unless mayAwait
+// is false, a leaf step whose command the starting extensions of the
+// workspace may yet register parks the run until they do.
+func (r *aliasRun) dispatch(next textapi.Command, mayAwait bool) bool {
+	e := r.ex
+	w := &textrpc.Waiter{Ch: make(chan error, 1)}
+	stepCtx := textrpc.ContextWithWaiter(r.ctx, w)
+
+	var (
+		handled bool
+		err     error
+	)
+	alias, isStepAlias := e.aliasExpander.ResolveAlias(next.Name)
+	if isStepAlias {
+		// Expanded here rather than dispatched: the leaf dispatcher
+		// only resolves subscribed commands, and sharing ctx keeps
+		// the chain alive across nesting levels.
+		if r.stack[next.Name] {
+			err = fmt.Errorf("alias cycle through %q", next.Name)
+		} else if it, xerr := e.aliasExpander.ExpandAlias(
+			stepCtx, next, alias); xerr != nil {
+			err = xerr
 		} else {
-			handled, err = e.comp.DispatchCommand(stepCtx, next)
+			child := newAliasRun(e, stepCtx, next.Name, it, r.stack, w, true)
+			child.step()
+			handled, err = child.handled, child.err
 		}
-		// An error wins over the claim: a handler that failed will not
-		// report, so parking on its waiter would never end.
-		if err == nil && w.Claimed {
-			r.detach(next, w, isStepAlias)
-			return
-		}
-		if e.commandObserver != nil {
-			e.commandObserver.observeCommand(r.name, next.Name, next.Args, err)
-		}
-		if err != nil {
-			r.finish(fmt.Errorf("%s: %s", formatStep(next), err))
-			return
-		}
-		r.handled = r.handled || handled
+	} else if mayAwait && e.awaitsCommand(next.Name) {
+		r.park()
+		e.afterCommand(next.Name, func() {
+			if r.dispatch(next, false) {
+				r.step()
+			}
+		})
+		return false
+	} else {
+		handled, err = e.comp.DispatchCommand(stepCtx, next)
+	}
+	// An error wins over the claim: a handler that failed will not
+	// report, so parking on its waiter would never end.
+	if err == nil && w.Claimed {
+		r.detach(next, w, isStepAlias)
+		return false
+	}
+	if e.commandObserver != nil {
+		e.commandObserver.observeCommand(r.name, next.Name, next.Args, err)
+	}
+	if err != nil {
+		r.finish(fmt.Errorf("%s: %s", formatStep(next), err))
+		return false
+	}
+	r.handled = r.handled || handled
+	return true
+}
+
+// park has the run end off the event loop: it reports on its parent
+// waiter from now on, and holds the dispatch slot unless nested.
+func (r *aliasRun) park() {
+	r.detached = true
+	if r.parent != nil {
+		// This run can no longer answer synchronously. Claiming cascades
+		// outwards until the outermost run takes the dispatch slot.
+		r.parent.Claimed = true
+	}
+	if !r.nested {
+		r.ex.runInFlight = true
 	}
 }
 
@@ -137,16 +169,8 @@ func (r *aliasRun) detach(
 	step textapi.Command, w *textrpc.Waiter, isStepAlias bool,
 ) {
 	e := r.ex
-	r.detached = true
+	r.park()
 	r.pending = step
-	if r.parent != nil {
-		// This run can no longer answer synchronously. Claiming cascades
-		// outwards until the outermost run takes the dispatch slot.
-		r.parent.Claimed = true
-	}
-	if !r.nested {
-		e.runInFlight = r
-	}
 	timeout := e.stepWaitTimeout
 	go debug.CapturePanicReport(func() {
 		var expired <-chan time.Time
@@ -204,11 +228,6 @@ func (r *aliasRun) finish(err error) {
 	if r.nested {
 		return
 	}
-	e.runInFlight = nil
+	e.runInFlight = false
 	e.drainRunQueue()
-	if e.exit && e.publishEvent != nil {
-		// Handle already returned for the keystroke that asked to quit,
-		// so nothing would observe e.exit without a new event.
-		e.publishEvent(term.Event{Type: term.EventNone})
-	}
 }
