@@ -42,6 +42,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
+	"unstable.build/rune/cmd/rune-agent/hooks"
 	"unstable.build/rune/internal/llm/anthropic"
 	"unstable.build/rune/internal/llm/openai"
 )
@@ -2243,6 +2244,30 @@ func TestAgentCompact(t *testing.T) {
 		assert.True(t, hasEventType(events, EventDone))
 	})
 
+	t.Run("summarizes with the model the compact alias names at the time", func(t *testing.T) {
+		chat := llmapi.ModelEntry{Provider: "p", Name: "chat", ContextWindow: 1000}
+		small := llmapi.ModelEntry{Provider: "p", Name: "small", ContextWindow: 8000}
+		large := llmapi.ModelEntry{Provider: "p", Name: "large", ContextWindow: 16000}
+		svc := &mockService{
+			aliases: map[string]llmapi.ModelEntry{CompactModelAlias: small},
+			responses: []mockResponse{
+				toolCallResponse("compact", "{}", "c1"), stopResponse("first summary"), stopResponse("ok"),
+				toolCallResponse("compact", "{}", "c2"), stopResponse("second summary"), stopResponse("ok"),
+			},
+		}
+		tool := &mockTool{name: "compact", result: ToolResult{Compact: true}}
+		ag := NewAgent(svc, NewRegistry(tool), noSkills(), newMockStore(), NoMemory(),
+			Config{SystemPrompt: "sys", Model: chat})
+
+		require.Empty(t, eventsByType(collectEvents(t, ag.Run(t.Context(), "d", "one")), EventError))
+		svc.mu.Lock()
+		svc.aliases[CompactModelAlias] = large
+		svc.mu.Unlock()
+		require.Empty(t, eventsByType(collectEvents(t, ag.Run(t.Context(), "d", "two")), EventError))
+
+		assert.Equal(t, []llmapi.ModelEntry{chat, small, chat, chat, large, chat}, svc.models)
+	})
+
 	t.Run("compact forwards tool instructions to the summarizer", func(t *testing.T) {
 		tests := []struct {
 			name         string
@@ -4098,6 +4123,8 @@ type mockService struct {
 	// modelCatalog backs Models() / GetModel(). Tests that care about
 	// catalog behaviour seed this; defaults to a single synthetic entry.
 	modelCatalog []llmapi.ModelEntry
+	// aliases resolves bare names like the router, before the catalog.
+	aliases map[string]llmapi.ModelEntry
 
 	// beforeCompletion is called just before processing the mock
 	// response, allowing tests to cancel contexts etc.
@@ -4111,6 +4138,7 @@ type mockResponse struct {
 	toolCalls         []llmapi.ToolCall
 	usage             llmapi.Usage
 	err               error
+	eventErr          error                   // error delivered as an in-band stream event
 	streamErr         error                   // error to return from iterator.Err() after consuming
 	rateLimitWarnings []*llmapi.RateLimitInfo // warnings to emit before text deltas
 	// providerItems are forwarded into DoneData.Message.ProviderItems so
@@ -4162,6 +4190,9 @@ func (m *mockService) CreateCompletion(
 	resp := m.responses[idx]
 	if resp.err != nil {
 		return nil, resp.err
+	}
+	if resp.eventErr != nil {
+		return iterator.FromSlice([]llmapi.Event{{Type: llmapi.EventStreamError, Error: resp.eventErr}}), nil
 	}
 
 	var items []llmapi.Event
@@ -4251,6 +4282,9 @@ func (m *mockService) Models() iterator.Iterator[llmapi.ModelEntry] {
 func (m *mockService) GetModel(_ context.Context, model llmapi.ModelEntry) (llmapi.ModelEntry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if alias, ok := m.aliases[model.Name]; ok && model.Provider == "" {
+		return alias, nil
+	}
 	for _, e := range m.modelCatalog {
 		if e.Name == model.Name {
 			return e, nil
@@ -5074,6 +5108,101 @@ func TestAutoCompact(t *testing.T) {
 	})
 }
 
+func TestAutoCompactOnContextWindowError(t *testing.T) {
+	overflow := &llmapi.ErrContextWindowExceeded{Count: 1100, Max: 1000}
+	for _, tc := range []struct {
+		name      string
+		rejection mockResponse
+	}{
+		{"create", mockResponse{err: overflow}},
+		{"iterator", mockResponse{streamErr: fmt.Errorf("provider: %w", overflow)}},
+		{"stream event", mockResponse{eventErr: errors.New("openai responses API: Your input exceeds the context window of this model.")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chatModel := llmapi.ModelEntry{Name: "chat", ContextWindow: 1000}
+			compactModel := llmapi.ModelEntry{Name: "summarizer", ContextWindow: 8000}
+			svc := &mockService{
+				aliases: map[string]llmapi.ModelEntry{CompactModelAlias: compactModel},
+				responses: []mockResponse{
+					toolCallResponse("lookup", `{}`, "call-1"), tc.rejection,
+					stopResponse("lookup complete"), stopResponse("answer"),
+				},
+			}
+			store := newMockStore()
+			tool := &mockTool{name: "lookup", result: ToolResult{Content: "lookup result"}}
+			ag := NewAgent(svc, NewRegistry(tool), noSkills(), store, NoMemory(), Config{
+				MaxIterations: 2, SystemPrompt: "sys", Model: chatModel,
+			})
+			events := collectEvents(t, ag.Run(t.Context(), "d", "look it up"))
+			require.Empty(t, eventsByType(events, EventError))
+			require.Len(t, eventsByType(events, EventCompacting), 1)
+			require.Len(t, eventsByType(events, EventCompacted), 1)
+			assert.Equal(t, llmapi.FinishReasonStop, events[len(events)-1].FinishReason)
+			assert.EqualValues(t, 1, tool.execCount.Load())
+			assert.Equal(t, []llmapi.ModelEntry{chatModel, chatModel, compactModel, chatModel}, svc.models)
+			require.Len(t, svc.requests, 4)
+			assert.Equal(t, 0, svc.requests[3].TokenCount)
+			archive, ok := store.getDialogue(ArchivedID("d"))
+			require.True(t, ok)
+			require.Len(t, archive.Messages, 4)
+			assert.Equal(t, "lookup result", archive.Messages[3].Content)
+			d, ok := store.getDialogue("d")
+			require.True(t, ok)
+			require.Len(t, d.Messages, 3)
+			assert.Equal(t, CompactSummaryPrefix+"lookup complete", d.Messages[1].Content)
+			assert.Equal(t, "answer", d.Messages[2].Content)
+		})
+	}
+}
+
+func TestAutoCompactOnContextWindowErrorStops(t *testing.T) {
+	overflow := &llmapi.ErrContextWindowExceeded{Count: 1100, Max: 1000}
+	quota := errors.New("rate limit exceeded")
+	summaryErr := errors.New("summarizer unavailable")
+	for _, tc := range []struct {
+		name         string
+		history      bool
+		blockCompact bool
+		responses    []mockResponse
+		compacts     int
+		wantErr      error
+	}{
+		{"no history", false, false, []mockResponse{{err: overflow}}, 0, overflow},
+		{"unrelated error", true, false, []mockResponse{{eventErr: quota}}, 0, quota},
+		{"compaction blocked by hook", true, true, []mockResponse{{err: overflow}}, 0, overflow},
+		{"summary failed", true, false, []mockResponse{{err: overflow}, {err: summaryErr}}, 1, summaryErr},
+		{"retry still too large", true, false, []mockResponse{{err: overflow}, stopResponse("summary"), {err: overflow}}, 1, overflow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMockStore()
+			if tc.history {
+				require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{ID: "d", Messages: []llmapi.Message{
+					{Role: llmapi.RoleSystem, Content: "sys"},
+					{Role: llmapi.RoleUser, Content: "hi"},
+					{Role: llmapi.RoleAssistant, Content: "hello"},
+				}}))
+			}
+			svc := &mockService{responses: tc.responses}
+			cfg := Config{SystemPrompt: "sys"}
+			if tc.blockCompact {
+				cfg.Hooks = hooks.NewRunner(hookCfg(hooks.EventPreCompact, "*", "exit 2"), blockingHookExec{}, nil, "")
+			}
+			ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), cfg)
+			events := collectEvents(t, ag.Run(t.Context(), "d", "continue"))
+			assert.Len(t, eventsByType(events, EventCompacting), tc.compacts)
+			errEvents := eventsByType(events, EventError)
+			require.Len(t, errEvents, 1)
+			assert.ErrorIs(t, errEvents[0].Error, tc.wantErr)
+			assert.Equal(t, len(tc.responses), svc.getCallCount())
+			if !hasEventType(events, EventCompacted) {
+				d, ok := store.getDialogue("d")
+				require.True(t, ok)
+				assert.Equal(t, "continue", d.Messages[len(d.Messages)-1].Content)
+			}
+		})
+	}
+}
+
 func TestAutoCompactPlumbsMaxOutputTokens(t *testing.T) {
 	countCalls := 0
 	svc := &mockService{
@@ -5135,6 +5264,11 @@ func TestAutoCompactUsesDefaultMaxOutputTokens(t *testing.T) {
 			// 2nd call: post-compaction normal response
 			stopResponse("Continuing after compaction"),
 		},
+		aliases: map[string]llmapi.ModelEntry{CompactModelAlias: {
+			Provider:      "anthropic",
+			Name:          "claude-haiku-4-5",
+			ContextWindow: 1000,
+		}},
 		contextWindowN: 1000,
 		countTokensFn: func(_ llmapi.ModelEntry, msgs []llmapi.Message) (int, error) {
 			countCalls++

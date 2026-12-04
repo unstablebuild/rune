@@ -311,6 +311,7 @@ func testAgentToolCompactReportsCompactingPhase(t *testing.T, onCompacted func(s
 		llmtest.Response{Chunks: []string{"summary of the work so far"}},
 		llmtest.Response{Chunks: []string{"continuing"}},
 	)
+	svc.SetAlias(agent.CompactModelAlias, entry)
 
 	s := newStatusBarSyncComponent()
 	t.Cleanup(func() { _ = s.comp.Close() })

@@ -228,6 +228,7 @@ func TestChatSessionKeepsFollowUpsQueuedAcrossCompaction(t *testing.T) {
 				llmtest.Response{Chunks: []string{"First reply."}},
 				llmtest.Response{Chunks: []string{"Second reply."}},
 			)
+			svc.SetAlias(agent.CompactModelAlias, sessionTestModels[0])
 			// The turn waits before its first inference, and before the
 			// one that follows the compaction.
 			gates := map[int]gate{

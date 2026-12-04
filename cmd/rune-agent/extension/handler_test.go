@@ -815,6 +815,291 @@ func TestCompleteResourceListFailure(t *testing.T) {
 	assert.Nil(t, it)
 }
 
+type windowLimitedLLM struct {
+	*llmtest.Service
+	// inBand rejects in the stream, as text, as OpenAI's Responses API does,
+	// rather than failing the call with a typed error.
+	inBand     bool
+	rejections atomic.Int32
+}
+
+func (s *windowLimitedLLM) CreateCompletion(ctx context.Context, model llmapi.ModelEntry, req llmapi.Request) (iterator.Iterator[llmapi.Event], error) {
+	// Count one token per word at the provider, independently of the
+	// intentionally low local estimate from llmtest.Service.CountTokens.
+	// System messages are free, so that the windows of these tests do not
+	// depend on the prompts and skills Rune adds.
+	var tokens int
+	for _, msg := range req.Messages {
+		if msg.Role != llmapi.RoleSystem {
+			tokens += len(strings.Fields(msg.Content))
+		}
+	}
+	if tokens > model.ContextWindow {
+		s.rejections.Add(1)
+		if s.inBand {
+			return iterator.FromSlice([]llmapi.Event{{
+				Type:  llmapi.EventStreamError,
+				Error: errors.New("openai responses API: Your input exceeds the context window of this model."),
+			}}), nil
+		}
+		return nil, &llmapi.ErrContextWindowExceeded{Count: tokens, Max: model.ContextWindow}
+	}
+	return s.Service.CreateCompletion(ctx, model, req)
+}
+
+// runAgentCommand opens the chat id with the agent command and sizes its
+// view width by height.
+func runAgentCommand(
+	t *testing.T, h *aiEditorHandler, wm *recordingWindowManager, id string, width, height int,
+) *chat {
+	t.Helper()
+	require.NoError(t, h.HandleCommand(t.Context(), textapi.Command{Name: "agent", Args: []string{id}}))
+	require.NotNil(t, wm.gotHandler)
+	c := &chat{content: wm.gotHandler}
+	t.Cleanup(func() { require.NoError(t, c.content.Close()) })
+	c.content.Resize(width, height)
+	return c
+}
+
+func TestAgentCommandAutoCompactsOnContextWindowError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inBand bool
+	}{
+		{name: "rejected request"},
+		{name: "rejected in the stream", inBand: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id, width, height = "full-chat", 100, 25
+			const summary, answer = "The previous task is complete.", "The follow-up is complete."
+			model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 4096}
+			compactModel := llmapi.ModelEntry{Provider: "test", Name: "summarizer", ContextWindow: 8192}
+			svc := &windowLimitedLLM{inBand: tc.inBand, Service: llmtest.New([]llmapi.ModelEntry{model, compactModel},
+				llmtest.Response{Chunks: []string{summary}}, llmtest.Response{Chunks: []string{answer}},
+			)}
+			svc.SetAlias(agent.CompactModelAlias, compactModel)
+			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			history := strings.Repeat("detail ", model.ContextWindow-3)
+			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+				ID: id, Model: model.Name, Messages: []llmapi.Message{
+					{Role: llmapi.RoleSystem, Content: "system"},
+					{Role: llmapi.RoleUser, Content: "explain"},
+					{Role: llmapi.RoleAssistant, Content: history},
+				},
+			}))
+			h, wm := newChatTestHandler(t, svc, store)
+			c := runAgentCommand(t, h, wm, id, width, height)
+			typeInto(t, c, "Finish the follow-up<enter>")
+			screen := awaitScreen(t, c, width, height, "Conversation compacted.", agent.ArchivedID(id), answer)
+			assert.NotContains(t, screen, "agent:", "a recovered rejection is not an error")
+
+			require.EqualValues(t, 1, svc.rejections.Load(), "recovery must follow a provider rejection, not proactive compaction")
+			requests := svc.Requests()
+			require.Len(t, requests, 2)
+			assert.Equal(t, compactModel, requests[0].Model)
+			assert.Equal(t, model, requests[1].Model)
+			assert.Contains(t, requests[0].Request.Messages, llmapi.Message{Role: llmapi.RoleUser, Content: "Finish the follow-up"})
+			resumed := conversation(requests[1].Request.Messages)
+			require.Len(t, resumed, 1)
+			assert.Contains(t, resumed[0].Content, summary)
+		})
+	}
+}
+
+func TestAgentCommandContextWindowErrorWhenCompactionCannotHelp(t *testing.T) {
+	const id, width, height = "full-chat", 200, 40
+	const message = "Finish the follow-up"
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 4096}
+	history := strings.Repeat("detail ", model.ContextWindow-3)
+	for _, tc := range []struct {
+		name          string
+		history       []llmapi.Message
+		compactWindow int
+		summary       string
+		wantErr       []string
+		wantRejected  int
+		wantCompacted bool
+	}{
+		{
+			name: "no assistant turn to compact",
+			history: []llmapi.Message{
+				{Role: llmapi.RoleSystem, Content: "system"},
+				{Role: llmapi.RoleUser, Content: "explain " + history},
+			},
+			compactWindow: 128_000,
+			summary:       "Summary.",
+			wantErr:       []string{"agent: create completion: model context window exceeded", "max is 4096)"},
+			wantRejected:  1,
+		},
+		{
+			name: "the compact model's window is smaller",
+			history: []llmapi.Message{
+				{Role: llmapi.RoleSystem, Content: "system"},
+				{Role: llmapi.RoleUser, Content: "explain"},
+				{Role: llmapi.RoleAssistant, Content: history},
+			},
+			compactWindow: 1024,
+			summary:       "Summary.",
+			wantErr:       []string{"max is 4096); compact: model context window exceeded", "max is 1024)"},
+			wantRejected:  2,
+		},
+		{
+			name: "the summary is still too large",
+			history: []llmapi.Message{
+				{Role: llmapi.RoleSystem, Content: "system"},
+				{Role: llmapi.RoleUser, Content: "explain"},
+				{Role: llmapi.RoleAssistant, Content: history},
+			},
+			compactWindow: 128_000,
+			summary:       strings.Repeat("progress ", model.ContextWindow),
+			wantErr:       []string{"agent: create completion: model context window exceeded", "max is 4096)"},
+			wantRejected:  2,
+			wantCompacted: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compactModel := llmapi.ModelEntry{Provider: "test", Name: "summarizer", ContextWindow: tc.compactWindow}
+			svc := &windowLimitedLLM{Service: llmtest.New([]llmapi.ModelEntry{model, compactModel},
+				llmtest.Response{Chunks: []string{tc.summary}})}
+			svc.SetAlias(agent.CompactModelAlias, compactModel)
+			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+				ID: id, Model: model.Name, Messages: tc.history,
+			}))
+			h, wm := newChatTestHandler(t, svc, store)
+			c := runAgentCommand(t, h, wm, id, width, height)
+			typeInto(t, c, message+"<enter>")
+			screen := awaitScreen(t, c, width, height, tc.wantErr...)
+			assert.Equal(t, tc.wantCompacted, strings.Contains(screen, "Conversation compacted."), screen)
+			assert.EqualValues(t, tc.wantRejected, svc.rejections.Load(), "a turn retries a rejection at most once")
+
+			// The error is shown before the turn persists what it added.
+			require.EventuallyWithT(t, func(ct *assert.CollectT) {
+				d, err := store.Get(t.Context(), id)
+				if !assert.NoError(ct, err) || !assert.NotEmpty(ct, d.Messages) {
+					return
+				}
+				last := d.Messages[len(d.Messages)-1].Content
+				if tc.wantCompacted {
+					assert.True(ct, strings.HasPrefix(last, agent.CompactSummaryPrefix), last)
+				} else {
+					assert.Equal(ct, message, last, "the message the provider rejected is kept")
+				}
+			}, 5*time.Second, 10*time.Millisecond)
+			archive, err := store.Get(t.Context(), agent.ArchivedID(id))
+			if !tc.wantCompacted {
+				assert.ErrorIs(t, err, storageapi.ErrNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.NotEmpty(t, archive.Messages)
+			assert.Equal(t, message, archive.Messages[len(archive.Messages)-1].Content)
+		})
+	}
+}
+
+func TestAgentCommandCompactsWithTheCompactAliasOfTheTime(t *testing.T) {
+	const id, width, height = "full-chat", 100, 25
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 128_000}
+	first := llmapi.ModelEntry{Provider: "test", Name: "first-summarizer", ContextWindow: 128_000}
+	second := llmapi.ModelEntry{Provider: "test", Name: "second-summarizer", ContextWindow: 128_000}
+	svc := llmtest.New([]llmapi.ModelEntry{model, first, second},
+		llmtest.Response{Chunks: []string{"First summary."}},
+		llmtest.Response{Chunks: []string{"First answer."}},
+		llmtest.Response{Chunks: []string{"Second summary."}},
+		llmtest.Response{Chunks: []string{"Second answer."}},
+	)
+	// Every turn starts over the auto-compact threshold, since only a
+	// compaction leaves the conversation without an assistant turn.
+	svc.CountTokensFn = func(_ llmapi.ModelEntry, msgs []llmapi.Message) (int, error) {
+		if slices.ContainsFunc(msgs, func(m llmapi.Message) bool { return m.Role == llmapi.RoleAssistant }) {
+			return model.ContextWindow, nil
+		}
+		return 0, nil
+	}
+	svc.SetAlias(agent.CompactModelAlias, first)
+	store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+		ID: id, Model: model.Name, Messages: []llmapi.Message{
+			{Role: llmapi.RoleSystem, Content: "system"},
+			{Role: llmapi.RoleUser, Content: "explain"},
+			{Role: llmapi.RoleAssistant, Content: "Explained."},
+		},
+	}))
+	h, wm := newChatTestHandler(t, svc, store)
+	c := runAgentCommand(t, h, wm, id, width, height)
+
+	typeInto(t, c, "Continue<enter>")
+	awaitScreen(t, c, width, height, "First answer.")
+	svc.SetAlias(agent.CompactModelAlias, second)
+	typeInto(t, c, "Again<enter>")
+	awaitScreen(t, c, width, height, "Second answer.")
+
+	var models []string
+	for _, r := range svc.Requests() {
+		models = append(models, r.Model.Name)
+	}
+	assert.Equal(t, []string{first.Name, model.Name, second.Name, model.Name}, models)
+}
+
+func TestAgentCommandShowsATurnErrorOnce(t *testing.T) {
+	const id, width, height = "full-chat", 100, 40
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 128_000}
+	quota := errors.New("quota exhausted")
+	for _, tc := range []struct {
+		name string
+		// responses answer the first turn.
+		responses []llmtest.Response
+		// overThreshold starts the first turn over the auto-compact threshold.
+		overThreshold bool
+		wantFailed    bool
+	}{
+		{name: "rejected request", responses: []llmtest.Response{{Err: quota}}, wantFailed: true},
+		{name: "failed stream", responses: []llmtest.Response{{StreamErr: quota}}, wantFailed: true},
+		{
+			name:          "auto-compaction failed before the turn completed",
+			responses:     []llmtest.Response{{Err: quota}, {Chunks: []string{"First answer."}}},
+			overThreshold: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := llmtest.New([]llmapi.ModelEntry{model},
+				append(tc.responses, llmtest.Response{Chunks: []string{"Recovered."}})...)
+			svc.SetAlias(agent.CompactModelAlias, model)
+			if tc.overThreshold {
+				svc.CountTokensFn = func(llmapi.ModelEntry, []llmapi.Message) (int, error) {
+					if svc.CallCount() == 0 {
+						return model.ContextWindow, nil
+					}
+					return 0, nil
+				}
+			}
+			store := newMemDialogueStore()
+			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+				ID: id, Model: model.Name, Messages: []llmapi.Message{
+					{Role: llmapi.RoleSystem, Content: "system"},
+					{Role: llmapi.RoleUser, Content: "explain"},
+					{Role: llmapi.RoleAssistant, Content: "Explained."},
+				},
+			}))
+			h, wm := newChatTestHandler(t, svc, store)
+			c := runAgentCommand(t, h, wm, id, width, height)
+			typeInto(t, c, "First<enter>")
+			awaitScreen(t, c, width, height, quota.Error())
+			// Turns run one at a time, so once the next turn replies the chat
+			// shows all that the first one reported.
+			typeInto(t, c, "Second<enter>")
+			screen := awaitScreen(t, c, width, height, "Recovered.")
+
+			assert.Equal(t, 1, strings.Count(screen, quota.Error()), screen)
+			failed := slices.ContainsFunc(wm.tabStatuses(), func(s browserapi.TabStatus) bool {
+				return s.State == browserapi.TabError
+			})
+			assert.Equal(t, tc.wantFailed, failed, "the first turn failed")
+		})
+	}
+}
+
 func TestChatCompactUsesChatMaxOutputTokens(t *testing.T) {
 	const dialogueID = "rolling-fox"
 	ctx, cancel := context.WithCancel(context.Background())
