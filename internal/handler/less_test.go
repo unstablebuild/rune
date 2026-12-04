@@ -1391,3 +1391,36 @@ func TestLessPointerLeaves(t *testing.T) {
 		handlertest.RunPointerLeaves(t, l, size[0], size[1])
 	}
 }
+
+func TestLessSetSearchText(t *testing.T) {
+	l := NewLess(DefaultLessConfig())
+	l.Resize(20, 5)
+
+	l.SetSearchText("ignored")
+	require.Equal(t, LessNormalMode, l.Mode())
+	require.Equal(t, "", l.SearchText())
+
+	l.SetSearchMode(LessMoveBackward)
+	l.Handle(term.Event{Type: term.EventKey, Ch: 'a'})
+	l.SetSearchText("héllo")
+	require.Equal(t, "héllo", l.SearchText())
+	coords, _, _ := l.Cursor()
+	require.Equal(t, 6, coords.X, "cursor sits after the prompt and the 5 runes")
+
+	l.Handle(term.Event{Type: term.EventKey, Ch: '!'})
+	require.Equal(t, "héllo!", l.SearchText())
+
+	l.SetSearchText("e\u0301x")
+	require.Equal(t, "e\u0301x", l.SearchText())
+	coords, _, _ = l.Cursor()
+	require.Equal(t, 3, coords.X, "combining mark shares a cell with its base rune")
+	l.Handle(term.Event{Type: term.EventKey, Key: term.KeyBackspace})
+	require.Equal(t, "e\u0301", l.SearchText())
+	coords, _, _ = l.Cursor()
+	require.Equal(t, 2, coords.X)
+
+	l.SetSearchText("")
+	require.Equal(t, "", l.SearchText())
+	coords, _, _ = l.Cursor()
+	require.Equal(t, 1, coords.X)
+}
