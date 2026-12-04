@@ -1308,7 +1308,7 @@ const (
 const (
 	optVimYes   = "    vim    "
 	optHelix    = "   helix   "
-	optStandard = " standard "
+	optStandard = "   standard   "
 	optEmacs    = "   emacs   "
 )
 
@@ -1323,12 +1323,12 @@ var (
 )
 
 const (
-	optWelcomeGo = " Let's go "
+	optWelcomeGo = "   Let's go   "
 )
 
 const (
-	optTelemetryYes = " yes "
-	optTelemetryNo  = " no thanks "
+	optTelemetryYes = "   yes   "
+	optTelemetryNo  = "   no thanks   "
 )
 
 var (
@@ -1344,14 +1344,14 @@ var (
 )
 
 const (
-	optCapsLockYes = " yes "
-	optCapsLockNo  = " no "
+	optCapsLockYes = "   yes   "
+	optCapsLockNo  = "   no   "
 )
 
 const (
-	optAltLeft  = " left \u2325 "
-	optAltRight = " right \u2325 "
-	optAltNone  = " neither "
+	optAltLeft  = "   left \u2325   "
+	optAltRight = "   right \u2325   "
+	optAltNone  = "   neither   "
 )
 
 func (b *bootstrapHandler) openBootstrapFlow() {
@@ -1497,10 +1497,10 @@ func (b *bootstrapHandler) metaOptions() []keymeta.Meta {
 	return keymeta.Options(b.hostOS(), mode)
 }
 
-// metaOptionLabel is the prompt label of m, such as " ctrl+super ". Its
-// first letter is the option's key.
+// metaOptionLabel returns the padded prompt label for m. Its first letter
+// is the option's key.
 func metaOptionLabel(m keymeta.Meta) string {
-	return " " + strings.ToLower(m.Name()) + " "
+	return "   " + strings.ToLower(m.Name()) + "   "
 }
 
 // metaPromptMessage explains the <meta> choices offered to editor on goos.
