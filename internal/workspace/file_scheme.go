@@ -234,7 +234,7 @@ func (p *fileScheme) init(
 	if workspace.Host() != "" || workspace.User() != "" || workspace.Scheme() != FileScheme {
 		return errors.New("invalid file URI")
 	}
-	workspacewd := workspace.Path()
+	workspacewd := workspaceapi.LocalPath(workspace.Path())
 	fs, err := p.osStat(workspacewd)
 	if err != nil {
 		return err
@@ -254,15 +254,25 @@ func (p *fileScheme) init(
 	return nil
 }
 
+// localRoot returns the workspace directory as a path the os package accepts.
+func (p *fileScheme) localRoot() string {
+	return workspaceapi.LocalPath(p.workspace.Path())
+}
+
+// expandPath resolves path, a local path or the path of a file URI, against
+// the user's home and the workspace into a path the os package accepts.
+func (p *fileScheme) expandPath(path string) (string, error) {
+	return workspaceapi.ExpandPath(workspaceapi.LocalPath(path), p.getUserOrLookup,
+		func() (string, error) { return p.localRoot(), nil })
+}
+
 func (p *fileScheme) Root() string {
 	return p.workspace.Path()
 }
 
 func (p *fileScheme) OpenFile(path string, flag int, perm os.FileMode) (workspaceapi.File, error) {
 	var err error
-	path, err = workspaceapi.ExpandPath(path, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	path, err = p.expandPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -279,15 +289,11 @@ func (p *fileScheme) OpenFile(path string, flag int, perm os.FileMode) (workspac
 
 func (p *fileScheme) Symlink(target, link string) error {
 	var err error
-	target, err = workspaceapi.ExpandPath(target, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	target, err = p.expandPath(target)
 	if err != nil {
 		return err
 	}
-	link, err = workspaceapi.ExpandPath(link, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	link, err = p.expandPath(link)
 	if err != nil {
 		return err
 	}
@@ -316,9 +322,7 @@ func (p *fileScheme) Create(filename string) (workspaceapi.File, error) {
 
 func (p *fileScheme) Open(filename string) (workspaceapi.File, error) {
 	var err error
-	filename, err = workspaceapi.ExpandPath(filename, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	filename, err = p.expandPath(filename)
 	if err != nil {
 		return nil, err
 	}
@@ -350,9 +354,7 @@ func (p *fileScheme) NewFile(fd uintptr, filename string) workspaceapi.File {
 
 func (p *fileScheme) Remove(path string) error {
 	var err error
-	path, err = workspaceapi.ExpandPath(path, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	path, err = p.expandPath(path)
 	if err != nil {
 		return err
 	}
@@ -361,15 +363,11 @@ func (p *fileScheme) Remove(path string) error {
 
 func (p *fileScheme) Rename(old, new string) error {
 	var err error
-	old, err = workspaceapi.ExpandPath(old, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	old, err = p.expandPath(old)
 	if err != nil {
 		return err
 	}
-	new, err = workspaceapi.ExpandPath(new, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	new, err = p.expandPath(new)
 	if err != nil {
 		return err
 	}
@@ -378,9 +376,7 @@ func (p *fileScheme) Rename(old, new string) error {
 
 func (p *fileScheme) Stat(path string) (os.FileInfo, error) {
 	var err error
-	path, err = workspaceapi.ExpandPath(path, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	path, err = p.expandPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -389,9 +385,7 @@ func (p *fileScheme) Stat(path string) (os.FileInfo, error) {
 
 func (p *fileScheme) ReadDir(name string) ([]os.DirEntry, error) {
 	var err error
-	name, err = workspaceapi.ExpandPath(name, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	name, err = p.expandPath(name)
 	if err != nil {
 		return nil, err
 	}
@@ -400,9 +394,7 @@ func (p *fileScheme) ReadDir(name string) ([]os.DirEntry, error) {
 
 func (p *fileScheme) Lstat(path string) (os.FileInfo, error) {
 	var err error
-	path, err = workspaceapi.ExpandPath(path, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	path, err = p.expandPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -411,9 +403,7 @@ func (p *fileScheme) Lstat(path string) (os.FileInfo, error) {
 
 func (p *fileScheme) Readlink(path string) (string, error) {
 	var err error
-	path, err = workspaceapi.ExpandPath(path, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	path, err = p.expandPath(path)
 	if err != nil {
 		return "", err
 	}
@@ -429,9 +419,7 @@ func (p *fileScheme) getUserOrLookup() (*user.User, error) {
 }
 
 func (p *fileScheme) URI(path string) (workspaceapi.URI, error) {
-	absPath, err := workspaceapi.ExpandPath(path, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	absPath, err := p.expandPath(path)
 	if err != nil {
 		return workspaceapi.URI{}, fmt.Errorf("expand path: %w", err)
 	}
@@ -484,7 +472,7 @@ func (p *fileScheme) StartCommand(ctx context.Context, cmd workspaceapi.Cmd) (
 	if cmd.Dir != "" {
 		stdcmd.Dir = cmd.Dir
 	} else {
-		stdcmd.Dir = p.workspace.Path()
+		stdcmd.Dir = p.localRoot()
 	}
 
 	// Strip git's per-repository overrides (GIT_DIR and friends)
@@ -587,7 +575,7 @@ func (p *fileScheme) LookPath(_ context.Context, name, dir string) (string, erro
 	}
 	if !filepath.IsAbs(expanded) {
 		if dir == "" {
-			dir = p.workspace.Path()
+			dir = p.localRoot()
 		}
 		expanded = filepath.Join(dir, expanded)
 	}
@@ -828,9 +816,7 @@ func (p *fileScheme) registered(f *fileSchemeFile) bool {
 
 func (p *fileScheme) MkdirAll(path string, perm os.FileMode) error {
 	var err error
-	path, err = workspaceapi.ExpandPath(path, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	path, err = p.expandPath(path)
 	if err != nil {
 		return err
 	}
@@ -840,9 +826,7 @@ func (p *fileScheme) MkdirAll(path string, perm os.FileMode) error {
 func (p *fileScheme) Watch(
 	path string, c chan<- schemeapi.EventInfo, events ...schemeapi.Event,
 ) (int, error) {
-	path, err := workspaceapi.ExpandPath(path, p.getUserOrLookup, func() (string, error) {
-		return p.workspace.Path(), nil
-	})
+	path, err := p.expandPath(path)
 	if err != nil {
 		return 0, err
 	}
@@ -1010,8 +994,7 @@ func (f *ownedSchemeFile) Close() error {
 }
 
 func makeLocalURI(path string) (workspaceapi.URI, error) {
-	uriStr := "file://" + path
-	return workspaceapi.ParseURI(uriStr)
+	return workspaceapi.FileURI(path)
 }
 
 func (p *fileScheme) tryUnwrapFileWriter(f io.Writer) io.Writer {
