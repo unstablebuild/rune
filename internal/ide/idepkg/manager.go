@@ -29,6 +29,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -157,7 +158,8 @@ func translateListErr(err error, pkgID string) error {
 
 // NewManager allocates storage for a new Manager and initializes it.
 // The dataDir argument will be used to store downloaded bundles
-// and manage executables.
+// and manage executables. A relative dataDir is taken from the working
+// directory at the time of the call.
 func NewManager(
 	n browserapi.Notifications, m release.Manager,
 	storage storageapi.Service, trust *pkgtrust.Store,
@@ -174,6 +176,11 @@ func NewManager(
 	}
 	if configPath == "" {
 		panic("config path must not be empty")
+	}
+	// lib/<pkg> links to the version in use by its full path: a relative
+	// one would resolve from lib/, and a Windows junction needs it absolute.
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dataDir = abs
 	}
 	schemeURI, _ := scheme.URI(".")
 	binDir := makeBinDirname(dataDir)
@@ -230,6 +237,11 @@ type Manager struct {
 	// afterInstall, when set, is called after a version of a package is
 	// installed or put in use. See WithAfterInstall.
 	afterInstall func(pkgID string)
+
+	// linkMu serializes linkLibVersion: two swaps of a package's link
+	// would stage under the same names, and on Windows one would remove
+	// the old link the other must put back if its rename fails.
+	linkMu sync.Mutex
 
 	// iterators gates the installs of each package. m holds the install
 	// in flight of each package, and waiting holds, for each install
@@ -1042,16 +1054,12 @@ func (m *Manager) linkLibVersion(pkgID string, version release.Version) error {
 	if err := os.MkdirAll(filepath.Dir(libdirname), 0777); err != nil {
 		return fmt.Errorf("mkdir lib parent dirs: %w", err)
 	}
-	tmpLink := libdirname + ".tmp"
-	_ = os.Remove(tmpLink)
-	if err := os.Symlink(dirname, tmpLink); err != nil {
-		return fmt.Errorf("symlink lib dir: %w", err)
+	if err := os.MkdirAll(makeLibSwapDirname(m.dataDir), 0777); err != nil {
+		return fmt.Errorf("mkdir lib swap dir: %w", err)
 	}
-	if err := os.Rename(tmpLink, libdirname); err != nil {
-		_ = os.Remove(tmpLink)
-		return fmt.Errorf("rename lib symlink: %w", err)
-	}
-	return nil
+	m.linkMu.Lock()
+	defer m.linkMu.Unlock()
+	return swapDirLink(dirname, libdirname, makePackageLibSwapName(m.dataDir, pkgID))
 }
 
 func (m *Manager) linkLibCopyBin(
@@ -1615,6 +1623,20 @@ func makePackageLibDirname(
 	return filepath.Join(dataDir, "lib", pkgID)
 }
 
+// makeLibSwapDirname is where swapDirLink stages the lib links it replaces.
+// It is outside lib/ because any name there may be a package ID, foo.old
+// included.
+func makeLibSwapDirname(dataDir string) string {
+	return filepath.Join(dataDir, "libswap")
+}
+
+// makePackageLibSwapName names the links of pkgID in the flat
+// makeLibSwapDirname, escaping the slashes of a nested package ID so that
+// Reconcile can list them without walking the lib tree.
+func makePackageLibSwapName(dataDir, pkgID string) string {
+	return filepath.Join(makeLibSwapDirname(dataDir), url.PathEscape(pkgID))
+}
+
 // PackageLibDir returns the path of the symlink that names the in-use
 // version of pkgID, <dataDir>/lib/<pkgID>. The symlink is absent when no
 // version is in use.
@@ -1856,6 +1878,10 @@ func validatePkgID(id string) error {
 // Reconcile cleans up incomplete installs left by a previous crash.
 // It should be called once at startup, before any new installs.
 func (m *Manager) Reconcile(ctx context.Context) error {
+	// The links a crash in swapDirLink left staged need no storage, so a
+	// storage error below must not leave a package without its link.
+	m.reconcileLibSwaps()
+
 	pkgRoot := filepath.Join(m.dataDir, "pkg")
 	dit, err := m.storage.List(ctx, nil)
 	if err != nil {
@@ -1921,24 +1947,57 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			_ = os.Remove(makeManifestFilename(m.dataDir, pkv.Package, pkv.Version))
 			continue
 		}
-		// Phase 4: Verify complete entries — if dir is missing, delete storage.
+		// Verify complete entries — if dir is missing, delete storage.
 		if _, serr := os.Stat(dirname); os.IsNotExist(serr) {
 			_ = m.storage.Delete(ctx, key)
 			_ = os.Remove(makeManifestFilename(m.dataDir, pkv.Package, pkv.Version))
 		}
 	}
 
-	// Phase 3: Clean stale .tmp symlinks in lib/.
-	libRoot := makeLibDirname(m.dataDir)
-	if libEntries, err := os.ReadDir(libRoot); err == nil {
-		for _, entry := range libEntries {
-			if strings.HasSuffix(entry.Name(), ".tmp") {
-				_ = os.Remove(filepath.Join(libRoot, entry.Name()))
-			}
-		}
-	}
-
 	return nil
+}
+
+// reconcileLibSwaps cleans the links a crash in swapDirLink left staged:
+// the new link is dropped, and an old one moved aside is put back unless
+// its replacement made it.
+func (m *Manager) reconcileLibSwaps() {
+	swapDir := makeLibSwapDirname(m.dataDir)
+	entries, err := os.ReadDir(swapDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		m.reconcileLibSwap(filepath.Join(swapDir, entry.Name()))
+	}
+}
+
+// reconcileLibSwap puts the link staged at name back in lib/ when it is the
+// old link of a package whose link is missing, and removes it when that
+// link exists. A link it cannot tell about or put back is kept for the
+// next start.
+func (m *Manager) reconcileLibSwap(name string) {
+	escaped, isOld := strings.CutSuffix(filepath.Base(name), oldLinkSuffix)
+	pkgID, err := url.PathUnescape(escaped)
+	// validatePkgPath splits on / only, so a \ unescaped on Windows could
+	// still climb out of lib/.
+	if !isOld || err != nil || validatePkgPath(pkgID) != nil ||
+		!filepath.IsLocal(filepath.FromSlash(pkgID)) {
+		_ = os.Remove(name)
+		return
+	}
+	link := makePackageLibDirname(m.dataDir, pkgID)
+	_, err = os.Lstat(link)
+	switch {
+	case err == nil:
+		_ = os.Remove(name)
+		return
+	case !os.IsNotExist(err):
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(link), 0777); err != nil {
+		return
+	}
+	_ = os.Rename(name, link)
 }
 
 type libDirIterator struct {
