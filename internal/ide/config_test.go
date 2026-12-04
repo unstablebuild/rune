@@ -4764,11 +4764,7 @@ func TestCommandKeyBindingsWithoutCommandConfig(t *testing.T) {
 	assert.Empty(t, CommandKeyBindings(config.MapConfig(map[string]any{})))
 }
 
-func quickMenuEntry(symbol, title string, command any) map[string]any {
-	return map[string]any{"symbol": symbol, "title": title, "command": command}
-}
-
-func quickMenuSpriteEntry(title, command string, sprite any) map[string]any {
+func quickMenuSpriteEntry(title string, command, sprite any) map[string]any {
 	return map[string]any{"title": title, "command": command, "sprite": sprite}
 }
 
@@ -4779,6 +4775,8 @@ func TestQuickMenuButtons(t *testing.T) {
 		hover   = "file:///hud/hover.png"
 		pressed = "https://example.com/pressed.png"
 	)
+	one := map[string]any{"idle": idle}
+	single := QuickMenuSprite{Idle: idle, Hover: idle, Pressed: idle}
 	every := map[string]any{"idle": idle, "hover": hover, "pressed": pressed}
 	tests := []struct {
 		name     string
@@ -4788,12 +4786,12 @@ func TestQuickMenuButtons(t *testing.T) {
 	}{{
 		name: "preserves order and accepts both command spellings",
 		entries: []any{
-			quickMenuEntry("plus", "Open Project", "workspaceopen"),
-			quickMenuEntry("terminal", "New Terminal", []any{"windownew", "right"}),
+			quickMenuSpriteEntry("Open Project", "workspaceopen", one),
+			quickMenuSpriteEntry("New Terminal", []any{"windownew", "right"}, one),
 		},
 		want: []QuickMenuButton{
-			{Symbol: "plus", Title: "Open Project", Command: []string{"workspaceopen"}},
-			{Symbol: "terminal", Title: "New Terminal",
+			{Sprite: single, Title: "Open Project", Command: []string{"workspaceopen"}},
+			{Sprite: single, Title: "New Terminal",
 				Command: []string{"windownew", "right"}},
 		},
 	}, {
@@ -4805,65 +4803,65 @@ func TestQuickMenuButtons(t *testing.T) {
 		entries:  []any{"workspaceopen"},
 		wantErrs: []string{"gui.quick_menu[0]"},
 	}, {
-		name:     "symbol is required",
+		name:     "sprite is required",
 		entries:  []any{map[string]any{"command": "help"}},
-		wantErrs: []string{"gui.quick_menu[0].symbol"},
+		wantErrs: []string{"gui.quick_menu[0].sprite"},
 	}, {
-		name:     "symbol charset is restricted",
-		entries:  []any{quickMenuEntry("plus\x00; rm -rf /", "Bad", "help")},
-		wantErrs: []string{"gui.quick_menu[0].symbol"},
+		name:     "symbol alone cannot draw a button",
+		entries:  []any{map[string]any{"symbol": "plus", "command": "help"}},
+		wantErrs: []string{"gui.quick_menu[0].sprite"},
 	}, {
 		name:     "command is required",
-		entries:  []any{map[string]any{"symbol": "plus"}},
+		entries:  []any{map[string]any{"sprite": one}},
 		wantErrs: []string{"gui.quick_menu[0].command"},
 	}, {
 		name:     "command must not be empty",
-		entries:  []any{quickMenuEntry("plus", "Empty", "   ")},
+		entries:  []any{quickMenuSpriteEntry("Empty", "   ", one)},
 		wantErrs: []string{"gui.quick_menu[0].command"},
 	}, {
 		name:     "command elements must be strings",
-		entries:  []any{quickMenuEntry("plus", "Bad", []any{"windownew", 2})},
+		entries:  []any{quickMenuSpriteEntry("Bad", []any{"windownew", 2}, one)},
 		wantErrs: []string{"gui.quick_menu[0].command"},
 	}, {
 		name:     "command must not contain control characters",
-		entries:  []any{quickMenuEntry("plus", "Bad", "help\x1b[2J")},
+		entries:  []any{quickMenuSpriteEntry("Bad", "help\x1b[2J", one)},
 		wantErrs: []string{"gui.quick_menu[0].command"},
 	}, {
 		name:     "title must be a string",
-		entries:  []any{map[string]any{"symbol": "plus", "command": "help", "title": 3}},
+		entries:  []any{map[string]any{"sprite": one, "command": "help", "title": 3}},
 		wantErrs: []string{"gui.quick_menu[0].title"},
 	}, {
 		name: "title defaults to the command line",
 		entries: []any{
-			map[string]any{"symbol": "plus", "command": []any{"windownew", "right"}},
+			map[string]any{"sprite": one, "command": []any{"windownew", "right"}},
 		},
-		want: []QuickMenuButton{{Symbol: "plus", Title: "windownew right",
+		want: []QuickMenuButton{{Sprite: single, Title: "windownew right",
 			Command: []string{"windownew", "right"}}},
 	}, {
 		name:     "unknown keys are rejected",
-		entries:  []any{map[string]any{"symbol": "plus", "command": "help", "icon": "x"}},
+		entries:  []any{map[string]any{"sprite": one, "command": "help", "icon": "x"}},
 		wantErrs: []string{"gui.quick_menu[0]"},
 	}, {
 		name: "duplicate command lines are rejected",
 		entries: []any{
-			quickMenuEntry("plus", "First", "help"),
-			quickMenuEntry("xmark", "Second", "help"),
+			quickMenuSpriteEntry("First", "help", one),
+			quickMenuSpriteEntry("Second", "help", one),
 		},
 		want: []QuickMenuButton{
-			{Symbol: "plus", Title: "First", Command: []string{"help"}},
+			{Sprite: single, Title: "First", Command: []string{"help"}},
 		},
 		wantErrs: []string{"gui.quick_menu[1]"},
 	}, {
-		name:    "a sprite replaces the symbol",
+		name:    "explicit sprite states are preserved",
 		entries: []any{quickMenuSpriteEntry("Help", "help", every)},
 		want: []QuickMenuButton{{Title: "Help", Command: []string{"help"},
 			Sprite: QuickMenuSprite{Idle: idle, Hover: hover, Pressed: pressed}}},
 	}, {
-		name: "a symbol is kept alongside a sprite",
+		name: "a legacy symbol alongside a sprite is ignored",
 		entries: []any{map[string]any{
 			"symbol": "plus", "command": "help", "sprite": every,
 		}},
-		want: []QuickMenuButton{{Symbol: "plus", Title: "help", Command: []string{"help"},
+		want: []QuickMenuButton{{Title: "help", Command: []string{"help"},
 			Sprite: QuickMenuSprite{Idle: idle, Hover: hover, Pressed: pressed}}},
 	}, {
 		name: "hover defaults to idle and pressed to hover",
@@ -4900,10 +4898,10 @@ func TestQuickMenuButtons(t *testing.T) {
 			map[string]any{"idle": idle, "focus": hover})},
 		wantErrs: []string{"gui.quick_menu[0].sprite"},
 	}, {
-		name: "once a button sets a sprite every button needs one",
+		name: "invalid buttons do not reserve command IDs",
 		entries: []any{
 			quickMenuSpriteEntry("Help", "help", every),
-			quickMenuEntry("plus", "Open Project", "workspaceopen"),
+			map[string]any{"symbol": "gear", "command": "config"},
 			quickMenuSpriteEntry("Settings", "config", every),
 		},
 		want: []QuickMenuButton{
@@ -4939,7 +4937,7 @@ func TestQuickMenuButtonsCapped(t *testing.T) {
 	entries := make([]any, 0, maxQuickMenuButtons+1)
 	for i := range maxQuickMenuButtons + 1 {
 		entries = append(entries,
-			quickMenuEntry("plus", "Button", fmt.Sprintf("help %d", i)))
+			quickMenuSpriteEntry("Button", fmt.Sprintf("help %d", i), map[string]any{"idle": "file:///hud/help.png"}))
 	}
 
 	errs := make(map[string]error)
@@ -4990,32 +4988,17 @@ func TestQuickMenuSounds(t *testing.T) {
 	}
 }
 
-func TestValidateQuickMenuDropsInvalidEntries(t *testing.T) {
-	t.Parallel()
-	cfg := map[string]any{"gui": map[string]any{"quick_menu": []any{
-		quickMenuEntry("plus", "Open Project", "workspaceopen"),
-		quickMenuEntry("plus\x00", "Injected", "help"),
-	}}}
-
-	err := validateQuickMenu(cfg)
-	assert.ErrorContains(t, err, "gui.quick_menu[1].symbol")
-
-	// The invalid entry must be gone from the raw tree so it can never
-	// reach the native bar.
-	assert.Equal(t, []QuickMenuButton{{Symbol: "plus", Title: "Open Project",
-		Command: []string{"workspaceopen"}}}, QuickMenuButtons(config.MapConfig(cfg)))
-}
-
 func TestValidateQuickMenuKeepsSprites(t *testing.T) {
 	t.Parallel()
 	sprite := map[string]any{"idle": "file:///hud/help.png"}
 	cfg := map[string]any{"gui": map[string]any{"quick_menu": []any{
 		quickMenuSpriteEntry("Help", "help", sprite),
-		quickMenuEntry("plus", "Open Project", "workspaceopen"),
+		map[string]any{"symbol": "plus", "command": "workspaceopen"},
 	}}}
 
 	err := validateQuickMenu(cfg)
 	assert.ErrorContains(t, err, "gui.quick_menu[1].sprite")
+	assert.ErrorContains(t, err, "sprite.idle")
 
 	want := []QuickMenuButton{{Title: "Help", Command: []string{"help"},
 		Sprite: QuickMenuSprite{Idle: "file:///hud/help.png",
@@ -5027,7 +5010,7 @@ func TestValidateQuickMenuKeepsSprites(t *testing.T) {
 func TestValidateQuickMenuAcceptsValidConfig(t *testing.T) {
 	t.Parallel()
 	cfg := map[string]any{"gui": map[string]any{"quick_menu": []any{
-		quickMenuEntry("plus", "Open Project", "workspaceopen"),
+		quickMenuSpriteEntry("Open Project", "workspaceopen", map[string]any{"idle": "file:///hud/open.png"}),
 	}}}
 	assert.NoError(t, validateQuickMenu(cfg))
 	assert.NoError(t, validateQuickMenu(map[string]any{}))

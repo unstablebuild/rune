@@ -177,7 +177,8 @@ workspace without reopening it, and read again every image they name:
   `command.show_manual`;
 - `editor.status_bar`: `layout`, `background_attr`,
   `foreground_error_attr` and `focus`;
-- `gui`: `quick_menu`, `quick_menu_sounds`, `themes`, `default_theme`,
+- `gui`: [`quick_menu`](./appearance/styling.md#quick-menu),
+  [`quick_menu_sounds`](./appearance/sounds.md#quick-menu), `themes`, `default_theme`,
   `sound_volume` and [`app_icon`](#choose-the-apps-icon);
 - `notifications`: `attr`, `background_attr`, `frame_charset`, `padding`,
   `progress_bar` and `progress_format`;

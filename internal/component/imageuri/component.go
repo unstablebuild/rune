@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
@@ -117,6 +118,9 @@ func New(
 	}
 	p := newCachedProvider(storage, ttl)
 	fetch := func(ctx context.Context) (image.Image, error) {
+		if u.Scheme == "builtin" {
+			return readBuiltin(u)
+		}
 		return p.image(ctx, u)
 	}
 	return newComponent(u.Redacted(), fetch, interrupter, style), nil
@@ -136,7 +140,7 @@ func NewLoaded(uri string, img image.Image, style Style) (*Component, error) {
 }
 
 // ValidateURI returns the error New would fail with for uri: it must
-// parse, and be either a file URI with a path or an http or https URI
+// name a bundled image, a file URI with a path or an http or https URI
 // with a host. In a file URI, $RUNE_DATADIR and ${RUNE_DATADIR} name the
 // data directory in the process environment, so a package can name the
 // images it ships; while that is unset they are left as written.
@@ -200,6 +204,15 @@ func parseURI(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("imageuri: %w", err)
 	}
 	switch u.Scheme {
+	case "builtin":
+		if u.Host != "quickmenu" || u.User != nil || u.Opaque != "" ||
+			u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("imageuri: invalid bundled image URI %q", u.Redacted())
+		}
+		info, err := fs.Stat(bundledImages, u.Host+u.Path)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("imageuri: unknown bundled image %q", u.Redacted())
+		}
 	case "file":
 		if u.Path == "" {
 			return nil, fmt.Errorf("imageuri: %s has no path", u.Redacted())

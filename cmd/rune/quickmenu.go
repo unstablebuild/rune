@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"slices"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -34,7 +33,6 @@ import (
 	"unstable.build/rune/internal/handler/quickmenu"
 	"unstable.build/rune/internal/ide"
 	"unstable.build/rune/internal/sounds"
-	"unstable.build/rune/internal/term/gui/glassbar"
 	"unstable.build/rune/internal/text"
 )
 
@@ -55,16 +53,6 @@ const (
 	// tooltips.
 	quickMenuTooltipDelay = 500 * time.Millisecond
 )
-
-func quickMenuGlassButtons(buttons []ide.QuickMenuButton) []glassbar.Button {
-	ret := make([]glassbar.Button, 0, len(buttons))
-	for _, button := range buttons {
-		ret = append(ret, glassbar.Button{
-			ID: button.ID(), Symbol: button.Symbol, Tooltip: button.Title,
-		})
-	}
-	return ret
-}
 
 // readQuickMenu reads the quick menu configured at configPath and the
 // sounds its Rune-drawn bar plays. It loads the config standalone
@@ -119,9 +107,7 @@ func readQuickMenuImages(
 	return images
 }
 
-// newQuickMenuBar returns the bar Rune draws for menu, or nil when the
-// native bar draws it instead, which is when its buttons have no
-// sprites. The config allows sprites on every button or on none.
+// newQuickMenuBar returns nil for an empty menu.
 // images are sprites read already, which draw without loading. player
 // plays sounds by name, and activate is called with the ID of the
 // clicked button.
@@ -130,7 +116,7 @@ func newQuickMenuBar(
 	storage storageapi.Service, publishEvent func(term.Event) bool,
 	player sounds.Player, activate func(id string),
 ) *quickmenu.Bar {
-	if len(menu) == 0 || !menu[0].HasSprite() {
+	if len(menu) == 0 {
 		return nil
 	}
 	buttons := make([]quickmenu.Button, len(menu))
@@ -163,14 +149,7 @@ func newQuickMenuBar(
 func (b *bootstrapHandler) setQuickMenu(
 	menu []ide.QuickMenuButton, soundNames quickmenu.Sounds, images map[string]image.Image,
 ) {
-	changed := soundNames != b.quickMenuSounds || !slices.EqualFunc(menu, b.quickMenu,
-		func(x, y ide.QuickMenuButton) bool {
-			return x.Symbol == y.Symbol && x.Title == y.Title && x.Sprite == y.Sprite &&
-				slices.Equal(x.Command, y.Command)
-		})
-	if !changed && b.quickMenuBar == nil {
-		return
-	}
+	wasAvailable := b.quickMenuAvailable()
 	if b.quickMenuBar != nil {
 		if err := b.quickMenuBar.Close(); err != nil {
 			log.Warnf("close the quick menu: %v", err)
@@ -182,13 +161,12 @@ func (b *bootstrapHandler) setQuickMenu(
 	if b.quickMenuBar != nil {
 		b.quickMenuBar.Resize(b.lastResizeW, b.lastResizeH)
 	}
-	if !changed {
+	if wasAvailable == b.quickMenuAvailable() {
 		return
 	}
 	if i := b.currentIDE(); i != nil {
 		i.SetRightInset(b.quickMenuCells())
 	}
-	b.publishQuickMenuInstall()
 	b.publishAppMenuInstall()
 }
 
@@ -204,7 +182,7 @@ func (b *bootstrapHandler) playSound(name string) {
 // visibleQuickMenuBar returns the quick menu Rune draws while it is on
 // screen, or nil.
 func (b *bootstrapHandler) visibleQuickMenuBar() *quickmenu.Bar {
-	if b.quickMenuBar == nil || !b.quickMenuVisible() {
+	if !b.quickMenuVisible() {
 		return nil
 	}
 	return b.quickMenuBar
@@ -236,11 +214,8 @@ func (publish redrawInterrupter) Interrupt(context.Context) error {
 	return nil
 }
 
-// quickMenuAvailable reports whether the quick menu can be shown at all:
-// the user configured buttons for it, and either Rune draws them or the
-// platform does.
 func (b *bootstrapHandler) quickMenuAvailable() bool {
-	return len(b.quickMenu) > 0 && (b.quickMenuBar != nil || glassbar.Supported())
+	return b.quickMenuBar != nil
 }
 
 // quickMenuVisible reports whether the bar is currently on screen.
@@ -257,15 +232,6 @@ func (b *bootstrapHandler) quickMenuCells() int {
 	return quickMenuColumnCells
 }
 
-// quickMenuButtons are the buttons to install in the native bar, empty
-// while it is hidden or Rune draws the menu, so installing clears it.
-func (b *bootstrapHandler) quickMenuButtons() []ide.QuickMenuButton {
-	if !b.quickMenuVisible() || b.quickMenuBar != nil {
-		return nil
-	}
-	return b.quickMenu
-}
-
 // setQuickMenuVisible shows or hides the bar and gives the reserved
 // column back to the editor, republishing the app menu so its Quick
 // Menu checkmark follows. It must run on the event loop.
@@ -277,7 +243,6 @@ func (b *bootstrapHandler) setQuickMenuVisible(visible bool) {
 	if i := b.currentIDE(); i != nil {
 		i.SetRightInset(b.quickMenuCells())
 	}
-	b.publishQuickMenuInstall()
 	b.publishAppMenuInstall()
 }
 
@@ -305,10 +270,6 @@ func (b *bootstrapHandler) subscribeQuickMenuCommand(i *ide.IDE) error {
 			}
 		}
 		if !b.quickMenuAvailable() {
-			if len(b.quickMenu) > 0 {
-				return errors.New("this platform has no native quick menu; " +
-					"give the gui.quick_menu buttons sprites")
-			}
 			return errors.New("no quick menu buttons are configured; " +
 				"set gui.quick_menu in your configuration")
 		}

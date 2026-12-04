@@ -35,7 +35,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -141,38 +140,24 @@ const (
 	maxQuickMenuButtons = 24
 )
 
-// quickMenuSymbolRe is the SF Symbol name grammar. It also excludes the
-// control bytes that would truncate the name at the native bridge's
-// C string boundary.
-var quickMenuSymbolRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-
-// QuickMenuButton is one button of the quick menu and the Rune command
-// it runs. Symbol is the SF Symbol name the native bar draws. A Sprite
-// has Rune draw the bar instead; either every button has one or none
-// does, and Symbol is empty when it was left out for one.
+// QuickMenuButton binds a sprite to a command. Title defaults to the command line.
 type QuickMenuButton struct {
-	Symbol  string
 	Title   string
 	Command []string
 	Sprite  QuickMenuSprite
 }
 
 // QuickMenuSprite is the image URIs a quick menu button shows while
-// idle, under the pointer and pressed. Either all are set or none is.
+// idle, under the pointer and pressed. Hover defaults to Idle, and Pressed to Hover.
 type QuickMenuSprite struct {
 	Idle, Hover, Pressed string
 }
 
-// HasSprite reports whether Rune draws the button rather than the
-// native bar.
-func (b QuickMenuButton) HasSprite() bool { return b.Sprite.Idle != "" }
-
-// ID identifies the button to the native bar and keys the key-binding
-// lookup that renders its accelerator.
+// ID is the command line used for duplicate detection and key-binding lookup.
 func (b QuickMenuButton) ID() string { return strings.Join(b.Command, " ") }
 
 // QuickMenuButtons decodes cfg's `gui.quick_menu` list into the buttons
-// of the native quick menu, top to bottom. Malformed entries are
+// of the quick menu, top to bottom. Malformed entries are
 // dropped; validateQuickMenu reports them at load time.
 func QuickMenuButtons(cfg config.Config) []QuickMenuButton {
 	guiCfg, err := cfg.GetConfig(keyGUI)
@@ -217,7 +202,6 @@ func parseQuickMenuButtons(
 		entries = entries[:maxQuickMenuButtons]
 	}
 	ret := make([]QuickMenuButton, 0, len(entries))
-	paths := make([]string, 0, len(entries))
 	seen := make(map[string]bool, len(entries))
 	for i, entry := range entries {
 		path := fmt.Sprintf("%s.%s[%d]", keyGUI, keyQuickMenu, i)
@@ -235,23 +219,8 @@ func parseQuickMenuButtons(
 		}
 		seen[button.ID()] = true
 		ret = append(ret, *button)
-		paths = append(paths, path)
 	}
-	if !slices.ContainsFunc(ret, QuickMenuButton.HasSprite) {
-		return ret
-	}
-	// The Rune-drawn bar has no SF Symbols to fall back on, so a button
-	// without a sprite could not be drawn at all.
-	kept := ret[:0]
-	for i, button := range ret {
-		if button.HasSprite() {
-			kept = append(kept, button)
-			continue
-		}
-		errs[paths[i]+".sprite"] = errors.New("required because other " +
-			"buttons set one: set a sprite on every button or on none")
-	}
-	return kept
+	return ret
 }
 
 // parseQuickMenuButton returns a nil button when a field-level error was
@@ -262,8 +231,7 @@ func parseQuickMenuButton(
 ) (*QuickMenuButton, error) {
 	m, ok := entry.(map[string]any)
 	if !ok {
-		return nil, errors.New("expected a dict with 'symbol', " +
-			"'title', 'command' and 'sprite' keys")
+		return nil, errors.New("expected a dict with 'command' and 'sprite' keys and an optional 'title'")
 	}
 	for key := range m {
 		switch key {
@@ -273,24 +241,13 @@ func parseQuickMenuButton(
 		}
 	}
 
-	var sprite QuickMenuSprite
-	if raw, ok := m["sprite"]; ok {
-		if sprite, ok = parseQuickMenuSprite(raw, path+".sprite", errs); !ok {
-			return nil, nil
-		}
-	}
-
-	raw, hasSymbol := m["symbol"]
-	symbol, ok := raw.(string)
-	switch {
-	case !hasSymbol && sprite.Idle != "":
-	case !ok:
-		errs[path+".symbol"] = errors.New("must be an SF Symbol name, " +
-			"required unless 'sprite' is set")
+	raw, ok := m["sprite"]
+	if !ok {
+		errs[path+".sprite"] = errors.New("set sprite.idle to an image URI; symbol alone is not supported")
 		return nil, nil
-	case !quickMenuSymbolRe.MatchString(symbol):
-		errs[path+".symbol"] = fmt.Errorf(
-			"%q is not a valid SF Symbol name", symbol)
+	}
+	sprite, ok := parseQuickMenuSprite(raw, path+".sprite", errs)
+	if !ok {
 		return nil, nil
 	}
 
@@ -310,7 +267,7 @@ func parseQuickMenuButton(
 	}
 
 	return &QuickMenuButton{
-		Symbol: symbol, Title: title, Command: cmdAndArgs, Sprite: sprite,
+		Title: title, Command: cmdAndArgs, Sprite: sprite,
 	}, nil
 }
 
