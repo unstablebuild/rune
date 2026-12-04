@@ -31,6 +31,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -1401,6 +1402,82 @@ func TestTabStatusNotifications(t *testing.T) {
 	m.mu.Unlock()
 
 	require.NoError(t, m.Close())
+}
+
+func TestWindowTitle(t *testing.T) {
+	tests := []struct {
+		name    string
+		uri     string
+		tabname string
+		want    string
+	}{
+		{name: "a local workspace is titled after its folder",
+			uri: "file:///home/me/src/api", want: "api"},
+		{name: "a folder keeps its spaces",
+			uri: "file:///home/me/My Projects", want: "My Projects"},
+		{name: "a trailing separator is not part of the folder",
+			uri: "file:///home/me/src/api/", want: "api"},
+		{name: "a remote workspace is titled after its folder",
+			uri: "ssh://me@build.example/srv/api", want: "api"},
+		{name: "the name of the workspace wins over its folder",
+			uri: "file:///home/me/src/api", tabname: "billing", want: "billing"},
+		{name: "a local root has no folder to be titled after",
+			uri: "file:///", want: "/"},
+		{name: "nor has the root of another scheme",
+			uri: "docs:///", want: "docs:///"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			uri, err := workspaceapi.ParseURI(tc.uri)
+			require.NoError(t, err)
+			h := &workspaceManagerHandler{userHome: "/home/me"}
+			h.workspaces[h.focus] = &workspaceHandler{uri: uri, tabname: tc.tabname}
+			assert.Equal(t, tc.want, h.windowTitle())
+		})
+	}
+
+	t.Run("no workspace has no title", func(t *testing.T) {
+		assert.Empty(t, new(workspaceManagerHandler).windowTitle())
+	})
+}
+
+func TestWindowTitleHook(t *testing.T) {
+	m, other := newActivityTestManager(t, defaultConfigWithWrap(false))
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var titles []string
+	m.windowTitleHook = func(title string) { titles = append(titles, title) }
+	last := func() string {
+		t.Helper()
+		require.NotEmpty(t, titles)
+		return titles[len(titles)-1]
+	}
+	focused := m.focus
+	folder := func(slot int) string { return path.Base(m.workspaces[slot].uri.Path()) }
+	focusedFolder, otherFolder := folder(focused), folder(other)
+	require.NotEqual(t, focusedFolder, otherFolder)
+
+	m.Resize(30, 9)
+	assert.Equal(t, focusedFolder, last(), "the focused workspace titles the window")
+
+	require.True(t, m.switchToWorkspace(other))
+	assert.Equal(t, otherFolder, last(), "the title follows the focus")
+
+	require.NoError(t, m.commandRenameWorkspace("billing"))
+	assert.Equal(t, "billing", last(), "and the name of the workspace")
+
+	m.workspaceBarKind = workspaceBarKindNumbers
+	m.Resize(30, 9)
+	assert.Equal(t, "billing", last(), "whatever the workspace bar shows")
+
+	_, _, err := m.closeWorkspace()
+	require.NoError(t, err)
+	assert.Empty(t, last(), "the slot a closed workspace leaves empty has no title")
+
+	require.True(t, m.switchToWorkspace(focused))
+	assert.Equal(t, focusedFolder, last())
 }
 
 func TestWorkspaceBarStatusProgress(t *testing.T) {

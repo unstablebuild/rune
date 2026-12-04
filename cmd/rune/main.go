@@ -1050,7 +1050,7 @@ func runGUI(
 			r := newExecRunner(root, *flagExec, os.Stdin, os.Stdout)
 			go debug.CapturePanicReport(func() { r.run(ctx) })
 		}
-		err = g.Run("Rune")
+		err = g.Run(defaultWindowTitle)
 		if !*flagOffscreen {
 			// An offscreen size is fixed by the command line, not the user.
 			saveLastSize(storage, g)

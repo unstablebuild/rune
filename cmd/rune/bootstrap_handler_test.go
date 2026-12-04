@@ -1075,6 +1075,84 @@ func TestReloadHUDAppliesAppIcon(t *testing.T) {
 	}
 }
 
+func TestSetWindowTitle(t *testing.T) {
+	var ticks []func()
+	publish := func(ev term.Event) bool {
+		ticks = append(ticks, ev.UserFunc)
+		return true
+	}
+
+	t.Run("without a GUI there is no window to title", func(t *testing.T) {
+		b := &bootstrapHandler{publishEvent: publish}
+		b.setWindowTitle("api")
+		assert.Empty(t, ticks)
+	})
+
+	b := &bootstrapHandler{g: new(gui.GUI), publishEvent: publish}
+	steps := []struct {
+		name      string
+		workspace string
+		wantTicks int
+		want      string
+	}{
+		{name: "a workspace titles the window on a later tick",
+			workspace: "api", wantTicks: 1, want: "api"},
+		{name: "the title the window has costs no tick",
+			workspace: "api", want: "api"},
+		{name: "no workspace titles the window after Rune",
+			workspace: "", wantTicks: 1, want: defaultWindowTitle},
+	}
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			before := b.g.WindowTitle()
+			b.setWindowTitle(step.workspace)
+			require.Len(t, ticks, step.wantTicks)
+			assert.Equal(t, before, b.g.WindowTitle(), "the GUI is only told on the tick")
+			for _, tick := range ticks {
+				tick()
+			}
+			ticks = nil
+			assert.Equal(t, step.want, b.g.WindowTitle())
+		})
+	}
+}
+
+func TestWindowTitleFollowsTheFocusedWorkspace(t *testing.T) {
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n",
+		t.TempDir())
+	g, err := gui.New(b)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+
+	dir := filepath.Join(t.TempDir(), "My Project")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	dispatch := func(cmd string, args ...string) {
+		t.Helper()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NoError(t, b.realIDE.DispatchCommand(cmd, args...))
+	}
+	requireTitle := func(want string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.g.WindowTitle() == want
+		}, 10*time.Second, 10*time.Millisecond, "the window is not titled %q", want)
+	}
+
+	dispatch("workspaceopen", dir)
+	b.realIDE.WaitWorkspaces()
+	requireTitle("My Project")
+
+	dispatch("workspacerename", "billing")
+	requireTitle("billing")
+
+	dispatch("workspaceclose")
+	requireTitle(defaultWindowTitle)
+}
+
 func TestApplyHUDIgnoresTheGUIConfigOfAnOlderHUD(t *testing.T) {
 	ctx := context.Background()
 	b := newConfiguredBootstrapForEnvTest(t, configFilename,
