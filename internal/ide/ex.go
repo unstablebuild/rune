@@ -43,6 +43,7 @@ import (
 	"github.com/unstablebuild/blue/logging"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
@@ -66,6 +67,7 @@ import (
 	hmarkdown "unstable.build/rune/internal/handler/markdown"
 	"unstable.build/rune/internal/ide/console/ideconsole"
 	"unstable.build/rune/internal/ide/console/ideconsole/workspaceshell"
+	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
 	"unstable.build/rune/internal/ide/idecmd"
 	"unstable.build/rune/internal/ide/idetask"
@@ -220,6 +222,9 @@ type ex struct {
 	// acpChatImages caches the images of the acp chats' status bars and
 	// compose box frames.
 	acpChatImages storageapi.Service
+	// renameSubscribers hear of the files the file explorer renames or
+	// moves.
+	renameSubscribers []fileRenameSubscriber
 	// statusBars styles the status bars of the editors e opens. It is
 	// nil where they are not restyled.
 	statusBars *text.StatusBarStyles
@@ -263,10 +268,16 @@ type ex struct {
 	commandObserver     commandObserver
 	consoleCfg          consoleConfig
 	extReady            map[string]chan extReadyJob
-	bgCtx               context.Context
-	bgCancel            context.CancelFunc
-	runInFlight         *aliasRun
-	runQueue            []queuedDispatch
+	// extensions are those of the workspace, whose commands a dispatch
+	// waits for while they start. Nil runs none.
+	extensions *extensionStartup
+	bgCtx      context.Context
+	bgCancel   context.CancelFunc
+	// runInFlight is set while a dispatch ends off the event loop: an
+	// alias run that detached, or a command waiting for an extension to
+	// register it. Later dispatches queue in runQueue behind it.
+	runInFlight bool
+	runQueue    []queuedDispatch
 	// asyncPluginLoads tracks in-flight asyncPlugin factory goroutines.
 	// Test-only synchronization point.
 	asyncPluginLoads sync.WaitGroup
@@ -280,6 +291,13 @@ type ex struct {
 
 type commandObserver interface {
 	observeCommand(typed, resolved string, args []string, err error)
+}
+
+// fileRenameSubscriber is told about files renamed or moved in the
+// workspace, so it can update the references to them by path. It is
+// called on the event loop and must not block.
+type fileRenameSubscriber interface {
+	FilesRenamed(renames []semanticapi.FileRename)
 }
 
 // previewFunc is a function used to preview commands.
@@ -1200,7 +1218,7 @@ func (e *ex) dispatchCommandCtx(
 func (e *ex) dispatchSerialized(
 	ctx context.Context, dispatch func(context.Context) error,
 ) error {
-	if e.runInFlight != nil {
+	if e.runInFlight {
 		var w *textrpc.Waiter
 		if cw, ok := textrpc.WaiterFromContext(ctx); ok {
 			cw.Claimed = true
@@ -1215,12 +1233,18 @@ func (e *ex) dispatchSerialized(
 }
 
 // drainRunQueue dispatches queued commands in arrival order until the
-// queue empties or one of them takes the dispatch slot in turn.
+// queue empties or one of them takes the dispatch slot in turn. It runs
+// once the dispatch in flight ended, off the keystroke that started it.
 func (e *ex) drainRunQueue() {
-	for e.runInFlight == nil && len(e.runQueue) > 0 {
+	for !e.runInFlight && len(e.runQueue) > 0 {
 		q := e.runQueue[0]
 		e.runQueue = e.runQueue[1:]
 		e.dispatchQueued(q)
+	}
+	if e.exit && e.publishEvent != nil {
+		// Handle already returned for the keystroke that asked to quit,
+		// so nothing would observe e.exit without a new event.
+		e.publishEvent(term.Event{Type: term.EventNone})
 	}
 }
 
@@ -1255,8 +1279,20 @@ func (e *ex) dispatchQueued(q queuedDispatch) {
 }
 
 // dispatchResolved expands cmd and dispatches it, bypassing the
-// serialisation dispatchCommandCtx applies.
+// serialisation dispatchCommandCtx applies. A command no handler serves
+// that the extensions of the workspace may yet register waits for them.
 func (e *ex) dispatchResolved(
+	ctx context.Context, cmd string, args ...string,
+) (err error) {
+	if e.awaitsCommand(cmd) {
+		e.awaitCommand(ctx, cmd, args)
+		return nil
+	}
+	return e.dispatchNow(ctx, cmd, args...)
+}
+
+// dispatchNow expands cmd and dispatches it to whatever serves it now.
+func (e *ex) dispatchNow(
 	ctx context.Context, cmd string, args ...string,
 ) (err error) {
 	scmd, ok := e.focusCommand(cmd, args)
@@ -1287,6 +1323,61 @@ func (e *ex) dispatchResolved(
 		return fmt.Errorf("unknown command or command alias %q", cmd)
 	}
 	return fmt.Errorf("%s is aliased to an unknown command %v", cmd, target.Commands)
+}
+
+// awaitsCommand reports whether cmd is one the extensions of the
+// workspace may yet register as they start: no handler or alias serves
+// it, and it is not the command of an extension that is not installed,
+// whose fallback offers to install it at once.
+func (e *ex) awaitsCommand(cmd string) bool {
+	if !e.extensions.starting() || e.comp.HasCommand(cmd) {
+		return false
+	}
+	if _, isAlias := e.aliasExpander.ResolveAlias(cmd); isAlias {
+		return false
+	}
+	if p, ok := commandProvider(cmd); ok {
+		return e.extensions.installed(p.id)
+	}
+	return true
+}
+
+// awaitCommand dispatches cmd once an extension registered it, or once
+// the extensions of the workspace started without registering it, when
+// it fails as it would have at once. It holds the dispatch slot
+// meanwhile, for the commands after it to keep their order, and reports
+// on the waiter of ctx as a dispatch that queued does.
+func (e *ex) awaitCommand(ctx context.Context, cmd string, args []string) {
+	var w *textrpc.Waiter
+	if cw, ok := textrpc.WaiterFromContext(ctx); ok {
+		cw.Claimed = true
+		w = cw
+	}
+	e.runInFlight = true
+	e.afterCommand(cmd, func() {
+		e.runInFlight = false
+		e.dispatchQueued(queuedDispatch{ctx: ctx, waiter: w, dispatch: func(ctx context.Context) error {
+			return e.dispatchNow(ctx, cmd, args...)
+		}})
+		e.drainRunQueue()
+	})
+}
+
+// afterCommand runs f on the event loop once an extension registered
+// cmd, or once the extensions of the workspace started without
+// registering it. f does not run if e closes first.
+func (e *ex) afterCommand(cmd string, f func()) {
+	go debug.CapturePanicReport(func() {
+		e.extensions.waitCommand(e.bgCtx, e.editorObserver, cmd)
+		if e.bgCtx.Err() != nil {
+			return
+		}
+		e.sched(func() {
+			if !e.closed {
+				f()
+			}
+		})
+	})
 }
 
 // focusCommand returns name and args as a command aimed at the handler in
@@ -1519,6 +1610,75 @@ func (e *ex) editFilesReadOnly(readOnly bool, args ...string) error {
 	}
 
 	return nil
+}
+
+// editFileOnCursor implements gf: it opens the file whose path is under
+// the cursor, honoring a :line[:column] suffix and expanding workspace
+// variables such as $RUNE_DATADIR. When there is a visual selection its
+// text is used verbatim.
+func (e *ex) editFileOnCursor(_ context.Context, _ ...string) error {
+	current, h, ok := e.handlerInFocus()
+	if !ok {
+		return errors.New("no file name under cursor")
+	}
+	token := ""
+	if sel, sok := h.Selection(); sok {
+		token = strings.TrimSpace(sel)
+	}
+	if token == "" {
+		token = text.PathAtCursor(h.CellView(), h.CursorAtScroll())
+	}
+	p, pos, _, _ := linecol.Cut(token)
+	if p == "" {
+		return errors.New("no file name under cursor")
+	}
+	uri, isDir, ok := e.resolvePathOnCursor(current, e.expandPathVars(p))
+	if !ok {
+		return fmt.Errorf("can't find file %q", token)
+	}
+	if isDir {
+		return e.openDirectory(uri)
+	}
+	return e.openFileAt(uri, pos.Line, pos.Col)
+}
+
+// resolvePathOnCursor stats path as given — absolute or ~ — then
+// relative to the current file's directory, then relative to the
+// workspace root, in vim's gf order, and returns the first candidate
+// that exists. Stat and URI go through the workspace's file system so
+// remote workspaces resolve on their own host.
+func (e *ex) resolvePathOnCursor(
+	current workspaceapi.URI, p string,
+) (uri workspaceapi.URI, isDir, ok bool) {
+	var candidates []string
+	if path.IsAbs(p) || strings.HasPrefix(p, "~") {
+		candidates = []string{p}
+	} else if dir := path.Dir(current.Path()); dir != "." && dir != "" {
+		candidates = []string{path.Join(dir, p), p}
+	} else {
+		candidates = []string{p}
+	}
+	for _, c := range candidates {
+		fi, err := e.workspace.Stat(c)
+		if err != nil {
+			continue
+		}
+		if uri, err = e.workspace.URI(c); err == nil {
+			return uri, fi.IsDir(), true
+		}
+	}
+	return workspaceapi.URI{}, false, false
+}
+
+// expandPathVars expands the workspace variables in p, such as
+// $RUNE_DATADIR and $WORKSPACE_PATH, so they name directories on the
+// workspace host. Any other $VAR is left literal: the editor's process
+// environment says nothing about the host that resolves p.
+func (e *ex) expandPathVars(p string) string {
+	if e.config.EnvSource == nil {
+		return p
+	}
+	return hostenv.ExpandVars(p, e.config.EnvSource)
 }
 
 var _ browser.ResourceOpener = (*ex)(nil)
@@ -2337,6 +2497,18 @@ func (e *ex) toggleCompanionTerminal() error {
 	}
 	e.companionTerminalWin = win
 	return nil
+}
+
+// subscribeFileRenames makes s hear of the files the file explorer
+// renames or moves from now on.
+func (e *ex) subscribeFileRenames(s fileRenameSubscriber) {
+	e.renameSubscribers = append(e.renameSubscribers, s)
+}
+
+func (e *ex) notifyFileRenames(renames []semanticapi.FileRename) {
+	for _, s := range e.renameSubscribers {
+		s.FilesRenamed(renames)
+	}
 }
 
 func (e *ex) initFileExplorer() error {

@@ -27,7 +27,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -35,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"unstable.build/rune/internal/ide/procattr"
 )
 
 func newTestFileScheme(uri workspaceapi.URI) (*fileScheme, error) {
@@ -531,7 +531,7 @@ func TestStartCommand(t *testing.T) {
 
 				got := runShellCommand(t, s, dir, shell,
 					"#!/bin/sh\nprintf '%s %s %s' \"${ZDOTDIR:-unset}\" \"${INPUTRC:-unset}\" \"$*\"\n",
-					workspaceapi.Cmd{SysProcAttr: &syscall.SysProcAttr{Setsid: true}})
+					workspaceapi.Cmd{SysProcAttr: procattr.NewSession(true, false)})
 				assert.Equal(t, "unset unset --login -i", got)
 			})
 		}
@@ -610,7 +610,7 @@ func TestStartCommand(t *testing.T) {
 			Path: "/bin/sh",
 			Args: []string{"-c", fmt.Sprintf(
 				"sleep 60 & echo $! > %s; wait", pidPath)},
-			SysProcAttr: &syscall.SysProcAttr{Setpgid: true},
+			SysProcAttr: procattr.NewGroup(),
 		})
 		require.NoError(t, err)
 
@@ -622,14 +622,14 @@ func TestStartCommand(t *testing.T) {
 			}
 			grandchild, err = strconv.Atoi(strings.TrimSpace(string(data)))
 			return err == nil && grandchild > 0 &&
-				syscall.Kill(grandchild, 0) == nil
+				procattr.Signal(grandchild, 0) == nil
 		}, 10*time.Second, 10*time.Millisecond,
 			"grandchild never started")
 
 		cancel()
 
 		require.Eventually(t, func() bool {
-			return syscall.Kill(grandchild, 0) != nil
+			return procattr.Signal(grandchild, 0) != nil
 		}, 10*time.Second, 10*time.Millisecond,
 			"grandchild outlived the cancelled command")
 	})
@@ -654,7 +654,7 @@ func TestStartCommand(t *testing.T) {
 			Path: "/bin/sh",
 			Args: []string{"-c", fmt.Sprintf(
 				"sleep 60 & echo $! > %s", pidPath)},
-			SysProcAttr: &syscall.SysProcAttr{Setpgid: true},
+			SysProcAttr: procattr.NewGroup(),
 			Watcher:     workspaceapi.ChanProcessWatcher(ch),
 		})
 		require.NoError(t, err)
@@ -666,7 +666,7 @@ func TestStartCommand(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Eventually(t, func() bool {
-			return syscall.Kill(helper, 0) != nil
+			return procattr.Signal(helper, 0) != nil
 		}, 10*time.Second, 10*time.Millisecond,
 			"helper outlived the command that spawned it")
 	})

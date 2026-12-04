@@ -722,6 +722,107 @@ func TestCallbackHandler_PublishDiagnostics_IconConfig(t *testing.T) {
 	assert.Equal(t, ">", ed.locations[4].Icon)
 }
 
+func TestCallbackHandler_PublishDiagnostics_AttrConfig(t *testing.T) {
+	t.Parallel()
+	severities := []semanticapi.DiagnosticSeverity{
+		semanticapi.DiagnosticSeverityError,
+		semanticapi.DiagnosticSeverityWarning,
+		semanticapi.DiagnosticSeverityInformation,
+		semanticapi.DiagnosticSeverityHint,
+	}
+	tests := []struct {
+		name  string
+		attrs AttrSet
+		want  []term.Attributes
+	}{
+		{
+			name: "unset keeps the defaults",
+			want: []term.Attributes{
+				{Bg: term.ColorRed},
+				{Bg: term.ColorYellow},
+				{Bg: term.ColorBlue},
+				{Bg: term.ColorGray},
+			},
+		},
+		{
+			name: "every severity is overridable",
+			attrs: AttrSet{
+				semanticapi.DiagnosticSeverityError: {
+					Fg: term.ColorBlack, Bg: term.ColorMaroon,
+				},
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorOlive,
+				},
+				semanticapi.DiagnosticSeverityInformation: {
+					Fg: term.ColorWhite, Bg: term.ColorNavy,
+				},
+				semanticapi.DiagnosticSeverityHint: {
+					Fg: term.ColorSilver, Attrs: term.AttrItalic,
+				},
+			},
+			want: []term.Attributes{
+				{Fg: term.ColorBlack, Bg: term.ColorMaroon},
+				{Fg: term.ColorBlack, Bg: term.ColorOlive},
+				{Fg: term.ColorWhite, Bg: term.ColorNavy},
+				{Fg: term.ColorSilver, Attrs: term.AttrItalic},
+			},
+		},
+		{
+			name: "omitted severities keep their default",
+			attrs: AttrSet{
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorYellow,
+				},
+			},
+			want: []term.Attributes{
+				{Bg: term.ColorRed},
+				{Fg: term.ColorBlack, Bg: term.ColorYellow},
+				{Bg: term.ColorBlue},
+				{Bg: term.ColorGray},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			uri, err := workspaceapi.ParseURI("file:///tmp/test.go")
+			require.NoError(t, err)
+			ed := &mockEditor{handler: &mockEditorHandler{uri: uri}}
+			h := NewCallbackHandler(
+				nil, nil, nil, ed, caseFS{}, "",
+				CallbackHandlerConfig{Attrs: tt.attrs},
+			)
+			diags := make([]semanticapi.Diagnostic, 0, len(severities)+1)
+			for _, sev := range severities {
+				diags = append(diags, semanticapi.Diagnostic{
+					Range:    semanticapi.Range{End: semanticapi.Position{Character: 1}},
+					Severity: sev,
+					Message:  "diag",
+				})
+			}
+			diags = append(diags, semanticapi.Diagnostic{
+				Range:    semanticapi.Range{End: semanticapi.Position{Character: 1}},
+				Severity: semanticapi.DiagnosticSeverityInformation,
+				Source:   "compiler",
+				Message:  "can inline Add",
+			})
+			err = h.PublishDiagnostics(t.Context(), semanticapi.PublishDiagnosticsParams{
+				URI:         "file:///tmp/test.go",
+				Diagnostics: diags,
+			})
+			require.NoError(t, err)
+			require.Len(t, ed.locations, len(diags))
+			for i, want := range tt.want {
+				assert.Equal(t, want, ed.locations[i].Attr, "severity %d", severities[i])
+			}
+			// Compiler optimizer diagnostics keep their category color.
+			assert.Equal(t,
+				term.Attributes{Bg: term.GetColor("indigo")},
+				ed.locations[len(severities)].Attr)
+		})
+	}
+}
+
 func TestCallbackHandler_Diagnostics(t *testing.T) {
 	t.Parallel()
 
@@ -2338,7 +2439,7 @@ func TestDiagnosticSeverityToAttr(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			attr, icon := diagnosticSeverityToAttr(tt.severity, DefaultIconSet())
+			attr, icon := diagnosticSeverityToAttr(tt.severity, DefaultAttrSet(), DefaultIconSet())
 			style := term.Style(attr)
 			assert.Equal(t, tt.wantBg, style.Bg)
 			assert.Equal(t, tt.wantIcon, icon)

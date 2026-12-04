@@ -199,6 +199,26 @@ func TestStartInstalledExtensions(t *testing.T) {
 			configValues(calls[0].cfg),
 			"the extension starts with the config installed before it")
 	})
+
+	t.Run("has the commands of a workspace wait until the extensions it starts are ready",
+		func(t *testing.T) {
+			t.Parallel()
+			wsRunner := &recordingRunner{ready: make(chan struct{})}
+			h := newHandler(wsRunner)
+			h.extReadyWait = time.Minute
+			startup := newExtensionStartup(nil, extension.NewLiveConfig(nil), time.Millisecond)
+			startup.end(false)
+			h.workspaces[0].ex = &ex{extensions: startup}
+
+			assert.Equal(t, []string{"rune-agent"}, h.startInstalledExtensions(
+				configWithExtension(t, "rune-agent", "rune-agent-bin"), []string{"rune-agent"}))
+			assert.True(t, startup.starting(),
+				"the commands of the extension must be waited for while it starts")
+
+			close(wsRunner.ready)
+			assert.Eventually(t, func() bool { return !startup.starting() },
+				5*time.Second, time.Millisecond, "the startup must end once the extension is ready")
+		})
 }
 
 func TestInitExtensions(t *testing.T) {
@@ -214,7 +234,10 @@ func TestInitExtensions(t *testing.T) {
 		name       string
 		builtins   map[string]Extension
 		extensions map[string]any
-		want       map[string]started
+		// runErr and readyErr fail every start and handshake.
+		runErr   error
+		readyErr error
+		want     map[string]started
 	}{
 		{
 			name: "starts an extension with its path and config",
@@ -261,21 +284,36 @@ func TestInitExtensions(t *testing.T) {
 				"builtin": {path: "builtin-bin", config: map[string]any{}},
 			},
 		},
+		{
+			name:       "starts no extension when it fails to start",
+			extensions: map[string]any{"ext": map[string]any{"path": "ext-bin"}},
+			runErr:     errors.New("no such file"),
+			want:       map[string]started{"ext": {path: "ext-bin", config: map[string]any{}}},
+		},
+		{
+			name:       "starts no extension when its handshake fails",
+			extensions: map[string]any{"ext": map[string]any{"path": "ext-bin"}},
+			readyErr:   errors.New("exited"),
+			want:       map[string]started{"ext": {path: "ext-bin", config: map[string]any{}}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			runner := &recordingRunner{}
-			h := &workspaceManagerHandler{builtinExtensions: tt.builtins}
+			runner := &recordingRunner{runErr: tt.runErr, readyErr: tt.readyErr}
+			h := &workspaceManagerHandler{
+				builtinExtensions: tt.builtins, extReadyWait: time.Minute,
+			}
 			cfg := ideConfig{
 				cfg:    map[string]any{"extensions": tt.extensions},
 				errors: map[string]error{},
 			}
 
 			done := make(chan struct{})
+			var ready bool
 			go debug.CapturePanicReport(func() {
 				defer close(done)
-				h.initExtensions(runner, cfg)
+				ready = h.initExtensions(context.Background(), runner, cfg)
 			})
 			select {
 			case <-done:
@@ -293,6 +331,8 @@ func TestInitExtensions(t *testing.T) {
 			}
 			assert.Equal(t, tt.want, got)
 			assert.Len(t, calls, len(tt.want), "each extension starts once")
+			assert.Equal(t, len(tt.want) > 0 && tt.runErr == nil && tt.readyErr == nil, ready,
+				"whether an extension completed its handshake")
 		})
 	}
 }
@@ -1399,11 +1439,15 @@ func makeTutorialPkgTarball(t *testing.T, tutorials map[string]string) []byte {
 }
 
 // recordingRunner is a fake extension.Runner that records the Run calls it
-// receives. runErr, when set, is returned from every Run call.
+// receives. runErr, when set, is returned from every Run call, and
+// readyErr from every WaitReady call, which waits for ready to close
+// first when it is set.
 type recordingRunner struct {
-	mu     sync.Mutex
-	calls  []runCall
-	runErr error
+	mu       sync.Mutex
+	calls    []runCall
+	runErr   error
+	readyErr error
+	ready    chan struct{}
 	// captureEnv, when non-empty, snapshots os.Getenv(captureEnv) at the
 	// moment Run is invoked, mirroring how a real extension subprocess
 	// inherits os.Environ() at fork time.
@@ -1433,7 +1477,16 @@ func (r *recordingRunner) Run(id, path string, cfg config.Config) error {
 
 func (r *recordingRunner) Close() error { return nil }
 
-func (r *recordingRunner) WaitReady(context.Context, string) error { return nil }
+func (r *recordingRunner) WaitReady(ctx context.Context, _ string) error {
+	if r.ready != nil {
+		select {
+		case <-r.ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return r.readyErr
+}
 
 func (r *recordingRunner) SignalReload() int {
 	r.mu.Lock()

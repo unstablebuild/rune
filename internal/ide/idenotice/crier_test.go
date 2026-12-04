@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
@@ -134,6 +135,85 @@ func (f *stubFile) Stat() (os.FileInfo, error)              { return nil, nil }
 func (f *stubFile) Sync() error                             { return nil }
 func (f *stubFile) Truncate(int64) error                    { return nil }
 func (f *stubFile) Write([]byte) (int, error)               { return 0, io.ErrUnexpectedEOF }
+
+type countingFS struct {
+	fileSystem
+	opens int
+}
+
+func (f *countingFS) OpenFile(name string, flag int, perm os.FileMode) (workspaceapi.File, error) {
+	f.opens++
+	return f.fileSystem.OpenFile(name, flag, perm)
+}
+
+type countingStorage struct {
+	storageapi.Service
+	gets int
+}
+
+func (s *countingStorage) Get(ctx context.Context, id string, doc any) error {
+	s.gets++
+	return s.Service.Get(ctx, id, doc)
+}
+
+func TestCrierPreload(t *testing.T) {
+	const content = "# Hi"
+	uri := mustURI(t, "file:///workspace")
+	tests := []struct {
+		name string
+		// shown is whether the notice was shown before.
+		shown     bool
+		readErr   error
+		wantShown int
+		wantErr   bool
+	}{
+		{name: "a notice that is due is shown", wantShown: 1},
+		{name: "a notice shown before is not", shown: true},
+		{name: "Show reports the read that failed", readErr: errors.New("boom"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			storage := &countingStorage{Service: storagestub.NewInMemoryService()}
+			if tt.shown {
+				require.NoError(t,
+					newStore(storage).MarkShown(ctx, uri.String(), fingerprint(content)))
+			}
+			fs := &countingFS{fileSystem: mapFS{
+				files: map[string]string{"notice.md": content},
+				err:   tt.readErr,
+			}}
+			wm := &stubWM{}
+			c := New(fs, wm, nopParser{}, syncTick, nopLinkClick, Config{
+				Path:         "notice.md",
+				Show:         ShowOnce,
+				Storage:      storage,
+				WorkspaceURI: uri,
+			})
+
+			c.Preload(ctx)
+			opens, gets := fs.opens, storage.gets
+			require.Equal(t, 1, opens)
+			err := c.Show(ctx)
+
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, opens, fs.opens, "Show must not read the workspace again")
+			assert.Equal(t, gets, storage.gets, "Show must not read the storage again")
+			assert.Equal(t, tt.wantShown, wm.calls)
+
+			if tt.wantErr {
+				return
+			}
+			require.NoError(t, c.Show(ctx))
+			assert.Equal(t, opens+1, fs.opens, "what Preload read serves a single Show")
+			assert.Equal(t, tt.wantShown, wm.calls)
+		})
+	}
+}
 
 func TestCrierShowEmptyConfigIsNoOp(t *testing.T) {
 	uri := mustURI(t, "file:///workspace")

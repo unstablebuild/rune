@@ -882,7 +882,7 @@ command:
 
 	// Sanity: alias is wired through configuration.
 	wh := i.workspaceHandler
-	aliases := i.ideConfig.commandAliases()
+	aliases := i.ideConfig.commandAliases(wh.commandHistory)
 	wonAlias, ok := aliases["won"]
 	require.True(t, ok, "won alias must be registered from YAML config")
 	require.Len(t, wonAlias.Completers, 2,
@@ -2510,13 +2510,13 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			require.NotNil(t, wh)
 			_, homeIndexed := router.SearchService().Index(home)
 			assert.False(t, homeIndexed, "the home workspace is never indexed")
+			assert.False(t, wh.regexIndex.Status().Ready, "the regex index waits before it reads the index")
+			if idx, ok := wh.searchIndexCloser.(*llmsearch.Index); ok {
+				assert.False(t, idx.Status().Loaded, "the semantic index waits before it reads its storage")
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			require.NoError(t, wh.regexIndex.Wait(ctx))
-			assert.Equal(t, tt.regexIndexed, wh.regexIndex.Status().Ready)
-			_, err = os.Stat(codesearch.IndexFile(filepath.Join(dataDir, "codesearch"), wh.uri))
-			assert.Equal(t, tt.regexIndexed, err == nil, "the regex index persists only when regexp indexing is enabled")
 			regexIt, err := wh.regexIndex.RegexpSearch(ctx, searchapi.RegexpRequest{Pattern: `func Invoice\w+`})
 			require.NoError(t, err)
 			lines, err := sdkiterator.ToSlice(ctx, regexIt)
@@ -2524,6 +2524,10 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			assert.Equal(t, []searchapi.RegexpResult{{
 				Path: "invoice.go", Line: 4, Text: "func InvoiceTotal() {}", Spans: [][2]int{{0, 17}},
 			}}, lines, "searchregex works with or without an index")
+			require.NoError(t, wh.regexIndex.Wait(ctx), "a search has the regex index read without waiting")
+			assert.Equal(t, tt.regexIndexed, wh.regexIndex.Status().Ready)
+			_, err = os.Stat(codesearch.IndexFile(filepath.Join(dataDir, "codesearch"), wh.uri))
+			assert.Equal(t, tt.regexIndexed, err == nil, "the regex index persists only when regexp indexing is enabled")
 
 			idx, ok := wh.searchIndexCloser.(*llmsearch.Index)
 			require.Equal(t, tt.semanticIndexed, ok)
@@ -2532,8 +2536,11 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, idx.Wait(ctx))
-			it, _, err := router.SemanticSearch(ctx, wh.uri, searchapi.SemanticRequest{Query: "invoice sales tax"})
+			query := searchapi.SemanticRequest{Query: "invoice sales tax"}
+			_, _, err = router.SemanticSearch(ctx, wh.uri, query)
+			require.NoError(t, err)
+			require.NoError(t, idx.Wait(ctx), "a search has the semantic index read without waiting")
+			it, _, err := router.SemanticSearch(ctx, wh.uri, query)
 			require.NoError(t, err)
 			hits, err := sdkiterator.ToSlice(ctx, it)
 			require.NoError(t, err)
@@ -2596,6 +2603,10 @@ func TestWorkspaceSymbolIndexing(t *testing.T) {
 			require.NotNil(t, wh)
 			idx := wh.symbolIndex
 			require.NotNil(t, idx)
+			if tt.indexed {
+				assert.Never(t, func() bool { return idx.Status().Scanned }, time.Second, 10*time.Millisecond,
+					"the index waits before it scans the workspace")
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
@@ -3994,6 +4005,16 @@ func TestIDEOpenDoesNotReadProtectedDirs(t *testing.T) {
 	}
 	i.workspaceHandler.mu.Unlock()
 	require.NotNil(t, cwd, "cwd workspace must be installed")
+
+	// Only an OS that guards a directory makes Rune keep out of it;
+	// elsewhere the walks workspace open starts read it like any other.
+	protected := vctrl.ProtectedDirMatcher(cwd)
+	for _, root := range forbidden {
+		if !protected.MatchRelPath(root, true) {
+			require.NoError(t, i.closeResources())
+			t.Skipf("%s is not protected on this platform", root)
+		}
+	}
 
 	// LoadGitignore is the workspace-open tree walk run by the FS
 	// monitor and task manager; drive it directly so the assertion is

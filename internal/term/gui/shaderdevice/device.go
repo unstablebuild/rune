@@ -68,6 +68,9 @@ type Device struct {
 	// scratch are the textures nodes are evaluated into, free to acquire,
 	// by size.
 	scratch map[image.Point][]*scratchTexture
+	// blank is the transparent pixel that a ResourceNode without pixels
+	// stands for, nil until one is read.
+	blank *ebiten.Image
 
 	stats stats
 }
@@ -227,6 +230,10 @@ func (d *Device) Close() {
 			s.img.Deallocate()
 		}
 		delete(d.scratch, size)
+	}
+	if d.blank != nil {
+		d.blank.Deallocate()
+		d.blank = nil
 	}
 }
 
@@ -432,6 +439,10 @@ func (d *Device) markUsed(n gshader.Node) {
 			if p, ok := d.pictures[n.ID]; ok {
 				p.used = true
 			}
+		case gshader.ResourceNode:
+			if p, ok := d.pictures[n.ID]; ok {
+				p.used = true
+			}
 		}
 	})
 }
@@ -485,6 +496,8 @@ func (d *Device) eval(dst *ebiten.Image, n gshader.Node, area image.Point) error
 		dst.Fill(d.resolve(n.Color))
 	case gshader.PictureNode:
 		return d.drawPicture(dst, n)
+	case gshader.ResourceNode:
+		return errors.New("shaderdevice: a resource is only an input of a run")
 	case gshader.RunNode:
 		return d.run(dst, n, area)
 	case gshader.CropNode:
@@ -507,7 +520,10 @@ func (d *Device) run(dst *ebiten.Image, n gshader.RunNode, area image.Point) err
 	if err != nil {
 		return err
 	}
-	opts := ebiten.DrawRectShaderOptions{Uniforms: values, Blend: ebiten.BlendCopy}
+	var (
+		images    [gshader.MaxInputs]*ebiten.Image
+		resources bool
+	)
 	for i, in := range n.Inputs {
 		// An input the program cannot read, such as the source of a
 		// generator, gives the run its size alone: evaluating it would
@@ -515,16 +531,45 @@ func (d *Device) run(dst *ebiten.Image, n gshader.RunNode, area image.Point) err
 		if !n.Program.Reads(i) {
 			continue
 		}
+		if r, ok := in.(gshader.ResourceNode); ok {
+			if images[i], err = d.resource(r); err != nil {
+				return err
+			}
+			resources = true
+			continue
+		}
 		tmp := d.acquire(size)
 		defer d.release(tmp)
 		if err := d.evalScaled(tmp, in, area); err != nil {
 			return err
 		}
-		opts.Images[i] = tmp
+		images[i] = tmp
 	}
-	dst.DrawRectShader(size.X, size.Y, shader, &opts)
+	if resources {
+		drawQuadShader(dst, shader, values, images)
+	} else {
+		dst.DrawRectShader(size.X, size.Y, shader, &ebiten.DrawRectShaderOptions{
+			Uniforms: values, Images: images, Blend: ebiten.BlendCopy,
+		})
+	}
 	d.stats.passes++
 	return nil
+}
+
+// drawQuadShader runs shader over all of dst, reading images at their own
+// sizes, which DrawRectShader does not allow. srcPos is dstPos, as it is
+// for DrawRectShader over images on textures of their own.
+func drawQuadShader(dst *ebiten.Image, shader *ebiten.Shader, uniforms map[string]any, images [gshader.MaxInputs]*ebiten.Image) {
+	w, h := float32(dst.Bounds().Dx()), float32(dst.Bounds().Dy())
+	vertex := func(x, y float32) ebiten.Vertex {
+		return ebiten.Vertex{DstX: x, DstY: y, SrcX: x, SrcY: y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
+	}
+	dst.DrawTrianglesShader(
+		[]ebiten.Vertex{vertex(0, 0), vertex(w, 0), vertex(0, h), vertex(w, h)},
+		[]uint16{0, 1, 2, 1, 2, 3},
+		shader,
+		&ebiten.DrawTrianglesShaderOptions{Uniforms: uniforms, Images: images, Blend: ebiten.BlendCopy},
+	)
 }
 
 // defaults returns the values of the built-in uniforms of a node of size
@@ -588,7 +633,7 @@ func (d *Device) place(dst *ebiten.Image, n gshader.PlaceNode, area image.Point)
 }
 
 func (d *Device) drawPicture(dst *ebiten.Image, n gshader.PictureNode) error {
-	tex, err := d.picture(n)
+	tex, err := d.picture(n.Src, n.ID, n.Version)
 	if err != nil {
 		return err
 	}
@@ -615,36 +660,50 @@ func (d *Device) drawPicture(dst *ebiten.Image, n gshader.PictureNode) error {
 	return nil
 }
 
-// picture returns the texture of n's pixels, uploading them once per ID
-// and Version, or nil when it has none.
-func (d *Device) picture(n gshader.PictureNode) (*ebiten.Image, error) {
-	if n.Src == nil || n.Src.Bounds().Empty() {
+// resource returns the texture of r's pixels, or a transparent pixel when
+// it has none.
+func (d *Device) resource(r gshader.ResourceNode) (*ebiten.Image, error) {
+	tex, err := d.picture(r.Src, r.ID, r.Version)
+	if err != nil || tex != nil {
+		return tex, err
+	}
+	if d.blank == nil {
+		d.blank = newTexture(image.Pt(1, 1))
+	}
+	return d.blank, nil
+}
+
+// picture returns the texture of the pixels of src, which id and version
+// identify, uploading them once per id and version, or nil when it has
+// none.
+func (d *Device) picture(src image.Image, id term.ImageID, version uint64) (*ebiten.Image, error) {
+	if src == nil || src.Bounds().Empty() {
 		return nil, nil
 	}
-	if tex, ok := Texture(n.Src); ok {
+	if tex, ok := Texture(src); ok {
 		return tex, nil
 	}
-	b := n.Src.Bounds()
+	b := src.Bounds()
 	if err := checkSize(b.Size()); err != nil {
 		return nil, err
 	}
-	p := d.pictures[n.ID]
-	if p != nil && p.version == n.Version && p.bounds == b {
+	p := d.pictures[id]
+	if p != nil && p.version == version && p.bounds == b {
 		p.used = true
 		return p.img, nil
 	}
 	if p == nil {
 		p = new(picture)
-		d.pictures[n.ID] = p
+		d.pictures[id] = p
 	} else if p.bounds.Size() != b.Size() {
 		p.img.Deallocate()
 		p.img = nil
 	}
 	if p.img == nil {
-		p.img = ebiten.NewImage(b.Dx(), b.Dy())
+		p.img = newTexture(b.Size())
 	}
-	p.img.WritePixels(rgbaPixels(n.Src))
-	p.version, p.bounds, p.used = n.Version, b, true
+	p.img.WritePixels(rgbaPixels(src))
+	p.version, p.bounds, p.used = version, b, true
 	d.stats.uploads++
 	return p.img, nil
 }
@@ -702,9 +761,10 @@ func (d *Device) acquire(size image.Point) *ebiten.Image {
 	return s.img
 }
 
-// newTexture returns an image programs run into. It has a texture of its
-// own, where ebiten's atlas would shift the dstPos programs see by where
-// it put the image.
+// newTexture returns an image with a texture of its own, where ebiten's
+// atlas would shift the positions programs see by where it put the image:
+// dstPos in an image they run into, and the positions they read an image
+// at.
 func newTexture(size image.Point) *ebiten.Image {
 	return ebiten.NewImageWithOptions(image.Rectangle{Max: size}, &ebiten.NewImageOptions{Unmanaged: true})
 }

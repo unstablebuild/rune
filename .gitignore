@@ -39,6 +39,8 @@ six_crash_report_*
 !**/testdata/**/*.tar.gz
 # packages
 pkg/
+# A Lua module path, not a package build.
+!internal/ide/idelsp/symbolresolve/testdata_lua/pkg/
 
 # Python local test/dev artifacts
 .venv/

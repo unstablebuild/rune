@@ -90,6 +90,14 @@ func Manual() textapi.CommandManual {
 				Name:    "rename",
 				Summary: "Rename symbol at cursor",
 			},
+			{
+				Name:    "list",
+				Summary: "List every code action at the cursor or selection and apply the chosen one",
+			},
+			{
+				Name:    "quickfix",
+				Summary: "Apply a fix for the diagnostic at the cursor",
+			},
 		},
 	}
 }
@@ -175,6 +183,13 @@ func AllHandler(
 	); err != nil {
 		return nil, err
 	}
+	sel := NewSelectionTracker()
+	if err := editor.SubscribeEvents(
+		[]textapi.EventType{textapi.EventTypeSelection, textapi.EventTypeCursor}, sel,
+	); err != nil {
+		return nil, err
+	}
+	actions := diagnosticContextLSP{LSP: lsp, src: cfg.DiagnosticsSource}
 	r.handlers = map[string]textapi.CommandHandler{
 		"format":   formatH,
 		"hover":    HoverHandler(lsp, wm, notify, fs, cfg.RootURI, cfg.ScheduleNextTick, cfg.Parser, cfg.Hover),
@@ -207,6 +222,10 @@ func AllHandler(
 		"signature-help": SignatureHelpHandler(lsp, editor, wm,
 			cfg.ScheduleNextTick, cfg.SignatureHelp, wsLog),
 		"rename": RenameHandler(lsp, editor, prompter, opener, wsLog),
+		"list": CodeActionHandler(actions, editor, notify, wm, sel,
+			"", false, "No code actions available at the cursor"),
+		"quickfix": CodeActionHandler(actions, editor, notify, wm, sel,
+			"quickfix", false, "No quick fix available. Place the cursor on a diagnostic to see its fixes"),
 	}
 	return r, nil
 }

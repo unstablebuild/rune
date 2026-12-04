@@ -36,6 +36,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/braille"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/component/shader/glslshader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
@@ -80,9 +82,10 @@ func TestShaderRunnerLoadingNoOpWithoutConfig(t *testing.T) {
 		"stopLoading must not swap the shader when no loading config is set")
 }
 
-func TestShaderRunnerStartLoadingRestarts(t *testing.T) {
+func TestShaderRunnerStartLoadingKeepsTheLoadingShader(t *testing.T) {
 	loading := loadingShaderConfig{shader: fakeLoadingShader(), fps: 30}
-	r := newTestShaderRunner(loading, loadingShaderConfig{})
+	open := loadingShaderConfig{shader: fakeLoadingShader(), fps: 30}
+	r := newTestShaderRunner(loading, open)
 	initial := r.shader
 
 	r.startLoading()
@@ -91,9 +94,52 @@ func TestShaderRunnerStartLoadingRestarts(t *testing.T) {
 		"first startLoading must swap in a loading shader")
 
 	r.startLoading()
-	second := r.shader
-	assert.NotSame(t, first, second,
-		"second startLoading must replace the previous loading shader")
+	assert.Same(t, first, r.shader,
+		"a workspace opening while another loads must not restart the loading shader")
+
+	r.stopLoading()
+	r.startLoading()
+	assert.NotSame(t, first, r.shader,
+		"a workspace opening after the others opened must start a loading shader")
+}
+
+func TestShaderRunnerStopLoadingOncePerLoad(t *testing.T) {
+	loading := loadingShaderConfig{shader: fakeLoadingShader(), fps: 30}
+	open := loadingShaderConfig{shader: fakeLoadingShader(), fps: 30}
+	r := newTestShaderRunner(loading, open)
+
+	r.stopLoading()
+	assert.False(t, r.loading())
+	initial := r.shader
+	r.startLoading()
+	assert.True(t, r.loading())
+	r.stopLoading()
+	assert.False(t, r.loading())
+	opened := r.shader
+	assert.NotSame(t, initial, opened, "stopLoading must swap in the open shader")
+
+	r.stopLoading()
+	assert.Same(t, opened, r.shader,
+		"stopLoading with nothing loading must not restart the open shader")
+}
+
+func TestShaderRunnerCapturesTheScreenOnlyWhileLoading(t *testing.T) {
+	screen := &filled{ch: 'O'}
+	r := new(shaderRunner)
+	r.init(handler.NopFromComponent(screen), term.NopInterrupter(), term.Attributes{},
+		nopShutdownShaderConfig(),
+		loadingShaderConfig{shader: fakeLoadingShader(), fps: 30},
+		openShaderConfig{},
+		component.FrameCharSetDefault())
+	t.Cleanup(func() { _ = r.shader.Close() })
+	r.Resize(4, 2)
+
+	r.captureOpenShaderCells()
+	assert.Nil(t, r.openShaderCells, "with nothing loading, no transition uses the screen")
+
+	r.startLoading()
+	r.captureOpenShaderCells()
+	assert.NotNil(t, r.openShaderCells)
 }
 
 func TestShaderRunnerStopLoadingFiresOpenShader(t *testing.T) {
@@ -370,6 +416,60 @@ func TestShaderRunnerOpenShaderStartsOnThePicturesOnScreen(t *testing.T) {
 		}
 	}
 	require.Len(t, first.Images(), 1, "only the picture that was on screen shows")
+	want, got := shown.Images()[0], first.Images()[0]
+	assert.Equal(t, want.Visible(), got.Visible())
+	assert.Equal(t, want.Src.(*image.RGBA).Pix, got.Src.(*image.RGBA).Pix)
+}
+
+func TestShaderRunnerOpenShaderStartsOnTheShadedWallpaperOnScreen(t *testing.T) {
+	const cols, rows = 40, 12
+	dev := &gshadertest.Device{CellSize: image.Pt(10, 20), Color: color.RGBA{R: 15, G: 16, B: 17, A: 255}}
+	wallpaper := gshader.New(nil, gshader.Nop(), gshader.Config{Fallback: &filled{ch: 'L'}})
+	t.Cleanup(func() { _ = wallpaper.Close() })
+	screen := &swappable{Component: wallpaper}
+	r := new(shaderRunner)
+	r.init(handler.NopFromComponent(screen), term.NopInterrupter(), term.Attributes{},
+		nopShutdownShaderConfig(),
+		loadingShaderConfig{
+			shader: func(attr term.Attributes) shader.Shader {
+				return shader.GrayFade(shader.DefaultGrayFadeParams(), attr)
+			},
+			fps: 1, duration: 10 * time.Second,
+		},
+		openShaderConfig{
+			shader: func(attr term.Attributes, from shader.Snapshot) shader.Shader {
+				params := shader.DefaultBurnParams()
+				params.From = from
+				return shader.Burn(params, attr)
+			},
+			fps: 1, duration: 10 * time.Second,
+		},
+		component.FrameCharSetDefault())
+	t.Cleanup(func() { _ = r.shader.Close() })
+	r.Resize(cols, rows)
+	// The screen's writer carries the device, which is valid only during
+	// the draw.
+	draw := func() *cell.BufferWriter {
+		buf := cell.NewBufferWriter(dev.Context(context.Background()), cols, rows)
+		r.Draw(buf)
+		return buf
+	}
+
+	shown := draw()
+	require.Len(t, shown.Images(), 1)
+	r.startLoading()
+	draw()
+	r.captureOpenShaderCells()
+	screen.swap(&filled{ch: 'N'})
+	r.stopLoading()
+	first := draw()
+
+	for y, row := range first.RawCells() {
+		for x, c := range row {
+			require.NotEqual(t, 'L', c.Ch, "cell %d,%d shows the fallback for screens without shaders", x, y)
+		}
+	}
+	require.Len(t, first.Images(), 1, "the wallpaper that was on screen shows")
 	want, got := shown.Images()[0], first.Images()[0]
 	assert.Equal(t, want.Visible(), got.Visible())
 	assert.Equal(t, want.Src.(*image.RGBA).Pix, got.Src.(*image.RGBA).Pix)

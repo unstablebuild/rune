@@ -99,6 +99,10 @@ var langConfigs = map[string]langConfig{
 		command: "zls",
 		args:    nil,
 	},
+	"lua": {
+		id:      "lua",
+		command: "lua-language-server",
+	},
 }
 
 // documentLanguageIDs overrides the didOpen languageId by file

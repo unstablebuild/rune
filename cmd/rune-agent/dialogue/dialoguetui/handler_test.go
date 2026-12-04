@@ -1745,22 +1745,51 @@ func TestHandlerPromptCtrlCDismissesRequiresInput(t *testing.T) {
 		Type:        MessageEventPrompt,
 		PromptTitle: "Choose",
 		PromptOptions: []PromptEventOption{
+			{Label: "A"},
 			{Label: "Other", RequiresInput: true},
 		},
 		PromptResult: resultCh,
 	}
 	<-interrupt
 
-	// Enter the requires-input text mode.
+	h.Handle(term.Event{Type: term.EventKey, Key: term.KeyArrowDown})
 	_, handled := h.Handle(term.Event{Type: term.EventKey, Key: term.KeyEnter})
 	assert.True(t, handled)
+	typeText(h, "half")
 
-	// Ctrl-C while typing should dismiss the entire prompt.
 	_, handled = h.Handle(term.Event{Type: term.EventKey, Mod: term.ModCtrl, Ch: 'c'})
 	assert.True(t, handled)
+	select {
+	case vals := <-resultCh:
+		t.Fatalf("Ctrl-C while typing resolved the prompt with %v", vals)
+	default:
+	}
+	w := term.NewStringWriter(40, 12)
+	h.Draw(w)
+	require.NoError(t, w.Flush())
+	assert.Contains(t, w.String(), "Other", "Ctrl-C goes back to the options")
+	_, _, ok := h.Cursor()
+	assert.False(t, ok, "the options take the keys again")
 
-	vals := <-resultCh
-	assert.Nil(t, vals, "Ctrl-C in input mode should dismiss the prompt")
+	// The option list keeps its cursor, and the typed answer comes back.
+	h.Handle(term.Event{Type: term.EventKey, Key: term.KeyEnter})
+	typeText(h, "-done")
+	h.Handle(term.Event{Type: term.EventKey, Key: term.KeyEnter})
+	assert.Equal(t, []string{"Other", "half-done"}, <-resultCh)
+
+	// Ctrl-C on the options themselves still dismisses the prompt.
+	resultCh = make(chan []string, 1)
+	tx <- MessageEvent{
+		Type:          MessageEventPrompt,
+		PromptTitle:   "Choose",
+		PromptOptions: []PromptEventOption{{Label: "Other", RequiresInput: true}},
+		PromptResult:  resultCh,
+	}
+	<-interrupt
+	h.Handle(term.Event{Type: term.EventKey, Key: term.KeyEnter})
+	h.Handle(term.Event{Type: term.EventKey, Mod: term.ModCtrl, Ch: 'c'})
+	h.Handle(term.Event{Type: term.EventKey, Mod: term.ModCtrl, Ch: 'c'})
+	assert.Nil(t, <-resultCh)
 }
 
 func TestHandlerPromptEscIgnoredInRequiresInput(t *testing.T) {
@@ -1831,6 +1860,155 @@ func linkedDraft(comp *Component) Attachment {
 	comp.Input().SetDraft("check alpha.go",
 		[]InlineAttachmentLink{{Key: a.Key, Start: 6, End: 14}})
 	return a
+}
+
+func TestHandlerPromptAnsweredInComposeInputStashesDraftAndQueue(t *testing.T) {
+	enter := term.Event{Type: term.EventKey, Key: term.KeyEnter}
+	shiftEnter := term.Event{Type: term.EventKey, Key: term.KeyEnter, Mod: term.ModShift}
+	up := term.Event{Type: term.EventKey, Key: term.KeyArrowUp}
+	ctrlC := term.Event{Type: term.EventKey, Mod: term.ModCtrl, Ch: 'c'}
+
+	tests := []struct {
+		name    string
+		options []PromptEventOption
+		// answer starts answering in the compose input, from the prompt
+		// as asked.
+		answer func(h tui.Handler)
+		want   []string
+	}{
+		{
+			name:    "feedback sent",
+			options: []PromptEventOption{{Label: "Approve"}, {Label: "Give feedback", RequiresInput: true}},
+			answer: func(h tui.Handler) {
+				h.Handle(term.Event{Type: term.EventKey, Key: term.KeyArrowDown})
+				h.Handle(enter)
+				h.Handle(up)
+				typeText(h, "split step 2")
+				h.Handle(shiftEnter)
+				typeText(h, "and add tests")
+				h.Handle(enter)
+			},
+			want: []string{"Give feedback", "split step 2\nand add tests"},
+		},
+		{
+			name:    "feedback dismissed",
+			options: []PromptEventOption{{Label: "Give feedback", RequiresInput: true}},
+			answer: func(h tui.Handler) {
+				h.Handle(enter)
+				typeText(h, "never mind")
+				h.Handle(ctrlC) // back to the options
+				h.Handle(ctrlC) // dismissed
+			},
+		},
+		{
+			name: "free-form answer sent",
+			answer: func(h tui.Handler) {
+				h.Handle(up)
+				typeText(h, "Alice")
+				h.Handle(enter)
+			},
+			want: []string{"Alice"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			interrupt := make(chan struct{}, 10)
+			comp := NewComponent(ComponentConfig{})
+			h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp,
+				term.FuncInterrupter(func(context.Context) error {
+					interrupt <- struct{}{}
+					return nil
+				}))
+			t.Cleanup(func() { close(tx) })
+			h.Resize(40, 16)
+			screen := func() string {
+				w := term.NewStringWriter(40, 16)
+				h.Draw(w)
+				require.NoError(t, w.Flush())
+				return w.String()
+			}
+
+			tx <- MessageEvent{Type: MessageEventBusy, Busy: true}
+			<-interrupt
+			typeText(h, "queued follow-up")
+			h.Handle(enter)
+			typeText(h, "half-written draft")
+			require.Contains(t, screen(), "queued follow-up")
+
+			resultCh := make(chan []string, 1)
+			tx <- MessageEvent{
+				Type:          MessageEventPrompt,
+				PromptTitle:   "Plan ready for review",
+				PromptHeader:  "Plan",
+				PromptOptions: tt.options,
+				PromptResult:  resultCh,
+			}
+			<-interrupt
+
+			tt.answer(h)
+			select {
+			case got := <-resultCh:
+				assert.Equal(t, tt.want, got)
+			case <-time.After(2 * time.Second):
+				t.Fatal("prompt was not resolved")
+			}
+
+			assert.Equal(t, "half-written draft", comp.Input().Text(), "the draft comes back once the prompt goes")
+			assert.Equal(t, 1, comp.QueueLen())
+			assert.Contains(t, screen(), "queued follow-up", "queued messages show again once the prompt goes")
+		})
+	}
+
+	t.Run("draft and queue are hidden while answering", func(t *testing.T) {
+		interrupt := make(chan struct{}, 10)
+		comp := NewComponent(ComponentConfig{})
+		h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp,
+			term.FuncInterrupter(func(context.Context) error {
+				interrupt <- struct{}{}
+				return nil
+			}))
+		t.Cleanup(func() { close(tx) })
+		h.Resize(40, 16)
+
+		tx <- MessageEvent{Type: MessageEventBusy, Busy: true}
+		<-interrupt
+		typeText(h, "queued follow-up")
+		h.Handle(enter)
+		typeText(h, "half-written draft")
+		resultCh := make(chan []string, 1)
+		tx <- MessageEvent{
+			Type:          MessageEventPrompt,
+			PromptTitle:   "Plan ready for review",
+			PromptHeader:  "Plan",
+			PromptOptions: []PromptEventOption{{Label: "Give feedback", RequiresInput: true}},
+			PromptResult:  resultCh,
+		}
+		<-interrupt
+		h.Handle(enter)
+		// A follow-up queued by another view meanwhile joins the stash.
+		comp.AddQueuedMessage("another follow-up")
+
+		w := term.NewStringWriter(40, 16)
+		h.Draw(w)
+		require.NoError(t, w.Flush())
+		assert.Contains(t, w.String(), "Plan: Give feedback")
+		assert.NotContains(t, w.String(), "follow-up")
+		assert.Empty(t, comp.Input().Text())
+		assert.Equal(t, 2, comp.QueueLen())
+		_, _, ok := h.Cursor()
+		assert.True(t, ok, "the cursor is in the compose input")
+
+		h.Handle(ctrlC)
+		w = term.NewStringWriter(40, 16)
+		h.Draw(w)
+		require.NoError(t, w.Flush())
+		assert.Contains(t, w.String(), "queued follow-up")
+		assert.Contains(t, w.String(), "another follow-up")
+		assert.Equal(t, "half-written draft", comp.Input().Text(),
+			"going back to the options gives the draft back")
+		h.Handle(ctrlC)
+		assert.Nil(t, <-resultCh)
+	})
 }
 
 func TestHandlerSubmitsAttachmentOnlyDraft(t *testing.T) {

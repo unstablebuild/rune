@@ -36,6 +36,7 @@ import (
 	"unstable.build/rune/cmd/rune/loginshell"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide"
+	"unstable.build/rune/internal/ide/procattr"
 	"unstable.build/rune/internal/term/gui"
 	"unstable.build/rune/internal/text"
 )
@@ -476,6 +477,7 @@ func subscribeGUICommands(
 				}
 				c := exec.Command(launchCmd[0], launchCmd[1:]...)
 				c.Env = append(os.Environ(), "EBITENGINE_COCOA_HIDE_DOCK=1")
+				c.SysProcAttr = procattr.HideConsole(nil)
 				if err := c.Start(); err != nil {
 					return fmt.Errorf("spawn new window: %w", err)
 				}

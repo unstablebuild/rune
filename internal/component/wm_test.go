@@ -4623,6 +4623,61 @@ func TestWindowManagerFloatingBorderOverAPicture(t *testing.T) {
 	}
 }
 
+// statusBarContent draws T in every row but the last, which is a status
+// bar the renderer moves half a cell down: S on teal.
+type statusBarContent struct {
+	width, height int
+}
+
+func (c *statusBarContent) Resize(width, height int) { c.width, c.height = width, height }
+
+func (c *statusBarContent) Draw(w term.Writer) {
+	for y := range c.height {
+		for x := range c.width {
+			cell := term.NewCell('T', 1, term.Attributes{})
+			if y == c.height-1 {
+				cell = term.NewCell('S', 1, term.Attributes{
+					Bg: term.ColorTeal, Attrs: term.AttrVerticalRenderOffset,
+				})
+			}
+			w.SetCell(term.Coordinates{X: x, Y: y}, cell)
+		}
+	}
+}
+
+func TestWindowManagerFloatingBorderOverAMovedRow(t *testing.T) {
+	cfg := testWindowManagerConfig()
+	cfg.FrameCharSet.Graphics = lineSprites(t)
+	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	irq := make(interruptCounter, 16)
+	cfg.Interrupter = irq
+	wm, _ := NewWindowManager(&statusBarContent{}, cfg)
+	t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+	wm.Resize(10, 6)
+	float := wm.FloatingWindow(
+		component.StaticFloating(&component.TestComponent{Ch: 'B'}, 4, 2),
+		FloatingConfig{Offset: term.Coordinates{X: 2, Y: 1}},
+	)
+	wm.Draw(term.NewStringWriter(10, 6))
+	irq.wait(t, 3)
+
+	w := cell.NewBufferWriter(context.Background(), 10, 6)
+	wm.Draw(w)
+	cells := w.RawCells()
+	pos := float.Position()
+	bottom := pos.Y + float.Height() - 1
+	// The tile's frame takes the outermost ring, so its content's last
+	// row is the one above the bottom of the screen.
+	require.Equal(t, 4, bottom, "the bottom of the floating window's border is on the status bar")
+	for x := pos.X; x < pos.X+float.Width(); x++ {
+		c := cells[bottom][x]
+		assert.Equal(t, ' ', c.Ch, "the border hides the status bar's text at %d", x)
+		assert.Equal(t, term.ColorTeal, c.Bg, "the border keeps the status bar's background at %d", x)
+		assert.NotZero(t, c.Attrs&term.AttrVerticalRenderOffset,
+			"the status bar's background stays half a cell down under the border at %d", x)
+	}
+}
+
 func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 	pics := newFramePictures(t)
 	sprites := lineSprites(t)

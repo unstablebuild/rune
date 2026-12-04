@@ -25,6 +25,7 @@ import (
 	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/retry"
+	"unstable.build/rune/internal/localstorage/writeasync"
 )
 
 var retryStrategy = retry.SequentialStrategy(30 * time.Millisecond)
@@ -98,71 +99,64 @@ func (h *History) Add(query string) error {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultStoreTimeout)
-	defer cancel()
-
-	err := storageapi.ConsistentUpdate(ctx, h.store, h.docID, &h.doc, retryStrategy,
-		func() ([]storageapi.Update, []storageapi.Precondition) {
-			newQueries := make([]string, 0, len(h.doc.Queries)+1)
-			seen := map[string]struct{}{query: {}}
-			newQueries = append(newQueries, query)
-			for _, q := range h.doc.Queries {
-				if _, ok := seen[q]; ok {
-					continue
-				}
-				seen[q] = struct{}{}
-				newQueries = append(newQueries, q)
+	max := h.max
+	return h.change("could not set command history", func(queries []string) []string {
+		newQueries := make([]string, 0, len(queries)+1)
+		seen := map[string]struct{}{query: {}}
+		newQueries = append(newQueries, query)
+		for _, q := range queries {
+			if _, ok := seen[q]; ok {
+				continue
 			}
-			h.doc.Queries = newQueries
-
-			if len(h.doc.Queries) > h.max {
-				h.doc.Queries = h.doc.Queries[:h.max]
-			}
-
-			return []storageapi.Update{
-				{FieldPath: []string{"Queries"}, Value: h.doc.Queries},
-				{FieldPath: []string{"Version"}, Value: h.doc.Version + 1},
-			}, []storageapi.Precondition{
-				{FieldPath: []string{"Version"}, Value: h.doc.Version},
-			}
-		})
-	if err != nil {
-		return fmt.Errorf("could not set command history: %v", err)
-	}
-	return nil
+			seen[q] = struct{}{}
+			newQueries = append(newQueries, q)
+		}
+		if len(newQueries) > max {
+			newQueries = newQueries[:max]
+		}
+		return newQueries
+	})
 }
 
 // Remove removes all entries in history that match `{baseCmd} {cmd}`, e.g. `!
 // echo 2` (baseCmd: `!`; cmd: `echo 2`).
 func (h *History) Remove(cmd string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultStoreTimeout)
-	defer cancel()
-
-	// anticipate capacity, since the resulting list will be roughly of similar length
-	newQueries := make([]string, 0, len(h.doc.Queries))
-
-	err := storageapi.ConsistentUpdate(ctx, h.store, h.docID, &h.doc, retryStrategy,
-		func() ([]storageapi.Update, []storageapi.Precondition) {
-			newQueries = newQueries[:0]
-
+	return h.change("could not remove item from command history",
+		func(queries []string) []string {
+			// anticipate capacity, since the resulting list will be roughly of similar length
+			newQueries := make([]string, 0, len(queries))
 			// this would be more efficient if the results were sorted but they are not
-			for _, q := range h.doc.Queries {
+			for _, q := range queries {
 				if q != cmd {
 					newQueries = append(newQueries, q)
 				}
 			}
+			return newQueries
+		})
+}
 
-			h.doc.Queries = newQueries
+// change replaces the queries of the history with what fn returns for them,
+// which must be a slice of its own. The store is given what fn returns for
+// the queries it holds, which another process may have changed, and may take
+// them after change returns: see writeasync.ConsistentUpdate.
+func (h *History) change(failure string, fn func(queries []string) []string) error {
+	h.doc.Queries = fn(h.doc.Queries)
 
+	ctx, cancel := context.WithTimeout(context.Background(), defaultStoreTimeout)
+	defer cancel()
+	var doc historyDocument
+	err := writeasync.ConsistentUpdate(ctx, h.store, h.docID, &doc, retryStrategy,
+		func() ([]storageapi.Update, []storageapi.Precondition) {
+			doc.Queries = fn(doc.Queries)
 			return []storageapi.Update{
-				{FieldPath: []string{"Queries"}, Value: h.doc.Queries},
-				{FieldPath: []string{"Version"}, Value: h.doc.Version + 1},
+				{FieldPath: []string{"Queries"}, Value: doc.Queries},
+				{FieldPath: []string{"Version"}, Value: doc.Version + 1},
 			}, []storageapi.Precondition{
-				{FieldPath: []string{"Version"}, Value: h.doc.Version},
+				{FieldPath: []string{"Version"}, Value: doc.Version},
 			}
 		})
 	if err != nil {
-		return fmt.Errorf("could not remove item from command history: %v", err)
+		return fmt.Errorf("%s: %v", failure, err)
 	}
 	return nil
 }

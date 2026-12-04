@@ -252,6 +252,24 @@ func TestRowScannerScanRow(t *testing.T) {
 			},
 		},
 		{
+			description: "a leading variable is part of the path",
+			row:         cellRow("$RUNE_DATADIR/etc/go.yaml:12"),
+			expected: []linkSpan{
+				{y: 3, x0: 0, x1: 28, kind: linkPath, link: Link{
+					Path: "$RUNE_DATADIR/etc/go.yaml", Line: 12, Col: 0,
+				}},
+			},
+		},
+		{
+			description: "a shell prompt is not part of the path",
+			row:         cellRow("$ cat x.go:3"),
+			expected: []linkSpan{
+				{y: 3, x0: 6, x1: 12, kind: linkPath, link: Link{
+					Path: "x.go", Line: 3, Col: 0,
+				}},
+			},
+		},
+		{
 			description: "an address with a port is not a path",
 			row:         cellRow("listening on 127.0.0.1:8080"),
 		},

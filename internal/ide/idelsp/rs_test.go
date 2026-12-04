@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
+	"unstable.build/rune/internal/ide/idelsp/jsonrpc2"
 )
 
 type rustReadyCallback struct {
@@ -502,6 +503,22 @@ func TestE2ERust(t *testing.T) {
 					},
 				})
 				require.NoError(t, err)
+			},
+		},
+		{
+			name: "ExecuteCommand reaches rust-analyzer, which advertises no commands",
+			fn: func(t *testing.T, mgr *Manager) {
+				// With no server advertising the command, it must still be
+				// sent rather than dropped, and rust-analyzer's own answer,
+				// which handles no workspace/executeCommand, must come back.
+				for _, srv := range mgr.allServers() {
+					require.Nil(t, srv.initResult().Capabilities.ExecuteCommandProvider,
+						"rust-analyzer now advertises commands; this case no longer covers the fallback")
+				}
+				_, err := mgr.ExecuteCommand(ctx, semanticapi.ExecuteCommandParams{
+					Command: "rune.e2e.unadvertised",
+				})
+				require.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
 			},
 		},
 	}

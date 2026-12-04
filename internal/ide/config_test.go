@@ -37,6 +37,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
@@ -54,6 +55,7 @@ import (
 	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
+	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/ide/ideacp"
 	"unstable.build/rune/internal/ide/idedebug"
 	"unstable.build/rune/internal/ide/idelsp"
@@ -190,6 +192,9 @@ lsp:
         bounds: B
         nilcheck: '0'
         compiler: C
+    diagnostics_attrs:
+        error: {fg: black, bg: maroon}
+        warning: {fg: black, bg: olive, flags: bold}
 
 command:
   show_manual: false
@@ -457,6 +462,7 @@ func assertDefaultConfig(t *testing.T, cfg *ideConfig) {
 	assert.True(t, cfg.frameUnion())
 	assert.Equal(t, text.DefaultConfig().Icons, cfg.icons())
 	assert.Equal(t, idelsp.DefaultIconSet(), cfg.lspIcons())
+	assert.Equal(t, idelsp.DefaultAttrSet(), cfg.lspDiagnosticsAttrs())
 
 	assert.Equal(t, workspaceBarKindNumbers, cfg.workspaceBarKind())
 
@@ -2075,6 +2081,14 @@ func TestConfigSetting(t *testing.T) {
 		idelsp.IconCompilerDefault:       "C",
 	}
 	assert.Equal(t, expectedLSPIcons, cfg.lspIcons())
+	expectedLSPAttrs := idelsp.DefaultAttrSet()
+	expectedLSPAttrs[semanticapi.DiagnosticSeverityError] = term.Attributes{
+		Fg: term.ColorBlack, Bg: term.ColorMaroon,
+	}
+	expectedLSPAttrs[semanticapi.DiagnosticSeverityWarning] = term.Attributes{
+		Fg: term.ColorBlack, Bg: term.ColorOlive, Attrs: term.AttrBold,
+	}
+	assert.Equal(t, expectedLSPAttrs, cfg.lspDiagnosticsAttrs())
 
 	assert.Equal(t, workspaceBarKindDisabled, cfg.workspaceBarKind())
 
@@ -2111,7 +2125,8 @@ func TestConfigSetting(t *testing.T) {
 			Commands: []string{"x"},
 		},
 	}
-	actualCommandAliases := cfg.commandAliases()
+	actualCommandAliases := cfg.commandAliases(search.NewHistory(
+		cfg.storage, commandHistoryDocumentID, cfg.commandMaxHistory()))
 	parcelsAlias := actualCommandAliases["parcels"]
 	require.Len(t, parcelsAlias.Completers, 1)
 	assert.NotNil(t, parcelsAlias.Completers[0])
@@ -5310,6 +5325,83 @@ func configErrs(errors map[string]error) map[string]string {
 	return errs
 }
 
+func TestConfigLSPDiagnosticsAttrs(t *testing.T) {
+	def := idelsp.DefaultAttrSet()
+	with := func(overrides idelsp.AttrSet) idelsp.AttrSet {
+		ret := idelsp.DefaultAttrSet()
+		maps.Copy(ret, overrides)
+		return ret
+	}
+	tests := []struct {
+		name     string
+		cfg      map[string]any
+		want     idelsp.AttrSet
+		wantErrs []string
+	}{
+		{name: "no config", cfg: nil, want: def},
+		{name: "no lsp diagnostics_attrs", cfg: map[string]any{"lsp": map[string]any{}}, want: def},
+		{
+			name: "all severities",
+			cfg: map[string]any{"lsp": map[string]any{"diagnostics_attrs": map[string]any{
+				"error":       map[string]any{"fg": "black", "bg": "red"},
+				"warning":     map[string]any{"fg": "black", "bg": "yellow", "flags": "bold"},
+				"information": map[string]any{"fg": "white", "bg": "navy"},
+				"hint":        map[string]any{"bg": "gray"},
+			}}},
+			want: idelsp.AttrSet{
+				semanticapi.DiagnosticSeverityError: {
+					Fg: term.ColorBlack, Bg: term.ColorRed,
+				},
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorYellow, Attrs: term.AttrBold,
+				},
+				semanticapi.DiagnosticSeverityInformation: {
+					Fg: term.ColorWhite, Bg: term.ColorNavy,
+				},
+				semanticapi.DiagnosticSeverityHint: {Bg: term.ColorGray},
+			},
+		},
+		{
+			name: "omitted severities keep their default",
+			cfg: map[string]any{"lsp": map[string]any{"diagnostics_attrs": map[string]any{
+				"warning": map[string]any{"fg": "black", "bg": "yellow"},
+			}}},
+			want: with(idelsp.AttrSet{
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorYellow,
+				},
+			}),
+		},
+		{
+			name: "an invalid entry is reported and skipped",
+			cfg: map[string]any{"lsp": map[string]any{"diagnostics_attrs": map[string]any{
+				"error":       "red",
+				"warning":     map[string]any{"fg": "black", "bg": "yellow"},
+				"information": map[string]any{"flags": "sparkle"},
+			}}},
+			want: with(idelsp.AttrSet{
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorYellow,
+				},
+			}),
+			wantErrs: []string{"lsp.diagnostics_attrs.error", "lsp.diagnostics_attrs.information"},
+		},
+		{
+			name:     "diagnostics_attrs that is not a map",
+			cfg:      map[string]any{"lsp": map[string]any{"diagnostics_attrs": "red"}},
+			want:     def,
+			wantErrs: []string{"lsp.diagnostics_attrs"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := ideConfig{cfg: tt.cfg, errors: map[string]error{}}
+			assert.Equal(t, tt.want, cfg.lspDiagnosticsAttrs())
+			assert.ElementsMatch(t, tt.wantErrs, slices.Collect(maps.Keys(cfg.errors)))
+		})
+	}
+}
+
 func TestConfigIconsLeavesTheConfigUntouched(t *testing.T) {
 	cfg := ideConfig{cfg: map[string]any{"browser": map[string]any{"icons": map[string]any{
 		"default": "d", "terminal": "t", "console": "c", "directory": "D",
@@ -5580,6 +5672,170 @@ func TestConfigWallpaperShaderRandomSeed(t *testing.T) {
 		seeds[seed] = true
 	}
 	assert.Greater(t, len(seeds), 1, "each load picks a seed")
+}
+
+func TestConfigWallpaperShaderImages(t *testing.T) {
+	images, err := filepath.Abs("testdata/wallpaper_images.kage")
+	require.NoError(t, err)
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	// wide writes a PNG of width pixels, which tell the inputs apart.
+	wide := func(width int) string {
+		path := filepath.Join(dir, fmt.Sprintf("%d.png", width))
+		f, err := os.Create(path)
+		require.NoError(t, err)
+		require.NoError(t, png.Encode(f, image.NewGray(image.Rect(0, 0, width, 1))))
+		require.NoError(t, f.Close())
+		return path
+	}
+	one, two, three := wide(1), wide(2), wide(3)
+	shader := func(name string, images map[string]any) map[string]any {
+		return map[string]any{"shader": name, "images": images}
+	}
+	tests := []struct {
+		name      string
+		workspace map[string]any
+		// wantInputs and wantFocusInputs are the widths of the images of the
+		// shader's inputs, 0 for an input without pixels. wantFocusInputs
+		// is nil without a focus wallpaper.
+		wantInputs      []int
+		wantFocusInputs []int
+		wantErrs        map[string]string
+	}{
+		{
+			name:       "the wallpaper image is imageSrc0",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image": one},
+			wantInputs: []int{1, 0, 0},
+		},
+		{
+			name:       "a section of the wallpaper image",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image": map[string]any{"path": two, "fit": "cover"}},
+			wantInputs: []int{2, 0, 0},
+		},
+		{
+			name:       "without a wallpaper image, no input has pixels",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image_ascii": one},
+			wantInputs: []int{0, 0, 0},
+		},
+		{
+			name: "images set the other inputs",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc1": two, "imageSrc2": three}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{1, 2, 3},
+		},
+		{
+			name: "an image replaces the wallpaper image",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc0": three}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{3, 0, 0},
+		},
+		{
+			name: "an empty path leaves its input without pixels",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc0": ""}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{0, 0, 0},
+		},
+		{
+			name:       "a shader that reads no image gets none",
+			workspace:  map[string]any{"wallpaper_shader": still, "wallpaper_image": one},
+			wantInputs: []int{},
+		},
+		{
+			name: "images that cannot be read leave their inputs without pixels",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{
+					"imageSrc0": 42, "imageSrc1": "/nonexistent.png", "imageSrc3": two, "logo": two,
+				}),
+				"wallpaper_image": one,
+			},
+			wantInputs: []int{0, 0, 0},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader.images.imageSrc0": "must be the path of an image",
+				"workspace.wallpaper_shader.images.imageSrc1": `open image "/nonexistent.png": ` +
+					"open /nonexistent.png: no such file or directory",
+				"workspace.wallpaper_shader.images.imageSrc3": "wallpaper_images.kage does not read imageSrc3",
+				"workspace.wallpaper_shader.images.logo":      "is not one of imageSrc0 to imageSrc3",
+			},
+		},
+		{
+			name: "images that are not a map",
+			workspace: map[string]any{
+				"wallpaper_shader": map[string]any{"shader": images, "images": two},
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{1, 0, 0},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader.images": "must map imageSrc0 to imageSrc3 to the paths of images",
+			},
+		},
+		{
+			name: "a focus shader reads neither the wallpaper image nor the images",
+			workspace: map[string]any{
+				"wallpaper_shader":       shader(images, map[string]any{"imageSrc1": two}),
+				"wallpaper_image":        one,
+				"focus_wallpaper_shader": images,
+			},
+			wantInputs:      []int{1, 2, 0},
+			wantFocusInputs: []int{0, 0, 0},
+		},
+		{
+			name: "a focus shader reads the focus wallpaper image and its own images",
+			workspace: map[string]any{
+				"wallpaper_shader":       images,
+				"wallpaper_image":        one,
+				"focus_wallpaper_shader": shader(images, map[string]any{"imageSrc2": two}),
+				"focus_wallpaper_image":  three,
+			},
+			wantInputs:      []int{1, 0, 0},
+			wantFocusInputs: []int{3, 0, 2},
+		},
+	}
+	widths := func(t *testing.T, call gshadertest.Call) []int {
+		t.Helper()
+		run, ok := call.Node.(gshader.RunNode)
+		require.True(t, ok, gshadertest.Format(call.Node))
+		got := []int{}
+		for _, in := range run.Inputs {
+			r, ok := in.(gshader.ResourceNode)
+			require.True(t, ok, gshadertest.Format(in))
+			width := 0
+			if r.Src != nil {
+				width = r.Src.Bounds().Dx()
+			}
+			got = append(got, width)
+		}
+		return got
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &ideConfig{cfg: map[string]any{"workspace": tt.workspace}, errors: map[string]error{}}
+			wallpaper := cfg.wallpaper()
+			wantErrs := tt.wantErrs
+			if wantErrs == nil {
+				wantErrs = map[string]string{}
+			}
+			assert.Equal(t, wantErrs, configErrs(cfg.errors))
+			dev := &gshadertest.Device{}
+			call, _, _ := shadedWallpaper(t, wallpaper, dev)
+			assert.Equal(t, tt.wantInputs, widths(t, call))
+			dev.Calls = nil
+			again, _, _ := shadedWallpaper(t, wallpaper, dev)
+			gshadertest.AssertEqual(t, call.Node, again.Node, "windows share the images")
+			if tt.wantFocusInputs == nil {
+				return
+			}
+			require.NotNil(t, wallpaper.Focus)
+			focus, _, _ := shadedWallpaper(t, *wallpaper.Focus, &gshadertest.Device{})
+			assert.Equal(t, tt.wantFocusInputs, widths(t, focus))
+		})
+	}
 }
 
 func TestConfigWallpaperShaderSharesItsRenderingAcrossWindows(t *testing.T) {
