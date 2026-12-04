@@ -1410,6 +1410,15 @@ func TestLessSetSearchText(t *testing.T) {
 	l.Handle(term.Event{Type: term.EventKey, Ch: '!'})
 	require.Equal(t, "héllo!", l.SearchText())
 
+	l.SetSearchText("e\u0301x")
+	require.Equal(t, "e\u0301x", l.SearchText())
+	coords, _, _ = l.Cursor()
+	require.Equal(t, 3, coords.X, "combining mark shares a cell with its base rune")
+	l.Handle(term.Event{Type: term.EventKey, Key: term.KeyBackspace})
+	require.Equal(t, "e\u0301", l.SearchText())
+	coords, _, _ = l.Cursor()
+	require.Equal(t, 2, coords.X)
+
 	l.SetSearchText("")
 	require.Equal(t, "", l.SearchText())
 	coords, _, _ = l.Cursor()

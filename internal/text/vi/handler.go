@@ -85,6 +85,8 @@ type viHandler interface {
 	unselect() bool
 	copySuppressed() bool
 	setStatusBar(bar statusBar)
+	searchOpPending() bool
+	takeResolvedSearchOp() (string, bool)
 }
 
 // viHandlerImpl implements a basic vi-like text editor which satisfies tui.Handler
@@ -144,6 +146,10 @@ type viHandlerImpl struct {
 	changeLines *clipboard.Data
 	// historyBrowse holds the state of Up/Down recall in the search prompt.
 	historyBrowse searchHistoryBrowse
+	// resolvedSearchOp holds the accepted pattern from completeSearchOp so
+	// Vi.Handle can record it instead of history-navigation keys for dot-repeat.
+	resolvedSearchOp  string
+	hasResolvedSearch bool
 }
 
 type statusBar interface {
@@ -654,6 +660,9 @@ func (vi *viHandlerImpl) recallSearchHistory(older bool) {
 // over once the event changes the prompt text or closes the prompt, so the
 // next Up filters by the text as it is then.
 func (vi *viHandlerImpl) forwardSearchEvent(ev term.Event) (bool, bool) {
+	if !vi.historyBrowse.active {
+		return vi.less.Handle(ev)
+	}
 	before := vi.less.SearchText()
 	quit, handled := vi.less.Handle(ev)
 	if vi.less.Mode() != handler.LessSearchMode || vi.less.SearchText() != before {
@@ -3140,6 +3149,8 @@ type searchOpState struct {
 // state for an operator. The caller must follow up by forwarding the
 // triggering event (`/` or `?`) to vi.less so the search bar is shown.
 func (vi *viHandlerImpl) beginSearchOp(direction moveMode, linewise bool, apply, finish func()) {
+	vi.resolvedSearchOp = ""
+	vi.hasResolvedSearch = false
 	vi.pendingSearchOp = &searchOpState{
 		from:      vi.cursorAtScroll(),
 		direction: direction,
@@ -3303,6 +3314,8 @@ func (vi *viHandlerImpl) completeSearchOp() {
 	}
 	op.apply()
 	vi.pendingSearchOp = nil
+	vi.resolvedSearchOp = text
+	vi.hasResolvedSearch = true
 	op.finish()
 }
 
@@ -3311,9 +3324,25 @@ func (vi *viHandlerImpl) completeSearchOp() {
 func (vi *viHandlerImpl) cancelSearchOp() {
 	vi.less.SetNormalMode()
 	vi.pendingSearchOp = nil
+	vi.resolvedSearchOp = ""
+	vi.hasResolvedSearch = false
 	vi.historyBrowse = searchHistoryBrowse{}
 	vi.cursor.Unselect()
 	vi.setNormalMode()
+}
+
+func (vi *viHandlerImpl) searchOpPending() bool {
+	return vi.pendingSearchOp != nil
+}
+
+func (vi *viHandlerImpl) takeResolvedSearchOp() (string, bool) {
+	if !vi.hasResolvedSearch {
+		return "", false
+	}
+	text := vi.resolvedSearchOp
+	vi.resolvedSearchOp = ""
+	vi.hasResolvedSearch = false
+	return text, true
 }
 
 // markOpState holds the operator-pending state while a mark motion

@@ -19,7 +19,6 @@ package handler
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	compapi "github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
@@ -207,7 +206,7 @@ func (l *Less) SetSearchText(text string) {
 	buf := l.searchScrollVirt.C.Buffer()
 	buf.Reset()
 	buf.WriteString(l.prompt + text)
-	l.cursorOffset = l.promptLen + utf8.RuneCountInString(text)
+	l.cursorOffset = buf.Columns(0)
 	l.resize()
 }
 
