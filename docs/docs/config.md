@@ -538,3 +538,41 @@ config["gui"]["app_icon"] = "~/.rune/icon.png"
   ```python tab
   config["meta_open_url"] = "browser $URL" # or "clipboard", or "! open $URL"
   ```
+
+## Language server settings
+
+- `lsp.servers.<section>`: settings a language server asks for with a
+  `workspace/configuration` request. Rune answers that request from this map,
+  so a key here reaches the server the way it would in the server's own
+  config file. gopls asks for the section `gopls`; see
+  [Go](./languages/go.md#gopls-server-settings) for the settings it reads.
+
+  ```yaml tab
+  lsp:
+    icons:
+      error: "✖"
+      warning: "▲"
+      information: "◉"
+      hint: "󰌵"
+    servers:
+      gopls:
+        analyses:
+          fieldalignment: true
+        renameMovesSubpackages: true
+  ```
+
+  ```python tab
+  config["lsp"]["servers"] = {"gopls": {"analyses": {"fieldalignment": True}}}
+  ```
+
+  `lsp` already exists in the default config with its `icons`, so add the
+  `servers` key to it rather than replacing the whole table.
+
+  Rune answers any key under `lsp.servers.<section>` when a server asks for
+  it, but a server that reads a key only while it starts never asks, so that
+  key has no effect there. gopls's `fileWatcher` is one of those. To set such
+  a key the way the server expects it, use `extensions.go.config.gopls`; see
+  [Go](./languages/go.md#gopls-server-settings). Rune reads an extension's
+  config again when the config changes and signals the running extension, but
+  an extension that does not handle that signal keeps the config it started
+  with, so a key read only at startup needs `workspacereload`.
