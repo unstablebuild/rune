@@ -95,6 +95,18 @@ func TrimPartialCandidateSuffix(s string) string {
 	return s[:len(s)-len(path)] + trimmed
 }
 
+type onlyCompletions struct{ iterator.Iterator[string] }
+
+// OnlyCompletions prevents the prompt from substituting manual or history
+// candidates for this result. A trailing slash is literal, not a partial
+// path marker, both on selection and in command history. A nil iterator is empty.
+func OnlyCompletions(it iterator.Iterator[string]) iterator.Iterator[string] {
+	if it == nil {
+		it = iterator.Empty[string]()
+	}
+	return onlyCompletions{it}
+}
+
 // PartialCompleter returns a Completer that marks every candidate from c
 // as partial.
 func PartialCompleter(c Completer) Completer {
@@ -105,7 +117,11 @@ func PartialCompleter(c Completer) Completer {
 		if err != nil || it == nil {
 			return it, last, err
 		}
-		return iterator.Map(it, MarkPartialCandidate), last, nil
+		mapped := iterator.Map(it, MarkPartialCandidate)
+		if _, only := it.(onlyCompletions); only {
+			mapped = OnlyCompletions(mapped)
+		}
+		return mapped, last, nil
 	})
 }
 
@@ -592,6 +608,7 @@ func MultiCompleter(completers ...Completer) Completer {
 		}
 
 		iters := make([]iterator.Iterator[string], 0, len(completers))
+		var only bool
 		var newLastArg string
 		for _, c := range completers {
 			if c == nil {
@@ -613,11 +630,18 @@ func MultiCompleter(completers ...Completer) Completer {
 				newLastArg = last
 			}
 			iters = append(iters, errorSwallowingIterator(it))
+			if _, marked := it.(onlyCompletions); marked {
+				only = true
+			}
 		}
 		if len(iters) == 0 {
 			return iterator.Empty[string](), newLastArg, nil
 		}
-		return iterator.Aggregate(iters...), newLastArg, nil
+		combined := iterator.Aggregate(iters...)
+		if only {
+			combined = OnlyCompletions(combined)
+		}
+		return combined, newLastArg, nil
 	})
 }
 

@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 
+	acp "github.com/coder/acp-go-sdk"
 	petname "github.com/dustinkirkland/golang-petname"
 	blueiterator "github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/acpapi"
@@ -41,6 +42,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/text"
 )
 
@@ -48,14 +50,14 @@ import (
 const Name = "acp"
 
 const (
-	subNew   = "new"
-	subOpen  = "open"
-	subClose = "close"
-	flagNew  = "--new"
-	tabIcon  = '󰚩'
+	subNew    = "new"
+	subOpen   = "open"
+	subClose  = "close"
+	subMirror = "mirror"
+	tabIcon   = '󰚩'
 )
 
-var subcommands = []string{subClose, subNew, subOpen}
+var subcommands = []string{subClose, subMirror, subNew, subOpen}
 
 // Manual returns the manual of the command.
 func Manual() textapi.CommandManual {
@@ -69,13 +71,18 @@ func Manual() textapi.CommandManual {
 		Commands: []textapi.CommandManual{
 			{
 				Name:     subNew,
-				Summary:  "Start a session with an agent and open it in a tab.",
-				Synopsis: "<agent> [<session>]",
+				Summary:  "Start a fresh conversation with an optional local name. Omit the name to generate one.",
+				Synopsis: "<agent> [<name>]",
 			},
 			{
 				Name:     subOpen,
-				Summary:  "Open a running session in a tab, or focus its tab. --new opens another tab on it.",
-				Synopsis: "[--new] <session>",
+				Summary:  "Open a running session by local name, or a saved session by agent and ID. Reuse its tab if open. Tab after the agent lists its saved IDs.",
+				Synopsis: "<local-name> | <agent> <id>",
+			},
+			{
+				Name:     subMirror,
+				Summary:  "Open another tab on a running conversation. Both tabs can send messages and share the same history.",
+				Synopsis: "<local-name>",
 			},
 			{
 				Name:     subClose,
@@ -87,7 +94,11 @@ func Manual() textapi.CommandManual {
 }
 
 // Manager is the workspace's agents and their sessions.
-type Manager = acpapi.Service
+type Manager interface {
+	acpapi.Service
+	ListSessions(ctx context.Context, agent string) (iterator.Iterator[acp.SessionInfo], error)
+	LoadSession(ctx context.Context, agent, name string, id acp.SessionId) (acpapi.Session, error)
+}
 
 // Config is what the command works with. Parser, OnLinkClick and Status
 // are optional.
@@ -140,8 +151,11 @@ type openChat struct {
 	chat    *chat
 	content browserapi.Handler
 	agent   string
-	uri     workspaceapi.URI
-	label   string
+	// loadID identifies a pending load until chat.ready closes. After that,
+	// only the manager knows whether the session is still live.
+	loadID acp.SessionId
+	uri    workspaceapi.URI
+	label  string
 	// status is where the session reports once its last chat closed.
 	status workspaceapi.URI
 }
@@ -193,19 +207,26 @@ func (h *Handler) HandleCommand(ctx context.Context, cmd textapi.Command) error 
 	sub, args := cmd.Args[0], cmd.Args[1:]
 	switch sub {
 	case subNew:
-		if len(args) < 1 || len(args) > 2 {
+		if len(args) == 1 {
+			return h.newSession(ctx, cmd.Window, args[0], "")
+		}
+		if len(args) != 2 || args[1] == "" {
 			return usage(subNew)
 		}
-		return h.newSession(ctx, cmd.Window, args)
+		return h.newSession(ctx, cmd.Window, args[0], args[1])
 	case subOpen:
-		another := len(args) > 0 && args[0] == flagNew
-		if another {
-			args = args[1:]
+		if len(args) == 2 && args[0] != "" && args[1] != "" {
+			return h.openSaved(ctx, cmd.Window, args[0], acp.SessionId(args[1]))
 		}
-		if len(args) != 1 {
+		if len(args) != 1 || args[0] == "" {
 			return usage(subOpen)
 		}
-		return h.openSession(ctx, cmd.Window, args[0], another)
+		return h.openSession(ctx, cmd.Window, args[0], false)
+	case subMirror:
+		if len(args) != 1 || args[0] == "" {
+			return usage(subMirror)
+		}
+		return h.openSession(ctx, cmd.Window, args[0], true)
 	case subClose:
 		if len(args) != 1 {
 			return usage(subClose)
@@ -279,12 +300,33 @@ func (h *Handler) Preview(uri workspaceapi.URI) (func(width, height int) (tui.Co
 func (h *Handler) Complete(ctx context.Context, cmd textapi.Command) (
 	blueiterator.Iterator[string], string, error,
 ) {
-	args := cmd.Args
+	sub, args := "", cmd.Args
+	if len(args) > 1 {
+		sub, args = args[0], args[1:]
+	}
 	var names []string
 	switch {
-	case len(args) <= 1:
+	case sub == "":
 		names = subcommands
-	case len(args) == 2 && args[0] == subNew:
+	case sub == subOpen && len(args) == 2:
+		agent := command.DispatchedArg(ctx, command.UnquoteToken(args[0]))
+		prefix := command.DispatchedArg(ctx, command.UnquoteToken(args[1]))
+		return h.loadCandidates(agent, prefix), "", nil
+	case (sub == subNew || sub == subOpen || sub == subMirror) && len(args) > 1:
+		return command.OnlyCompletions(nil), "", nil
+	case len(args) == 1 && (sub == subNew || sub == subOpen || sub == subClose || sub == subMirror):
+		if sub != subNew {
+			sessions, err := h.sessions(ctx)
+			if err != nil {
+				return nil, "", err
+			}
+			for _, s := range sessions {
+				names = append(names, s.Name)
+			}
+		}
+		if sub == subClose || sub == subMirror {
+			break
+		}
 		agents, err := h.agents(ctx)
 		if err != nil {
 			return nil, "", err
@@ -292,61 +334,131 @@ func (h *Handler) Complete(ctx context.Context, cmd textapi.Command) (
 		for _, a := range agents {
 			names = append(names, a.Name)
 		}
-	case len(args) == 2 && args[0] == subOpen && strings.HasPrefix(args[1], "-"):
-		names = []string{flagNew}
-	case len(args) == 2 && (args[0] == subOpen || args[0] == subClose),
-		len(args) == 3 && args[0] == subOpen && args[1] == flagNew:
-		sessions, err := h.sessions(ctx)
-		if err != nil {
-			return nil, "", err
-		}
-		for _, s := range sessions {
-			names = append(names, s.Name)
-		}
+		slices.Sort(names)
+		names = slices.Compact(names)
 	}
 	prefix := ""
 	if len(args) > 0 {
-		prefix = args[len(args)-1]
+		prefix = command.DispatchedArg(ctx, command.UnquoteToken(args[len(args)-1]))
 	}
-	return blueiterator.FromSlice(slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+	matches := slices.DeleteFunc(slices.Clone(names), func(n string) bool {
 		return !strings.HasPrefix(n, prefix)
-	})), "", nil
+	})
+	it := blueiterator.Map(blueiterator.FromSlice(matches), command.QuoteCandidate)
+	if sub == subOpen || sub == subMirror {
+		return command.OnlyCompletions(it), "", nil
+	}
+	return it, "", nil
 }
 
-func (h *Handler) newSession(ctx context.Context, win browserapi.Window, args []string) error {
-	agent := args[0]
-	agents, err := h.agents(ctx)
-	if err != nil {
-		return err
+func (h *Handler) loadCandidates(agent, prefix string) blueiterator.Iterator[string] {
+	var sessions iterator.Iterator[acp.SessionInfo]
+	it := blueiterator.FromFunc(func(ctx context.Context) (string, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		if sessions == nil {
+			var err error
+			sessions, err = h.m.ListSessions(ctx, agent)
+			if err != nil {
+				return "", false, err
+			}
+		}
+		for s, ok := sessions.Next(ctx); ok; s, ok = sessions.Next(ctx) {
+			if id := string(s.SessionId); id != "" && strings.HasPrefix(id, prefix) {
+				return command.QuoteCandidate(id), true, nil
+			}
+		}
+		return "", false, sessions.Err()
+	}, func() error {
+		if sessions != nil {
+			return sessions.Close()
+		}
+		return nil
+	})
+	return command.OnlyCompletions(it)
+}
+
+func (h *Handler) pendingLoad(agent string, id acp.SessionId) (openChat, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, tab := range h.tabs {
+		if tab.agent == agent && tab.loadID == id {
+			select {
+			case <-tab.chat.ready:
+			default:
+				return tab, true
+			}
+		}
 	}
-	if !slices.ContainsFunc(agents, func(a acpapi.AgentInfo) bool { return a.Name == agent }) {
-		if len(agents) == 0 {
-			return fmt.Errorf("unknown agent %q: configure agents under acp.agents", agent)
-		}
-		names := make([]string, len(agents))
-		for i, a := range agents {
-			names[i] = a.Name
-		}
-		return fmt.Errorf("unknown agent %q, choose one of: %s", agent, strings.Join(names, ", "))
+	return openChat{}, false
+}
+
+func (h *Handler) newSession(ctx context.Context, win browserapi.Window, agent, name string) error {
+	if err := h.checkAgent(ctx, agent); err != nil {
+		return err
 	}
 	sessions, err := h.sessions(ctx)
 	if err != nil {
 		return err
 	}
-	taken := func(name string) bool {
-		return slices.ContainsFunc(sessions, func(s acpapi.SessionInfo) bool { return s.Name == name })
-	}
-	var name string
-	if len(args) == 2 {
-		name = args[1]
-		if taken(name) {
-			return fmt.Errorf("session %q already exists", name)
-		}
-	} else {
+	taken := func(n string) bool { return h.nameTaken(n, sessions) }
+	if name == "" {
 		name = freeName(taken)
+	} else if taken(name) {
+		return fmt.Errorf("session %q: %w", name, acpapi.ErrExists)
 	}
-	return h.show(win, agent, name, func(ctx context.Context) (acpapi.Session, error) {
+	return h.show(win, agent, name, "", func(ctx context.Context) (acpapi.Session, error) {
 		return h.m.NewSession(ctx, acpapi.NewSessionRequest{Agent: agent, Name: name})
+	})
+}
+
+func (h *Handler) checkAgent(ctx context.Context, agent string) error {
+	agents, err := h.agents(ctx)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(agents, func(a acpapi.AgentInfo) bool { return a.Name == agent }) {
+		return nil
+	}
+	if len(agents) == 0 {
+		return fmt.Errorf("unknown agent %q: configure agents under acp.agents", agent)
+	}
+	names := make([]string, len(agents))
+	for i, a := range agents {
+		names[i] = a.Name
+	}
+	return fmt.Errorf("unknown agent %q, choose one of: %s", agent, strings.Join(names, ", "))
+}
+
+func (h *Handler) nameTaken(name string, sessions []acpapi.SessionInfo) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.firstViewLocked(name).n != 0 || slices.ContainsFunc(sessions, func(s acpapi.SessionInfo) bool { return s.Name == name })
+}
+
+func (h *Handler) openSaved(ctx context.Context, win browserapi.Window, agent string, id acp.SessionId) error {
+	if tab, ok := h.pendingLoad(agent, id); ok {
+		return h.focus(win, tab.uri, tab.label, tab.content)
+	}
+	if err := h.checkAgent(ctx, agent); err != nil {
+		return err
+	}
+	sessions, err := h.sessions(ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		if s.Agent == agent && s.ID == id {
+			return h.openSession(ctx, win, s.Name, false)
+		}
+	}
+	name := string(id)
+	if h.nameTaken(name, sessions) {
+		name = freeName(func(n string) bool { return h.nameTaken(n, sessions) })
+	}
+	return h.show(win, agent, name, id, func(ctx context.Context) (acpapi.Session, error) {
+		return h.m.LoadSession(ctx, agent, name, id)
 	})
 }
 
@@ -366,7 +478,7 @@ func (h *Handler) openSession(ctx context.Context, win browserapi.Window, name s
 			return h.focus(win, open.uri, open.label, open.content)
 		}
 	}
-	return h.show(win, s.Info().Agent, name, func(context.Context) (acpapi.Session, error) { return s, nil })
+	return h.show(win, s.Info().Agent, name, "", func(context.Context) (acpapi.Session, error) { return s, nil })
 }
 
 // closeSession closes the session in the background, as the agent may
@@ -415,7 +527,7 @@ func (h *Handler) newChat(name string, open func(context.Context) (acpapi.Sessio
 // show opens a chat on what open returns, session name of agent, in a
 // new tab of win, or of the focused window when win is nil.
 func (h *Handler) show(
-	win browserapi.Window, agent, name string, open func(context.Context) (acpapi.Session, error),
+	win browserapi.Window, agent, name string, loadID acp.SessionId, open func(context.Context) (acpapi.Session, error),
 ) error {
 	h.mu.Lock()
 	v := view{session: name, n: 1}
@@ -438,7 +550,7 @@ func (h *Handler) show(
 	c := h.newChat(name, open)
 	content := c.content(func() { h.closed(v, c) })
 	h.mu.Lock()
-	h.tabs[v] = openChat{chat: c, content: content, agent: agent, uri: uri, label: label, status: status}
+	h.tabs[v] = openChat{chat: c, content: content, agent: agent, loadID: loadID, uri: uri, label: label, status: status}
 	h.mu.Unlock()
 	if err := h.focus(win, uri, label, content); err != nil {
 		// Forgotten first, so closing a chat that never showed leaves its

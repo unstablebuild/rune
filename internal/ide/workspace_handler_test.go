@@ -2735,6 +2735,14 @@ func (a statusTestACP) NewSession(context.Context, acpapi.NewSessionRequest) (ac
 	return nil, acpapi.ErrExists
 }
 
+func (a statusTestACP) ListSessions(context.Context, string) (sdkiterator.Iterator[acp.SessionInfo], error) {
+	return sdkiterator.Empty[acp.SessionInfo](), nil
+}
+
+func (a statusTestACP) LoadSession(context.Context, string, string, acp.SessionId) (acpapi.Session, error) {
+	return nil, acpapi.ErrNotFound
+}
+
 func (a statusTestACP) Sessions(context.Context) sdkiterator.Iterator[acpapi.SessionInfo] {
 	return sdkiterator.FromSlice([]acpapi.SessionInfo{a.s.Info()})
 }

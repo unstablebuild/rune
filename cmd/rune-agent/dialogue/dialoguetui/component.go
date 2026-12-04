@@ -292,6 +292,14 @@ func NewComponent(cfg ComponentConfig) *Component {
 	return ret
 }
 
+// SetMarkdownDir changes the base directory for future transcript renders,
+// including reasoning, without modifying caller-owned configs or filesystems.
+func (c *Component) SetMarkdownDir(dir string) {
+	md, reasoning := *c.cfg.MarkdownConfig, *c.cfg.ReasoningMarkdownConfig
+	md.Dir, reasoning.Dir = dir, dir
+	c.cfg.MarkdownConfig, c.cfg.ReasoningMarkdownConfig = &md, &reasoning
+}
+
 // Init initializes this Component with cfg.
 func (c *Component) Init(cfg ComponentConfig) {
 	if cfg.InputRowColumns == 0 {
