@@ -18,6 +18,7 @@ package component
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"image"
 	"log/slog"
@@ -26,6 +27,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/template"
 )
@@ -319,10 +321,12 @@ func (w *FrameUnderWriter) SetCell(pos term.Coordinates, c term.Cell) {
 
 // frameCell is what a cell of a frame's border shows: the part at cell
 // of the picture of uri cut into size cells, or all of it when size is
-// at most 1 by 1. An empty uri shows no image.
+// at most 1 by 1. sides are the sides of the frame its slot faces: one
+// for an edge, two for a corner. An empty uri shows no image.
 type frameCell struct {
 	uri        string
 	cell, size image.Point
+	sides      Sides
 }
 
 // frameCellAt returns what gr draws over the cell at x, y of the border
@@ -342,15 +346,16 @@ func frameCellAt(gr component.FrameCharSetGraphics, x, y, width, height int) fra
 		dy = height - 1 - y
 	}
 	var corner string
+	var sides Sides
 	switch {
 	case !right && !bottom:
-		corner = gr.TopLeft
+		corner, sides = gr.TopLeft, SideTop|SideLeft
 	case right && !bottom:
-		corner = gr.TopRight
+		corner, sides = gr.TopRight, SideTop|SideRight
 	case !right && bottom:
-		corner = gr.BottomLeft
+		corner, sides = gr.BottomLeft, SideBottom|SideLeft
 	default:
-		corner = gr.BottomRight
+		corner, sides = gr.BottomRight, SideBottom|SideRight
 	}
 	cw, ch := max(1, gr.CornerWidth), max(1, gr.CornerHeight)
 	if corner != "" && dx < cw && dy < ch {
@@ -361,19 +366,19 @@ func frameCellAt(gr component.FrameCharSetGraphics, x, y, width, height int) fra
 		if bottom {
 			row = ch - 1 - dy
 		}
-		return frameCell{uri: corner, cell: image.Pt(col, row), size: image.Pt(cw, ch)}
+		return frameCell{uri: corner, cell: image.Pt(col, row), size: image.Pt(cw, ch), sides: sides}
 	}
 	switch {
 	case dx == 0 && dy == 0:
 		return frameCell{}
 	case y == 0:
-		return frameCell{uri: gr.HorizontalTop}
+		return frameCell{uri: gr.HorizontalTop, sides: SideTop}
 	case y == height-1:
-		return frameCell{uri: gr.HorizontalBottom}
+		return frameCell{uri: gr.HorizontalBottom, sides: SideBottom}
 	case x == 0:
-		return frameCell{uri: gr.VerticalLeft}
+		return frameCell{uri: gr.VerticalLeft, sides: SideLeft}
 	}
-	return frameCell{uri: gr.VerticalRight}
+	return frameCell{uri: gr.VerticalRight, sides: SideRight}
 }
 
 // drawBorder draws the border that f draws when it is width x height at
@@ -472,7 +477,7 @@ func (g *FrameGraphics) DrawSeparator(
 		}
 		cw.keep = overlay
 		cw.fallback = term.NewCell(ch, 1, f.Attributes)
-		cw.cell, cw.size = c.cell, c.size
+		cw.cell, cw.size, cw.sides = c.cell, c.size, c.sides
 		return g.drawArea(&cw, c.uri, term.Coordinates{X: x, Y: y}, area)
 	}
 	gr := cs.Graphics
@@ -726,7 +731,7 @@ func (g *FrameGraphics) drawCell(
 func (g *FrameGraphics) drawFrameCell(
 	cw *cellImageWriter, c frameCell, pos term.Coordinates,
 ) bool {
-	cw.cell, cw.size = c.cell, c.size
+	cw.cell, cw.size, cw.sides = c.cell, c.size, c.sides
 	return g.drawCell(cw, c.uri, pos)
 }
 
@@ -759,7 +764,8 @@ func (g *FrameGraphics) drawArea(
 // When deferred is set, the part on at's row under the text goes to it
 // instead, counted as drawn, for the caller to draw later. Only the part
 // at cell of the image's picture cut into size cells is drawn, or all of
-// it when size is at most 1 by 1.
+// it when size is at most 1 by 1. A shader image drawn through it renders
+// over all size cells, and is told that its slot faces sides.
 type cellImageWriter struct {
 	term.Writer
 	under, fallback term.Cell
@@ -768,8 +774,14 @@ type cellImageWriter struct {
 	layer           term.ImageLayer
 	at              term.Coordinates
 	cell, size      image.Point
+	sides           Sides
 	area            component.VirtualWriter
 	deferred        *[]deferredImage
+	// ctx answers shader images, derived from parent for ctxCanvas and
+	// ctxSides. Only a shader asks for it, so a picture costs nothing.
+	ctx, parent context.Context
+	ctxCanvas   image.Point
+	ctxSides    Sides
 }
 
 // deferredImage is the part of an image a cellImageWriter left to draw
@@ -779,6 +791,23 @@ type deferredImage struct {
 	img      term.Image
 	at       term.Coordinates
 	fallback term.Cell
+}
+
+// Context satisfies term.Writer.
+func (w *cellImageWriter) Context() context.Context {
+	parent := w.Writer.Context()
+	var canvas image.Point
+	if w.size.X > 1 || w.size.Y > 1 {
+		canvas = image.Pt(max(1, w.size.X), max(1, w.size.Y))
+	}
+	if w.ctx == nil || parent != w.parent || canvas != w.ctxCanvas || w.sides != w.ctxSides {
+		w.parent, w.ctxCanvas, w.ctxSides = parent, canvas, w.sides
+		w.ctx = imageuri.ContextWithAnswers(parent, imageuri.Answers{
+			Canvas:   canvas,
+			Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: int(w.sides)},
+		})
+	}
+	return w.ctx
 }
 
 // DrawImage satisfies term.Writer. The cell is written before the image

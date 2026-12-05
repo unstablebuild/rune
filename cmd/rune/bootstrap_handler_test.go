@@ -352,7 +352,7 @@ func TestQuickMenuKeepsStockArtworkAcrossThemes(t *testing.T) {
 		require.NotNil(t, w.img)
 		return w.img
 	}
-	stock := read.Images[idle]
+	stock := read.Images[idle].Image
 	require.NotNil(t, stock)
 	require.Same(t, stock, draw())
 	for name := range themes {

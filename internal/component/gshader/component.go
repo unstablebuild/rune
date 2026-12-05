@@ -28,7 +28,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
-	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/debug"
 )
 
@@ -55,7 +54,7 @@ type Config struct {
 	Layer term.ImageLayer
 	// Backdrop lets a component without a root, which fills a window,
 	// shade the frame around it as well, where
-	// component.FrameBackdropFromContext reports that the frame shows it,
+	// cell.FrameBackdropFromContext reports that the frame shows it,
 	// so that the picture reaches the frame's lines. The shader then sees
 	// the window as its picture, one cell wider on every side.
 	Backdrop bool
@@ -216,7 +215,7 @@ func (c *Component) Draw(w term.Writer) {
 	}
 	src := c.drawRoot(w)
 	out := 0
-	if c.cfg.Backdrop && c.root == nil && tcomponent.FrameBackdropFromContext(w.Context()) {
+	if c.cfg.Backdrop && c.root == nil && cell.FrameBackdropFromContext(w.Context()) {
 		out = 1
 	}
 	size := image.Pt(c.width+2*out, c.height+2*out)

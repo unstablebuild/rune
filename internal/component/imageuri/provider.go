@@ -92,47 +92,52 @@ func cacheID(uri string) string {
 // refresh drops what storage caches for uri, then fetches and decodes it
 // again, caching its bytes for ttl as New does. Components that New
 // returns afterwards show what uri names now. When the fetch fails,
-// nothing stays cached for uri.
+// nothing stays cached for uri. A shader that does not compile without a
+// GPU fails as a picture that does not decode does.
 func refresh(
 	ctx context.Context, uri string, ttl time.Duration, storage storageapi.Service,
-) (image.Image, error) {
+) (Asset, error) {
 	u, err := parseURI(uri)
 	if err != nil {
-		return nil, err
+		return Asset{}, err
 	}
 	// Bundled images are tied to the binary, not the persistent URI cache.
 	if u.Scheme == "builtin" {
-		return readBuiltin(u)
+		img, err := readBuiltin(u)
+		if err != nil {
+			return Asset{}, err
+		}
+		return Asset{Image: img}, nil
 	}
 	key := u.String()
 	id := cacheID(key)
 	if err := storage.Delete(ctx, id); err != nil && !errors.Is(err, storageapi.ErrNotFound) {
-		return nil, fmt.Errorf("imageuri: drop cached %s: %w", u.Redacted(), err)
+		return Asset{}, fmt.Errorf("imageuri: drop cached %s: %w", u.Redacted(), err)
 	}
 	p := newCachedProvider(storage, ttl)
 	data, err := p.fetch(ctx, u)
 	if err != nil {
-		return nil, err
+		return Asset{}, err
 	}
-	img, err := decode(data)
+	asset, err := decodeAsset(u, data)
 	if err != nil {
-		return nil, err
+		return Asset{}, err
 	}
 	p.store(ctx, id, key, data)
-	return img, nil
+	return asset, nil
 }
 
-func (p *cachedProvider) image(
+func (p *cachedProvider) asset(
 	ctx context.Context, uri *url.URL,
-) (image.Image, error) {
+) (Asset, error) {
 	key := uri.String()
 	id := cacheID(key)
 
 	stale := p.lookup(ctx, id, key)
 	if stale != nil && p.now().Before(stale.ExpiresAt) {
-		img, err := decode(stale.Data)
+		asset, err := decodeAsset(uri, stale.Data)
 		if err == nil {
-			return img, nil
+			return asset, nil
 		}
 		slog.Debug("imageuri: discard corrupt cache entry",
 			"uri", uri.Redacted(), "error", err)
@@ -140,25 +145,25 @@ func (p *cachedProvider) image(
 	}
 
 	data, err := p.fetch(ctx, uri)
-	var img image.Image
+	var asset Asset
 	if err == nil {
-		img, err = decode(data)
+		asset, err = decodeAsset(uri, data)
 	}
 	if err == nil {
 		p.store(ctx, id, key, data)
-		return img, nil
+		return asset, nil
 	}
 	if ctx.Err() != nil || stale == nil {
-		return nil, err
+		return Asset{}, err
 	}
 
-	img, derr := decode(stale.Data)
+	asset, derr := decodeAsset(uri, stale.Data)
 	if derr != nil {
-		return nil, err
+		return Asset{}, err
 	}
 	slog.Debug("imageuri: serve expired entry after refresh failed",
 		"uri", uri.Redacted(), "error", err)
-	return img, nil
+	return asset, nil
 }
 
 // lookup returns the cached record for key, or nil if there is none.

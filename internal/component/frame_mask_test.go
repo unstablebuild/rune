@@ -17,6 +17,7 @@
 package component
 
 import (
+	"context"
 	"image"
 	"image/color"
 	"strings"
@@ -25,6 +26,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 // spritePixels draws art, one row of pixels a line: # is opaque, + is
@@ -426,6 +429,8 @@ func TestFrameInsideWriter(t *testing.T) {
 			Pos: term.Coordinates{X: x, Y: y}, Layer: layer,
 		}
 	}
+	shader := sprite(3, 1, term.ImageLayerAboveText)
+	shader.Src = rendering{line}
 	tests := []struct {
 		name     string
 		img      term.Image
@@ -441,6 +446,8 @@ func TestFrameInsideWriter(t *testing.T) {
 		{name: "a sprite under the text", img: sprite(3, 1, term.ImageLayerBelowText)},
 		{name: "a sprite whose line does not part the cell", img: sprite(1, 2, term.ImageLayerAboveText)},
 		{name: "a writer that cannot draw it", img: sprite(3, 1, term.ImageLayerAboveText), noImages: true},
+		{name: "a shader's picture, which paints its inside itself", img: shader},
+		{name: "a shader's picture enclosing clear pixels", img: shader, enclosed: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -472,3 +479,35 @@ func TestFrameInsideWriter(t *testing.T) {
 		})
 	}
 }
+
+func TestFrameInsideWriterAnswersShaders(t *testing.T) {
+	parent := context.WithValue(context.Background(), struct{}{}, "parent")
+	rec := &contextRecorder{imageRecorder: imageRecorder{StringWriter: term.NewStringWriter(8, 6)}, ctx: parent}
+	w := &FrameInsideWriter{Writer: rec, Area: image.Rect(1, 1, 7, 5), Inside: term.ColorNavy, Masks: &FrameMasks{}}
+	inside := func(ctx context.Context) any {
+		return imageuri.AnswersFromContext(ctx).Uniforms[gshader.UniformInsideColor]
+	}
+
+	navy := w.Context()
+	assert.Equal(t, gshader.CellBackground(term.ColorNavy), inside(navy))
+	assert.Equal(t, "parent", navy.Value(struct{}{}), "derived from the writer's context")
+	assert.Same(t, navy, w.Context(), "derived once")
+
+	w.Inside = term.ColorTeal
+	assert.Equal(t, gshader.CellBackground(term.ColorTeal), inside(w.Context()))
+	rec.ctx = context.Background()
+	assert.Nil(t, w.Context().Value(struct{}{}), "derived again from a new context")
+}
+
+// contextRecorder is an imageRecorder whose context is ctx.
+type contextRecorder struct {
+	imageRecorder
+	ctx context.Context
+}
+
+func (w *contextRecorder) Context() context.Context { return w.ctx }
+
+// rendering is a picture that a gshader.Device rendered.
+type rendering struct{ image.Image }
+
+func (rendering) ShaderRendering() {}

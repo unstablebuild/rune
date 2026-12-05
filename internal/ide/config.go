@@ -5748,7 +5748,7 @@ func (c ideConfig) wallpaperShaderUniforms(
 		}
 		v, err := configUniform(typ, raw)
 		if err == nil {
-			_, err = gshader.Uniforms{name: v}.Values(program, gshader.Defaults{}, noColors)
+			_, err = gshader.Uniforms{name: v}.Values(program, gshader.Defaults{}, gshader.Palette{Color: noColors})
 		}
 		if err != nil {
 			c.errors[key] = err

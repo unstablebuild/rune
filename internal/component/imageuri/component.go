@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,17 +35,31 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/hostenv"
 )
 
 var _ tui.Component = (*Component)(nil)
 
-// Component is a tui.Component that displays an image scaled to fit
-// its cell rectangle.
+// shaderLoop is how long the animation of a shader image runs before it
+// repeats.
+const shaderLoop = 10 * time.Second
+
+// shaderStart is when the animation of every shader image starts, so that
+// all of them, wherever they are drawn, show the same frame.
+var shaderStart = time.Now()
+
+// maxShaderChildren bounds how many renderings of its shader a Component
+// keeps, one for each canvas and answers it is drawn with: past it, the
+// one drawn least recently is dropped.
+const maxShaderChildren = 32
+
+// Component is a tui.Component that displays an image scaled to fit its
+// cell rectangle, or the picture a Kage shader renders over it.
 type Component struct {
 	name        string
-	fetch       func(context.Context) (image.Image, error)
+	fetch       func(context.Context) (Asset, error)
 	interrupter term.Interrupter
 	style       Style
 	id          term.ImageID
@@ -54,51 +69,89 @@ type Component struct {
 
 	// Owned by the event loop.
 	width, height int
+	// draws counts the Draws of the shader, which order its children by
+	// when they were last drawn.
+	draws uint64
+	// last is the child the last Draw of the shader drew, through the
+	// answers lastAnswers over lastSize cells: a Draw through the same
+	// answers over as many cells draws it again without looking further.
+	last        *shaderChild
+	lastAnswers *Answers
+	lastSize    image.Point
+	sw          shaderWriter
+	reported    map[string]bool
 
 	mu      sync.Mutex
 	started bool
 	// loading is set while a fetch is in flight. anim is created by the
 	// first Draw while loading, unless the style hides loading, and closed
 	// by the fetch when it settles.
-	loading bool
-	anim    *component.Animation
-	img     image.Image
-	err     error
-	version uint64
+	loading  bool
+	anim     *component.Animation
+	asset    Asset
+	err      error
+	version  uint64
+	children []*shaderChild
+}
+
+// shaderChild renders the shader of a Component over canvas cells with
+// uniforms, the answers it declares among those it was drawn with.
+type shaderChild struct {
+	canvas   image.Point
+	uniforms gshader.Uniforms
+	comp     *gshader.Component
+	// drawn is the Draw of the shader that last drew it.
+	drawn uint64
 }
 
 // Style controls how a Component places its image and what it draws
 // when it cannot.
 type Style struct {
-	// Fit selects how the image is scaled into the component's cells.
+	// Fit selects how the image is scaled into the component's cells. A
+	// shader renders over the cells instead, and Fit places its picture
+	// only when it renders over a canvas that Answers make another size.
 	Fit term.ImageFit
 	// Layer selects where the image is composited relative to the
 	// cells it covers.
 	Layer term.ImageLayer
 	// ProblemArt is drawn centered when the image cannot be loaded or
-	// the writer cannot draw images. An empty ProblemArt draws nothing.
-	// Like the loading animation, it only writes the cells it occupies,
-	// so the component can overlay other content.
+	// the writer cannot draw images, and when a shader cannot run: in a
+	// writer whose context carries no gshader.Device, or when the device
+	// fails to run it. An empty ProblemArt draws nothing. Like the
+	// loading animation, it only writes the cells it occupies, so the
+	// component can overlay other content.
 	ProblemArt string
 	// HideLoading leaves the cells untouched while the image loads
 	// instead of drawing the progress animation.
 	HideLoading bool
 }
 
-// New returns a component that displays the image at uri. Cached bytes
+// New returns a component that displays the image at uri, or the picture
+// of the Kage shader at uri when IsShaderURI reports it. Cached bytes
 // younger than ttl are reused across instances. storage is used as-is
 // (the caller owns partitioning and its lifetime). interrupter is
 // signalled whenever the displayed state changes, including every frame
-// of the loading animation. style selects how the image is placed.
+// of the loading animation, and requests the frames of an animated
+// shader where the device does not play them itself. style selects how
+// the image is placed.
 //
 // It fails when ValidateURI rejects uri, when ttl < 0, or when storage or
 // interrupter is nil. The image is fetched on Start or the first Draw
 // with a non-empty size, whichever comes first, and, unless
 // style.HideLoading, the progress animation is drawn centered until the
 // fetch settles. If the image cannot be loaded, or the writer cannot draw
-// images, style.ProblemArt is drawn centered instead. The fetch is not
-// retried, and an expired image stays on screen until the component is
-// recreated.
+// images, style.ProblemArt is drawn centered instead. A shader whose
+// source is not valid Go, lacks the //kage:unit pixels directive or
+// func Fragment, or declares a built-in uniform with the wrong type
+// cannot be loaded. The fetch is not retried, and an expired image stays
+// on screen until the component is recreated.
+//
+// A shader renders over the component's cells, or over the canvas that
+// the Answers of the writer's context give, with the uniforms they set
+// that it declares, and is placed over the cells with style.Fit. One that
+// declares the built-in uniform Frame or Progress loops a 10 second
+// animation at gshader.DefaultFPS, in step with every other shader image;
+// any other is a still.
 func New(
 	uri string, ttl time.Duration, storage storageapi.Service,
 	interrupter term.Interrupter, style Style,
@@ -117,11 +170,15 @@ func New(
 		return nil, err
 	}
 	p := newCachedProvider(storage, ttl)
-	fetch := func(ctx context.Context) (image.Image, error) {
+	fetch := func(ctx context.Context) (Asset, error) {
 		if u.Scheme == "builtin" {
-			return readBuiltin(u)
+			img, err := readBuiltin(u)
+			if err != nil {
+				return Asset{}, err
+			}
+			return Asset{Image: img}, nil
 		}
-		return p.image(ctx, u)
+		return p.asset(ctx, u)
 	}
 	return newComponent(u.Redacted(), fetch, interrupter, style), nil
 }
@@ -147,27 +204,32 @@ type FileSystem interface {
 // remote workspace. Nothing is cached: path is opened read-only once, on
 // Start or the first Draw with a non-empty size, and closed once it is
 // read. Close does not interrupt a read that is already in progress, but
-// its result is discarded. Drawing follows the same rules as New.
+// its result is discarded. Drawing follows the same rules as New, but the
+// file is always decoded as a picture.
 func NewFromFileSystem(
 	fs FileSystem, path string, interrupter term.Interrupter, style Style,
 ) *Component {
-	fetch := func(context.Context) (image.Image, error) {
+	fetch := func(context.Context) (Asset, error) {
 		f, err := fs.OpenFile(path, os.O_RDONLY, 0)
 		if err != nil {
-			return nil, err
+			return Asset{}, err
 		}
 		defer f.Close()
 		data, err := readLimited(f, defaultMaxBytes, path)
 		if err != nil {
-			return nil, err
+			return Asset{}, err
 		}
-		return decode(data)
+		img, err := decode(data)
+		if err != nil {
+			return Asset{}, err
+		}
+		return Asset{Image: img}, nil
 	}
 	return newComponent(path, fetch, interrupter, style)
 }
 
 func newComponent(
-	name string, fetch func(context.Context) (image.Image, error),
+	name string, fetch func(context.Context) (Asset, error),
 	interrupter term.Interrupter, style Style,
 ) *Component {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -232,8 +294,8 @@ func (c *Component) Draw(w term.Writer) {
 	c.Start()
 
 	c.mu.Lock()
-	img, version, err := c.img, c.version, c.err
-	if img == nil && err == nil {
+	asset, version, err := c.asset, c.version, c.err
+	if asset.IsZero() && err == nil {
 		if c.loading && !c.style.HideLoading {
 			if c.anim == nil {
 				c.anim = c.newAnimation()
@@ -245,17 +307,169 @@ func (c *Component) Draw(w term.Writer) {
 	}
 	c.mu.Unlock()
 
-	if err != nil || !w.DrawImage(term.Image{
-		Src:     img,
+	switch {
+	case err != nil:
+		c.drawProblem(w)
+	case asset.Program != nil:
+		if !c.drawShader(w, asset.Program) {
+			c.drawProblem(w)
+		}
+	case !w.DrawImage(term.Image{
+		Src:     asset.Image,
 		ID:      c.id,
 		Version: version,
 		Width:   c.width,
 		Height:  c.height,
 		Fit:     c.style.Fit,
 		Layer:   c.style.Layer,
-	}) {
+	}):
 		c.drawProblem(w)
 	}
+}
+
+// drawShader draws the picture p renders, as the answers of w's context
+// ask for it, and reports whether w placed it.
+func (c *Component) drawShader(w term.Writer, p *gshader.Program) bool {
+	size := image.Pt(c.width, c.height)
+	answers := answersFromContext(w.Context())
+	child := c.last
+	if child == nil || answers != c.lastAnswers || size != c.lastSize {
+		var a Answers
+		if answers != nil {
+			a = *answers
+		}
+		canvas := a.Canvas
+		if !validCanvas(canvas) {
+			canvas = size
+		}
+		child = c.shaderChild(p, canvas, a.Uniforms)
+		c.last, c.lastAnswers, c.lastSize = child, answers, size
+	}
+	c.draws++
+	child.drawn = c.draws
+	c.sw = shaderWriter{Writer: w}
+	if child.canvas != size {
+		c.sw.resize, c.sw.width, c.sw.height, c.sw.fit = true, size.X, size.Y, c.style.Fit
+	}
+	child.comp.Draw(&c.sw)
+	placed := c.sw.placed
+	c.sw = shaderWriter{}
+	return placed
+}
+
+// shaderChild returns the child that renders p over canvas with the
+// answers p declares among answers, made now if there is none.
+func (c *Component) shaderChild(
+	p *gshader.Program, canvas image.Point, answers gshader.Uniforms,
+) *shaderChild {
+	var kept gshader.Uniforms
+	for name, v := range answers {
+		if p.Declares(name) {
+			if kept == nil {
+				kept = make(gshader.Uniforms)
+			}
+			kept[name] = v
+		}
+	}
+	c.mu.Lock()
+	for _, child := range c.children {
+		if child.canvas == canvas && child.uniforms.Equal(kept) {
+			c.mu.Unlock()
+			return child
+		}
+	}
+	child := &shaderChild{canvas: canvas, uniforms: kept, comp: c.newShader(p, kept)}
+	child.comp.Resize(canvas.X, canvas.Y)
+	var drop *shaderChild
+	switch {
+	case c.ctx.Err() != nil:
+		// Close has taken the children to close them.
+		drop = child
+	case len(c.children) >= maxShaderChildren:
+		i := 0
+		for j, other := range c.children {
+			if other.drawn < c.children[i].drawn {
+				i = j
+			}
+		}
+		drop = c.children[i]
+		c.children = slices.Delete(c.children, i, i+1)
+		fallthrough
+	default:
+		c.children = append(c.children, child)
+	}
+	c.mu.Unlock()
+	if drop != nil {
+		_ = drop.comp.Close()
+	}
+	return child
+}
+
+func (c *Component) newShader(p *gshader.Program, uniforms gshader.Uniforms) *gshader.Component {
+	cfg := gshader.Config{
+		Layer:       c.style.Layer,
+		Start:       shaderStart,
+		Interrupter: c.interrupter,
+		OnError:     c.reportShader,
+	}
+	if p.Declares(gshader.UniformFrame) || p.Declares(gshader.UniformProgress) {
+		cfg.Duration, cfg.Loop = shaderLoop, true
+	}
+	return gshader.New(nil, &lastShade{Shader: gshader.Generator(p, uniforms)}, cfg)
+}
+
+// lastShade is Shader, which keeps the last frame it shaded: every cell a
+// shader image covers asks for the same frame in turn, and shaders are
+// pure. Devices shade on the goroutine that draws alone.
+type lastShade struct {
+	gshader.Shader
+	frame, total int
+	src, node    gshader.Node
+}
+
+// Shade satisfies gshader.Shader.
+func (s *lastShade) Shade(frame, total int, src gshader.Node) gshader.Node {
+	if s.node == nil || frame != s.frame || total != s.total || !gshader.Equal(src, s.src) {
+		s.frame, s.total, s.src = frame, total, src
+		s.node = s.Shader.Shade(frame, total, src)
+	}
+	return s.node
+}
+
+// reportShader logs each distinct error the device returns for the shader
+// once, whichever child it ran for.
+func (c *Component) reportShader(err error) {
+	msg := err.Error()
+	if c.reported[msg] {
+		return
+	}
+	if c.reported == nil {
+		c.reported = make(map[string]bool)
+	}
+	c.reported[msg] = true
+	slog.Warn("imageuri: run shader", "name", c.name, "error", err)
+}
+
+// shaderWriter forwards everything to Writer, and records whether Writer
+// placed a picture. With resize, it places each picture over width x
+// height cells with fit instead, as a picture rendered over a canvas of
+// another size goes.
+type shaderWriter struct {
+	term.Writer
+	resize        bool
+	width, height int
+	fit           term.ImageFit
+	placed        bool
+}
+
+// DrawImage satisfies term.Writer.
+func (w *shaderWriter) DrawImage(img term.Image) bool {
+	if w.resize {
+		img.Width, img.Height, img.Fit = w.width, w.height, w.fit
+	}
+	ok := w.Writer.DrawImage(img)
+	w.placed = w.placed || ok
+	return ok
 }
 
 // Start begins loading the image without drawing it. It does nothing
@@ -273,33 +487,43 @@ func (c *Component) Start() {
 // Size returns the natural size of the image in pixels. settled reports
 // whether loading has finished; it stays false until then, and forever
 // once Close cancels the load. size is zero until the image has loaded,
-// so a settled zero size means loading failed.
+// so a settled zero size means loading failed, or that the URI names a
+// shader, which has no size of its own.
 func (c *Component) Size() (size image.Point, settled bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case c.img != nil:
-		return c.img.Bounds().Size(), true
-	case c.err != nil:
+	case c.asset.Image != nil:
+		return c.asset.Image.Bounds().Size(), true
+	case c.asset.Program != nil || c.err != nil:
 		return image.Point{}, true
 	}
 	return image.Point{}, false
 }
 
-// Loaded returns the image the component shows: nil until it has loaded,
-// and forever when loading fails or Close cancels it first.
-func (c *Component) Loaded() image.Image {
+// Loaded returns what the component shows: zero until it has loaded, and
+// forever when loading fails or Close cancels it first.
+func (c *Component) Loaded() Asset {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.img
+	return c.asset
 }
 
-// Close cancels an in-flight fetch and stops the loading animation
-// without waiting for either. A cancelled fetch leaves the displayed
-// state unchanged and does not signal the interrupter.
+// Close cancels an in-flight fetch and stops the loading animation and
+// the shader's, without waiting for either. A cancelled fetch leaves the
+// displayed state unchanged and does not signal the interrupter, and a
+// shader drawn afterwards no longer animates.
 func (c *Component) Close() error {
 	c.cancel()
-	return nil
+	c.mu.Lock()
+	children := c.children
+	c.children = nil
+	c.mu.Unlock()
+	var errs []error
+	for _, child := range children {
+		errs = append(errs, child.comp.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func (c *Component) drawProblem(w term.Writer) {
@@ -333,7 +557,7 @@ func centered(str string) *component.Span {
 }
 
 func (c *Component) load() {
-	img, err := c.fetch(c.ctx)
+	asset, err := c.fetch(c.ctx)
 
 	c.mu.Lock()
 	anim := c.anim
@@ -343,7 +567,7 @@ func (c *Component) load() {
 		if err != nil {
 			c.err = err
 		} else {
-			c.img = img
+			c.asset = asset
 			c.version++
 		}
 	}

@@ -5295,7 +5295,7 @@ func TestComponentInputBoxFrameGraphics(t *testing.T) {
 			h.Draw(term.NewStringWriter(width, height))
 			images.Install(imageuri.Refreshed{
 				Specs:  []imageuri.Spec{{URI: uri, TTL: time.Hour}},
-				Images: map[string]image.Image{uri: gray},
+				Images: map[string]imageuri.Asset{uri: {Image: gray}},
 			})
 			comp.SetInputBoxFrameCharSet(cs)
 			w := asciiart.NewStringWriter(width, height, asciiart.DefaultConfig())

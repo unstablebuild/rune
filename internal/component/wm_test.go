@@ -39,7 +39,10 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
 
 func TestSetWidthHeight(t *testing.T) {
@@ -4166,7 +4169,7 @@ func (c *backdropContent) Resize(width, height int) { c.width, c.height = width,
 func (c *backdropContent) Dimensions() (int, int) { return 3, 2 }
 
 func (c *backdropContent) Draw(w term.Writer) {
-	c.backdrop = FrameBackdropFromContext(w.Context())
+	c.backdrop = cell.FrameBackdropFromContext(w.Context())
 	if !c.backdrop {
 		return
 	}
@@ -6795,5 +6798,132 @@ func refuseDefaultWidth(ch rune, width int) tileEdgeAction {
 func defaultWidth(ch rune, width int, ok bool) tileEdgeAction {
 	return func(f *tileEdgeFixture) {
 		assert.Equal(f.t, ok, f.wm.SetDefaultWidth(f.tiles[ch], width), "default %c", ch)
+	}
+}
+
+func TestWindowManagerShaderFrames(t *testing.T) {
+	const corner, edge = "file:///corner.kage", "file:///edge.kage"
+	navy := WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+	none := `
+........
+........
+........
+........
+........`
+	tests := []struct {
+		name       string
+		background WindowBackground
+		floating   bool
+		// wantInsides are the InsideColors the shaders are told, nil for
+		// none.
+		wantInsides []any
+		// bg is the map of the screen's backgrounds, unchecked when
+		// empty.
+		bg string
+	}{
+		{
+			name: "a tile with a background tells its colour and paints none over the shader's cells", background: navy,
+			wantInsides: []any{gshader.CellBackground(term.ColorNavy)},
+			bg: `
+........
+.nnnnnn.
+.nnnnnn.
+.nnnnnn.
+........`,
+		},
+		{name: "a tile without a background tells nothing", wantInsides: []any{nil}, bg: none},
+		{
+			name: "a floating window tells its colour", background: navy, floating: true,
+			wantInsides: []any{gshader.CellBackground(term.ColorNavy)},
+		},
+		{
+			name: "a floating window without a background tells the default", floating: true,
+			// The tile under it tells nothing.
+			wantInsides: []any{nil, gshader.CellBackground(term.ColorDefault)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testWindowManagerConfig()
+			cfg.Background = tt.background
+			cfg.FrameCharSet.Graphics = component.FrameCharSetGraphics{
+				TopLeft: corner, TopRight: corner, BottomLeft: corner, BottomRight: corner,
+				HorizontalTop: edge, HorizontalBottom: edge, VerticalLeft: edge, VerticalRight: edge,
+			}
+			program := shaderProgram("var InsideColor vec4")
+			cfg.FrameGraphicsImages = imageuritest.NewAssetCache(map[string]imageuri.Asset{
+				corner: {Program: program}, edge: {Program: program},
+			})
+			cfg.Interrupter = term.NopInterrupter()
+			content := &backdropContent{}
+			var root tui.Component = content
+			if tt.floating {
+				root = &stripedContent{}
+			}
+			wm, _ := NewWindowManager(root, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(8, 5)
+			if tt.floating {
+				wm.FloatingWindow(content, FloatingConfig{Offset: term.Coordinates{X: 2, Y: 1}})
+			}
+
+			dev := &gshadertest.Device{}
+			s := newImageScreen(8, 5)
+			wm.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())})
+			require.NoError(t, s.Flush())
+
+			var insides []any
+			for _, call := range dev.Calls {
+				if inside := gshadertest.Uniform(t, call.Node, gshader.UniformInsideColor); !slices.Contains(insides, inside) {
+					insides = append(insides, inside)
+				}
+			}
+			assert.ElementsMatch(t, tt.wantInsides, insides)
+			assert.False(t, content.backdrop, "no picture goes under a shader's frame")
+			assert.Equal(t, none, fillMap(t, s), "no mask is made of a shader's picture")
+			shaders := 0
+			for _, img := range s.images {
+				if gshader.IsRendering(img.Src) {
+					shaders++
+					assert.Equal(t, term.ImageLayerAboveText, img.Layer)
+				}
+			}
+			assert.NotZero(t, shaders)
+			if tt.bg != "" {
+				assert.Equal(t, tt.bg, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
+			}
+		})
+	}
+}
+
+func TestWindowManagerFrameBackdropUnderShaders(t *testing.T) {
+	tests := []struct {
+		name string
+		// uri names the image of every slot.
+		uri          string
+		wantBackdrop bool
+	}{
+		{name: "a frame of pictures shows a picture under it", uri: "file:///line.png", wantBackdrop: true},
+		{name: "a frame of shaders does not", uri: "file:///line.kage"},
+		{name: "nor one with a shader in any slot", uri: "file:///line.KAGE?v=1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testWindowManagerConfig()
+			cfg.FrameCharSet.Graphics = component.FrameCharSetGraphics{
+				TopLeft: "file:///line.png", TopRight: "file:///line.png",
+				BottomLeft: "file:///line.png", BottomRight: tt.uri,
+				HorizontalTop: "file:///line.png", HorizontalBottom: "file:///line.png",
+				VerticalLeft: "file:///line.png", VerticalRight: "file:///line.png",
+			}
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
+			cfg.Interrupter = term.NopInterrupter()
+			content := &backdropContent{}
+			wm, _ := NewWindowManager(content, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(8, 5)
+			wm.Draw(newImageScreen(8, 5))
+			assert.Equal(t, tt.wantBackdrop, content.backdrop)
+		})
 	}
 }

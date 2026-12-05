@@ -37,6 +37,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
@@ -616,7 +618,7 @@ func TestFrameGraphicsBackgroundImages(t *testing.T) {
 
 	cache.Install(imageuri.Refreshed{
 		Specs:  []imageuri.Spec{{URI: pics.uris["s"], TTL: time.Hour}},
-		Images: map[string]image.Image{pics.uris["s"]: pics.imgs['p']},
+		Images: map[string]imageuri.Asset{pics.uris["s"]: {Image: pics.imgs['p']}},
 	})
 	g.Reload()
 	after := draw(filled)
@@ -996,10 +998,10 @@ L─┐
 				old = g.Image(f.Graphics.TopLeft)
 			}
 
-			reload := imageuri.Refreshed{Images: make(map[string]image.Image, len(tt.reload))}
+			reload := imageuri.Refreshed{Images: make(map[string]imageuri.Asset, len(tt.reload))}
 			for name, pic := range tt.reload {
 				reload.Specs = append(reload.Specs, imageuri.Spec{URI: pics.uris[name], TTL: time.Hour})
-				reload.Images[pics.uris[name]] = pics.imgs[pic]
+				reload.Images[pics.uris[name]] = imageuri.Asset{Image: pics.imgs[pic]}
 			}
 			cache.Install(reload)
 			g.Reload()
@@ -1599,3 +1601,209 @@ func (scrollingContent) SeekUp() bool       { return false }
 func (scrollingContent) SeekDown() bool     { return false }
 func (scrollingContent) SeekOffset() int    { return 0 }
 func (scrollingContent) MaxSeekOffset() int { return 4 }
+
+// contextWriter is Writer in the context ctx.
+type contextWriter struct {
+	term.Writer
+	ctx context.Context
+}
+
+func (w contextWriter) Context() context.Context { return w.ctx }
+
+// shaderProgram returns the program of a shader that declares decls.
+func shaderProgram(decls string) *gshader.Program {
+	return gshader.MustProgram("t.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+decls+
+		"\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn vec4(0)\n}\n"))
+}
+
+func TestFrameGraphicsDrawsShaders(t *testing.T) {
+	const corner, edge = "file:///corner.kage", "file:///edge.kage"
+	program := shaderProgram("var OutsideSides int")
+	newFrame := func(t *testing.T) (*FrameGraphics, *component.Frame) {
+		g := NewFrameGraphics(imageuritest.NewAssetCache(map[string]imageuri.Asset{
+			corner: {Program: program}, edge: {Program: program},
+		}), term.NopInterrupter())
+		t.Cleanup(func() { assert.NoError(t, g.Close()) })
+		f := component.NewFrame(&component.TestComponent{Ch: 'x'})
+		f.Graphics = component.FrameCharSetGraphics{
+			TopLeft: corner, TopRight: corner, BottomLeft: corner, BottomRight: corner,
+			HorizontalTop: edge, HorizontalBottom: edge, VerticalLeft: edge, VerticalRight: edge,
+			CornerWidth: 2, CornerHeight: 2,
+		}
+		f.Resize(6, 5)
+		return g, f
+	}
+
+	t.Run("each slot renders once, a corner over all of its cells", func(t *testing.T) {
+		g, f := newFrame(t)
+		dev := &gshadertest.Device{CellSize: image.Pt(2, 2)}
+		s := newImageScreen(6, 5)
+		f.Draw(s)
+		g.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())}, f, 6, 5)
+
+		renders := make(map[term.ImageID]image.Point)
+		sides := make(map[Sides]image.Point)
+		for _, call := range dev.Calls {
+			renders[call.Key] = call.Size
+			sides[Sides(gshadertest.Uniform(t, call.Node, gshader.UniformOutsideSides).(int))] = call.Size
+		}
+		assert.Len(t, renders, 8, "one rendering for each slot")
+		assert.Equal(t, map[Sides]image.Point{
+			SideTop: {1, 1}, SideRight: {1, 1}, SideBottom: {1, 1}, SideLeft: {1, 1},
+			SideTop | SideLeft: {2, 2}, SideTop | SideRight: {2, 2},
+			SideBottom | SideLeft: {2, 2}, SideBottom | SideRight: {2, 2},
+		}, sides, "each slot is told the sides it faces, and a corner renders over all of its cells")
+
+		versions := make(map[term.ImageID]uint64)
+		grid := [][]string{
+			{"xx", "xx", "xx", "xx", "xx", "xx"},
+			{"xx", "..", "..", "..", "..", "xx"},
+			{"xx", "..", "..", "..", "..", "xx"},
+			{"xx", "..", "..", "..", "..", "xx"},
+			{"xx", "xx", "xx", "xx", "xx", "xx"},
+		}
+		for _, img := range s.images {
+			require.True(t, gshader.IsRendering(img.Src), "the image at %v", img.Pos)
+			require.Equal(t, image.Pt(1, 1), image.Pt(img.Width, img.Height), "the image at %v", img.Pos)
+			if v, ok := versions[img.ID]; ok {
+				assert.Equal(t, v, img.Version, "a rendering is placed as it was rendered once")
+			}
+			versions[img.ID] = img.Version
+			part := "--"
+			if !img.Crop.Empty() {
+				assert.Equal(t, image.Pt(2, 2), img.Crop.Size(), "the part at %v", img.Pos)
+				part = fmt.Sprintf("%d%d", img.Crop.Min.X/2, img.Crop.Min.Y/2)
+			}
+			grid[img.Pos.Y][img.Pos.X] = part
+		}
+		var b strings.Builder
+		for _, row := range grid {
+			b.WriteByte('\n')
+			b.WriteString(strings.Join(row, " "))
+		}
+		assert.Equal(t, `
+00 10 -- -- 00 10
+01 .. .. .. .. 11
+-- .. .. .. .. --
+00 .. .. .. .. 10
+01 11 -- -- 01 11`, b.String(), "each cell of a corner shows its part of the corner's picture")
+	})
+
+	t.Run("without a device the runes show", func(t *testing.T) {
+		g, f := newFrame(t)
+		bare := newImageScreen(6, 5)
+		f.Draw(bare)
+		require.NoError(t, bare.Flush())
+		s := newImageScreen(6, 5)
+		f.Draw(s)
+		g.Draw(s, f, 6, 5)
+		require.NoError(t, s.Flush())
+		assert.Empty(t, s.images)
+		assert.Equal(t, bare.String(), s.String())
+	})
+
+	t.Run("every surface renders it over the cells it gives it, and reloads", func(t *testing.T) {
+		const width, height = 6, 7
+		cell := term.NewCell('c', 1, term.Attributes{Fg: term.ColorBlue})
+		for _, tt := range []struct {
+			name string
+			draw func(g *FrameGraphics, w term.Writer)
+			// sizes are the sizes of the distinct renderings.
+			sizes  []image.Point
+			placed int
+		}{
+			{
+				name: "a background slice",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					g.DrawBackground(w, BackgroundGraphics{Center: edge, Fit: term.ImageFitTile}, image.Rect(0, 0, 5, 4), nil)
+				},
+				sizes:  []image.Point{{3, 2}},
+				placed: 1,
+			},
+			{
+				name: "a scroll bar with its outset",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					f := component.NewFrame(scrollingContent{TestComponent: &component.TestComponent{Ch: 'x'}})
+					f.ScrollBarCharSet.Graphics.Middle = edge
+					f.Resize(width, height)
+					f.Draw(w)
+					g.DrawScrollBar(w, f, width, height, 1)
+				},
+				sizes:  []image.Point{{2, 1}},
+				placed: 3,
+			},
+			{
+				name: "a separator with outset junctions",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					f := component.NewFrame(&component.TestComponent{Ch: 'x'})
+					f.Resize(width, height)
+					f.Draw(w)
+					g.DrawSeparator(w, f, SeparatorCharSet{Graphics: SeparatorGraphics{
+						Left: corner, Horizontal: edge, Right: corner,
+						Outset: SeparatorOutset{Top: 1, Bottom: 1, Inward: 1},
+					}}, width, height, 2)
+				},
+				sizes:  []image.Point{{1, 1}, {2, 3}},
+				placed: 6,
+			},
+			{
+				name: "a cell",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					g.DrawCell(w, edge, term.Coordinates{X: 1, Y: 1}, cell)
+				},
+				sizes:  []image.Point{{1, 1}},
+				placed: 1,
+			},
+			{
+				name: "a line",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					g.DrawLine(w, LineGraphics{Middle: edge}, term.Coordinates{Y: 4}, width, false, cell, term.ImageLayerBelowText)
+				},
+				sizes:  []image.Point{{1, 1}},
+				placed: width,
+			},
+			{
+				name: "a button's image",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					img := g.Image(edge)
+					img.Resize(4, 2)
+					img.Draw(w)
+				},
+				sizes:  []image.Point{{4, 2}},
+				placed: 1,
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				cache := imageuri.NewCache(storagestub.NewInMemoryService())
+				g := NewFrameGraphics(cache, term.NopInterrupter())
+				t.Cleanup(func() { assert.NoError(t, g.Close()) })
+				draw := func(p *gshader.Program) map[term.ImageID]image.Point {
+					t.Helper()
+					imageuritest.Install(cache, map[string]imageuri.Asset{corner: {Program: p}, edge: {Program: p}})
+					g.Reload()
+					dev := &gshadertest.Device{}
+					s := newImageScreen(width, height)
+					tt.draw(g, contextWriter{Writer: s, ctx: dev.Context(context.Background())})
+					require.Len(t, s.images, tt.placed)
+					for _, img := range s.images {
+						assert.True(t, gshader.IsRendering(img.Src), "the image at %v", img.Pos)
+					}
+					renders := make(map[term.ImageID]image.Point)
+					var sizes []image.Point
+					for _, call := range dev.Calls {
+						if _, ok := renders[call.Key]; !ok {
+							sizes = append(sizes, call.Size)
+						}
+						renders[call.Key] = call.Size
+					}
+					assert.ElementsMatch(t, tt.sizes, sizes)
+					return renders
+				}
+				before := draw(program)
+				for key := range draw(shaderProgram("var InsideColor vec4")) {
+					assert.NotContains(t, before, key, "a reload renders the new shader")
+				}
+			})
+		}
+	})
+}

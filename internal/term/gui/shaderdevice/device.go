@@ -47,6 +47,10 @@ type Theme struct {
 	// Resolve returns the colour of c. Nil resolves ColorDefault to
 	// Background and other colours to their opaque RGB.
 	Resolve func(term.Color) color.RGBA
+	// ResolveCellBackground returns the colour of a
+	// gshader.CellBackground c, as the window paints the background of a
+	// cell. Nil resolves it as Resolve does.
+	ResolveCellBackground func(term.Color) color.RGBA
 }
 
 // Device is a gshader.Device that renders on the GPU. It must be used on
@@ -516,7 +520,8 @@ func (d *Device) run(dst *ebiten.Image, n gshader.RunNode, area image.Point) err
 		return err
 	}
 	size := dst.Bounds().Size()
-	values, err := n.Uniforms.Values(n.Program, d.defaults(size), d.resolve)
+	values, err := n.Uniforms.Values(n.Program, d.defaults(size),
+		gshader.Palette{Color: d.resolve, CellBackground: d.theme.ResolveCellBackground})
 	if err != nil {
 		return err
 	}

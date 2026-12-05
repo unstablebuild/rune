@@ -553,3 +553,30 @@ func benchmarkRenderLigatures(b *testing.B, pixelsWidth, pixelsHeight int) {
 		}
 	}
 }
+
+func TestRendererShaderTheme(t *testing.T) {
+	bg := applyOpacity(10, 20, 30, 0.5)
+	r := &renderer{bgColor: bg, fgColor: color.RGBA{R: 255, G: 255, B: 255, A: 255}, bgOpacity: 0.5}
+	theme := r.shaderTheme()
+	navy := term.NewColor(0, 0, 128)
+	tests := []struct {
+		name    string
+		resolve func(term.Color) color.RGBA
+		c       term.Color
+		want    color.RGBA
+	}{
+		{name: "a colour is opaque", resolve: theme.Resolve, c: navy, want: applyOpacity(0, 0, 128, 1)},
+		{name: "the default is the window's background", resolve: theme.Resolve, c: term.ColorDefault, want: bg},
+		{
+			name: "a cell's background is translucent with the window, as its fill is", resolve: theme.ResolveCellBackground,
+			c: navy, want: tcellToColor(navy, r.bgColor, r.bgOpacity),
+		},
+		{name: "a default cell background is the window's", resolve: theme.ResolveCellBackground, c: term.ColorDefault, want: bg},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.resolve(tt.c))
+		})
+	}
+	assert.NotEqual(t, theme.Resolve(navy), theme.ResolveCellBackground(navy))
+}

@@ -28,40 +28,53 @@ import (
 )
 
 // Uniforms are the values of a program's uniforms by name. A value is a
-// float32, float64, int, [2]float32, [3]float32, [4]float32, []float32 or
-// term.Color, which the device resolves to a premultiplied vec4 so that
-// palette colours follow the theme. Values for names the program does not
-// declare are ignored.
+// float32, float64, int, [2]float32, [3]float32, [4]float32, []float32,
+// term.Color or CellBackground, which the device resolves to a
+// premultiplied vec4 so that palette colours follow the theme. Values for
+// names the program does not declare are ignored.
 type Uniforms map[string]any
+
+// CellBackground is the colour of a uniform that the device resolves as
+// the window paints the background of a cell in it: translucent with the
+// window, where a term.Color other than term.ColorDefault is opaque.
+type CellBackground term.Color
 
 // The built-in uniforms. FromProgram sets Frame, Total and Progress. The
 // device sets the others a program declares and its Uniforms leave unset:
 // Resolution, the size in pixels of the node being run, CellSize, the size
 // of a cell in pixels, and Background and Foreground, the theme's default
 // colours, premultiplied. Seed is a convention for generators, which the
-// configuration sets.
+// configuration sets. InsideColor and OutsideSides are what the parent of
+// a shader image tells it about where it is drawn: the colour Rune fills
+// inside a frame's line, and the sides of the window a frame's slot faces,
+// combined as the bits 1 for top, 2 for right, 4 for bottom and 8 for
+// left.
 const (
-	UniformFrame      = "Frame"
-	UniformTotal      = "Total"
-	UniformProgress   = "Progress"
-	UniformResolution = "Resolution"
-	UniformCellSize   = "CellSize"
-	UniformBackground = "Background"
-	UniformForeground = "Foreground"
-	UniformSeed       = "Seed"
+	UniformFrame        = "Frame"
+	UniformTotal        = "Total"
+	UniformProgress     = "Progress"
+	UniformResolution   = "Resolution"
+	UniformCellSize     = "CellSize"
+	UniformBackground   = "Background"
+	UniformForeground   = "Foreground"
+	UniformSeed         = "Seed"
+	UniformInsideColor  = "InsideColor"
+	UniformOutsideSides = "OutsideSides"
 )
 
 // builtinUniformTypes are the Kage types the built-in uniforms must be
 // declared with.
 var builtinUniformTypes = map[string]string{
-	UniformFrame:      "float",
-	UniformTotal:      "float",
-	UniformProgress:   "float",
-	UniformResolution: "vec2",
-	UniformCellSize:   "vec2",
-	UniformBackground: "vec4",
-	UniformForeground: "vec4",
-	UniformSeed:       "float",
+	UniformFrame:        "float",
+	UniformTotal:        "float",
+	UniformProgress:     "float",
+	UniformResolution:   "vec2",
+	UniformCellSize:     "vec2",
+	UniformBackground:   "vec4",
+	UniformForeground:   "vec4",
+	UniformSeed:         "float",
+	UniformInsideColor:  "vec4",
+	UniformOutsideSides: "int",
 }
 
 // BuiltinUniformType returns the Kage type the built-in uniform name must
@@ -78,6 +91,15 @@ type Defaults struct {
 	Background, Foreground color.RGBA
 }
 
+// Palette resolves the colours of uniforms to premultiplied colours.
+type Palette struct {
+	// Color resolves a term.Color.
+	Color func(term.Color) color.RGBA
+	// CellBackground resolves a CellBackground. Nil resolves it as Color
+	// does.
+	CellBackground func(term.Color) color.RGBA
+}
+
 // Equal reports whether u and v hold the same values.
 func (u Uniforms) Equal(v Uniforms) bool {
 	return maps.EqualFunc(u, v, uniformValueEqual)
@@ -88,7 +110,7 @@ func uniformValueEqual(a, b any) bool {
 	case []float32:
 		b, ok := b.([]float32)
 		return ok && slices.Equal(a, b)
-	case float32, float64, int, [2]float32, [3]float32, [4]float32, term.Color:
+	case float32, float64, int, [2]float32, [3]float32, [4]float32, term.Color, CellBackground:
 		return a == b
 	default:
 		return false
@@ -98,9 +120,9 @@ func uniformValueEqual(a, b any) bool {
 // Values returns the values of u for the uniforms p declares, in the form
 // ebiten takes them: a []float32 for float types and an int for int, with
 // the built-in uniforms u leaves unset taken from d, and colours resolved
-// by resolve. It returns an error, rather than letting ebiten panic, when a
+// by palette. It returns an error, rather than letting ebiten panic, when a
 // value has the wrong type or number of components.
-func (u Uniforms) Values(p *Program, d Defaults, resolve func(term.Color) color.RGBA) (map[string]any, error) {
+func (u Uniforms) Values(p *Program, d Defaults, palette Palette) (map[string]any, error) {
 	out := make(map[string]any, len(p.uniforms))
 	for name, typ := range p.uniforms {
 		v, ok := u[name]
@@ -109,7 +131,7 @@ func (u Uniforms) Values(p *Program, d Defaults, resolve func(term.Color) color.
 				continue
 			}
 		}
-		value, err := uniformValue(typ, v, resolve)
+		value, err := uniformValue(typ, v, palette)
 		if err != nil {
 			return nil, fmt.Errorf("%s: uniform %s: %w", p.Name(), name, err)
 		}
@@ -140,7 +162,7 @@ func premultiplied(c color.RGBA) [4]float32 {
 }
 
 // uniformValue converts v for a uniform of Kage type typ.
-func uniformValue(typ string, v any, resolve func(term.Color) color.RGBA) (any, error) {
+func uniformValue(typ string, v any, palette Palette) (any, error) {
 	n, isInt, ok := kageComponents(typ)
 	if !ok {
 		return nil, fmt.Errorf("unsupported type %s", typ)
@@ -172,7 +194,17 @@ func uniformValue(typ string, v any, resolve func(term.Color) color.RGBA) (any, 
 		if typ != "vec4" {
 			return nil, fmt.Errorf("a %s cannot be set to a colour, only a vec4 can", typ)
 		}
-		c := premultiplied(resolve(v))
+		c := premultiplied(palette.Color(v))
+		floats = c[:]
+	case CellBackground:
+		if typ != "vec4" {
+			return nil, fmt.Errorf("a %s cannot be set to a colour, only a vec4 can", typ)
+		}
+		resolve := palette.CellBackground
+		if resolve == nil {
+			resolve = palette.Color
+		}
+		c := premultiplied(resolve(term.Color(v)))
 		floats = c[:]
 	default:
 		return nil, fmt.Errorf("a %s cannot be set to a %T", typ, v)

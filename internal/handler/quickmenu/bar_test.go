@@ -35,6 +35,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/handler/handlertest"
@@ -869,5 +871,92 @@ func (c interruptCounter) wait(t *testing.T, n int) {
 		case <-time.After(5 * time.Second):
 			require.FailNow(t, "timed out waiting for the images to load")
 		}
+	}
+}
+
+func TestBarDrawsShaders(t *testing.T) {
+	kage := func(decls string) string {
+		return "//kage:unit pixels\n\npackage main\n\n" + decls +
+			"\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn vec4(0)\n}\n"
+	}
+	dir := t.TempDir()
+	fileURI := func(name string) string {
+		return (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(dir, name))}).String()
+	}
+	write := func(name, src string) string {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600))
+		return fileURI(name)
+	}
+	still := write("still.kage", kage(""))
+	animated := write("animated.kage", kage("var Progress float"))
+	gone := fileURI("gone.kage")
+
+	tests := []struct {
+		name   string
+		uri    string
+		images map[string]imageuri.Asset
+		// noDevice draws in a writer whose context carries no device.
+		noDevice   bool
+		wantTotal  float32
+		wantFrames bool
+	}{
+		{name: "a still", uri: still, wantTotal: 1},
+		{name: "an animated shader asks for its frames", uri: animated, wantTotal: 300, wantFrames: true},
+		{
+			name: "a shader it is given draws without being read", uri: gone,
+			images:    map[string]imageuri.Asset{gone: {Program: gshader.MustProgram("gone.kage", []byte(kage("")))}},
+			wantTotal: 1,
+		},
+		{name: "without a device the title's first letter shows", uri: still, noDevice: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			irq := make(interruptCounter, 16)
+			cache := imageuri.NewCache(storagestub.NewInMemoryService())
+			imageuritest.Install(cache, tt.images)
+			b := New(Config{
+				Buttons:     []Button{{Title: "First", Idle: tt.uri, Hover: tt.uri, Pressed: tt.uri}},
+				Columns:     testColumns,
+				Top:         testTop,
+				Images:      cache,
+				Interrupter: irq,
+			})
+			t.Cleanup(func() { assert.NoError(t, b.Close()) })
+			b.Resize(testWidth, testHeight)
+			if tt.images == nil {
+				irq.wait(t, 1)
+			}
+			dev := &gshadertest.Device{CellSize: image.Pt(4, 5)}
+			s := newImageScreen(testWidth, testHeight, testCell)
+			if !tt.noDevice {
+				s.ctx = dev.Context(s.ctx)
+			}
+			b.Draw(s)
+			require.NoError(t, s.Flush())
+
+			if tt.noDevice {
+				assert.Empty(t, s.images)
+				assert.Equal(t, "F", strings.TrimSpace(strings.Split(s.String(), "\n")[1]))
+				return
+			}
+			require.Len(t, dev.Calls, 1)
+			assert.Equal(t, image.Pt(testColumns-1, 2), dev.Calls[0].Size,
+				"renders over the button's box, as wide as the button")
+			assert.Equal(t, tt.wantTotal, gshadertest.Uniform(t, dev.Calls[0].Node, gshader.UniformTotal))
+			require.Len(t, s.images, 1)
+			img := s.images[0]
+			assert.True(t, gshader.IsRendering(img.Src))
+			assert.Equal(t, term.Coordinates{X: testWidth - testColumns, Y: 1}, img.Pos)
+			assert.Equal(t, image.Pt(2, 1), img.Offset, "placed where an image would be")
+			assert.Equal(t, image.Pt(testColumns-1, 2), image.Pt(img.Width, img.Height))
+			assert.Equal(t, term.ImageLayerAboveText, img.Layer)
+
+			select {
+			case <-irq:
+				assert.True(t, tt.wantFrames, "asked for a frame")
+			case <-time.After(200 * time.Millisecond):
+				assert.False(t, tt.wantFrames, "asked for no frame")
+			}
+		})
 	}
 }

@@ -251,8 +251,8 @@ func TestDefaultQuickMenuButtons(t *testing.T) {
 	for _, button := range buttons {
 		for _, uri := range []string{button.Sprite.Idle, button.Sprite.Hover, button.Sprite.Pressed} {
 			require.Contains(t, uri, "builtin://quickmenu/")
-			require.NotNil(t, images[uri], "%s must decode offline", uri)
-			assert.Equal(t, image.Pt(96, 96), images[uri].Bounds().Size(), uri)
+			require.NotNil(t, images[uri].Image, "%s must decode offline", uri)
+			assert.Equal(t, image.Pt(96, 96), images[uri].Image.Bounds().Size(), uri)
 		}
 		assert.NotEmpty(t, button.Title, "%q has no title", button.ID())
 		assert.False(t, seen[button.ID()], "duplicate command %q", button.ID())

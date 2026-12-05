@@ -418,7 +418,7 @@ func TestShaderRunnerOpenShaderStartsOnThePicturesOnScreen(t *testing.T) {
 	require.Len(t, first.Images(), 1, "only the picture that was on screen shows")
 	want, got := shown.Images()[0], first.Images()[0]
 	assert.Equal(t, want.Visible(), got.Visible())
-	assert.Equal(t, want.Src.(*image.RGBA).Pix, got.Src.(*image.RGBA).Pix)
+	assert.Equal(t, gshadertest.Pixels(t, want.Src).Pix, gshadertest.Pixels(t, got.Src).Pix)
 }
 
 func TestShaderRunnerOpenShaderStartsOnTheShadedWallpaperOnScreen(t *testing.T) {
@@ -472,7 +472,7 @@ func TestShaderRunnerOpenShaderStartsOnTheShadedWallpaperOnScreen(t *testing.T) 
 	require.Len(t, first.Images(), 1, "the wallpaper that was on screen shows")
 	want, got := shown.Images()[0], first.Images()[0]
 	assert.Equal(t, want.Visible(), got.Visible())
-	assert.Equal(t, want.Src.(*image.RGBA).Pix, got.Src.(*image.RGBA).Pix)
+	assert.Equal(t, gshadertest.Pixels(t, want.Src).Pix, gshadertest.Pixels(t, got.Src).Pix)
 }
 
 func TestShaderRunnerOpenShaderRevealsThePreviousScreen(t *testing.T) {

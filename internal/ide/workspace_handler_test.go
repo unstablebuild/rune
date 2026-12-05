@@ -14150,7 +14150,7 @@ func TestLoadHUD(t *testing.T) {
 		i, _ := newHUDTestIDE(t, "", configPath)
 		pixel := func(hud *HUD) color.Color {
 			require.Contains(t, hud.images.Images, uri)
-			return color.NRGBAModel.Convert(hud.images.Images[uri].At(0, 0))
+			return color.NRGBAModel.Convert(hud.images.Images[uri].Image.At(0, 0))
 		}
 
 		first, err := i.LoadHUD(ctx, nil)
@@ -14186,7 +14186,7 @@ func TestLoadHUD(t *testing.T) {
 		i, _ := newHUDTestIDE(t, "", configPath)
 		pixel := func(hud *HUD) color.Color {
 			require.Contains(t, hud.images.Images, uri)
-			return color.NRGBAModel.Convert(hud.images.Images[uri].At(0, 0))
+			return color.NRGBAModel.Convert(hud.images.Images[uri].Image.At(0, 0))
 		}
 
 		first, err := i.LoadHUD(ctx, nil)

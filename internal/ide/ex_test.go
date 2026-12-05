@@ -5288,10 +5288,10 @@ func TestExRestyle(t *testing.T) {
 	require.Empty(t, cfg.errors)
 	b.ex.statusBars = text.NewStatusBarStyles(text.StatusBarStyle{})
 
-	reloaded := imageuri.Refreshed{Images: map[string]image.Image{
-		uri:             image.NewRGBA(image.Rect(0, 0, 1, 1)),
-		notificationURI: image.NewRGBA(image.Rect(0, 0, 1, 1)),
-		tabURI:          image.NewRGBA(image.Rect(0, 0, 1, 1)),
+	reloaded := imageuri.Refreshed{Images: map[string]imageuri.Asset{
+		uri:             {Image: image.NewRGBA(image.Rect(0, 0, 1, 1))},
+		notificationURI: {Image: image.NewRGBA(image.Rect(0, 0, 1, 1))},
+		tabURI:          {Image: image.NewRGBA(image.Rect(0, 0, 1, 1))},
 	}}
 	for u := range reloaded.Images {
 		reloaded.Specs = append(reloaded.Specs, imageuri.Spec{URI: u, TTL: time.Hour})

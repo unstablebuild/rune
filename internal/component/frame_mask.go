@@ -17,10 +17,13 @@
 package component
 
 import (
+	"context"
 	"image"
 	"image/color"
 
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 // Sides is a set of the sides of a cell.
@@ -184,12 +187,30 @@ func (m *FrameMasks) fill(sprite term.Image, outside Sides, kind maskKind, c ter
 // border are, a fill of Inside over the part of it on the frame's side
 // of its line, as FrameMasks.Inside derives it with Masks, or over the
 // clear pixels it encloses, as FrameMasks.Enclosed does, when Enclosed.
+// A shader image paints that part itself, so it gets no fill: its
+// context answers it Inside as gshader.UniformInsideColor instead.
 type FrameInsideWriter struct {
 	term.Writer
 	Area     image.Rectangle
 	Inside   term.Color
 	Masks    *FrameMasks
 	Enclosed bool
+
+	// ctx answers shader images, derived from parent for inside.
+	ctx, parent context.Context
+	inside      term.Color
+}
+
+// Context satisfies term.Writer.
+func (w *FrameInsideWriter) Context() context.Context {
+	parent := w.Writer.Context()
+	if w.ctx == nil || parent != w.parent || w.Inside != w.inside {
+		w.parent, w.inside = parent, w.Inside
+		w.ctx = imageuri.ContextWithAnswers(parent, imageuri.Answers{Uniforms: gshader.Uniforms{
+			gshader.UniformInsideColor: gshader.CellBackground(w.Inside),
+		}})
+	}
+	return w.ctx
 }
 
 // DrawImage satisfies term.Writer.
@@ -197,7 +218,7 @@ func (w *FrameInsideWriter) DrawImage(img term.Image) bool {
 	if !w.Writer.DrawImage(img) {
 		return false
 	}
-	if img.Fill || img.Layer != term.ImageLayerAboveText {
+	if img.Fill || img.Layer != term.ImageLayerAboveText || gshader.IsRendering(img.Src) {
 		return true
 	}
 	sides := RingSides(image.Pt(img.Pos.X, img.Pos.Y), w.Area)

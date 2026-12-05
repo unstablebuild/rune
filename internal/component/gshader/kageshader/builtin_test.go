@@ -54,7 +54,8 @@ func TestLookup(t *testing.T) {
 			for u := range b.Uniforms {
 				assert.True(t, b.Program.Declares(u), "%s declares %s", name, u)
 			}
-			_, err := b.Uniforms.Values(b.Program, gshader.Defaults{}, func(term.Color) color.RGBA { return color.RGBA{} })
+			_, err := b.Uniforms.Values(b.Program, gshader.Defaults{},
+				gshader.Palette{Color: func(term.Color) color.RGBA { return color.RGBA{} }})
 			assert.NoError(t, err, "its uniforms have the types it declares")
 
 			b.Uniforms["Changed"] = float32(1)

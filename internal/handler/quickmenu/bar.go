@@ -48,7 +48,7 @@ var tooltipAttr = term.Attributes{Attrs: term.AttrReverse}
 var nominalCell = cell.PixelSize{Width: 1, Height: 2}
 
 // Button is one button of a Bar. Idle, Hover and Pressed are the URIs
-// of its images.
+// of its images, which may name Kage shaders.
 type Button struct {
 	// Title is shown next to the button while the pointer is over it,
 	// and its first letter stands in for an image that cannot be drawn.
@@ -74,8 +74,9 @@ type Config struct {
 	// from the first frame. Nil draws every button as its title's first
 	// letter.
 	Images *imageuri.Cache
-	// Interrupter is signalled whenever an image settles or a title is
-	// due.
+	// Interrupter is signalled whenever an image settles, a title is due,
+	// or an animated shader's frame is due where the device does not play
+	// it itself.
 	Interrupter term.Interrupter
 	// TooltipDelay is how long the pointer must rest on a button before
 	// its title is shown. Zero shows it at once.

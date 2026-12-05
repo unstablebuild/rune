@@ -48,6 +48,8 @@ import (
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/text"
@@ -1033,6 +1035,44 @@ func TestStatusBarRestyleImage(t *testing.T) {
 			assert.Same(t, loaded, rec.images[0].Src)
 		})
 	}
+}
+
+func TestStatusBarShaderImage(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	const uri = "file:///bar.kage"
+	layout, err := text.ParseStatusBarLayout(fmt.Sprintf(
+		`{{ .Status }}{{ .Image | src %q | width 4 }}`, uri))
+	require.NoError(t, err)
+	shader := func(decls string) imageuri.Asset {
+		return imageuri.Asset{Program: gshader.MustProgram("bar.kage", []byte(
+			"//kage:unit pixels\n\npackage main\n\n"+decls+
+				"\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn color\n}\n"))}
+	}
+	styles := text.NewStatusBarStyles(text.StatusBarStyle{})
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
+	bar := newStyledImageBar(t, styles, images)
+	// draw restyles the bar with asset and returns the key of the
+	// rendering the bar draws.
+	draw := func(asset imageuri.Asset) term.ImageID {
+		t.Helper()
+		imageuritest.Install(images, map[string]imageuri.Asset{uri: asset})
+		styles.Restyle(text.StatusBarStyle{Layout: layout})
+		dev := &gshadertest.Device{}
+		rec := &placementRecorder{
+			StringerWriter: imageBarWriter(imageBarWidth, imageBarHeight, true),
+			ctx:            dev.Context(context.Background()),
+		}
+		bar.Draw(rec)
+		require.Len(t, rec.images, 1)
+		assert.True(t, gshader.IsRendering(rec.images[0].Src))
+		require.Len(t, dev.Calls, 1)
+		assert.Equal(t, image.Pt(rec.images[0].Width, rec.images[0].Height), dev.Calls[0].Size,
+			"the shader renders over the cells the bar gives it")
+		return dev.Calls[0].Key
+	}
+	before := draw(shader("var Background vec4"))
+	assert.NotEqual(t, before, draw(shader("var Foreground vec4")), "a restyle renders the new shader")
 }
 
 func TestStatusBarFocusImages(t *testing.T) {

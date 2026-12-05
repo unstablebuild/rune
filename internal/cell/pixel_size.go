@@ -49,6 +49,22 @@ func PixelSizeFromContext(ctx context.Context) (PixelSize, bool) {
 	return PixelSize{Width: width, Height: height}, ok
 }
 
+type frameBackdropKey struct{}
+
+// ContextWithFrameBackdrop returns ctx for the writer of the content of a
+// tiled window whose frame, one cell thick, shows the pictures the
+// content draws under the frame's cells.
+func ContextWithFrameBackdrop(ctx context.Context) context.Context {
+	return context.WithValue(ctx, frameBackdropKey{}, true)
+}
+
+// FrameBackdropFromContext reports whether ctx is one that
+// ContextWithFrameBackdrop returned, or derived from one.
+func FrameBackdropFromContext(ctx context.Context) bool {
+	ok, _ := ctx.Value(frameBackdropKey{}).(bool)
+	return ok
+}
+
 // Pixels returns the pixels a right-exclusive cell rectangle spans.
 func (s PixelSize) Pixels(r image.Rectangle) image.Rectangle {
 	return image.Rect(

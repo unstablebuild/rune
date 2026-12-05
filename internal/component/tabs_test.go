@@ -18,7 +18,6 @@ package component
 
 import (
 	"fmt"
-	"image"
 	"strings"
 	"testing"
 
@@ -582,11 +581,11 @@ i1iONEiv2vTWOv      `,
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			loaded := make(map[string]image.Image)
+			loaded := make(map[string]imageuri.Asset)
 			for _, name := range "LRishtv" {
-				loaded[pics.uris[string(name)]] = pics.imgs[name]
+				loaded[pics.uris[string(name)]] = imageuri.Asset{Image: pics.imgs[name]}
 			}
-			g := NewFrameGraphics(imageuritest.NewCache(loaded), term.NopInterrupter())
+			g := NewFrameGraphics(imageuritest.NewAssetCache(loaded), term.NopInterrupter())
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			state := func(name rune) component.ButtonImage {
 				if name == 0 {
@@ -761,11 +760,11 @@ iiiii  ━━━━━  vvvvv
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			loaded := make(map[string]image.Image)
+			loaded := make(map[string]imageuri.Asset)
 			for _, name := range "isvp" {
-				loaded[pics.uris[string(name)]] = pics.imgs[name]
+				loaded[pics.uris[string(name)]] = imageuri.Asset{Image: pics.imgs[name]}
 			}
-			g := NewFrameGraphics(imageuritest.NewCache(loaded), term.NopInterrupter())
+			g := NewFrameGraphics(imageuritest.NewAssetCache(loaded), term.NopInterrupter())
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			state := func(name rune) component.ButtonImage {
 				if name == 0 {

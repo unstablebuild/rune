@@ -37,6 +37,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component/comptest"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
@@ -138,10 +140,10 @@ func newCacheComponent(
 func heldSize(t *testing.T, c *imageuri.Cache, uri string, ttl time.Duration) image.Point {
 	t.Helper()
 	comp := newCacheComponent(t, c, uri, ttl, nil)
-	if comp.Loaded() == nil {
+	if comp.Loaded().IsZero() {
 		return image.Point{}
 	}
-	return comp.Loaded().Bounds().Size()
+	return comp.Loaded().Image.Bounds().Size()
 }
 
 func awaitSize(t *testing.T, comp *imageuri.Component) image.Point {
@@ -231,6 +233,66 @@ func TestCacheDrawsHeldImagesOnTheirFirstFrame(t *testing.T) {
 	}
 }
 
+func TestCacheRendersHeldShadersOnTheirFirstFrame(t *testing.T) {
+	src := []byte(kage(""))
+	path := filepath.Join(t.TempDir(), "glow.kage")
+	require.NoError(t, os.WriteFile(path, src, 0o600))
+	uri := fileURI(path)
+	specs := []imageuri.Spec{{URI: uri, TTL: time.Hour}}
+	tests := []struct {
+		name  string
+		cache func(t *testing.T) *imageuri.Cache
+	}{
+		{
+			name: "installed",
+			cache: func(*testing.T) *imageuri.Cache {
+				return imageuritest.NewAssetCache(map[string]imageuri.Asset{
+					uri: {Program: gshader.MustProgram("glow.kage", src)},
+				})
+			},
+		},
+		{
+			name: "prefetched",
+			cache: func(t *testing.T) *imageuri.Cache {
+				c := imageuri.NewCache(storagestub.NewInMemoryService())
+				c.Prefetch(t.Context(), specs)
+				return c
+			},
+		},
+		{
+			name: "refreshed",
+			cache: func(t *testing.T) *imageuri.Cache {
+				c := imageuri.NewCache(storagestub.NewInMemoryService())
+				c.Install(c.Refresh(t.Context(), specs, nil))
+				return c
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := tt.cache(t)
+			irq := make(interrupts, 1)
+			comp, err := c.New(uri, time.Hour, irq, shaderStyle)
+			require.NoError(t, err)
+			defer comp.Close() //nolint:errcheck
+
+			loaded := comp.Loaded()
+			require.NotNil(t, loaded.Program)
+			assert.Equal(t, src, loaded.Program.Source())
+			_, settled := comp.Size()
+			assert.True(t, settled)
+
+			dev := &gshadertest.Device{}
+			w := &gshadertest.Writer{Ctx: dev.Context(t.Context())}
+			comp.Resize(4, 2)
+			comp.Draw(w)
+			assert.Len(t, dev.Calls, 1, "the shader renders on its first frame")
+			assert.Len(t, w.Images, 1)
+			assert.Empty(t, irq, "nothing loads, so nothing interrupts")
+		})
+	}
+}
+
 func TestCacheSharesOneLoad(t *testing.T) {
 	srv := newCacheServer(t)
 	uri := srv.serve(t, "/img.png", wide)
@@ -245,7 +307,7 @@ func TestCacheSharesOneLoad(t *testing.T) {
 	irq := make(interrupts, 1)
 	a := newCacheComponent(t, c, uri, time.Hour, irq)
 	b := newCacheComponent(t, c, uri, time.Hour, make(interrupts, 1))
-	assert.Nil(t, a.Loaded(), "the image is still loading")
+	assert.True(t, a.Loaded().IsZero(), "the image is still loading")
 	a.Start()
 	b.Start()
 	receive(t, srv.arrived, "the request")
@@ -273,7 +335,7 @@ func TestCachePrefetchReturnsWhenItsContextEnds(t *testing.T) {
 	assert.Error(t, ctx.Err())
 
 	comp := newCacheComponent(t, c, uri, time.Hour, nil)
-	assert.Nil(t, comp.Loaded(), "the load is still in flight")
+	assert.True(t, comp.Loaded().IsZero(), "the load is still in flight")
 	comp.Start()
 	release()
 	assert.Equal(t, wide, awaitSize(t, comp))
@@ -329,7 +391,7 @@ func TestCacheRefreshAndInstall(t *testing.T) {
 	assert.Equal(t, [][2]int{{1, 2}, {2, 2}}, reads)
 	assert.Equal(t, specs, r.Specs)
 	require.Contains(t, r.Images, keptURI)
-	assert.Equal(t, tall, r.Images[keptURI].Bounds().Size())
+	assert.Equal(t, tall, r.Images[keptURI].Image.Bounds().Size())
 	assert.NotContains(t, r.Images, goneURI)
 	assert.Equal(t, wide, heldSize(t, c, keptURI, time.Hour), "Refresh leaves the cache as it is")
 	assert.Equal(t, wide, heldSize(t, c, goneURI, time.Hour), "Refresh leaves the cache as it is")
@@ -337,6 +399,37 @@ func TestCacheRefreshAndInstall(t *testing.T) {
 	c.Install(r)
 	assert.Equal(t, tall, heldSize(t, c, keptURI, time.Hour))
 	assert.Equal(t, image.Point{}, heldSize(t, c, goneURI, time.Hour))
+}
+
+func TestCacheRefreshReadsShadersOverwrittenInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "open.kage")
+	uri := fileURI(path)
+	specs := []imageuri.Spec{{URI: uri, TTL: time.Hour}}
+	c := imageuri.NewCache(storagestub.NewInMemoryService())
+	write := func(src string) []byte {
+		require.NoError(t, os.WriteFile(path, []byte(src), 0o600))
+		return []byte(src)
+	}
+	source := func() []byte {
+		t.Helper()
+		program := newCacheComponent(t, c, uri, time.Hour, nil).Loaded().Program
+		require.NotNil(t, program)
+		return program.Source()
+	}
+
+	still := write(kage(""))
+	c.Prefetch(t.Context(), specs)
+	assert.Equal(t, still, source())
+	animated := write(kage("var Progress float"))
+	c.Install(c.Refresh(t.Context(), specs, nil))
+	assert.Equal(t, animated, source(), "a shader overwritten in place")
+
+	write("package main\n")
+	r := c.Refresh(t.Context(), specs, nil)
+	assert.Empty(t, r.Images, "a shader that does not compile")
+	c.Install(r)
+	assert.True(t, newCacheComponent(t, c, uri, time.Hour, nil).Loaded().IsZero(),
+		"nor is it held")
 }
 
 func TestCacheInstallWinsOverLoadsInFlight(t *testing.T) {

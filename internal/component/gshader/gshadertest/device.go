@@ -42,7 +42,7 @@ type Call struct {
 }
 
 // Device is a gshader.Device that records its calls and renders every tree
-// as a solid picture of Color, CellSize pixels to a cell. Like a real
+// as a solid Picture of Color, CellSize pixels to a cell. Like a real
 // device, it returns the same Frame for the same key and size with an
 // Equal tree, and a new Version otherwise.
 type Device struct {
@@ -72,6 +72,28 @@ type target struct {
 }
 
 var _ gshader.Device = (*Device)(nil)
+
+// Picture is the picture of a Frame a Device returns.
+type Picture struct{ *image.RGBA }
+
+var _ gshader.Rendering = Picture{}
+
+// ShaderRendering satisfies gshader.Rendering.
+func (Picture) ShaderRendering() {}
+
+// Pixels returns the pixels of img, a Picture or an *image.RGBA, failing t
+// when it is neither.
+func Pixels(t testing.TB, img image.Image) *image.RGBA {
+	t.Helper()
+	switch img := img.(type) {
+	case Picture:
+		return img.RGBA
+	case *image.RGBA:
+		return img
+	}
+	t.Fatalf("%T is neither a Picture nor an *image.RGBA", img)
+	return nil
+}
 
 // Render satisfies gshader.Device.
 func (d *Device) Render(
@@ -103,7 +125,7 @@ func (d *Device) Render(
 	img := image.NewRGBA(image.Rect(0, 0, size.X*cs.X, size.Y*cs.Y))
 	draw.Draw(img, img.Rect, image.NewUniform(d.Color), image.Point{}, draw.Src)
 	t.node = n
-	t.frame.Src = img
+	t.frame.Src = Picture{img}
 	t.frame.Version++
 	return t.frame, nil
 }

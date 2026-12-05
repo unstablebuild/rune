@@ -222,6 +222,8 @@ frame_charset:
   Rune expands `$RUNE_DATADIR` and no other variable. The wallpaper and the
   app icon take plain paths instead. A URI Rune cannot parse rejects its whole
   `graphics` table.
+- A URI whose path ends in `.kage` names a [shader](#shader-images), which
+  the GPU draws in place of a picture.
 - Rune caches images by URI. `configreload` and `runectl screenshot` read them
   again, so you can edit an image in place while you iterate.
 - In a terminal, and wherever an image fails to load, Rune draws the
@@ -944,6 +946,197 @@ The surfaces that take the eight frame slots, other than window backgrounds,
 also take [`corner_width` and `corner_height`](#corners-larger-than-a-cell),
 and the floating window bar takes
 [`corner_width`](#graphical-floating-window-bar).
+Every image in the table, other than the wallpaper and the app icon, can also
+be a [shader](#shader-images).
+
+### Shader images
+
+Any image URI in a graphical theme can name a shader instead of a PNG: a
+`.kage` file written in [Kage](https://ebitengine.org/en/documents/shader.html),
+as a [wallpaper shader](./wallpaper.md#run-a-shader) is. The GPU draws it at
+the size of the cells it covers, so it stays sharp at every font size and on
+every display, and it can move. Rune treats a URI as a shader when its path
+ends in `.kage`, in upper or lower case.
+
+- A shader that declares `Progress` or `Frame` plays a 10-second loop at 30
+  frames per second, so make it end where it starts. Every image drawn from
+  the same file plays in step. Any other shader is a still, which costs
+  nothing once drawn.
+- Animation is cheap. An edge repeated along a window renders once a frame,
+  not once a cell, and the frames play without redrawing the rest of the
+  interface.
+- A shader image takes no settings of its own. Write its sizes and colors in
+  the file. Like a picture's, its colors stay the same under every theme;
+  mix in `Background` and `Foreground` to follow it.
+
+Rune sets these uniforms for every shader that declares them:
+
+| Uniform | Type | Value |
+| --- | --- | --- |
+| `Resolution` | `vec2` | The size in pixels of the cells the image covers, its `outset` included. A frame corner larger than a cell covers the whole corner, `corner_width` by `corner_height` cells, and Rune cuts it into its cells as it cuts a picture. |
+| `OutsideSides` | `int` | In a frame's slot, the sides of the window that the slot faces, added up: `1` for the top, `2` for the right, `4` for the bottom and `8` for the left. An edge faces one side and a corner two. It's `0` everywhere else. |
+| `InsideColor` | `vec4` | In a frame's slot, the color Rune paints inside the line: the background of the window, a notification or its progress bar, or the command prompt. It's translucent on a [translucent window](./themes.md), and transparent where Rune paints nothing. |
+| `CellSize`, `Background`, `Foreground`, `Progress`, `Frame`, `Total` | | The same as for a [wallpaper shader](./wallpaper.md#run-a-shader). |
+
+A frame drawn with a shader differs from one drawn with pictures in two ways:
+
+- Rune works out the inside of a picture's line from its pixels, and paints
+  the window's background there. It doesn't read a shader's pixels, so the
+  shader paints the inside of its line itself, in `InsideColor`. Its
+  transparent pixels show the cell's own background.
+- The [wallpaper shader](./wallpaper.md#run-a-shader) of a tiled window whose
+  frame uses shaders stops inside the frame, as it does with
+  `under_frame: false`.
+
+In the terminal UI, and in Rune Agent's composer and status bar, which can't
+draw shader images yet, each slot shows what it shows when an image fails to
+load, such as the slot's character. The same goes for a shader Rune can't
+load: one that isn't valid Kage, lacks `//kage:unit pixels` or `Fragment`,
+or declares one of the uniforms above with another type. Rune writes the
+errors the GPU reports while compiling a shader to its log.
+
+#### A still button
+
+A violet button face, lit from above:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	t := dstPos.y / Resolution.y
+	return mix(vec4(0.66, 0.55, 1, 1), vec4(0.38, 0.27, 0.75, 1), t)
+}
+```
+
+The gradient runs from top to bottom, so one file can draw all three slices
+of a [dialog button](#dialog-buttons) and they still meet without a seam:
+
+```yaml tab
+browser:
+  prompt:
+    images:
+      idle:
+        left: file://$RUNE_DATADIR/hud/shaders/button.kage
+        middle: file://$RUNE_DATADIR/hud/shaders/button.kage
+        right: file://$RUNE_DATADIR/hud/shaders/button.kage
+```
+
+```python tab
+button = "file://$RUNE_DATADIR/hud/shaders/button.kage"
+config["browser"]["prompt"]["images"] = {
+    "idle": {"left": button, "middle": button, "right": button},
+}
+```
+
+#### An animated quick menu icon
+
+A ring with a glow that pulses five times a loop. A whole number of pulses
+ends the loop where it starts:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var Progress float
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	p := (dstPos.xy - Resolution/2) / min(Resolution.x, Resolution.y)
+	r := length(p)
+	pulse := 0.5 + 0.5*sin(Progress*6.2831853*5)
+	ring := 1 - smoothstep(0.02, 0.05, abs(r-0.3))
+	glow := (1 - smoothstep(0, 0.45, r)) * 0.4 * pulse
+	return vec4(0.66, 0.55, 1, 1) * clamp(ring+glow, 0, 1)
+}
+```
+
+To draw the first [quick menu](#quick-menu) button with it, in every state:
+
+```python
+config["gui"]["quick_menu"][0]["sprite"] = {
+    "idle": "file://$RUNE_DATADIR/hud/shaders/pulse.kage",
+}
+```
+
+#### A rounded frame
+
+One file draws all eight slots of a window frame. `OutsideSides` tells each
+slot which sides of the window it faces, and the shader draws the line along
+them, rounding it where two meet. Inside the line it paints `InsideColor`, so
+a window with a background color fills its corners, and outside the line it
+leaves the pixels transparent:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var OutsideSides int
+var InsideColor vec4
+
+const Width = 3.0
+const Radius = 14.0
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	// How far the pixel is from the sides of the window the slot faces.
+	away := vec2(1000)
+	if OutsideSides%2 == 1 {
+		away.y = dstPos.y
+	}
+	if OutsideSides/2%2 == 1 {
+		away.x = Resolution.x - dstPos.x
+	}
+	if OutsideSides/4%2 == 1 {
+		away.y = Resolution.y - dstPos.y
+	}
+	if OutsideSides/8%2 == 1 {
+		away.x = dstPos.x
+	}
+	// How far it is inside the window's rounded outline.
+	inside := min(away.x, away.y)
+	if away.x < Radius && away.y < Radius {
+		inside = Radius - length(vec2(Radius)-away)
+	}
+	line := vec4(0.72, 0.64, 1, 1)
+	onLine := 1 - smoothstep(Width-0.5, Width+0.5, inside)
+	return mix(InsideColor, line, onLine) * smoothstep(-0.5, 0.5, inside)
+}
+```
+
+`Radius`, in pixels, must fit in the corner. Corners two cells wide leave it
+room at any common font size:
+
+```yaml tab
+browser:
+  window_manager:
+    frame_charset:
+      graphics:
+        mode: replace
+        corner_width: 2
+        topleft: file://$RUNE_DATADIR/hud/shaders/frame.kage
+        topright: file://$RUNE_DATADIR/hud/shaders/frame.kage
+        bottomleft: file://$RUNE_DATADIR/hud/shaders/frame.kage
+        bottomright: file://$RUNE_DATADIR/hud/shaders/frame.kage
+        horizontaltop: file://$RUNE_DATADIR/hud/shaders/frame.kage
+        horizontalbottom: file://$RUNE_DATADIR/hud/shaders/frame.kage
+        verticalleft: file://$RUNE_DATADIR/hud/shaders/frame.kage
+        verticalright: file://$RUNE_DATADIR/hud/shaders/frame.kage
+```
+
+```python tab
+frame = "file://$RUNE_DATADIR/hud/shaders/frame.kage"
+graphics = {"mode": "replace", "corner_width": 2}
+for s in ["topleft", "topright", "bottomleft", "bottomright",
+          "horizontaltop", "horizontalbottom", "verticalleft", "verticalright"]:
+    graphics[s] = frame
+config["browser"]["window_manager"]["frame_charset"] = {"graphics": graphics}
+```
 
 ### Tips from Violet Ledger
 

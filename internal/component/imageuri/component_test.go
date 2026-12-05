@@ -17,9 +17,12 @@
 package imageuri_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -43,6 +46,8 @@ import (
 	"go.uber.org/goleak"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
@@ -873,4 +878,394 @@ func TestNewServesImageuritestCache(t *testing.T) {
 	}, 10*time.Second, time.Millisecond)
 	size, _ := c.Size()
 	assert.Equal(t, image.Pt(194, 179), size)
+}
+
+// kage returns the source of a shader that declares decls.
+func kage(decls string) string {
+	return "//kage:unit pixels\n\npackage main\n\n" + decls +
+		"\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn vec4(0)\n}\n"
+}
+
+// shaderStyle is how the quick menu places its images.
+var shaderStyle = imageuri.Style{
+	Fit: term.ImageFitContain, Layer: term.ImageLayerAboveText, ProblemArt: "✗",
+}
+
+// newShader returns a component that shows a shader that declares decls,
+// width by height cells.
+func newShader(t *testing.T, decls string, irq term.Interrupter, width, height int) *imageuri.Component {
+	t.Helper()
+	program := gshader.MustProgram("t.kage", []byte(kage(decls)))
+	c, err := imageuritest.NewAssetCache(map[string]imageuri.Asset{"file:///t.kage": {Program: program}}).
+		New("file:///t.kage", time.Hour, irq, shaderStyle)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, c.Close()) })
+	c.Resize(width, height)
+	return c
+}
+
+func TestComponentDrawsShader(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	navy, teal := gshader.CellBackground(term.ColorNavy), gshader.CellBackground(term.ColorTeal)
+	type draw struct {
+		answers *imageuri.Answers
+		// wantSize is the size in cells the shader renders over, and
+		// wantKey the rendering it renders into, numbered in the order
+		// they first render.
+		wantSize image.Point
+		wantKey  int
+		// wantUniforms are uniforms the rendering is given, and nil
+		// values those it is not.
+		wantUniforms gshader.Uniforms
+		// wantPlaced is the size in cells the picture is placed over,
+		// with wantFit.
+		wantPlaced image.Point
+		wantFit    term.ImageFit
+	}
+	tests := []struct {
+		name          string
+		decls         string
+		width, height int
+		draws         []draw
+	}{
+		{
+			name: "renders over its own cells", width: 4, height: 2,
+			draws: []draw{{wantSize: image.Pt(4, 2), wantPlaced: image.Pt(4, 2), wantFit: term.ImageFitFill}},
+		},
+		{
+			name: "renders over the canvas it is given and fits it in its cells", width: 1, height: 1,
+			draws: []draw{{
+				answers:  &imageuri.Answers{Canvas: image.Pt(2, 3)},
+				wantSize: image.Pt(2, 3), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitContain,
+			}},
+		},
+		{
+			name: "a canvas without a side renders over its own cells", width: 3, height: 1,
+			draws: []draw{{
+				answers:  &imageuri.Answers{Canvas: image.Pt(2, 0)},
+				wantSize: image.Pt(3, 1), wantPlaced: image.Pt(3, 1), wantFit: term.ImageFitFill,
+			}},
+		},
+		{
+			name: "takes the answers it declares as uniforms", decls: "var InsideColor vec4\nvar OutsideSides int",
+			width: 1, height: 1,
+			draws: []draw{{
+				answers: &imageuri.Answers{Uniforms: gshader.Uniforms{
+					gshader.UniformInsideColor: navy, gshader.UniformOutsideSides: 6, "Other": 1,
+				}},
+				wantSize: image.Pt(1, 1),
+				wantUniforms: gshader.Uniforms{
+					gshader.UniformInsideColor: navy, gshader.UniformOutsideSides: 6, "Other": nil,
+				},
+				wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+			}},
+		},
+		{
+			name: "answers it does not declare share a rendering", decls: "var OutsideSides int",
+			width: 1, height: 1,
+			draws: []draw{
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformInsideColor: navy, gshader.UniformOutsideSides: 1}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: nil},
+				},
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformInsideColor: teal, gshader.UniformOutsideSides: 1}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+				},
+				{wantSize: image.Pt(1, 1), wantKey: 1, wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill},
+			},
+		},
+		{
+			name: "answers it declares render apart", decls: "var OutsideSides int",
+			width: 1, height: 1,
+			draws: []draw{
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 1}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+				},
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 2}},
+					wantSize: image.Pt(1, 1), wantKey: 1, wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+				},
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 1}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+				},
+			},
+		},
+		{
+			name: "canvases render apart", width: 1, height: 1,
+			draws: []draw{
+				{
+					answers:  &imageuri.Answers{Canvas: image.Pt(2, 2)},
+					wantSize: image.Pt(2, 2), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitContain,
+				},
+				{wantSize: image.Pt(1, 1), wantKey: 1, wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill},
+				{
+					answers:  &imageuri.Answers{Canvas: image.Pt(2, 2)},
+					wantSize: image.Pt(2, 2), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitContain,
+				},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newShader(t, tt.decls, term.NopInterrupter(), tt.width, tt.height)
+			dev := &gshadertest.Device{CellSize: image.Pt(2, 4)}
+			keys := map[term.ImageID]int{}
+			for i, d := range tt.draws {
+				ctx := dev.Context(context.Background())
+				if d.answers != nil {
+					ctx = imageuri.ContextWithAnswers(ctx, *d.answers)
+				}
+				w := &gshadertest.Writer{Ctx: ctx}
+				c.Draw(w)
+
+				require.Len(t, dev.Calls, i+1, "draw %d renders once", i)
+				call := dev.Calls[i]
+				assert.Equal(t, d.wantSize, call.Size, "draw %d", i)
+				key, ok := keys[call.Key]
+				if !ok {
+					key = len(keys)
+					keys[call.Key] = key
+				}
+				assert.Equal(t, d.wantKey, key, "draw %d renders into rendering %d", i, d.wantKey)
+				for name, want := range d.wantUniforms {
+					assert.Equal(t, want, gshadertest.Uniform(t, call.Node, name), "draw %d: uniform %s", i, name)
+				}
+				require.Len(t, w.Images, 1, "draw %d", i)
+				img := w.Images[0]
+				assert.True(t, gshader.IsRendering(img.Src), "draw %d places the rendering", i)
+				assert.Equal(t, d.wantPlaced, image.Pt(img.Width, img.Height), "draw %d", i)
+				assert.Equal(t, d.wantFit, img.Fit, "draw %d", i)
+				assert.Equal(t, term.ImageLayerAboveText, img.Layer, "draw %d", i)
+				assert.Equal(t, term.Coordinates{}, img.Pos, "draw %d", i)
+				assert.Empty(t, w.Cells, "draw %d writes no cells", i)
+			}
+		})
+	}
+}
+
+func TestComponentDrawsShaderOnceAtATime(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	c := newShader(t, "", term.NopInterrupter(), 1, 1)
+	dev := &gshadertest.Device{}
+	ctx := imageuri.ContextWithAnswers(dev.Context(context.Background()), imageuri.Answers{Canvas: image.Pt(2, 2)})
+	w := &gshadertest.Writer{Ctx: ctx}
+	for range 200 {
+		c.Draw(w)
+	}
+	require.Len(t, w.Images, 200)
+	for _, img := range w.Images {
+		assert.Equal(t, w.Images[0].ID, img.ID, "every placement shows one rendering")
+		assert.Equal(t, w.Images[0].Version, img.Version, "which is rendered once")
+	}
+}
+
+func TestComponentShaderFallsBack(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	tests := []struct {
+		name string
+		// draw draws c as the case does, with dev for the device.
+		draw func(c *imageuri.Component, dev *gshadertest.Device) *gshadertest.Writer
+		// wantImages is how many pictures the last draw places.
+		wantImages int
+		wantArt    bool
+	}{
+		{
+			name: "without a device",
+			draw: func(c *imageuri.Component, _ *gshadertest.Device) *gshadertest.Writer {
+				w := &gshadertest.Writer{}
+				c.Draw(w)
+				return w
+			},
+			wantArt: true,
+		},
+		{
+			name: "when the device fails",
+			draw: func(c *imageuri.Component, dev *gshadertest.Device) *gshadertest.Writer {
+				dev.Err = errors.New("compile: boom")
+				w := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+				c.Draw(w)
+				c.Draw(w)
+				return w
+			},
+			wantArt: true,
+		},
+		{
+			name: "when the writer draws no pictures",
+			draw: func(c *imageuri.Component, dev *gshadertest.Device) *gshadertest.Writer {
+				w := &gshadertest.Writer{Ctx: dev.Context(context.Background()), RejectImages: true}
+				c.Draw(w)
+				return w
+			},
+			wantArt: true,
+		},
+		{
+			name: "a replay places the last picture again",
+			draw: func(c *imageuri.Component, dev *gshadertest.Device) *gshadertest.Writer {
+				c.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background())})
+				w := &gshadertest.Writer{Ctx: gshader.ContextWithReplay(context.Background())}
+				c.Draw(w)
+				return w
+			},
+			wantImages: 1,
+		},
+		{
+			name: "a replay with nothing drawn yet",
+			draw: func(c *imageuri.Component, _ *gshadertest.Device) *gshadertest.Writer {
+				w := &gshadertest.Writer{Ctx: gshader.ContextWithReplay(context.Background())}
+				c.Draw(w)
+				return w
+			},
+			wantArt: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newShader(t, "", term.NopInterrupter(), 3, 1)
+			dev := &gshadertest.Device{}
+			w := tt.draw(c, dev)
+			assert.Len(t, w.Images, tt.wantImages)
+			if tt.wantArt {
+				assert.Equal(t, map[term.Coordinates]rune{{X: 1, Y: 0}: '✗'}, runes(w), "the problem art is drawn in place of the picture")
+			} else {
+				assert.Empty(t, w.Cells)
+			}
+		})
+	}
+}
+
+func TestComponentAnimatesShader(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	tests := []struct {
+		name  string
+		decls string
+		// closeFirst closes the component before its first draw.
+		closeFirst bool
+		wantTotal  float32
+		wantFrames bool
+	}{
+		{name: "a shader that declares no time is a still", wantTotal: 1},
+		{name: "one that declares Progress loops 10 seconds", decls: "var Progress float", wantTotal: 300, wantFrames: true},
+		{name: "one that declares Frame loops 10 seconds", decls: "var Frame float", wantTotal: 300, wantFrames: true},
+		{name: "a closed one does not animate", decls: "var Progress float", closeFirst: true, wantTotal: 300},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			irq := make(interrupts, 1)
+			c := newShader(t, tt.decls, irq, 1, 1)
+			if tt.closeFirst {
+				require.NoError(t, c.Close())
+			}
+			dev := &gshadertest.Device{}
+			c.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background())})
+			require.Len(t, dev.Calls, 1)
+			assert.Equal(t, tt.wantTotal, gshadertest.Uniform(t, dev.Calls[0].Node, gshader.UniformTotal))
+
+			select {
+			case <-irq:
+				assert.True(t, tt.wantFrames, "requested a frame")
+			case <-time.After(200 * time.Millisecond):
+				assert.False(t, tt.wantFrames, "requested no frame")
+			}
+		})
+	}
+}
+
+func TestComponentEvictsShaderRenderings(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	c := newShader(t, "", term.NopInterrupter(), 1, 1)
+	dev := &gshadertest.Device{}
+	draw := func(canvas int) term.ImageID {
+		ctx := imageuri.ContextWithAnswers(dev.Context(context.Background()),
+			imageuri.Answers{Canvas: image.Pt(canvas, 1)})
+		c.Draw(&gshadertest.Writer{Ctx: ctx})
+		return dev.Calls[len(dev.Calls)-1].Key
+	}
+	first := draw(1)
+	for canvas := 2; canvas <= imageuri.MaxShaderChildren; canvas++ {
+		draw(canvas)
+	}
+	assert.Equal(t, first, draw(1), "kept while there is room")
+	draw(imageuri.MaxShaderChildren + 1)
+	assert.NotEqual(t, draw(2), first, "the one drawn least recently is dropped")
+	assert.Equal(t, first, draw(1), "the one drawn most recently is kept")
+}
+
+func TestComponentLoadsShader(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	picture := encodedPNG(t)
+	tests := []struct {
+		name string
+		// file is the name the source is written to, and suffix what
+		// the URI adds to the file's path.
+		file, suffix string
+		src          []byte
+		wantShader   bool
+		wantImage    bool
+	}{
+		{name: "a .kage file", file: "a.kage", src: []byte(kage("")), wantShader: true},
+		{name: "in any case", file: "a.KaGe", src: []byte(kage("")), wantShader: true},
+		{name: "with a query", file: "a.kage", suffix: "?v=2", src: []byte(kage("")), wantShader: true},
+		{name: "with a fragment", file: "a.kage", suffix: "#top", src: []byte(kage("")), wantShader: true},
+		{name: "a picture named like a shader before its extension", file: "a.kage.png", src: picture, wantImage: true},
+		{name: "a picture is not a shader", file: "a.kage", src: picture},
+		{name: "a shader without the pixel unit", file: "a.kage", src: []byte("package main\n\nfunc Fragment() {}\n")},
+		{name: "a shader without Fragment", file: "a.kage", src: []byte("//kage:unit pixels\n\npackage main\n")},
+		{name: "a built-in uniform of the wrong type", file: "a.kage", src: []byte(kage("var OutsideSides float"))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tt.file)
+			require.NoError(t, os.WriteFile(path, tt.src, 0o600))
+			uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String() + tt.suffix
+			assert.Equal(t, !tt.wantImage, imageuri.IsShaderURI(uri), "the path names a shader")
+
+			c, err := imageuri.New(uri, time.Hour, storagestub.NewInMemoryService(), term.NopInterrupter(), shaderStyle)
+			require.NoError(t, err)
+			defer c.Close() //nolint:errcheck
+			c.Start()
+			require.Eventually(t, func() bool {
+				_, settled := c.Size()
+				return settled
+			}, testTimeout, time.Millisecond)
+			asset := c.Loaded()
+			assert.Equal(t, tt.wantShader, asset.Program != nil)
+			assert.Equal(t, tt.wantImage, asset.Image != nil)
+
+			c.Resize(3, 1)
+			w := &gshadertest.Writer{Ctx: (&gshadertest.Device{}).Context(context.Background())}
+			c.Draw(w)
+			if tt.wantShader || tt.wantImage {
+				assert.Len(t, w.Images, 1)
+				return
+			}
+			assert.Empty(t, w.Images)
+			assert.Equal(t, map[term.Coordinates]rune{{X: 1, Y: 0}: '✗'}, runes(w), "a source that does not load shows the problem art")
+		})
+	}
+}
+
+func encodedPNG(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 1, 1))))
+	return buf.Bytes()
+}
+
+// runes returns the runes of the cells drawn on w.
+func runes(w *gshadertest.Writer) map[term.Coordinates]rune {
+	ret := make(map[term.Coordinates]rune, len(w.Cells))
+	for pos, c := range w.Cells {
+		ret[pos] = c.Ch
+	}
+	return ret
 }

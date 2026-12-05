@@ -62,10 +62,10 @@ func (s failingStorage) Set(ctx context.Context, id string, doc any) error {
 	return s.Service.Set(ctx, id, doc)
 }
 
-func pixel(t *testing.T, img image.Image) color.RGBA {
+func pixel(t *testing.T, asset Asset) color.RGBA {
 	t.Helper()
-	rgba, ok := img.(*image.RGBA)
-	require.True(t, ok, "got %T, want *image.RGBA", img)
+	rgba, ok := asset.Image.(*image.RGBA)
+	require.True(t, ok, "got %T, want *image.RGBA", asset.Image)
 	return rgba.RGBAAt(0, 0)
 }
 
@@ -209,7 +209,7 @@ func TestCachedProviderHTTP(t *testing.T) {
 				p.maxBytes = tt.maxBytes
 			}
 
-			img, err := p.image(ctx, uri)
+			img, err := p.asset(ctx, uri)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
@@ -243,7 +243,7 @@ func TestCachedProviderStoresExpiry(t *testing.T) {
 	mem := storagestub.NewInMemoryService()
 	p := newCachedProvider(mem, ttl)
 	p.now = func() time.Time { return now }
-	_, err := p.image(t.Context(), uri)
+	_, err := p.asset(t.Context(), uri)
 	require.NoError(t, err)
 
 	var stored cacheDoc
@@ -255,7 +255,7 @@ func TestCachedProviderStoresExpiry(t *testing.T) {
 	// the file must not matter.
 	require.NoError(t, os.Remove(path))
 	p.now = func() time.Time { return now.Add(ttl - time.Minute) }
-	img, err := p.image(t.Context(), uri)
+	img, err := p.asset(t.Context(), uri)
 	require.NoError(t, err)
 	assert.Equal(t, testRed, pixel(t, img))
 }
@@ -283,7 +283,7 @@ func TestCachedProviderFile(t *testing.T) {
 				p.maxBytes = tt.maxBytes
 			}
 			uri := &url.URL{Scheme: "file", Path: filepath.ToSlash(tt.path)}
-			img, err := p.image(t.Context(), uri)
+			img, err := p.asset(t.Context(), uri)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
@@ -408,7 +408,7 @@ func TestFileURIDataDir(t *testing.T) {
 // loadNew returns what a Component from New settles with.
 func loadNew(
 	t *testing.T, uri string, storage storageapi.Service,
-) (image.Image, error) {
+) (Asset, error) {
 	t.Helper()
 	c, err := New(uri, time.Hour, storage, term.NopInterrupter(), Style{})
 	require.NoError(t, err)
@@ -420,5 +420,50 @@ func loadNew(
 	}, 10*time.Second, time.Millisecond)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.img, c.err
+	return c.asset, c.err
+}
+
+func TestRefreshShader(t *testing.T) {
+	valid := []byte("//kage:unit pixels\n\npackage main\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn vec4(0)\n}\n")
+	tests := []struct {
+		name string
+		// file is the name the source is written to.
+		file    string
+		src     []byte
+		wantErr string
+	}{
+		{name: "compiles the shader", file: "a.kage", src: valid},
+		{name: "in any case", file: "a.KAGE", src: valid},
+		{name: "fails for an invalid source", file: "a.kage", src: []byte("package main\n"), wantErr: "missing the //kage:unit pixels directive"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tt.file)
+			require.NoError(t, os.WriteFile(path, tt.src, 0o600))
+			uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+			storage := storagestub.NewInMemoryService()
+
+			asset, err := refresh(t.Context(), uri, time.Hour, storage)
+			var doc cacheDoc
+			getErr := storage.Get(t.Context(), cacheID(uri), &doc)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.True(t, asset.IsZero())
+				assert.ErrorIs(t, getErr, storageapi.ErrNotFound, "nothing is cached")
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, asset.Program)
+			assert.Nil(t, asset.Image)
+			assert.Equal(t, tt.file, asset.Program.Name())
+			assert.Equal(t, tt.src, asset.Program.Source())
+			require.NoError(t, getErr)
+			assert.Equal(t, tt.src, doc.Data, "the source is cached")
+
+			require.NoError(t, os.Remove(path))
+			cached, err := loadNew(t, uri, storage)
+			require.NoError(t, err)
+			assert.Equal(t, tt.src, cached.Program.Source(), "New serves the cached source")
+		})
+	}
 }

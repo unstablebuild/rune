@@ -19,7 +19,6 @@ package imageuri
 import (
 	"context"
 	"fmt"
-	"image"
 	"log/slog"
 	"net/url"
 	"sync"
@@ -42,14 +41,15 @@ type Spec struct {
 // Refreshed is what Cache.Refresh read, for Cache.Install.
 type Refreshed struct {
 	Specs []Spec
-	// Images holds, by the URI of their spec, only the images that loaded.
-	Images map[string]image.Image
+	// Images holds, by the URI of their spec, only the assets that loaded.
+	Images map[string]Asset
 }
 
-// Cache holds decoded images by URI for the components it makes. A
-// component made for an image the cache holds draws it from its first
-// frame. Components made for an image still loading share one load and
-// draw it once it lands. Safe for concurrent use.
+// Cache holds decoded images, and the programs of shader images, by URI
+// for the components it makes. A component made for an image the cache
+// holds draws it from its first frame. Components made for an image still
+// loading share one load and draw it once it lands. Safe for concurrent
+// use.
 type Cache struct {
 	storage storageapi.Service
 	sem     chan struct{}
@@ -59,17 +59,17 @@ type Cache struct {
 	entries map[string]*entry
 }
 
-// entry is one image of a Cache. Its fields are guarded by Cache.mu; img
+// entry is one asset of a Cache. Its fields are guarded by Cache.mu; asset
 // and err are also safe to read once done is closed. An entry the cache
 // maps always either loads or holds an image: a failed load is unmapped
 // as it settles.
 type entry struct {
 	done    chan struct{}
 	settled bool
-	img     image.Image
+	asset   Asset
 	err     error
 	ttl     time.Duration
-	// loaded is when img was read, for its ttl.
+	// loaded is when asset was read, for its ttl.
 	loaded       time.Time
 	revalidating bool
 }
@@ -115,7 +115,7 @@ func (c *Cache) Prefetch(ctx context.Context, specs []Spec) {
 func (c *Cache) Refresh(
 	ctx context.Context, specs []Spec, report func(read, total int),
 ) Refreshed {
-	r := Refreshed{Specs: specs, Images: make(map[string]image.Image, len(specs))}
+	r := Refreshed{Specs: specs, Images: make(map[string]Asset, len(specs))}
 	var (
 		mu   sync.Mutex
 		read int
@@ -126,7 +126,7 @@ func (c *Cache) Refresh(
 		go debug.CapturePanicReport(func() {
 			defer wg.Done()
 			c.sem <- struct{}{}
-			img, err := refresh(ctx, s.URI, s.TTL, c.storage)
+			asset, err := refresh(ctx, s.URI, s.TTL, c.storage)
 			<-c.sem
 
 			mu.Lock()
@@ -134,7 +134,7 @@ func (c *Cache) Refresh(
 			if err != nil {
 				slog.Warn("imageuri: refresh", "error", err)
 			} else {
-				r.Images[s.URI] = img
+				r.Images[s.URI] = asset
 			}
 			read++
 			if report != nil {
@@ -159,7 +159,7 @@ func (c *Cache) Install(r Refreshed) {
 			continue
 		}
 		key := u.String()
-		img, ok := r.Images[s.URI]
+		asset, ok := r.Images[s.URI]
 		if !ok {
 			delete(c.entries, key)
 			continue
@@ -170,7 +170,7 @@ func (c *Cache) Install(r Refreshed) {
 		}
 		done := make(chan struct{})
 		close(done)
-		c.entries[key] = &entry{done: done, settled: true, img: img, ttl: ttl, loaded: now}
+		c.entries[key] = &entry{done: done, settled: true, asset: asset, ttl: ttl, loaded: now}
 	}
 }
 
@@ -192,33 +192,33 @@ func (c *Cache) New(
 	if interrupter == nil {
 		interrupter = term.NopInterrupter()
 	}
-	if img := c.held(u, ttl); img != nil {
+	if asset := c.held(u, ttl); !asset.IsZero() {
 		comp := newComponent(u.Redacted(), nil, interrupter, style)
-		comp.started, comp.img, comp.version = true, img, 1
+		comp.started, comp.asset, comp.version = true, asset, 1
 		return comp, nil
 	}
-	fetch := func(ctx context.Context) (image.Image, error) {
+	fetch := func(ctx context.Context) (Asset, error) {
 		e := c.join(u, ttl)
 		select {
 		case <-e.done:
-			return e.img, e.err
+			return e.asset, e.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return Asset{}, ctx.Err()
 		}
 	}
 	return newComponent(u.Redacted(), fetch, interrupter, style), nil
 }
 
-// held returns the image c holds for u, or nil if it holds none.
-func (c *Cache) held(u *url.URL, ttl time.Duration) image.Image {
+// held returns the asset c holds for u, or the zero Asset if it holds none.
+func (c *Cache) held(u *url.URL, ttl time.Duration) Asset {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.entries[u.String()]
 	if e == nil || !e.settled {
-		return nil
+		return Asset{}
 	}
 	c.use(u, e, ttl)
-	return e.img
+	return e.asset
 }
 
 // join returns the entry of u, starting its load if c has none.
@@ -253,11 +253,11 @@ func (c *Cache) load(u *url.URL, e *entry) {
 	c.mu.Lock()
 	ttl := e.ttl
 	c.mu.Unlock()
-	img, err := c.read(u, ttl)
+	asset, err := c.read(u, ttl)
 
 	key := u.String()
 	c.mu.Lock()
-	e.settled, e.img, e.err, e.loaded = true, img, err, c.now()
+	e.settled, e.asset, e.err, e.loaded = true, asset, err, c.now()
 	if err != nil && c.entries[key] == e {
 		delete(c.entries, key)
 	}
@@ -271,7 +271,7 @@ func (c *Cache) revalidate(u *url.URL, stale *entry) {
 	c.mu.Lock()
 	ttl := stale.ttl
 	c.mu.Unlock()
-	img, err := c.read(u, ttl)
+	asset, err := c.read(u, ttl)
 
 	key := u.String()
 	now := c.now()
@@ -288,14 +288,18 @@ func (c *Cache) revalidate(u *url.URL, stale *entry) {
 	}
 	done := make(chan struct{})
 	close(done)
-	c.entries[key] = &entry{done: done, settled: true, img: img, ttl: stale.ttl, loaded: now}
+	c.entries[key] = &entry{done: done, settled: true, asset: asset, ttl: stale.ttl, loaded: now}
 }
 
-func (c *Cache) read(u *url.URL, ttl time.Duration) (image.Image, error) {
+func (c *Cache) read(u *url.URL, ttl time.Duration) (Asset, error) {
 	c.sem <- struct{}{}
 	defer func() { <-c.sem }()
 	if u.Scheme == "builtin" {
-		return readBuiltin(u)
+		img, err := readBuiltin(u)
+		if err != nil {
+			return Asset{}, err
+		}
+		return Asset{Image: img}, nil
 	}
-	return newCachedProvider(c.storage, ttl).image(context.Background(), u)
+	return newCachedProvider(c.storage, ttl).asset(context.Background(), u)
 }
