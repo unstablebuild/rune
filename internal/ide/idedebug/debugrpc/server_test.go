@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ import (
 // fakeDebugger is a minimal debugapi.Debugger implementation
 // that the server-side debugrpc.Server wraps. Behaviour for
 // CreateSession and CreateSessionConnect is fully controllable;
-// Launch and Attach record their arguments; the rest is
+// Launch, Attach and Disconnect record their arguments; the rest is
 // unimplemented because these tests focus on the session lifecycle.
 type fakeDebugger struct {
 	mu sync.Mutex
@@ -63,8 +64,9 @@ type fakeDebugger struct {
 	// is still starting up.
 	blockCreate chan struct{}
 
-	launchCalls []debugapi.LaunchRequestArguments
-	attachCalls []debugapi.AttachRequestArguments
+	launchCalls     []debugapi.LaunchRequestArguments
+	attachCalls     []debugapi.AttachRequestArguments
+	disconnectCalls []string
 }
 
 func (f *fakeDebugger) CreateSession(
@@ -132,12 +134,22 @@ func (f *fakeDebugger) Attach(_ context.Context, _ string, args debugapi.AttachR
 	return nil
 }
 
+func (f *fakeDebugger) Disconnect(_ context.Context, sessionID string, _ *dap.DisconnectArguments) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.disconnectCalls = append(f.disconnectCalls, sessionID)
+	return nil
+}
+
+func (f *fakeDebugger) disconnects() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.disconnectCalls)
+}
+
 // The remaining methods are unused by these tests but must be
 // present so fakeDebugger satisfies debugapi.Debugger.
 func (f *fakeDebugger) ConfigurationDone(context.Context, string) error { return nil }
-func (f *fakeDebugger) Disconnect(context.Context, string, *dap.DisconnectArguments) error {
-	return nil
-}
 func (f *fakeDebugger) Terminate(context.Context, string, *dap.TerminateArguments) error {
 	return nil
 }
@@ -684,6 +696,74 @@ func TestServer_LaunchAttachExtra(t *testing.T) {
 			defer env.dbg.mu.Unlock()
 			assert.Equal(t, tc.wantLaunch, env.dbg.launchCalls)
 			assert.Equal(t, tc.wantAttach, env.dbg.attachCalls)
+		})
+	}
+}
+
+func TestServer_DisconnectsOrphanedSessions(t *testing.T) {
+	cases := []struct {
+		name           string
+		connect        bool
+		end            func(env *testEnv, serverSub debugapi.EventSubscriber)
+		wantDisconnect bool
+	}{
+		{
+			name:           "client close disconnects the session",
+			end:            func(env *testEnv, _ debugapi.EventSubscriber) { _ = env.client.Close() },
+			wantDisconnect: true,
+		},
+		{
+			name:           "server close disconnects the session",
+			end:            func(env *testEnv, _ debugapi.EventSubscriber) { _ = env.server.Close() },
+			wantDisconnect: true,
+		},
+		{
+			name:           "client close disconnects a connect session",
+			connect:        true,
+			end:            func(env *testEnv, _ debugapi.EventSubscriber) { _ = env.client.Close() },
+			wantDisconnect: true,
+		},
+		{
+			name: "a session that ended is not disconnected",
+			end: func(_ *testEnv, serverSub debugapi.EventSubscriber) {
+				serverSub.OnClose("terminated")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.dbg.subscriberCh = make(chan debugapi.EventSubscriber, 1)
+			sub := newRecordingSubscriber()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			var err error
+			if tc.connect {
+				_, _, err = env.client.CreateSessionConnect(ctx, "python",
+					"127.0.0.1:5678", debugapi.ClientCapabilities{}, sub)
+			} else {
+				_, _, err = env.client.CreateSession(ctx, "go",
+					debugapi.ClientCapabilities{}, sub)
+			}
+			require.NoError(t, err)
+			var serverSub debugapi.EventSubscriber
+			select {
+			case serverSub = <-env.dbg.subscriberCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("server never received subscriber")
+			}
+
+			tc.end(env, serverSub)
+			if tc.wantDisconnect {
+				require.Eventually(t, func() bool {
+					return slices.Equal([]string{"session-1"}, env.dbg.disconnects())
+				}, 2*time.Second, 10*time.Millisecond)
+				return
+			}
+			sub.waitClose(t)
+			assert.Never(t, func() bool { return len(env.dbg.disconnects()) > 0 },
+				200*time.Millisecond, 10*time.Millisecond)
 		})
 	}
 }
