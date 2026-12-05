@@ -1111,11 +1111,6 @@ func TestHandler_Attach(t *testing.T) {
 	assert.Equal(t, "myprog", dbg.attachCalls[0].Program)
 }
 
-// debuggerOnly hides fakeDebugger's CreateSessionConnect so the
-// endpoint form can be exercised against a debugger that lacks the
-// capability.
-type debuggerOnly struct{ debugapi.Debugger }
-
 func TestHandler_AttachConnectEndpoint(t *testing.T) {
 	ctx := context.Background()
 
@@ -1180,18 +1175,6 @@ func TestHandler_AttachConnectEndpoint(t *testing.T) {
 		}, nil)
 		require.ErrorIs(t, err, errSessionActive)
 		assert.Empty(t, dbg.connectCalls)
-	})
-
-	t.Run("debugger without the capability errors", func(t *testing.T) {
-		dbg := newFakeDebugger()
-		h := New(debuggerOnly{dbg}, nil, nil, passThroughParser{}, passThroughFS{},
-			Config{ScheduleNextTick: syncScheduleNextTick})
-		_, err := h.HandleCommand(ctx, repl.Command{
-			Name: CommandName,
-			Args: []string{subAttach, "python", "connect://127.0.0.1:5678"},
-		}, nil)
-		require.ErrorContains(t, err, "not supported")
-		assert.Empty(t, dbg.attachCalls)
 	})
 
 	for _, tc := range []struct {

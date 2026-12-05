@@ -837,17 +837,6 @@ func isConnectEndpoint(arg string) bool {
 	return strings.HasPrefix(arg, connectEndpointPrefix)
 }
 
-// sessionConnector is the optional debugapi.Debugger capability that
-// backs the endpoint form of attach. The production debugger
-// (*idedebug.Manager) implements it; a debugger that does not gets a
-// clear error instead of a silent fallback.
-type sessionConnector interface {
-	CreateSessionConnect(
-		ctx context.Context, langID, addr string,
-		client debugapi.ClientCapabilities, sub debugapi.EventSubscriber,
-	) (string, *dap.Capabilities, error)
-}
-
 // cmdAttachConnect handles `debugger attach <langID>
 // connect://host:port [program]`: it creates the session against the
 // listening adapter and sends the attach request in one gesture, so
@@ -866,12 +855,6 @@ func (h *Handler) cmdAttachConnect(
 	if _, _, err := net.SplitHostPort(addr); err != nil {
 		return nil, fmt.Errorf("%s: %w", attachUsage, err)
 	}
-	connector, ok := h.dbg.(sessionConnector)
-	if !ok {
-		return nil, errors.New(
-			"attach: connecting to a listening adapter is not supported " +
-				"by this debugger")
-	}
 	aArgs := debugapi.AttachRequestArguments{}
 	if len(args) == 3 {
 		aArgs.Program = args[2]
@@ -882,7 +865,7 @@ func (h *Handler) cmdAttachConnect(
 	ctx = context.WithoutCancel(ctx)
 	sid, ch, err := h.beginSession(ctx, subAttach,
 		func(ctx context.Context) (string, error) {
-			sid, _, err := connector.CreateSessionConnect(
+			sid, _, err := h.dbg.CreateSessionConnect(
 				ctx, langID, addr, defaultClientCapabilities(), h)
 			return sid, err
 		})

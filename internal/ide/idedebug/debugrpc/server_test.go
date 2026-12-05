@@ -19,6 +19,7 @@ package debugrpc_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -40,14 +41,16 @@ import (
 
 // fakeDebugger is a minimal debugapi.Debugger implementation
 // that the server-side debugrpc.Server wraps. Behaviour for
-// CreateSession is fully controllable; the rest is unimplemented
-// because these tests focus on the streaming session lifecycle.
+// CreateSession and CreateSessionConnect is fully controllable;
+// Launch and Attach record their arguments; the rest is
+// unimplemented because these tests focus on the session lifecycle.
 type fakeDebugger struct {
 	mu sync.Mutex
 
-	// CreateSession behaviour.
+	// CreateSession and CreateSessionConnect behaviour.
 	createCallsLang []string
 	createCallsCaps []debugapi.ClientCapabilities
+	connectCalls    [][2]string // {langID, addr}
 	sessionID       string
 	caps            *dap.Capabilities
 	createErr       error
@@ -59,6 +62,9 @@ type fakeDebugger struct {
 	// Used to test caller-side cancellation while the adapter
 	// is still starting up.
 	blockCreate chan struct{}
+
+	launchCalls []debugapi.LaunchRequestArguments
+	attachCalls []debugapi.AttachRequestArguments
 }
 
 func (f *fakeDebugger) CreateSession(
@@ -68,6 +74,25 @@ func (f *fakeDebugger) CreateSession(
 	f.mu.Lock()
 	f.createCallsLang = append(f.createCallsLang, langID)
 	f.createCallsCaps = append(f.createCallsCaps, client)
+	f.mu.Unlock()
+	return f.create(ctx, sub)
+}
+
+func (f *fakeDebugger) CreateSessionConnect(
+	ctx context.Context, langID, addr string,
+	client debugapi.ClientCapabilities, sub debugapi.EventSubscriber,
+) (string, *dap.Capabilities, error) {
+	f.mu.Lock()
+	f.connectCalls = append(f.connectCalls, [2]string{langID, addr})
+	f.createCallsCaps = append(f.createCallsCaps, client)
+	f.mu.Unlock()
+	return f.create(ctx, sub)
+}
+
+func (f *fakeDebugger) create(
+	ctx context.Context, sub debugapi.EventSubscriber,
+) (string, *dap.Capabilities, error) {
+	f.mu.Lock()
 	err := f.createErr
 	sid := f.sessionID
 	caps := f.caps
@@ -93,14 +118,22 @@ func (f *fakeDebugger) CreateSession(
 	return sid, caps, nil
 }
 
+func (f *fakeDebugger) Launch(_ context.Context, _ string, args debugapi.LaunchRequestArguments) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.launchCalls = append(f.launchCalls, args)
+	return nil
+}
+
+func (f *fakeDebugger) Attach(_ context.Context, _ string, args debugapi.AttachRequestArguments) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attachCalls = append(f.attachCalls, args)
+	return nil
+}
+
 // The remaining methods are unused by these tests but must be
 // present so fakeDebugger satisfies debugapi.Debugger.
-func (f *fakeDebugger) Launch(context.Context, string, debugapi.LaunchRequestArguments) error {
-	return nil
-}
-func (f *fakeDebugger) Attach(context.Context, string, debugapi.AttachRequestArguments) error {
-	return nil
-}
 func (f *fakeDebugger) ConfigurationDone(context.Context, string) error { return nil }
 func (f *fakeDebugger) Disconnect(context.Context, string, *dap.DisconnectArguments) error {
 	return nil
@@ -478,4 +511,179 @@ func TestServer_CreateSession_CallerCancelAbortsHandshake(t *testing.T) {
 		errors.Is(err, context.DeadlineExceeded) ||
 			errors.Is(err, context.Canceled),
 		"expected deadline/cancel, got %v", err)
+}
+
+func TestServer_CreateSessionConnect(t *testing.T) {
+	cases := []struct {
+		name       string
+		createErr  error
+		drive      func(sub debugapi.EventSubscriber)
+		wantErr    string
+		wantEvents int
+		wantReason string
+	}{
+		{
+			name:       "opens the session at the address",
+			drive:      func(sub debugapi.EventSubscriber) { sub.OnClose("terminated") },
+			wantReason: "terminated",
+		},
+		{
+			name: "forwards events and close",
+			drive: func(sub debugapi.EventSubscriber) {
+				sub.OnEvent(makeOutputEvent("stdout", "hi\n"))
+				sub.OnClose("disconnected")
+			},
+			wantEvents: 1,
+			wantReason: "disconnected",
+		},
+		{
+			name:      "debugger errors reach the caller",
+			createErr: fmt.Errorf("%w: ruby", debugapi.ErrNoAdapterConfigured),
+			wantErr:   "no debug adapter configured for language: ruby",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.dbg.createErr = tc.createErr
+			env.dbg.subscriberCh = make(chan debugapi.EventSubscriber, 1)
+			sub := newRecordingSubscriber()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			sid, caps, err := env.client.CreateSessionConnect(ctx, "python",
+				"127.0.0.1:5678", debugapi.ClientCapabilities{ClientID: "rune"}, sub)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "session-1", sid)
+			require.NotNil(t, caps)
+			assert.True(t, caps.SupportsTerminateRequest)
+
+			env.dbg.mu.Lock()
+			assert.Equal(t, [][2]string{{"python", "127.0.0.1:5678"}}, env.dbg.connectCalls)
+			assert.Empty(t, env.dbg.createCallsLang)
+			require.Len(t, env.dbg.createCallsCaps, 1)
+			assert.Equal(t, "rune", env.dbg.createCallsCaps[0].ClientID)
+			env.dbg.mu.Unlock()
+
+			select {
+			case serverSub := <-env.dbg.subscriberCh:
+				tc.drive(serverSub)
+			case <-time.After(2 * time.Second):
+				t.Fatal("server never received subscriber")
+			}
+			assert.Equal(t, tc.wantReason, sub.waitClose(t))
+			sub.mu.Lock()
+			defer sub.mu.Unlock()
+			assert.Len(t, sub.events, tc.wantEvents)
+		})
+	}
+}
+
+func TestServer_LaunchAttachExtra(t *testing.T) {
+	cases := []struct {
+		name       string
+		call       func(ctx context.Context, env *testEnv) error
+		wantCode   codes.Code
+		wantErr    string
+		wantLaunch []debugapi.LaunchRequestArguments
+		wantAttach []debugapi.AttachRequestArguments
+	}{
+		{
+			name: "launch extra round-trips",
+			call: func(ctx context.Context, env *testEnv) error {
+				return env.client.Launch(ctx, "session-1", debugapi.LaunchRequestArguments{
+					Program: "/tmp/pkg",
+					Extra: map[string]any{
+						"mode":       "test",
+						"buildFlags": "-tags=e2e",
+						"connect":    map[string]any{"port": 5678},
+					},
+				})
+			},
+			wantLaunch: []debugapi.LaunchRequestArguments{{
+				Program: "/tmp/pkg",
+				Extra: map[string]any{
+					"mode":       "test",
+					"buildFlags": "-tags=e2e",
+					"connect":    map[string]any{"port": float64(5678)},
+				},
+			}},
+		},
+		{
+			name: "attach extra round-trips",
+			call: func(ctx context.Context, env *testEnv) error {
+				return env.client.Attach(ctx, "session-1", debugapi.AttachRequestArguments{
+					PID:   42,
+					Extra: map[string]any{"mode": "remote"},
+				})
+			},
+			wantAttach: []debugapi.AttachRequestArguments{{
+				PID:   42,
+				Extra: map[string]any{"mode": "remote"},
+			}},
+		},
+		{
+			name: "empty extra arrives as nil",
+			call: func(ctx context.Context, env *testEnv) error {
+				return env.client.Launch(ctx, "session-1", debugapi.LaunchRequestArguments{
+					Program: "/tmp/app",
+					Extra:   map[string]any{},
+				})
+			},
+			wantLaunch: []debugapi.LaunchRequestArguments{{Program: "/tmp/app"}},
+		},
+		{
+			name: "launch rejects a non-object extra",
+			call: func(ctx context.Context, env *testEnv) error {
+				_, err := clientpkg.NewDebuggerClient(env.conn).Launch(ctx,
+					&clientpkg.LaunchRequest{SessionId: "session-1", Extra: []byte("[1]")})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+			wantErr:  "must be a JSON object",
+		},
+		{
+			name: "attach rejects malformed extra",
+			call: func(ctx context.Context, env *testEnv) error {
+				_, err := clientpkg.NewDebuggerClient(env.conn).Attach(ctx,
+					&clientpkg.AttachRequest{SessionId: "session-1", Extra: []byte("{")})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+			wantErr:  "extra",
+		},
+		{
+			name: "client rejects extra that does not encode",
+			call: func(ctx context.Context, env *testEnv) error {
+				return env.client.Launch(ctx, "session-1", debugapi.LaunchRequestArguments{
+					Extra: map[string]any{"ch": make(chan int)},
+				})
+			},
+			wantCode: codes.Unknown,
+			wantErr:  "marshal extra arguments",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			err := tc.call(ctx, env)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, tc.wantCode, status.Code(err))
+			} else {
+				require.NoError(t, err)
+			}
+			env.dbg.mu.Lock()
+			defer env.dbg.mu.Unlock()
+			assert.Equal(t, tc.wantLaunch, env.dbg.launchCalls)
+			assert.Equal(t, tc.wantAttach, env.dbg.attachCalls)
+		})
+	}
 }

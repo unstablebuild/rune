@@ -27,6 +27,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi/debugrpc"
 	"github.com/unstablebuild/rune-go-sdk/joincontext"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var _ debugrpc.DebuggerServer = (*Server)(nil)
@@ -66,12 +68,41 @@ func (s *Server) CreateSession(
 	req *debugrpc.CreateSessionRequest,
 	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
 ) error {
+	return s.serveSession(stream, func(
+		ctx context.Context, sub debugapi.EventSubscriber,
+	) (string, *dap.Capabilities, error) {
+		return s.debugger.CreateSession(ctx, req.GetLangId(),
+			clientCapabilitiesFromProto(req.GetClient()), sub)
+	})
+}
+
+// CreateSessionConnect implements DebuggerServer. It is
+// CreateSession against an adapter already listening at the
+// requested address.
+func (s *Server) CreateSessionConnect(
+	req *debugrpc.CreateSessionConnectRequest,
+	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
+) error {
+	return s.serveSession(stream, func(
+		ctx context.Context, sub debugapi.EventSubscriber,
+	) (string, *dap.Capabilities, error) {
+		return s.debugger.CreateSessionConnect(ctx, req.GetLangId(),
+			req.GetAddress(), clientCapabilitiesFromProto(req.GetClient()), sub)
+	})
+}
+
+// serveSession creates a session with create and streams its
+// SessionEvents to the client until the session closes, the stream
+// is cancelled or the server shuts down.
+func (s *Server) serveSession(
+	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
+	create func(ctx context.Context, sub debugapi.EventSubscriber) (string, *dap.Capabilities, error),
+) error {
 	ctx, cancel := joincontext.New(stream.Context(), s.ctx)
 	defer cancel()
 
 	sub := newStreamSubscriber(stream)
-	sessionID, caps, err := s.debugger.CreateSession(ctx, req.GetLangId(),
-		clientCapabilitiesFromProto(req.GetClient()), sub)
+	sessionID, caps, err := create(ctx, sub)
 	if err != nil {
 		return err
 	}
@@ -185,6 +216,24 @@ func dapEventToProto(ev dap.EventMessage) (*debugrpc.Event, error) {
 	return &debugrpc.Event{Event: name, Body: body}, nil
 }
 
+// decodeExtra decodes the JSON object carried in a launch/attach
+// request's extra field. An empty field decodes to nil.
+func decodeExtra(raw []byte) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "extra: %v", err)
+	}
+	extra, ok := v.(map[string]any)
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"extra: must be a JSON object, got %s", raw)
+	}
+	return extra, nil
+}
+
 func clientCapabilitiesFromProto(c *debugrpc.ClientCapabilities) debugapi.ClientCapabilities {
 	if c == nil {
 		return debugapi.ClientCapabilities{}
@@ -208,6 +257,10 @@ func clientCapabilitiesFromProto(c *debugrpc.ClientCapabilities) debugapi.Client
 
 // Launch implements DebuggerServer.
 func (s *Server) Launch(ctx context.Context, req *debugrpc.LaunchRequest) (*debugrpc.LaunchResponse, error) {
+	extra, err := decodeExtra(req.GetExtra())
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := joincontext.New(ctx, s.ctx)
 	defer cancel()
 	args := debugapi.LaunchRequestArguments{
@@ -217,6 +270,7 @@ func (s *Server) Launch(ctx context.Context, req *debugrpc.LaunchRequest) (*debu
 		Env:         req.GetEnv(),
 		StopOnEntry: req.GetStopOnEntry(),
 		NoDebug:     req.GetNoDebug(),
+		Extra:       extra,
 	}
 
 	if err := s.debugger.Launch(ctx, req.GetSessionId(), args); err != nil {
@@ -228,11 +282,16 @@ func (s *Server) Launch(ctx context.Context, req *debugrpc.LaunchRequest) (*debu
 
 // Attach implements DebuggerServer.
 func (s *Server) Attach(ctx context.Context, req *debugrpc.AttachRequest) (*debugrpc.AttachResponse, error) {
+	extra, err := decodeExtra(req.GetExtra())
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := joincontext.New(ctx, s.ctx)
 	defer cancel()
 	args := debugapi.AttachRequestArguments{
 		PID:     int(req.GetPid()),
 		Program: req.GetProgram(),
+		Extra:   extra,
 	}
 
 	if err := s.debugger.Attach(ctx, req.GetSessionId(), args); err != nil {

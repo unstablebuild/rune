@@ -702,6 +702,75 @@ func TestLaunchArgs(t *testing.T) {
 			"noDebug":     false,
 		}, args)
 	})
+
+	t.Run("extra overrides the template", func(t *testing.T) {
+		t.Parallel()
+		cfg := debugConfig{
+			langID:  "go",
+			command: "dlv",
+			launchArgs: map[string]string{
+				"mode":       "debug",
+				"outputMode": "remote",
+			},
+		}
+		_, args := captureRequestArgs(t, cfg,
+			launchReq(debugapi.LaunchRequestArguments{
+				Program: "/tmp/pkg",
+				Extra:   map[string]any{"mode": "test", "buildFlags": "-tags=e2e"},
+			}))
+		assert.Equal(t, map[string]any{
+			"mode":        "test",
+			"outputMode":  "remote",
+			"buildFlags":  "-tags=e2e",
+			"program":     "/tmp/pkg",
+			"stopOnEntry": false,
+			"noDebug":     false,
+		}, args)
+	})
+
+	t.Run("typed fields override extra", func(t *testing.T) {
+		t.Parallel()
+		_, args := captureRequestArgs(t, debugConfig{langID: "go", command: "dlv"},
+			launchReq(debugapi.LaunchRequestArguments{
+				Program: "/tmp/app",
+				Cwd:     "/work",
+				Extra:   map[string]any{"program": "/other", "cwd": "/elsewhere"},
+			}))
+		assert.Equal(t, map[string]any{
+			"program":     "/tmp/app",
+			"cwd":         "/work",
+			"stopOnEntry": false,
+			"noDebug":     false,
+		}, args)
+	})
+
+	t.Run("extra supplies args when typed args are empty", func(t *testing.T) {
+		t.Parallel()
+		_, args := captureRequestArgs(t, debugConfig{langID: "go", command: "dlv"},
+			launchReq(debugapi.LaunchRequestArguments{
+				Program: "/tmp/app",
+				Extra:   map[string]any{"args": []any{"-v"}},
+			}))
+		assert.Equal(t, []any{"-v"}, args["args"])
+	})
+
+	t.Run("nested extra objects merge key by key", func(t *testing.T) {
+		t.Parallel()
+		cfg := debugConfig{
+			langID:     "python",
+			command:    "python",
+			launchArgs: map[string]string{"connect.host": "127.0.0.1"},
+		}
+		extra := map[string]any{"connect": map[string]any{"port": 5678}}
+		_, args := captureRequestArgs(t, cfg,
+			launchReq(debugapi.LaunchRequestArguments{Program: "/tmp/main.py", Extra: extra}))
+		assert.Equal(t, map[string]any{
+			"host": "127.0.0.1",
+			"port": float64(5678),
+		}, args["connect"])
+		assert.Equal(t, map[string]any{"connect": map[string]any{"port": 5678}}, extra,
+			"the caller's Extra must not be mutated")
+	})
 }
 
 func TestAttachArgs(t *testing.T) {
@@ -823,5 +892,23 @@ func TestAttachArgs(t *testing.T) {
 			"subProcess": true,
 			"pathToken":  "false-positive",
 		}, args)
+	})
+
+	t.Run("extra overrides the template and pid still sets processId", func(t *testing.T) {
+		t.Parallel()
+		cfg := debugConfig{
+			langID:     "go",
+			command:    "dlv",
+			attachArgs: map[string]string{"mode": "local"},
+		}
+		extra := map[string]any{"mode": "remote", "processId": 1}
+		_, args := captureRequestArgs(t, cfg,
+			attachReq(debugapi.AttachRequestArguments{PID: 4321, Extra: extra}))
+		assert.Equal(t, map[string]any{
+			"mode":      "remote",
+			"processId": float64(4321),
+		}, args)
+		assert.Equal(t, map[string]any{"mode": "remote", "processId": 1}, extra,
+			"the caller's Extra must not be mutated")
 	})
 }

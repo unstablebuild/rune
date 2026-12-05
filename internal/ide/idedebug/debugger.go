@@ -81,6 +81,25 @@ func typedArgValue(val string) any {
 	return val
 }
 
+// mergeArgs deep-merges src into dst: nested objects merge key by key
+// and any other value replaces dst's. Nested objects from src are
+// copied, so src is never mutated through dst.
+func mergeArgs(dst, src map[string]any) {
+	for key, val := range src {
+		sub, ok := val.(map[string]any)
+		if !ok {
+			dst[key] = val
+			continue
+		}
+		next, ok := dst[key].(map[string]any)
+		if !ok {
+			next = make(map[string]any, len(sub))
+			dst[key] = next
+		}
+		mergeArgs(next, sub)
+	}
+}
+
 // CreateSession starts a new debug session for the given
 // language. It looks up the adapter config under
 // Manager.cfg.Adapters[langID], spawns a fresh *debugServer,
@@ -167,6 +186,7 @@ func (m *Manager) Launch(
 	if launchArgs == nil {
 		launchArgs = map[string]any{}
 	}
+	mergeArgs(launchArgs, args.Extra)
 	launchArgs["program"] = args.Program
 	launchArgs["stopOnEntry"] = args.StopOnEntry
 	launchArgs["noDebug"] = args.NoDebug
@@ -207,6 +227,7 @@ func (m *Manager) Attach(
 	if attachArgs == nil {
 		attachArgs = map[string]any{}
 	}
+	mergeArgs(attachArgs, args.Extra)
 	if args.PID != 0 {
 		attachArgs["processId"] = args.PID
 	}
