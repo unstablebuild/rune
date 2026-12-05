@@ -178,6 +178,9 @@ func (emptyDialogueStore) List(context.Context) (
 ) {
 	return iterator.FromSlice([]dialoguemanager.DialogueHeader{}), nil
 }
+func (emptyDialogueStore) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
+	return storageapi.ErrNotFound
+}
 
 var _ dialoguemanager.Store = emptyDialogueStore{}
 

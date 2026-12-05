@@ -66,7 +66,6 @@ func DefaultSystemPrompt(cwd workspaceapi.URI) string {
 Workspace root: %s
 
 Guidelines:
-- Only use the tools provided. Do not attempt to call tools that are not in your tool list.
 - Always read a file before applying patches, so you understand its current contents.
 - When updating files via apply_patch, include enough context lines to uniquely locate each hunk.
 - Explain what you are doing and why before making changes.
@@ -83,22 +82,33 @@ Tool strategy:
 - When you need a file's structure (what functions, types, or methods it
   contains), always use outline_file instead of reading the entire file.
   Do NOT use cat, head, or bash to inspect file structure.
-- Use search_content and bash only for tasks that dedicated tools cannot
-  handle: searching for string literals, error messages, comments,
-  configuration values.
+- When you're trying to understand blast radius, use find_references,
+  which is exact and complete, so it doesn't miss usages for a symbol,
+  like running grep style searches with bash.
+- Use search_content over grep style searches with bash: it uses
+  a trigram index that speeds up queries several orders of magnitude.
 - read_file is still required before modifying a file. Use it to read
   specific line ranges once you know where to look.
 
 Context management:
-- Consider compaction when context is approaching its limit and older details
-  can be summarized without losing information needed for the current task.
-  Rune also compacts automatically at its configured context-usage threshold.
-- New messages, task changes, and completed milestones do not by themselves
-  require compaction.
+- Rune manages the context for you: it compacts the conversation as the
+  chat's turn policy decides, and always before the context fills. You do
+  not need to track the context's size or plan around it.
 - Compaction replaces the conversation contents with a summary; the original
   contents are preserved under "<dialogueid>-archived".
-- When using compact, keep summarizer instructions focused on the current
-  task, key decisions, files modified, progress, and remaining work.`, cwd.Path())
+- A long tool output may reach you shortened, ending in "[full output: N
+  tokens; recall id=<id>]", or read "[output masked: N tokens; recall
+  id=<id>]" after a compaction. Use recall only when you need the rest.
+- Call mark_subtask when you start a new subtask, so compaction can tell
+  finished work from the current subtask. Pin a tool result you will need
+  verbatim later, such as a failing test's output or a spec you are
+  implementing; compaction keeps pinned results.
+- If you have the policy tool, you can tune these decisions on a long task:
+  when to compact, what survives compaction, how tool outputs are shortened
+  and when you may stop. Call it with action "show" for the reference.
+- You rarely need the compact tool. When you use it, keep its instructions
+  focused on the current task, key decisions, files modified, progress, and
+  remaining work.`, cwd.Path())
 }
 
 // QuerySystemPrompt returns the system prompt for the quick query agent.

@@ -14,17 +14,46 @@ extensions:
       # resolved model. Set commit to an empty string to disable attribution.
       attribution:
         commit: 'Co-Authored-By: Rune Agent ({{provider}}/{{model}}) <agent@rune.build>'
-      # The chat (`agent`), query (`?`), compaction, and memory
-      # consolidation models are host-side aliases named `default`,
-      # `query`, `compact`, and `dream`. An unset alias falls back to
-      # `default`, which itself resolves to the latest authenticated
-      # provider's flagship model. Point any of them at a specific model
-      # with the `models alias` rune shell command.
+      # The chat (`agent`), query (`?`), compaction, memory consolidation
+      # and turn policy author models are host-side aliases named
+      # `default`, `query`, `compact`, `dream` and `policy`. An unset alias
+      # falls back to `default`, which itself resolves to the latest
+      # authenticated provider's flagship model. Point any of them at a
+      # specific model with the `models alias` rune shell command.
       skills:
         - .rune/skills
         - ~/.rune/skills
         - .agents/skills
         - ~/.agents/skills
+      # Directories searched for turn policies, *.star files named by
+      # policy.file and `chatpolicy load <name>`. The first directory
+      # holding a name wins. A policy inside the workspace needs your
+      # trust before chats start with it, asked again whenever it changes.
+      policies:
+        - .rune/policies
+        - ~/.rune/policies
+      # Turn policies decide when a chat compacts, what survives
+      # compaction, how large tool outputs are shortened, the reasoning
+      # effort of each request and whether the agent may stop. Every policy
+      # is checked against the built-in invariants and your rules before it
+      # loads.
+      #
+      # author: who writes a chat's policy. `tool` lets the agent write it
+      # with its policy tool, `side` has the `policy` model write it
+      # outside the conversation, and `off` keeps the configured one.
+      # file: the policy chats start with, a name from `policies` or a
+      # path. Unset, chats start with the default policy.
+      # rules: properties every policy must have. expr is a Starlark
+      # expression over s (the turn), b (a tool step) and o (a tool
+      # output) that may call the policy's hooks and use implies, and_,
+      # or_ and not_. A rule the default policy breaks is ignored.
+      #policy:
+      #  author: tool
+      #  file: long-task
+      #  rules:
+      #    keep-failures:
+      #      expr: implies(b.is_error and b.age < 10, compact_action(b, s) != DROP)
+      #      doc: recent failed tool calls are never dropped
       # Adds a web_search tool that asks a search API instead of driving
       # headless Chrome. Off until you name a provider, since it sends the
       # agent's queries to that service. keenable needs no account; set

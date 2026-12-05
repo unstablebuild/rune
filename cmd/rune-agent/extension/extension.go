@@ -91,6 +91,13 @@ var (
 			Synopsis: "[tokens]",
 		},
 		{
+			Name: commandPolicy,
+			Summary: "Show the turn policy of the focused agent chat, load one from " +
+				"a policy file, restore the default, or write a workspace policy " +
+				"from the workspace's latest chats. Run from an open agent chat tab.",
+			Synopsis: "[show|load <name|path>|off|reflect [<name>]]",
+		},
+		{
 			Name: commandSkill,
 			Summary: "Load a skill into the focused agent chat. " +
 				"Run from an open agent chat tab.",

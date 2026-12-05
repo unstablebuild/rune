@@ -36,6 +36,8 @@ const (
 	prompterKey
 	conversationKey
 	toolPolicyKey
+	outputsKey
+	policyHostKey
 )
 
 // WithParentToolCallID returns a context carrying the parent tool call ID.
@@ -134,5 +136,60 @@ func WithToolPolicy(ctx context.Context, p toolpolicy.Policy) context.Context {
 // the zero Policy, which allows everything, when none was attached.
 func ToolPolicyFromContext(ctx context.Context) toolpolicy.Policy {
 	v, _ := ctx.Value(toolPolicyKey).(toolpolicy.Policy)
+	return v
+}
+
+// Outputs saves the full output of tool calls, per dialogue, so that an
+// output shortened before it entered the conversation can be read back.
+// dialoguemanager.OutputStore implements it.
+type Outputs interface {
+	// Put saves content as the output of the tool call callID.
+	Put(dialogueID, callID, content string) error
+	// Read returns up to limit bytes of the saved output from byte offset
+	// on, and the output's total size in bytes. A non-positive limit reads
+	// to the end. An output that was never saved returns an error that
+	// wraps fs.ErrNotExist.
+	Read(dialogueID, callID string, offset, limit int) (string, int, error)
+}
+
+// WithOutputs returns a context carrying the agent's output store.
+func WithOutputs(ctx context.Context, o Outputs) context.Context {
+	return context.WithValue(ctx, outputsKey, o)
+}
+
+// OutputsFromContext extracts the output store from the context. Returns
+// nil when none was attached.
+func OutputsFromContext(ctx context.Context) Outputs {
+	v, _ := ctx.Value(outputsKey).(Outputs)
+	return v
+}
+
+// PolicyHost is the agent loop's turn policy state, as the policy tools
+// change it. Changes apply at the loop boundary after the current tool
+// batch.
+type PolicyHost interface {
+	// Pin marks the tool call id so that compaction keeps its step.
+	Pin(id string) error
+	// Mark records the start of a subtask described by note.
+	Mark(note string) error
+	// Propose compiles and checks source and stages it as the next
+	// version of the turn policy. Hooks source does not define keep their
+	// current definition. It returns the staged version and the hooks it
+	// defines; an error describes why source was rejected.
+	Propose(source string) (version int, hooks []string, err error)
+	// Show returns the active turn policy version and source. Version 0
+	// is the default policy, which has no source.
+	Show() (version int, source string)
+}
+
+// WithPolicyHost returns a context carrying the agent loop's policy host.
+func WithPolicyHost(ctx context.Context, h PolicyHost) context.Context {
+	return context.WithValue(ctx, policyHostKey, h)
+}
+
+// PolicyHostFromContext extracts the policy host from the context. Returns
+// nil when none was attached.
+func PolicyHostFromContext(ctx context.Context) PolicyHost {
+	v, _ := ctx.Value(policyHostKey).(PolicyHost)
 	return v
 }

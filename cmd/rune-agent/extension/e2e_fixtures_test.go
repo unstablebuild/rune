@@ -301,7 +301,20 @@ func (s *memDialogueStore) ArchiveAndReplace(
 	replaced := p.Dialogue
 	replaced.Messages = slices.Clone(p.Messages)
 	replaced.ApprovedPlan = p.ApprovedPlan
+	replaced.TurnState = p.TurnState
 	s.dialogues[replaced.ID] = replaced
+	return nil
+}
+
+func (s *memDialogueStore) SetTurnState(_ context.Context, id string, ts dialoguemanager.TurnState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.dialogues[id]
+	if !ok {
+		return storageapi.ErrNotFound
+	}
+	d.TurnState = ts
+	s.dialogues[id] = d
 	return nil
 }
 

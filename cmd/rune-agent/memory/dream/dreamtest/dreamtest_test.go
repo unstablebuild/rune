@@ -826,6 +826,10 @@ func (s *mockDialogueStore) ArchiveAndReplace(context.Context, dialoguemanager.A
 	return nil
 }
 
+func (s *mockDialogueStore) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
+	return nil
+}
+
 // mockExec implements workspaceapi.Executor. Every Start returns
 // success without spawning a process — `go test ./...` and
 // `go mod tidy` thus pass instantly.

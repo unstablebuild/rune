@@ -134,6 +134,7 @@ conversation:
 | `chatspeed [<speed>]` | Show or set the focused chat's inference speed: `standard`, `fast`, or `ultrafast`. |
 | `chatmaxtokens [<n>]` | Show or set the focused chat's max output tokens. |
 | `chatskill <skill> [args]` | Load a skill into the focused chat. |
+| `chatpolicy [show\|load <name>\|off\|reflect [<name>]]` | Show, load or reset the focused chat's [turn policy](./config.md#turn-policies), or write a workspace policy from your latest chats. |
 | `chatclear` | Clear the focused chat and archive its previous contents. |
 | `chatcompact` | Compact the focused chat into a summarized copy. |
 | `chatfork` | Fork the focused chat at a selected message. |
@@ -238,6 +239,8 @@ Which model the agent uses for each kind of work is controlled by named
 - `query`: the model `?` uses for quick questions.
 - `compact`: the model used to compact (summarize) long conversations.
 - `dream`: the model used for memory consolidation.
+- `policy`: the model that writes [turn policies](./config.md#turn-policies)
+  outside the conversation.
 - `search`: the local embedding model
   [workspace search](./local-models.md#workspace-search) encodes queries
   with.
@@ -270,7 +273,7 @@ name.
 #### When an alias is unset
 
 `default` is the one alias to set if you only set one. Any other alias
-that you leave unset (`query`, `compact`, `dream`) falls back to
+that you leave unset (`query`, `compact`, `dream`, `policy`) falls back to
 `default`, so setting `default` alone gives every kind of work a sensible
 model. Set the others only when you want them to differ.
 

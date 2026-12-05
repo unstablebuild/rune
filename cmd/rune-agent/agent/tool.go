@@ -407,6 +407,12 @@ const (
 	// refusal stop reason). Terminal, distinct from EventDone/EventError so
 	// the TUI can render a refusal banner.
 	EventRefusal // Model refused to continue
+	// EventPolicyLoaded reports that a new turn policy version took effect
+	// at the loop boundary.
+	EventPolicyLoaded
+	// EventPolicyFallback reports that a turn policy hook failed and the
+	// default policy decided instead. Error holds the failure.
+	EventPolicyFallback
 )
 
 // Event is emitted by the agent loop to drive the TUI.
@@ -431,6 +437,9 @@ type Event struct {
 	Context            ContextSnapshot       // For EventUsageUpdate/EventDone: point-in-time context state
 	Memories           []Memory              // For EventMemoryRecall: recalled memories
 	MemoryDuration     time.Duration         // For EventMemoryRecall: how long recall took
+	PolicyVersion      int                   // For EventPolicyLoaded/EventPolicyFallback: the turn policy version
+	PolicyHook         string                // For EventPolicyFallback: the hook that failed
+	PolicyHooks        []string              // For EventPolicyLoaded: the hooks the policy defines
 }
 
 // ContextSnapshot captures the point-in-time state of the conversation

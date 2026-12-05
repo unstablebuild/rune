@@ -113,7 +113,7 @@ func TestRouter_Alias_UnsetReservedDefersToDefault(t *testing.T) {
 	r := newTestRouter(t)
 	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5))
 
-	for _, name := range []string{"query", "compact", "dream"} {
+	for _, name := range []string{"query", "compact", "dream", "policy"} {
 		got, err := r.GetModel(ctx, llmapi.ModelEntry{Name: name})
 		require.NoError(t, err, name)
 		assert.Equal(t, ProviderOpenAI, got.Provider, name)

@@ -2241,3 +2241,17 @@ func (localExec) LookPath(context.Context, string, string) (string, error) {
 func (*recordingExec) LookPath(context.Context, string, string) (string, error) {
 	return "", errors.ErrUnsupported
 }
+
+func TestTurnTools(t *testing.T) {
+	names := func(author agent.PolicyAuthor) []string {
+		var got []string
+		for _, tool := range TurnTools(author) {
+			got = append(got, tool.Definition().Function.Name)
+		}
+		return got
+	}
+	assert.Equal(t, []string{"recall", "pin", "mark_subtask", "policy"}, names(agent.PolicyAuthorTool))
+	assert.Equal(t, []string{"recall", "pin", "mark_subtask", "policy"}, names(""))
+	assert.Equal(t, []string{"recall", "pin", "mark_subtask"}, names(agent.PolicyAuthorSide))
+	assert.Equal(t, []string{"recall", "pin", "mark_subtask"}, names(agent.PolicyAuthorOff))
+}

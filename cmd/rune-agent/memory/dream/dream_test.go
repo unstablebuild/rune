@@ -1335,6 +1335,10 @@ func (s *mockDialogueStore) ArchiveAndReplace(_ context.Context, p dialoguemanag
 	return nil
 }
 
+func (s *mockDialogueStore) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
+	return nil
+}
+
 // mockExec implements workspaceapi.Executor for testing.
 // Set failVerify > 0 to make the first N `go test` invocations fail.
 type mockExec struct {

@@ -120,6 +120,7 @@ func TestAliasCompleteNames(t *testing.T) {
 	assert.Contains(t, names, "query")
 	assert.Contains(t, names, "compact")
 	assert.Contains(t, names, "dream")
+	assert.Contains(t, names, "policy")
 	assert.Contains(t, names, "fast")
 }
 

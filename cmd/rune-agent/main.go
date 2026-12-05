@@ -101,7 +101,9 @@ func runACP(args []string) int {
 		return 1
 	}
 	host := headless.NewHost(ctx, w)
-	store := dialoguemanager.NewStore(host.Storage, filepath.Join(host.DataDir, "acp"))
+	sessionsDir := filepath.Join(host.DataDir, "acp")
+	store := dialoguemanager.NewStore(host.Storage, sessionsDir)
+	outputs := dialoguemanager.NewOutputStore(sessionsDir)
 	a := acpagent.New(acpagent.Config{
 		Info:  acp.Implementation{Name: "rune-agent", Title: new("Rune Agent"), Version: debug.Tag},
 		LLM:   host.LLM,
@@ -119,6 +121,7 @@ func runACP(args []string) int {
 				Model:      req.Model,
 				Prompter:   req.Prompter,
 				Progress:   req.Progress,
+				Outputs:    outputs,
 			})
 			return built.Agent, built.Skills, nil
 		},

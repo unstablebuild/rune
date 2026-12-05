@@ -18,12 +18,16 @@ package extension
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
@@ -31,6 +35,7 @@ import (
 
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/llm/anthropic"
@@ -482,4 +487,105 @@ func TestHandlerModelCompleter(t *testing.T) {
 		"codex/gpt-5.5",
 		"openai/gpt-4o",
 	}, got)
+}
+
+func TestCommandAdapterPolicy(t *testing.T) {
+	ctx := t.Context()
+	low := "def choose_effort(s):\n    return LOW\n"
+	p, _, user := newTestPolicies(t, nil)
+	writeFile(t, filepath.Join(user, "low.star"), low)
+	writeFile(t, filepath.Join(user, "refuse.star"), "def allow_stop(s):\n    return False\n")
+	store := newMemDialogueStore()
+	require.NoError(t, store.Create(ctx, dialoguemanager.Dialogue{ID: "d"}))
+	skillReg := skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil)
+	ag := agent.NewAgent(llmtest.New(nil), agent.NewRegistry(), skillReg, store, agent.NoMemory(),
+		agent.Config{SystemPrompt: "test"})
+	a := &commandAdapter{agent: ag, dialogueID: "d", policies: p, skillRegistry: skillReg, store: store}
+
+	for _, step := range []struct {
+		args        []string
+		wantText    string
+		wantErr     string
+		wantVersion int
+		wantSource  string
+	}{
+		{args: nil, wantText: "The default turn policy is active."},
+		{args: []string{"load", "low"}, wantText: "as turn policy v1 (hooks: choose_effort)", wantVersion: 1, wantSource: low},
+		{args: []string{"load", "refuse"}, wantErr: "rule I3 fails", wantVersion: 1, wantSource: low},
+		{args: []string{"load", "missing"}, wantErr: `no policy "missing"`, wantVersion: 1, wantSource: low},
+		{args: []string{"off"}, wantText: "Turn policy v2: the default policy.", wantVersion: 2},
+		{args: []string{"bogus"}, wantErr: policyUsage, wantVersion: 2},
+		{args: []string{"load"}, wantErr: policyUsage, wantVersion: 2},
+		{args: []string{"reflect", "../x"}, wantErr: `invalid policy name "../x"`, wantVersion: 2},
+	} {
+		t.Run(strings.Join(step.args, " "), func(t *testing.T) {
+			res, err := a.HandleCommand(ctx, "policy", step.args)
+			if step.wantErr != "" {
+				require.ErrorContains(t, err, step.wantErr)
+			} else {
+				require.NoError(t, err)
+				w := term.NewStringWriter(200, 10)
+				for comp, ok := res.Display.Next(ctx); ok; comp, ok = res.Display.Next(ctx) {
+					comp.Resize(200, comp.Height(200))
+					comp.Draw(w)
+				}
+				require.NoError(t, w.Flush())
+				assert.Contains(t, strings.Join(strings.Fields(w.String()), " "), step.wantText)
+			}
+			r, err := ag.ShowPolicy(ctx, "d")
+			require.NoError(t, err)
+			assert.Equal(t, step.wantVersion, r.Version)
+			assert.Equal(t, step.wantSource, r.Source)
+		})
+	}
+
+	complete := func(args ...string) []string {
+		it, err := a.Complete(ctx, "policy", args)
+		require.NoError(t, err)
+		got, err := iterator.ToSlice(ctx, it)
+		require.NoError(t, err)
+		return got
+	}
+	assert.Equal(t, []string{"show", "load", "off", "reflect"}, complete(""))
+	assert.Equal(t, []string{"low", "refuse"}, complete("load", ""))
+	assert.Empty(t, complete("off", ""))
+}
+
+func TestCommandAdapterPolicyReflect(t *testing.T) {
+	ctx := t.Context()
+	p, ws, _ := newTestPolicies(t, &answeringPrompter{})
+	store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+	require.NoError(t, store.Create(ctx, dialoguemanager.Dialogue{
+		ID: "earlier", WorkspaceURI: p.cwd.String(),
+		Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "Port the parser to the new API"}},
+	}))
+	source := "def output_action(o, s):\n    return TRIM if o.tokens > 8000 else KEEP\n"
+	args, err := json.Marshal(map[string]string{"source": source})
+	require.NoError(t, err)
+	svc := llmtest.New(nil, llmtest.Response{ToolCalls: []llmapi.ToolCall{{
+		ID: "a1", Type: llmapi.ToolTypeFunction,
+		Function: llmapi.FunctionCall{Name: "submit_policy", Arguments: string(args)},
+	}}})
+	a := &commandAdapter{llmSvc: svc, store: store, cwd: p.cwd, policies: p,
+		agent: agent.NewAgent(svc, agent.NewRegistry(), skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+			store, agent.NoMemory(), agent.Config{})}
+
+	text, err := a.reflectPolicy(ctx, "workspace")
+	require.NoError(t, err)
+	assert.Contains(t, text, "/policy load workspace")
+
+	written, err := os.ReadFile(filepath.Join(ws, ".rune/policies/workspace.star"))
+	require.NoError(t, err)
+	assert.Equal(t, source, string(written))
+	reqs := svc.Requests()
+	require.Len(t, reqs, 1)
+	assert.Equal(t, agent.PolicyModelAlias, reqs[0].Model.Name)
+	assert.Contains(t, reqs[0].Request.Messages[1].Content, "- Port the parser to the new API")
+	assert.Contains(t, reqs[0].Request.Messages[1].Content, "- earlier: 1 messages")
+
+	f, err := p.find("workspace")
+	require.NoError(t, err)
+	ok, err := p.trust.Allow(ctx, p.cwd, f)
+	require.NoError(t, err)
+	assert.True(t, ok, "the reflected policy is trusted")
 }

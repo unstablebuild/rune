@@ -75,6 +75,7 @@ import (
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/vctrl"
+	"unstable.build/rune/internal/llm/turnpolicy"
 	"unstable.build/rune/internal/text"
 )
 
@@ -91,6 +92,7 @@ const (
 	commandEffort        = "chateffort"
 	commandSpeed         = "chatspeed"
 	commandMaxTokens     = "chatmaxtokens"
+	commandPolicy        = "chatpolicy"
 	commandSkill         = "chatskill"
 	commandModel         = "chatmodel"
 	commandClear         = "chatclear"
@@ -252,7 +254,15 @@ func newCommandEventHandler(
 	db := w.Storage(ctx)
 	sessionsDir := filepath.Join(w.DataDir(ctx), "sessions")
 	dialogueStore := dialoguemanager.NewStore(db, sessionsDir)
+	outputStore := dialoguemanager.NewOutputStore(sessionsDir)
 	tools = append(tools, agentools.ConversationTools(dialogueStore, fs, sessionsDir)...)
+	autoCompactRatio, err := pconfig.GetFloat("auto_compact_ratio")
+	if err != nil && !errors.Is(err, config.ErrNotFound) {
+		slog.Warn("get 'auto_compact_ratio' from config", "error", err)
+	}
+	policyCfg := readPolicyConfig(pconfig, cmp.Or(autoCompactRatio, turnpolicy.DefaultCompactRatio),
+		w.Notifications(ctx))
+	tools = append(tools, agentools.TurnTools(policyCfg.author)...)
 	if webSearch := webSearchTool(pconfig, w.Notifications(ctx), os.Getenv); webSearch != nil {
 		tools = append(tools, webSearch)
 	}
@@ -331,11 +341,7 @@ func newCommandEventHandler(
 	} else if err != nil && !errors.Is(err, config.ErrNotFound) {
 		slog.Warn("get 'max_tool_output_bytes' from config", "error", err)
 	}
-	if v, err := pconfig.GetFloat("auto_compact_ratio"); err == nil {
-		ret.autoCompactRatio = v
-	} else if err != nil && !errors.Is(err, config.ErrNotFound) {
-		slog.Warn("get 'auto_compact_ratio' from config", "error", err)
-	}
+	ret.autoCompactRatio = autoCompactRatio
 	ret.defaultMaxTokens = resolveMaxTokens(pconfig)
 	ret.reviewContextLines = resolveReviewContextLines(pconfig)
 	ret.git = vctrl.NewGitCommand(cwd, executor, fs)
@@ -392,6 +398,16 @@ func newCommandEventHandler(
 	ret.resources = make(map[string]string)
 
 	ret.dialogueStore = dialogueStore
+	ret.outputStore = outputStore
+	ret.policies = &policies{
+		cfg:   policyCfg,
+		ratio: cmp.Or(autoCompactRatio, turnpolicy.DefaultCompactRatio),
+		trust: newPolicyTrust(db, w.Prompter(ctx)),
+		fs:    fs,
+		cwd:   cwd,
+		noti:  ret.n,
+	}
+	ret.policies.loadStarting(ret.ctx)
 
 	queryService, queryEntry, err := ret.modelService(ctx, ret.queryDefaultModel)
 	if err != nil {
@@ -421,6 +437,11 @@ func newCommandEventHandler(
 			Model:               queryEntry,
 			Workspace:           ret.cwd,
 			Hooks:               ret.hookRunner,
+			Audit:               ret.auditStore,
+			Outputs:             ret.outputStore,
+			Policy:              ret.policies.starting(),
+			Rules:               policyCfg.rules,
+			PolicyAuthor:        policyCfg.author,
 		},
 	)
 	ret.queryAgent.SetMaxOutputTokens(ret.defaultMaxTokens)
@@ -621,6 +642,7 @@ type aiEditorHandler struct {
 	statusBarMu         sync.Mutex
 	cfg                 dialoguetui.ComponentConfig
 	dialogueStore       dialoguemanager.Store
+	outputStore         agent.Outputs
 	queryAgent          *agent.Agent
 	queryDefaultModel   string
 	toolRegistry        *agent.Registry
@@ -633,6 +655,7 @@ type aiEditorHandler struct {
 	chatRegistries      map[string][]*agent.Registry
 	mcpManager          *runemcp.Manager
 	mcpTrust            *mcpTrust
+	policies            *policies
 	mcpServers          map[string]runemcp.ServerConfig
 	sessionMgr          *agentools.SessionManager
 
@@ -1147,7 +1170,7 @@ func (h *aiEditorHandler) HandleCommand(
 		return h.handleChat(cmd)
 	case commandModel, commandEffort, commandSpeed, commandMaxTokens, commandSkill,
 		commandClear, commandCompact, commandFork, commandReviewChanges,
-		commandReviewAll, commandExport, commandLog:
+		commandReviewAll, commandExport, commandLog, commandPolicy:
 		return h.routeChatCommand(cmd)
 	case commandAddSymbol:
 		return h.handleChatAddSymbol(cmd)
@@ -1340,6 +1363,8 @@ func (h *aiEditorHandler) routeChatCommand(cmd textapi.Command) error {
 		name = "effort"
 	case commandSpeed:
 		name = "speed"
+	case commandPolicy:
+		name = "policy"
 	case commandClear:
 		if err := rejectPositionalID("clear", cmd.Args); err != nil {
 			return err
@@ -1439,6 +1464,14 @@ func (h *aiEditorHandler) Complete(ctx context.Context, name string, args []stri
 			speeds[i] = string(s)
 		}
 		return iterator.FromSlice(speeds), nil
+	case commandPolicy:
+		switch {
+		case len(filtered) <= 1:
+			return iterator.FromSlice([]string{"show", "load", "off", "reflect"}), nil
+		case len(filtered) == 2 && filtered[0] == "load":
+			return iterator.FromSlice(h.policies.names()), nil
+		}
+		return iterator.FromSlice[string](nil), nil
 	case commandSkill:
 		skills := h.skillRegistry.List()
 		names := make([]string, len(skills))
@@ -1684,6 +1717,7 @@ func (h *aiEditorHandler) startChat(
 		cwd:           h.cwd,
 		git:           h.git,
 		reviewContext: h.reviewContextLines,
+		policies:      h.policies,
 		session:       s,
 	})
 	s.commands = adapter
@@ -1758,6 +1792,7 @@ func (h *aiEditorHandler) startChat(
 	spawner.SetRegistry(chatRegistry)
 	spawner.SetHooks(h.hookRunner)
 	spawner.SetAttribution(h.attribution)
+	spawner.SetOutputs(h.outputStore)
 
 	chatAgent = agent.NewAgent(
 		backendService, chatRegistry, h.skillRegistry,
@@ -1773,6 +1808,11 @@ func (h *aiEditorHandler) startChat(
 			Workspace:           h.cwd,
 			Hooks:               h.hookRunner,
 			Prompter:            prompter,
+			Audit:               h.auditStore,
+			Outputs:             h.outputStore,
+			Policy:              h.policies.starting(),
+			Rules:               h.policies.rules(),
+			PolicyAuthor:        h.policies.author(),
 		},
 	)
 	if effort := h.getDefaultEffort(); effort != "" {
@@ -2999,6 +3039,15 @@ func createAgentCompletions(
 						Type: dialoguetui.MessageEventBreak,
 					}:
 						breakSent = true
+					case <-ctx.Done():
+						return
+					}
+				case agent.EventPolicyLoaded, agent.EventPolicyFallback:
+					select {
+					case tx <- dialoguetui.MessageEvent{
+						Type: dialoguetui.MessageEventWarning,
+						Text: policyEventText(ev),
+					}:
 					case <-ctx.Done():
 						return
 					}

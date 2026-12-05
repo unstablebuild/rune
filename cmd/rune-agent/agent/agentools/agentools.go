@@ -105,6 +105,19 @@ func MemoryTools(exec workspaceapi.Executor, memoryPath string) []agent.Tool {
 	return []agent.Tool{NewRecallConversation(exec, memoryPath)}
 }
 
+// TurnTools returns the tools that work with the agent loop's turn
+// mechanisms: recall reads the outputs agent.Config.Outputs saved, pin and
+// mark_subtask feed the turn policy, and policy lets the acting model write
+// it. The policy tool is left out for agent.PolicyAuthorSide and
+// agent.PolicyAuthorOff.
+func TurnTools(author agent.PolicyAuthor) []agent.Tool {
+	tools := []agent.Tool{newRecall(), newPin(), newMarkSubtask()}
+	if author != agent.PolicyAuthorSide && author != agent.PolicyAuthorOff {
+		tools = append(tools, newPolicy())
+	}
+	return tools
+}
+
 // ConversationTools returns tools for introspecting stored conversations.
 // Always registered; tools fail gracefully if the store is empty.
 func ConversationTools(store dialoguemanager.Store, fs walkdir.Reader, sessionsDir string) []agent.Tool {

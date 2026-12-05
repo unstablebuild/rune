@@ -80,6 +80,9 @@ type AgentConfig struct {
 	// Progress receives the task tools' updates. Nil leaves the task tools
 	// out.
 	Progress agent.ProgressUpdater
+	// Outputs saves full tool outputs for the recall tool. Nil leaves the
+	// turn tools out.
+	Outputs agent.Outputs
 }
 
 // Built is an agent and the registries it runs with.
@@ -109,6 +112,9 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 	if cfg.Progress != nil {
 		tools = append(tools, agentools.NewTaskTools(taskstore.New(), cfg.Progress)...)
 	}
+	if cfg.Outputs != nil {
+		tools = append(tools, agentools.TurnTools(agent.PolicyAuthorTool)...)
+	}
 	registry := agent.NewRegistry(tools...)
 	if cfg.Progress != nil {
 		for _, provider := range []string{"openai", "codex"} {
@@ -129,6 +135,8 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 			AgentID:             cfg.AgentID,
 			SessionKey:          cfg.SessionKey,
 			Prompter:            cfg.Prompter,
+			Outputs:             cfg.Outputs,
+			PolicyAuthor:        agent.PolicyAuthorTool,
 		})
 	return Built{Agent: ag, Registry: registry, Skills: skillRegistry}
 }
@@ -171,6 +179,7 @@ func bootstrap(
 		AgentID:    ExtensionID,
 		SessionKey: runID,
 		Model:      model,
+		Outputs:    dialoguemanager.NewOutputStore(sessionsDir),
 	})
 	built.Agent.SetEffort(llmapi.ReasoningEffort(opts.Effort))
 
