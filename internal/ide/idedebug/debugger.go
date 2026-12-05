@@ -250,7 +250,10 @@ func (m *Manager) ConfigurationDone(ctx context.Context, sessionID string) error
 	return err
 }
 
-// Disconnect ends the debug session.
+// Disconnect sends the DAP disconnect request and then ends the
+// session whether or not the request succeeded: the session is
+// removed, the connection closed and a spawned adapter stopped, so an
+// adapter that keeps running after disconnect does not leak.
 func (m *Manager) Disconnect(
 	ctx context.Context, sessionID string, args *dap.DisconnectArguments,
 ) error {
@@ -263,6 +266,8 @@ func (m *Manager) Disconnect(
 		Arguments: args,
 	}
 	_, err = srv.sendRequest(ctx, req)
+	srv.shutdown()
+	m.removeSession(sessionID, srv)
 	return err
 }
 

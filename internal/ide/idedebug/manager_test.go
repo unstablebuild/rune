@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -200,12 +201,14 @@ func (r closeRecorder) OnClose(reason string) {
 
 // startFakeDAPAdapter listens on an ephemeral port and speaks just
 // enough DAP to satisfy the client handshake: every request is
-// answered with a success response. Received requests are published
-// on the returned channel so tests can assert on the wire payloads.
-// The returned stop function closes the client connection, simulating
-// a remote adapter going away.
+// answered with a success response, except the commands listed in
+// failing, which get an error response. Received requests are
+// published on the returned channel so tests can assert on the wire
+// payloads. The connection stays open after a disconnect, like an
+// adapter that keeps running. The returned stop function closes the
+// client connection, simulating a remote adapter going away.
 func startFakeDAPAdapter(
-	t *testing.T,
+	t *testing.T, failing ...string,
 ) (addr string, requests <-chan dap.RequestMessage, stop func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -250,9 +253,14 @@ func startFakeDAPAdapter(
 				Success:    true,
 			}
 			var out dap.Message
-			if req.GetRequest().Command == "initialize" {
+			switch {
+			case slices.Contains(failing, resp.Command):
+				resp.Success = false
+				resp.Message = resp.Command + " failed"
+				out = &dap.ErrorResponse{Response: resp}
+			case resp.Command == "initialize":
 				out = &dap.InitializeResponse{Response: resp}
-			} else {
+			default:
 				out = &resp
 			}
 			if err := dap.WriteProtocolMessage(c, out); err != nil {
@@ -398,6 +406,68 @@ func TestCreateSessionConnect(t *testing.T) {
 			"nohostport", debugapi.ClientCapabilities{}, fakeSubscriber{})
 		require.ErrorContains(t, err, "connect address")
 	})
+}
+
+func TestDisconnectEndsSession(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		failing []string
+		wantErr string
+	}{
+		{name: "adapter keeps running after disconnect"},
+		{
+			name:    "disconnect request fails",
+			failing: []string{"disconnect"},
+			wantErr: "disconnect failed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			addr, requests, stop := startFakeDAPAdapter(t, tt.failing...)
+			defer stop()
+
+			uri, err := workspaceapi.ParseURI("file:///tmp/test")
+			require.NoError(t, err)
+			m := New(uri, nil, nil, Config{
+				InitializeTimeout: 5 * time.Second,
+				Adapters: map[string]AdapterConfig{
+					"python": {Command: []string{"python", "-m", "debugpy.adapter"}},
+				},
+			})
+			t.Cleanup(func() { _ = m.Close() })
+
+			closed := closeRecorder{ch: make(chan string, 1)}
+			sid, _, err := m.CreateSessionConnect(context.Background(), "python",
+				addr, debugapi.ClientCapabilities{}, closed)
+			require.NoError(t, err)
+			srv, err := m.sessionFor(sid)
+			require.NoError(t, err)
+			_, ok := (<-requests).(*dap.InitializeRequest)
+			require.True(t, ok, "first request must be initialize")
+
+			err = m.Disconnect(context.Background(), sid, &dap.DisconnectArguments{})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			_, ok = (<-requests).(*dap.DisconnectRequest)
+			require.True(t, ok, "adapter must receive the disconnect request")
+
+			_, err = m.Threads(context.Background(), sid)
+			require.ErrorIs(t, err, debugapi.ErrSessionNotFound)
+			require.Error(t, srv.ctx.Err(), "disconnect must cancel the server ctx")
+			select {
+			case reason := <-closed.ch:
+				assert.NotEmpty(t, reason)
+			case <-time.After(2 * time.Second):
+				t.Fatal("OnClose not called after Disconnect")
+			}
+		})
+	}
 }
 
 func TestSubstituteAddr(t *testing.T) {
