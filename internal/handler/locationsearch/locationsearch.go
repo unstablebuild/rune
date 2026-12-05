@@ -33,7 +33,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
-	sdkhandler "github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/debug"
@@ -138,16 +137,11 @@ const (
 // pane and implements browserapi.Floating so it can be installed
 // directly via WindowManager.Floating.
 type Handler struct {
-	inner finder.RedispatchHandler
-	// innerSpan wraps inner with horizontal padding so the
-	// preview, separator and search bar all share the same
-	// horizontal margin, and so the rightmost cell of the search
-	// bar row is free for the scan-progress animation.
-	innerSpan *sdkhandler.Span
-	fs        workspaceapi.FileSystem
-	parser    syntaxapi.Parser
-	schedule  func(func()) bool
-	log       *slog.Logger
+	inner    finder.RedispatchHandler
+	fs       workspaceapi.FileSystem
+	parser   syntaxapi.Parser
+	schedule func(func()) bool
+	log      *slog.Logger
 
 	cfg Config
 
@@ -179,7 +173,7 @@ type Handler struct {
 	// goroutine is still streaming results. While true, Draw
 	// renders a scan-progress component.Animation in the
 	// rightmost cell of the search-bar row, which sits inside
-	// the horizontal padding reserved by innerSpan and so does
+	// the horizontal padding the inner finder keeps and so does
 	// not collide with the inner finder's match counter. Once
 	// the inner ScanDone channel closes the watcher goroutine
 	// flips scanRunning to false and closes the animation.
@@ -254,10 +248,6 @@ func New(
 		return nil, err
 	}
 	h.inner = rh
-	h.innerSpan = sdkhandler.NewSpan(rh, component.SpanConfig{
-		PadHorizontal:    spanHorizontalPad,
-		ContentAlignment: component.AlignmentCentered,
-	})
 	h.startScanSpinner(clients.Interrupter)
 	return h, nil
 }
@@ -270,7 +260,7 @@ func (h *Handler) Resize(w, height int) {
 	h.previewH = clampPreviewHeight(h.cfg.PreviewContextLines,
 		height-1-h.cfg.SeparatorHeight-h.statusH)
 	h.listH = max(1, height-h.previewH-h.cfg.SeparatorHeight-h.statusH)
-	h.innerSpan.Resize(w, h.listH)
+	h.inner.Resize(w, h.listH)
 }
 
 // Draw refreshes the preview from the focused selection then renders
@@ -297,7 +287,7 @@ func (h *Handler) Draw(w term.Writer) {
 		Width:  h.innerW,
 		Height: h.listH,
 	}
-	h.innerSpan.Draw(innerWriter)
+	h.inner.Draw(innerWriter)
 	if h.scanRunning.Load() && h.scanAnim != nil &&
 		h.innerW > scanSpinnerWidth {
 		spinnerWriter := &component.VirtualWriter{
@@ -317,18 +307,18 @@ func (h *Handler) Draw(w term.Writer) {
 
 // Handle delegates events to the inner fuzzy-search handler.
 func (h *Handler) Handle(ev term.Event) (exit, handled bool) {
-	return h.innerSpan.Handle(ev)
+	return h.inner.Handle(ev)
 }
 
 // Cursor returns the cursor position from the inner search input.
 func (h *Handler) Cursor() (term.Coordinates, term.CursorStyle, bool) {
-	c, style, show := h.innerSpan.Cursor()
+	c, style, show := h.inner.Cursor()
 	c.Y += h.previewH + h.cfg.SeparatorHeight
 	return c, style, show
 }
 
 // Selection returns the currently focused list entry.
-func (h *Handler) Selection() (string, bool) { return h.innerSpan.Selection() }
+func (h *Handler) Selection() (string, bool) { return h.inner.Selection() }
 
 // Close releases the inner finder. The window is left to its owner,
 // since it may already show other content.
@@ -384,13 +374,11 @@ const scanSpinnerFPS = 10
 // component.ProgressAnimationFrames are 1 cell wide.
 const scanSpinnerWidth = 1
 
-// spanHorizontalPad is the total horizontal padding added by
-// innerSpan around the inner finder. With ContentAlignment
-// AlignmentCentered this is split evenly so the inner finder
-// is offset by spanHorizontalPad/2 cells from the left and right
-// edges. The right-edge padding is also where the scan-progress
-// animation is drawn during scanning.
-const spanHorizontalPad = 2
+// spanHorizontalPad is the inner finder's horizontal padding, which
+// the preview and separator share so all rows keep the same margins.
+// The right-edge padding is also where the scan-progress animation is
+// drawn during scanning.
+const spanHorizontalPad = finder.PadHorizontal
 
 // statusBarHeight is the height of the status bar under the list.
 const statusBarHeight = 1
