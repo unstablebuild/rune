@@ -183,6 +183,7 @@ var (
 		extensionapi.PermissionLSP,
 		extensionapi.PermissionLLM,
 		extensionapi.PermissionSearch,
+		extensionapi.PermissionDebugger,
 	}
 )
 

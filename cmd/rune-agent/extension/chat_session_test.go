@@ -17,6 +17,7 @@
 package extension
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
+	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
@@ -547,6 +549,32 @@ func TestChatSessionLastIdleViewClosesWithoutStatus(t *testing.T) {
 
 	assert.Equal(t, before, len(wm.tabStatuses()),
 		"the outcome the tab showed is not listed again for a chat that ended")
+}
+
+func TestChatSessionEndClosesDebugger(t *testing.T) {
+	svc := llmtest.New(sessionTestModels, llmtest.Response{Chunks: []string{"Hi there."}})
+	h, _ := newChatTestHandler(t, svc, newMemDialogueStore())
+	dbg := &fakeDebugger{}
+	h.hostConfig = debuggerHostConfig(map[string]any{"go": map[string]any{"command": "dlv dap --listen={addr}"}})
+	h.newDebugger = func(context.Context) debugapi.Debugger { return dbg }
+	c, err := h.newChat(textapi.Command{Name: commandChat, Args: []string{sessionTestID}}, workspaceapi.URI{})
+	require.NoError(t, err)
+	s, ok := h.runningChat(sessionTestID)
+	require.True(t, ok)
+	require.NotNil(t, s.debugger)
+
+	res := s.debugger.Execute(agent.WithPrompter(t.Context(), allowPrompter{}),
+		`{"command":["launch","go","./app"],"yield_time_ms":250}`)
+	require.False(t, res.IsError, res.Content)
+	assert.Contains(t, res.Content, "state: starting")
+
+	require.NoError(t, c.content.Close())
+	awaitClosed(t, s)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		calls, closed := dbg.state()
+		assert.Equal(c, []string{"CreateSession go", "Disconnect s1"}, calls, "the chat's debug session ends")
+		assert.True(c, closed, "the chat's debugger client is closed")
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 // openPreview opens a preview of the chat c shows, as the host's status

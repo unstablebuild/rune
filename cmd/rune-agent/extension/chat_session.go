@@ -71,6 +71,7 @@ type chatSession struct {
 	commands   *commandAdapter
 	webBrowser *agentools.WebBrowser
 	runeGUI    *agentools.RuneGUI
+	debugger   *agentools.Debugger
 
 	// tx carries what the agent loop shows to the log.
 	tx chan dialoguetui.MessageEvent
@@ -630,6 +631,9 @@ func (s *chatSession) finish(reason string) {
 	}
 	if s.runeGUI != nil {
 		s.runeGUI.Close()
+	}
+	if s.debugger != nil {
+		s.debugger.Close()
 	}
 	// Purely observational; no result fields are honored.
 	s.h.hookRunner.Run(s.h.ctx, hooks.Payload{

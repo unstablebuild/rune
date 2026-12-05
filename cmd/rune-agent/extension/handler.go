@@ -48,6 +48,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
@@ -364,6 +365,8 @@ func newCommandEventHandler(
 	ret.hookRunner = hooks.NewRunner(hooksCfg, executor, noti, cwd.Path())
 
 	hostConfig := w.Config(ctx)
+	ret.hostConfig = w.Config
+	ret.newDebugger = w.Debugger
 	ret.clip = text.NewSystemClipboard()
 	ret.cfg = dialoguetui.ReadConfig(pconfig, hostConfig, ret.clip, noti)
 	ret.cfg.MarkdownConfig.Parser = w.Parser(ctx)
@@ -663,6 +666,10 @@ type aiEditorHandler struct {
 	executor       workspaceapi.Executor
 	git            vctrl.Service
 	gitID          gitIdentity
+	// hostConfig fetches the IDE's configuration, whose debugger block
+	// lists the languages with a debug adapter.
+	hostConfig  func(context.Context) config.Config
+	newDebugger func(context.Context) debugapi.Debugger
 
 	auditStore *audit.Store
 
@@ -1724,6 +1731,10 @@ func (h *aiEditorHandler) startChat(
 	if s.runeGUI != nil {
 		allTools = append(allTools, s.runeGUI)
 	}
+	s.debugger = h.debuggerTool(d.ID)
+	if s.debugger != nil {
+		allTools = append(allTools, s.debugger)
+	}
 	chatRegistry := agent.NewRegistry(allTools...)
 	chatRegistry.AddOverrides(h.toolRegistry.Overrides())
 	adapter.modelToolsFn = func(svc llmapi.Service, model llmapi.ModelEntry) {
@@ -1846,6 +1857,48 @@ func (h *aiEditorHandler) runeGUI(dialogueID string) *agentools.RuneGUI {
 	}
 	return agentools.NewRuneGUI(workspaceExec, bin, filepath.Join(h.userDataDir, "rune-gui"),
 		h.userDataDir, workspace, dialogueID)
+}
+
+// debuggerTool returns the debugger tool for the chat dialogueID, or nil
+// when the IDE has no debug adapter configured. It reads the IDE's
+// configuration on every call so a newly configured language takes
+// effect in the next chat.
+func (h *aiEditorHandler) debuggerTool(dialogueID string) *agentools.Debugger {
+	if h.newDebugger == nil || h.hostConfig == nil {
+		return nil
+	}
+	langs := debuggerLanguages(h.hostConfig(h.ctx))
+	if len(langs) == 0 {
+		return nil
+	}
+	// The client lives as long as the handler, not the chat: a chat's
+	// context ends before its tools close, and closing the tool ends
+	// the chat's debug sessions through the client.
+	return agentools.NewDebugger(h.newDebugger(h.ctx), h.fs, h.cwd, langs, dialogueID)
+}
+
+// debuggerLanguages returns the languages of cfg's debugger block that
+// have an adapter command, the ones the IDE starts adapters for.
+func debuggerLanguages(cfg config.Config) []string {
+	dbg, err := cfg.GetConfig("debugger")
+	if err != nil {
+		if !errors.Is(err, config.ErrNotFound) {
+			slog.Debug("debugger tool unavailable", "error", err)
+		}
+		return nil
+	}
+	var langs []string
+	dbg.Iterate(func(lang string, _ any) {
+		entry, err := dbg.GetConfig(lang)
+		if err != nil {
+			return
+		}
+		if command, err := entry.GetString("command"); err == nil && command != "" {
+			langs = append(langs, lang)
+		}
+	})
+	slices.Sort(langs)
+	return langs
 }
 
 func (h *aiEditorHandler) registerImageGen(registry *agent.Registry, svc llmapi.Service, model llmapi.ModelEntry) {

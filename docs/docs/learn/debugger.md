@@ -214,8 +214,41 @@ into:
 Most subcommands run only inside the console; `set-breakpoint` and `jump`
 also work from the command prompt because they act on the editor cursor.
 
+## Debugging with Rune Agent
+
+[Rune Agent](../agent/intro.md) can use the same debug adapters to track
+down a bug for you. When the `debugger` block configures at least one
+language, as installing the `go` package does, every new chat gets a
+`debugger` tool: the agent sets breakpoints, runs the program or a test,
+and reads the variables and the call stack where it stops, much as you
+would from the console.
+
+Before the agent starts a program or attaches to one, Rune asks you to
+approve it and shows the program, its arguments, its environment and any
+adapter arguments. The debug adapter starts programs directly, not through
+the shell, so this is the only check they go through. **Allow in this
+chat** lets the agent run the same program again, with other arguments,
+without asking; a different program, environment or adapter arguments
+asks again.
+
+The agent's sessions are its own: they don't show in the editor gutter or
+the console, and they end when the chat does. Each chat, and each
+sub-agent in it, has one session at a time and its own breakpoints.
+
+To debug a Go test, the agent passes Delve's arguments with `--set`, so
+you can simply ask for it, for example "debug TestSum in ./internal/sum
+and find out why it fails". The tool call looks like:
+
+```
+["launch", "go", "--set", "mode=test", "--", "./internal/sum", "-test.run", "^TestSum$"]
+```
+
+A language you configure while a chat is open is available from the next
+chat on.
+
 ## See also
 
 - [Rune Console](./console.md): where the `debugger` command lives.
 - [Command Prompt](./command-prompt.md): for `debugger set-breakpoint` and `debugger jump`.
 - [Supported languages](../languages/supported.md): where debugging is available.
+- [Rune Agent](../agent/intro.md): the AI assistant that can drive the debugger.

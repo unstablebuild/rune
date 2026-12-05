@@ -41,10 +41,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/go-dap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
@@ -3725,6 +3727,138 @@ func TestHandlerRuneGUI(t *testing.T) {
 			target, err := os.Readlink(filepath.Join(h.userDataDir, "rune-gui", "rune-chat-1", "hud"))
 			require.NoError(t, err)
 			assert.Equal(t, filepath.Join(h.userDataDir, "hud"), target, "the instance shares the user's HUD")
+		})
+	}
+}
+
+// fakeDebugger is a debug adapter whose sessions never start the
+// program. It records the requests that end sessions and whether the
+// client was closed. Methods it does not implement panic through the
+// nil embedded interface.
+type fakeDebugger struct {
+	debugapi.Debugger
+
+	mu     sync.Mutex
+	subs   map[string]debugapi.EventSubscriber
+	calls  []string
+	closed bool
+}
+
+func (f *fakeDebugger) CreateSession(
+	_ context.Context, lang string, _ debugapi.ClientCapabilities, sub debugapi.EventSubscriber,
+) (string, *dap.Capabilities, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.subs == nil {
+		f.subs = make(map[string]debugapi.EventSubscriber)
+	}
+	id := fmt.Sprintf("s%d", len(f.subs)+1)
+	f.subs[id] = sub
+	f.calls = append(f.calls, "CreateSession "+lang)
+	return id, &dap.Capabilities{}, nil
+}
+
+func (f *fakeDebugger) Launch(context.Context, string, debugapi.LaunchRequestArguments) error {
+	return nil
+}
+
+func (f *fakeDebugger) Disconnect(_ context.Context, id string, _ *dap.DisconnectArguments) error {
+	f.mu.Lock()
+	sub := f.subs[id]
+	f.calls = append(f.calls, "Disconnect "+id)
+	f.mu.Unlock()
+	sub.OnClose("disconnected")
+	return nil
+}
+
+func (f *fakeDebugger) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+
+func (f *fakeDebugger) state() ([]string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls), f.closed
+}
+
+// allowPrompter allows whatever it is asked.
+type allowPrompter struct{}
+
+func (allowPrompter) Prompt(context.Context, agent.PromptRequest) (agent.PromptResponse, error) {
+	return agent.PromptResponse{Values: []string{"once"}}, nil
+}
+
+func debuggerHostConfig(langs map[string]any) func(context.Context) config.Config {
+	return func(context.Context) config.Config {
+		return config.MapConfig(map[string]any{"debugger": langs})
+	}
+}
+
+func TestHandlerDebuggerTool(t *testing.T) {
+	tests := []struct {
+		name       string
+		hostConfig func(context.Context) config.Config
+		noFactory  bool
+		want       string
+	}{
+		{
+			name: "configured languages",
+			hostConfig: debuggerHostConfig(map[string]any{
+				"python":    map[string]any{"command": "python -m debugpy.adapter"},
+				"go":        map[string]any{"command": "dlv dap --listen={addr}", "adapter_id": "dlv-dap"},
+				"cobol":     map[string]any{"adapter_id": "cobol"},
+				"not-a-map": "dlv",
+			}),
+			want: "Configured languages: go, python.",
+		},
+		{
+			name: "no debugger block",
+			hostConfig: func(context.Context) config.Config {
+				return config.MapConfig(map[string]any{})
+			},
+		},
+		{
+			name:       "no language with a command",
+			hostConfig: debuggerHostConfig(map[string]any{"go": map[string]any{"adapter_id": "dlv-dap"}}),
+		},
+		{
+			name: "config unavailable",
+			hostConfig: func(context.Context) config.Config {
+				return config.ErrConfig(errors.New("fetch config: unavailable"))
+			},
+		},
+		{
+			name:       "no debugger",
+			hostConfig: debuggerHostConfig(map[string]any{"go": map[string]any{"command": "dlv dap"}}),
+			noFactory:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var clients int
+			h := &aiEditorHandler{ctx: context.Background(), cwd: dirURI("/workspace"), fs: nopFileSystem{},
+				hostConfig: tt.hostConfig}
+			if !tt.noFactory {
+				h.newDebugger = func(context.Context) debugapi.Debugger {
+					clients++
+					return &fakeDebugger{}
+				}
+			}
+
+			tool := h.debuggerTool("chat-1")
+
+			if tt.want == "" {
+				assert.Nil(t, tool)
+				assert.Zero(t, clients, "no debugger client without a tool")
+				return
+			}
+			require.NotNil(t, tool)
+			defer tool.Close()
+			assert.Equal(t, 1, clients)
+			assert.Contains(t, tool.Definition().Function.Description, tt.want)
 		})
 	}
 }

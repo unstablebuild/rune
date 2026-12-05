@@ -81,6 +81,14 @@ sub-agents let it spawn scoped, parallel workers such as `explore` and
 and authored, and [Sub-agents](./sub-agents.md) for building your own
 sub-agents with a restricted set of tools.
 
+## Debugging
+
+When a debug adapter is configured, the agent can run a program or a test
+under the [debugger](../learn/debugger.md) to see what it does at runtime:
+it stops at a line, reads variables and the call stack, and steps through
+the code, once you approve starting the program. See
+[Debugging with Rune Agent](../learn/debugger.md#debugging-with-rune-agent).
+
 ## Memory
 
 We are building a cutting-edge memory system for Rune Agent that lets it
