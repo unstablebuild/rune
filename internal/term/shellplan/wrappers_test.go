@@ -119,7 +119,7 @@ func TestGitScope(t *testing.T) {
 func TestDangerousEnv(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"PATH", "LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+	for _, name := range []string{"PATH", "CDPATH", "LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
 		"BASH_FUNC_ls%%", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "PS4", "NODE_OPTIONS"} {
 		assert.True(t, dangerousEnv(name), name)
 	}

@@ -23,6 +23,7 @@ package shellplan
 import (
 	"cmp"
 	"maps"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -34,6 +35,10 @@ import (
 
 // maxScriptDepth bounds how deep shells nested in scripts are followed.
 const maxScriptDepth = 8
+
+// scriptChangesDir is the Dir of the programs that may run after a change
+// of directory the planner does not follow.
+const scriptChangesDir = "the script changes directory"
 
 // shellWord is a word of a command. text is its value after quote
 // removal when lit, and its source otherwise.
@@ -104,10 +109,15 @@ type Program struct {
 	// StdPATH reports that the program is looked up in the standard
 	// PATH (command -p).
 	StdPATH bool
-	// Dir tells which other directory than the command's the program
-	// runs in, where names relative to the directory are not known, or
-	// is "".
+	// Dir tells why the directory the program runs in is not known
+	// before the command runs, so that names relative to it are not
+	// known either, or is "".
 	Dir string
+	// Chdir is the directory the program runs in when Dir is "",
+	// relative to the command's: "" for the command's own, or the
+	// subdirectory below it that the scripts change to. Its parts may be
+	// symbolic links, which a name relative to it then climbs out of.
+	Chdir string
 	// First reports that the program runs before anything else the
 	// command runs, which therefore cannot have created it.
 	First bool
@@ -122,10 +132,6 @@ type Plan struct {
 	// so that only the exact command can be judged. Reason says why.
 	Opaque bool
 	Reason string
-	// DirChanged reports that the command changes its directory before
-	// it runs some program, so names relative to the directory are not
-	// known.
-	DirChanged bool
 	// Deletes are the recursive deletions the command runs, of those the
 	// planner follows.
 	Deletes []RecursiveDelete
@@ -195,6 +201,32 @@ type planner struct {
 	// startEnv names the variables the command sets in the environment it
 	// starts with.
 	startEnv []string
+	// cwd is where the programs added run, unless dir tells otherwise.
+	cwd workdir
+	// stmtDirs are where statements of the script being planned run: its
+	// own statements and the commands of their && lists.
+	stmtDirs map[*syntax.Stmt]workdir
+	// cds are the cd statements of the script being planned that cwd
+	// follows.
+	cds map[*syntax.Stmt]bool
+	// dirLost reports a change of directory that cwd does not follow, so
+	// that no program of the command runs in a directory known.
+	dirLost bool
+	// followedCd reports that cwd followed a cd.
+	followedCd bool
+	// cdRedefined reports that a script declares a function named cd,
+	// which a cd may run instead of the builtin.
+	cdRedefined bool
+	// inFuncs index the programs in functions, which run in the directory
+	// they are called from.
+	inFuncs []int
+}
+
+// workdir is the directory a statement runs in: rel, relative to the
+// command's, unless lost after a cd that may have failed.
+type workdir struct {
+	rel  string
+	lost bool
 }
 
 type callContext struct {
@@ -240,7 +272,21 @@ func Command(path string, args []string, env []string, hostEnv EnvLookup) Plan {
 	if p.arith && p.suspicious {
 		p.opaque("its arithmetic may run command substitutions hidden in strings")
 	}
+	p.settleDirs()
 	return p.plan
+}
+
+// settleDirs makes unknown the directory of the programs a change of
+// directory may have moved: every program when the planner did not
+// follow one, and those of functions when it did.
+func (p *planner) settleDirs() {
+	for i := range p.plan.Programs {
+		inv := &p.plan.Programs[i]
+		lost := p.dirLost || p.followedCd && slices.Contains(p.inFuncs, i)
+		if lost && inv.Dir == "" && !inv.TopLevel {
+			inv.Dir, inv.Chdir = scriptChangesDir, ""
+		}
+	}
 }
 
 func (p *planner) opaque(reason string) {
@@ -269,7 +315,17 @@ func (p *planner) dangerous(name string) bool {
 }
 
 func (p *planner) add(inv Program) int {
-	inv.Dir = p.dir
+	switch {
+	case p.dir != "":
+		inv.Dir = p.dir
+	case p.cwd.lost:
+		inv.Dir = scriptChangesDir
+	default:
+		inv.Chdir = p.cwd.rel
+	}
+	if p.inFunc() {
+		p.inFuncs = append(p.inFuncs, len(p.plan.Programs))
+	}
 	p.plan.Programs = append(p.plan.Programs, inv)
 	return len(p.plan.Programs) - 1
 }
@@ -358,7 +414,7 @@ func (p *planner) builtin(name string, args []shellWord, c callContext) bool {
 		return true
 	}
 	if b.dir[name] {
-		p.plan.DirChanged = true
+		p.dirLost = true
 	}
 	if b.arith[name] && p.evaluates(name, args) {
 		p.arith = true
@@ -943,13 +999,15 @@ func (p *planner) script(src string, lang syntax.LangVariant, shell int, first b
 	}
 	outer, outerFirst := p.funcs, p.firstStmt
 	outerVars, outerStraight := p.vars, p.straight
-	outerLang := p.lang
+	outerLang, outerCwd := p.lang, p.cwd
+	outerDirs, outerCds := p.stmtDirs, p.cds
 	p.lang = lang
 	p.funcs = map[string]bool{}
 	p.firstStmt = nil
 	if first && len(file.Stmts) > 0 && runsFirst(file.Stmts[0], lang) {
 		p.firstStmt = file.Stmts[0]
 	}
+	p.stmtDirs, p.cds = p.followDirs(file)
 	// A shell gets the variables of the script that starts it only when
 	// they are exported, which vars does not follow.
 	p.vars = map[string]*string{}
@@ -967,7 +1025,8 @@ func (p *planner) script(src string, lang syntax.LangVariant, shell int, first b
 	defer func() {
 		p.funcs, p.firstStmt = outer, outerFirst
 		p.vars, p.straight = outerVars, outerStraight
-		p.lang = outerLang
+		p.lang, p.cwd = outerLang, outerCwd
+		p.stmtDirs, p.cds = outerDirs, outerCds
 		p.depth--
 	}()
 	syntax.Walk(file, func(n syntax.Node) bool {
@@ -984,10 +1043,114 @@ func (p *planner) script(src string, lang syntax.LangVariant, shell int, first b
 	})
 }
 
+// followDirs returns where the statements of file, a script that starts
+// in cwd, run as far as their cds tell, and the cds it follows: those into
+// a subdirectory named literally that start a statement or a command of
+// its && list.
+func (p *planner) followDirs(file *syntax.File) (map[*syntax.Stmt]workdir, map[*syntax.Stmt]bool) {
+	p.cdRedefined = p.cdRedefined || redefinesCd(file)
+	follow := !p.cdRedefined && !p.cdpathSet()
+	dirs, cds := map[*syntax.Stmt]workdir{}, map[*syntax.Stmt]bool{}
+	cur := p.cwd
+	for _, s := range file.Stmts {
+		dirs[s] = cur
+		changed := false
+		for _, cmd := range andList(s) {
+			dirs[cmd] = cur
+			sub, ok := followedCd(cmd, p.lang)
+			if !follow || !ok {
+				continue
+			}
+			cds[cmd], changed = true, true
+			if !cur.lost {
+				cur.rel = joinDir(cur.rel, sub)
+			}
+		}
+		if changed {
+			// A cd that fails stops its && list only, so what follows may
+			// run in either directory.
+			cur = workdir{lost: true}
+		}
+	}
+	return dirs, cds
+}
+
+// cdpathSet reports that the command starts with a CDPATH, which cd
+// searches before the directory it runs in. An environment Rune cannot
+// see is the user's, trusted like their startup files.
+func (p *planner) cdpathSet() bool {
+	if p.env == nil {
+		return false
+	}
+	v, set, known := p.env("CDPATH")
+	return known && set && v != ""
+}
+
+// redefinesCd reports whether file declares a function named cd.
+func redefinesCd(file *syntax.File) bool {
+	found := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		if f, ok := n.(*syntax.FuncDecl); ok {
+			for _, name := range append([]*syntax.Lit{f.Name}, f.Names...) {
+				found = found || name != nil && name.Value == "cd"
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// andList returns the commands of the && list s, each of which runs only
+// when those before it succeed, or s alone when it is no such list.
+func andList(s *syntax.Stmt) []*syntax.Stmt {
+	b, ok := s.Cmd.(*syntax.BinaryCmd)
+	if !ok || b.Op != syntax.AndStmt || s.Negated || len(s.Redirs) > 0 {
+		return []*syntax.Stmt{s}
+	}
+	return append(andList(b.X), b.Y)
+}
+
+// followedCd returns the directory s changes to when it is a cd the
+// planner follows: one into a subdirectory named literally, whose
+// failure stops the && list it is in.
+func followedCd(s *syntax.Stmt, lang syntax.LangVariant) (string, bool) {
+	call, ok := s.Cmd.(*syntax.CallExpr)
+	if !ok || s.Negated || s.Background || s.Coprocess || len(call.Args) != 2 {
+		return "", false
+	}
+	name, dir := wordOf(call.Args[0], lang), wordOf(call.Args[1], lang)
+	if !name.lit || name.text != "cd" || !dir.lit || !isSubdir(dir.text) {
+		return "", false
+	}
+	return dir.text, true
+}
+
+// isSubdir reports whether cd dir changes to a subdirectory: dir is
+// relative, climbs no "..", and is no option, entry of the directory
+// stack or name a shell expands.
+func isSubdir(dir string) bool {
+	return dir != "" && !strings.ContainsAny(dir[:1], "/-+~=") &&
+		!slices.Contains(strings.Split(dir, "/"), "..")
+}
+
+func joinDir(rel, sub string) string {
+	if d := path.Join(rel, sub); d != "." {
+		return d
+	}
+	return ""
+}
+
 func (p *planner) visit(n syntax.Node, shell int) {
 	switch n := n.(type) {
 	case *syntax.Stmt:
+		if d, ok := p.stmtDirs[n]; ok {
+			p.cwd = d
+		}
 		p.assign(n)
+		if p.cds[n] {
+			p.followedCd = true
+			return
+		}
 		call, ok := n.Cmd.(*syntax.CallExpr)
 		if p.zsh() && len(n.Redirs) > 0 && (n.Cmd == nil || ok && len(call.Args) == 0) &&
 			!p.readsFile(n) {
