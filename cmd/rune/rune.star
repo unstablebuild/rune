@@ -678,6 +678,7 @@ config = {
             "string":               attr(fg = "magenta"),
             "escape":               attr(fg = "default"),
             "number":               attr(fg = "red"),
+            "boolean":              attr(fg = "red"),
             "constant.builtin":     attr(fg = "default"),
             "comment":              attr(fg = "blue"),
             "tag":                  attr(fg = "cyan"),

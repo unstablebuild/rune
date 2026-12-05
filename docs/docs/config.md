@@ -369,7 +369,7 @@ config](https://github.com/unstablebuild/rune/tree/main/cmd/rune/rune.star).
         fg: silver
         flags: italic
       # function, function.builtin, function.method, type, property, 
-      # variable, operator, keyword, string, escape, number, 
+      # variable, operator, keyword, string, escape, number, boolean,
       # constant.builtin, comment, markup.heading, markup.raw, 
       # markup.raw.delimiter, markup.link, markup.link.url,
       # markup.link.label, markup.link.text, markup.list,
