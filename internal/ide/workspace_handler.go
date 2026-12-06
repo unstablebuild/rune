@@ -44,6 +44,7 @@ import (
 	"github.com/unstablebuild/blue/release"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/pkgapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
@@ -81,6 +82,7 @@ import (
 	"unstable.build/rune/internal/ide/console/pkgconsole"
 	"unstable.build/rune/internal/ide/console/searchconsole"
 	"unstable.build/rune/internal/ide/defsearch"
+	"unstable.build/rune/internal/ide/fuzzysearch"
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
@@ -98,6 +100,7 @@ import (
 	"unstable.build/rune/internal/ide/idescavenger"
 	"unstable.build/rune/internal/ide/idestatus"
 	"unstable.build/rune/internal/ide/idetask"
+	"unstable.build/rune/internal/ide/keymeta"
 	"unstable.build/rune/internal/ide/regexsearch"
 	"unstable.build/rune/internal/ide/semanticsearch"
 	"unstable.build/rune/internal/ide/syntax/multitree"
@@ -1673,9 +1676,19 @@ func (h *workspaceManagerHandler) extensionReady(
 	return runner.WaitReady(ctx, id) == nil
 }
 
+// retiredExtensions are the extensions whose commands Rune now provides
+// itself. A user may still have their packages installed, so their
+// entries keep a path; started, they would fail to register commands
+// that are already registered.
+var retiredExtensions = map[string]bool{"fuzzy_search": true}
+
 // extensionRunArgs returns an empty path for an entry that only configures
-// an extension, which the package that installs it gives a path.
+// an extension, which the package that installs it gives a path, and for
+// a retired extension.
 func extensionRunArgs(p extensionConfig) (string, config.Config) {
+	if retiredExtensions[p.id] {
+		return "", config.MapConfig(make(map[string]any))
+	}
 	path, _ := p.path()
 	pconfig, ok := p.config()
 	if !ok {
@@ -2790,6 +2803,44 @@ func (h *workspaceManagerHandler) subscribeSearchDefs(
 	}
 }
 
+// subscribeFuzzySearch registers the searchfile, searchtext and searchast
+// commands of ex. Their finders read their options from cfg as they open,
+// so a config reload applies to the next one.
+func (h *workspaceManagerHandler) subscribeFuzzySearch(
+	ex *ex, apibrowser browserapi.Browser, apieditor textapi.Editor,
+	notifications browserapi.Notifications, pkgs pkgapi.Manager,
+	parser syntaxapi.Parser, cfg *extension.LiveConfig,
+) {
+	ignore, err := vctrl.LoadGitignore(ex.workspace)
+	if err != nil {
+		ex.log(log.WarnLevel, "fuzzy search: load gitignore: %v", err)
+		ignore = vctrl.NopMatcher(false)
+	}
+	live := func() ideConfig { return ideConfig{cfg: cfg.Config(), errors: map[string]error{}} }
+	fcfg := fuzzysearch.Config{
+		Clients: finder.Clients{
+			Storage:        storageapi.WithPartition(h.extensionsStorage, fuzzysearch.PartitionName),
+			ResourceOpener: apibrowser,
+			WindowManager:  apibrowser,
+			Interrupter:    apibrowser,
+			Notifications:  notifications,
+			Editor:         apieditor,
+			FileSystem:     ex.workspace,
+			Executor:       workspaceExecutorAdapter{e: ex.executor},
+			IgnoreMatcher:  ignore,
+		},
+		Packages: pkgs,
+		Parser:   parser,
+		Options:  func(key string) config.Config { return live().fuzzySearchOptions(key) },
+		Meta:     func() keymeta.Meta { return live().metaKey() },
+	}
+	for _, man := range fuzzysearch.Manuals() {
+		if err := ex.editorObserver.SubscribeCommand(man, fuzzysearch.New(man.Name, fcfg)); err != nil {
+			log.Errorf("subscribe %s command: %v", man.Name, err)
+		}
+	}
+}
+
 // isUserConfig reports whether filename in the workspace uri is the user's
 // own config file, as when the workspace is the home directory: it already
 // applied as the user config, so it needs no trust.
@@ -3340,6 +3391,8 @@ func (h *workspaceManagerHandler) buildExtensions(
 		if err := ex.editorObserver.SubscribeCommand(semanticsearch.Manual(), searchHandler); err != nil {
 			log.Errorf("subscribe %s command: %v", semanticsearch.Name, err)
 		}
+		h.subscribeFuzzySearch(ex, apibrowser, apieditor, notifications,
+			extensionPackages{pkgs: pkgs}, parser, extensionConfig)
 	}
 
 	// Register the top-level `pkg` REPL command for package management.

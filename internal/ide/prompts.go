@@ -30,6 +30,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/ide/defsearch"
+	"unstable.build/rune/internal/ide/fuzzysearch"
 	"unstable.build/rune/internal/ide/idehistory"
 	"unstable.build/rune/internal/ide/idetask"
 	"unstable.build/rune/internal/ide/regexsearch"
@@ -598,8 +599,6 @@ func commandProvider(cmd string) (extensionPackage, bool) {
 	switch cmd {
 	case "agent", "?":
 		return extensionPackage{id: "rune-agent", pkg: "rune-agent"}, true
-	case "searchfile", "searchtext", "searchast":
-		return extensionPackage{id: "fuzzy_search", pkg: "fuzzy-search"}, true
 	}
 	return extensionPackage{}, false
 }
@@ -616,6 +615,7 @@ func (e *ex) markHome() {
 		"chatclear", "chatcompact", "chatfork", "chatexport", "chatlog",
 		semanticsearch.Name, regexsearch.Name,
 		defsearch.FuncName, defsearch.VarName, defsearch.TypeName,
+		fuzzysearch.FileName, fuzzysearch.TextName, fuzzysearch.ASTName,
 	} {
 		e.config.CommandFallbacks[cmd] = e
 	}

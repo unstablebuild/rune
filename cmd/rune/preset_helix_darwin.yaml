@@ -147,6 +147,8 @@ command:
     "<space>s": "echo {prompt}jumptoast<space>locals.scm<space>local.definition.method|local.definition.function<space>"
     "<space>t": "echo {prompt}jumptoast<space>locals.scm<space>local.definition.type<space>"
     "<space>v": "echo {prompt}jumptoast<space>locals.scm<space>local.definition.var<space>"
+    "<meta-p>": searchfile
+    "<meta-\\\\>": searchtext
     "<alt-shift-f>": searchfunc
     "<alt-shift-v>": searchvar
     "<alt-shift-s>": searchtype

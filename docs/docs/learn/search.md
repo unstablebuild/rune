@@ -129,6 +129,32 @@ files by name across the workspace and press `<enter>` to open the match.
 `searchtext` (<KeyBinding command="searchtext" />) searches file contents across the workspace and
 presents the matches in a fuzzy picker, jumping you to the line you pick.
 
+### Fuzzy finder settings
+
+`search.file` configures the `searchfile` finder, `search.text` the
+`searchtext` finder and `search.ast` the `searchast` finder:
+
+| Key | Does |
+| --- | --- |
+| `command` | Lists the candidates with a program instead of the built-in scan, such as `rg -l ""` for files. An argument to the command overrides it for one search. |
+| `history_key` | Recalls your previous searches while the finder is open. |
+| `history` | How many searches the finder remembers. |
+| `algo` | `fuzzy`, `contains` or `equal`. |
+| `case_sensitive` | Whether the match tells upper and lower case apart. |
+| `element_attr`, `focus_element_attr`, `matched_text_attr`, `count_attr` | The colors of the results, the selected result, the matched letters and the match count. |
+
+```yaml tab
+search:
+  text:
+    command: rg --color never -n --no-heading --max-columns 500 ""
+    history_key: "<meta-r>"
+```
+
+```python tab
+config["search"]["text"]["command"] = 'rg --color never -n --no-heading --max-columns 500 ""'
+config["search"]["text"]["history_key"] = "<meta-r>"
+```
+
 ## Regular expressions
 
 `searchregex` searches every file of the workspace for a regular

@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-package extension
+package fuzzysearch
 
 import (
 	"context"
@@ -37,16 +37,15 @@ const fileHistoryDocumentID = "extension-fuzzy-file-history"
 var (
 	fileDefaultHistoryKey = term.KeyComb{Ch: 'p', Mod: term.ModCtrl}
 	cmdSearchFile         = textapi.CommandManual{
-		Name: "searchfile",
+		Name: FileName,
 		Summary: "Opens a new window to perform a fuzzy search for files in the workspace. " +
 			"Results are sorted by match score in descending order. " +
 			"Arrow keys and <ctrl-k>/<ctrl-j> scroll up and down and <enter> opens up the selected file in a new tab. " +
 			"By default, a built-in implementation is used to scan for files in the workspace, but " +
 			"for very large workspaces, a program like ripgrep or the silver searcher " +
-			"can be used by adding the corresponding 'command' key in the extension's " +
-			"configuration or passing an argument (i.e. searchFile rg -l \"\"). To scroll back to previous searches, " +
-			"<ctrl-p> can be used by default or a 'history_key' can be set in the extension's " +
-			"configuration. Ctrl-c can be used to cancel a scan in progress.",
+			"can be used by setting search.file.command " +
+			"or passing an argument (i.e. searchfile rg -l \"\"). To scroll back to previous searches, " +
+			"press search.file.history_key. Ctrl-c can be used to cancel a scan in progress.",
 		Synopsis: "[<command>]",
 	}
 )
@@ -65,8 +64,8 @@ func fileResource(workspace workspaceapi.FileSystem, file string) (
 }
 
 func newFileHandler(
-	ctx context.Context, cmd textapi.Command,
-	clients finder.Clients, invokeWindow browserapi.Window, c config.Config,
+	ctx context.Context, cmd textapi.Command, cfg Config,
+	invokeWindow browserapi.Window, c config.Config,
 ) (finder.RedispatchHandler, error) {
 	cmdStr, err := c.GetString("command")
 	if err != nil {
@@ -84,7 +83,7 @@ func newFileHandler(
 	if len(cmd.Args) != 0 {
 		cmdStr = strings.Join(cmd.Args, " ")
 	}
-	return finder.New(context.Background(), clients, invokeWindow, c,
-		historyKey, fileHistoryDocumentID, cmdStr,
+	return finder.New(context.Background(), cfg.Clients, invokeWindow, c,
+		cfg.Meta().Apply(historyKey), fileHistoryDocumentID, cmdStr,
 		workspaceListFiles, fileResource)
 }

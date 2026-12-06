@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-package extension
+package fuzzysearch
 
 import (
 	"context"
@@ -36,7 +36,7 @@ import (
 )
 
 var cmdSearchSyntax = textapi.CommandManual{
-	Name: "searchast",
+	Name: ASTName,
 	Summary: "Fuzzy search AST nodes by running the given query against all the files in " +
 		"the workspace. The first argument is the name or path of the query file to run. " +
 		"The second argument is the match capture name(s), and the last argument " +
@@ -86,9 +86,8 @@ func syntaxResource(exec workspaceapi.FileSystem, data string) (
 }
 
 func newSyntaxHandler(
-	ctx context.Context, cmd textapi.Command,
-	clients finder.Clients, invokeWindow browserapi.Window, c config.Config,
-	pkgs pkgapi.Manager, parser syntaxapi.Parser,
+	ctx context.Context, cmd textapi.Command, cfg Config,
+	invokeWindow browserapi.Window, c config.Config,
 ) (finder.RedispatchHandler, error) {
 	if len(cmd.Args) < 2 {
 		return nil, errors.New("expected at least three arguments")
@@ -97,7 +96,7 @@ func newSyntaxHandler(
 	captureNames := strings.Split(captureNameString, "|")
 	noHistoryKey := term.KeyComb{}
 
-	return finder.New(ctx, clients, invokeWindow,
+	return finder.New(ctx, cfg.Clients, invokeWindow,
 		c, noHistoryKey, "unused", "",
-		readSymbolsFunction(pkgs, parser, queryFile, captureNames), syntaxResource)
+		readSymbolsFunction(cfg.Packages, cfg.Parser, queryFile, captureNames), syntaxResource)
 }

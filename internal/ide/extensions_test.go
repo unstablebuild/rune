@@ -275,6 +275,14 @@ func TestInitExtensions(t *testing.T) {
 			extensions: map[string]any{"ext": map[string]any{"path": 42}},
 		},
 		{
+			name: "does not start an extension whose commands Rune provides",
+			extensions: map[string]any{
+				"fuzzy_search": map[string]any{"path": "/data/bin/extension_fuzzy_search"},
+				"ext":          map[string]any{"path": "ext-bin"},
+			},
+			want: map[string]started{"ext": {path: "ext-bin", config: map[string]any{}}},
+		},
+		{
 			name: "starts built-in extensions beside extensions without a path",
 			builtins: map[string]Extension{
 				"builtin": {ID: "builtin", CmdAndArgs: "builtin-bin"},

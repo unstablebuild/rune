@@ -109,6 +109,8 @@ command:
     # Rune's own commands live on one <meta> layer (Super on Linux), clear of
     # the editor and the terminal. <ctrl-meta> holds the rare variants.
     "<shift-tab>": "fexplorer"
+    "<meta-p>": "searchfile"
+    "<meta-\\\\>": "searchtext"
     "<shift-meta-;>": "history"
     "<meta-/>": "cheatsheet"
     "<meta-q>": "quit"

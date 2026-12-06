@@ -256,6 +256,34 @@ config = {
         # after the last search, e.g. "2m". Empty uses the built-in
         # default.
         "idle_timeout":        "",
+        # The fuzzy finders of `searchfile`, `searchtext` and `searchast`.
+        # `command` lists the candidates with a program instead of the
+        # built-in scan, e.g. `rg -l ""` for files; `history_key` recalls
+        # the previous searches; `algo` is fuzzy, contains or equal.
+        "file": {
+            "case_sensitive":     True,
+            "algo":               "fuzzy",
+            "history_key":        "<m-p>",
+            "history":            50000,
+            "element_attr":       attr(fg = "default", bg = "default", flags = ["dim"]),
+            "matched_text_attr":  attr(fg = "blue", bg = "default", flags = ["bold"]),
+            "count_attr":         attr(fg = "default", bg = "default"),
+            "focus_element_attr": attr(fg = "purple", bg = "default"),
+        },
+        "text": {
+            "case_sensitive":     True,
+            "algo":               "fuzzy",
+            "history_key":        "<m-\\\\>",
+            "history":            2000,
+            "element_attr":       attr(fg = "default", bg = "default", flags = ["dim"]),
+            "matched_text_attr":  attr(fg = "blue", bg = "default", flags = ["bold"]),
+            "count_attr":         attr(fg = "default", bg = "default"),
+            "focus_element_attr": attr(fg = "purple", bg = "default"),
+        },
+        "ast": {
+            "case_sensitive": True,
+            "algo":           "fuzzy",
+        },
     },
     "console": {
         "max_history": 2000,
@@ -1670,25 +1698,20 @@ if tui:
             },
             "status_bar": {"background_attr": attr(bg = "gray")},
         },
-        "extensions": {
-            "fuzzy_search": {
-                "path": "extension_fuzzy_search",
-                "config": {
-                    "file": {
-                        "history_key":         "<c-p>",
-                        "element_attr":        attr(fg = "default", bg = "#1e1e1e"),
-                        "matched_text_attr":   attr(fg = "#D34728", bg = "#1e1e1e", flags = ["bold"]),
-                        "count_attr":          attr(fg = "default", bg = "#1e1e1e"),
-                        "focus_element_attr":  attr(fg = "#c6c6c6", bg = "#1e1e1e", flags = ["bold"]),
-                    },
-                    "line": {
-                        "history_key":         "<c-\\\\>",
-                        "element_attr":        attr(fg = "default", bg = "#1e1e1e"),
-                        "matched_text_attr":   attr(fg = "#D34728", bg = "#1e1e1e", flags = ["bold", "italic"]),
-                        "count_attr":          attr(fg = "default", bg = "#1e1e1e"),
-                        "focus_element_attr":  attr(fg = "#c6c6c6", bg = "#1e1e1e", flags = ["bold"]),
-                    },
-                },
+        "search": {
+            "file": {
+                "history_key":         "<c-p>",
+                "element_attr":        attr(fg = "default", bg = "#1e1e1e"),
+                "matched_text_attr":   attr(fg = "#D34728", bg = "#1e1e1e", flags = ["bold"]),
+                "count_attr":          attr(fg = "default", bg = "#1e1e1e"),
+                "focus_element_attr":  attr(fg = "#c6c6c6", bg = "#1e1e1e", flags = ["bold"]),
+            },
+            "text": {
+                "history_key":         "<c-\\\\>",
+                "element_attr":        attr(fg = "default", bg = "#1e1e1e"),
+                "matched_text_attr":   attr(fg = "#D34728", bg = "#1e1e1e", flags = ["bold", "italic"]),
+                "count_attr":          attr(fg = "default", bg = "#1e1e1e"),
+                "focus_element_attr":  attr(fg = "#c6c6c6", bg = "#1e1e1e", flags = ["bold"]),
             },
         },
         "command": {

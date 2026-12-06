@@ -1700,45 +1700,6 @@ func TestShowFallbackPromptInstallsExtension(t *testing.T) {
 	}
 }
 
-func TestShowFallbackPromptInstallsFuzzySearch(t *testing.T) {
-	for _, command := range []string{"searchfile", "searchtext", "searchast"} {
-		t.Run(command, func(t *testing.T) {
-			workspaceURI, err := workspaceapi.ParseURI("file:///tmp/fallback-fuzzy")
-			require.NoError(t, err)
-			w := testWorkspaceWithURI{
-				testLoader: &testLoader{exitStartedCommands: true},
-				uri:        workspaceURI,
-			}
-			cfg := vte.DefaultConfig()
-			scheduler := newQueuedScheduler()
-			cfg.ScheduleNextTick = scheduler.ScheduleNextTick
-			svc := storagestub.NewInMemoryService()
-			b := newExForTestingWithStorage(t, w, svc, texttest.NopEditor(),
-				cfg, nopPublishEvent, clipboard.NewInMemory(),
-				text.WithCommandKey(testCommandKey),
-			)
-			b.mu = &sync.Mutex{}
-			b.scheduler = scheduler
-			defer b.Close()
-
-			b.ShowFallbackPrompt(context.Background(), command)
-			assert.Equal(t, 1, b.comp.Browser().FloatingWindows())
-
-			exit, handled := b.Handle(term.Event{Type: term.EventKey, Ch: 'y'})
-			assert.False(t, exit)
-			assert.True(t, handled)
-			assert.Equal(t, 0, b.comp.Browser().FloatingWindows())
-
-			var doc struct{ Items []string }
-			require.NoError(t, svc.Get(
-				context.Background(), shellHistoryDocumentID, &doc,
-			))
-			require.NotEmpty(t, doc.Items)
-			assert.Equal(t, "pkg install fuzzy-search", doc.Items[len(doc.Items)-1])
-		})
-	}
-}
-
 func TestHomeFallbackPromptDoesNotInstall(t *testing.T) {
 	commands := []string{
 		"agent", "?",

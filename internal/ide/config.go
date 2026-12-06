@@ -6086,6 +6086,23 @@ func (c ideConfig) workspaceSymbolsSearch() bool {
 	return enabled
 }
 
+// fuzzySearchOptions returns the search.<key> options of a fuzzy finder,
+// key being "file", "text" or "ast", empty when there are none.
+func (c ideConfig) fuzzySearchOptions(key string) config.Config {
+	if c.cfg == nil {
+		return config.NopConfig()
+	}
+	search, ok := c.getConfig(config.MapConfig(c.cfg), "search")
+	if !ok {
+		return config.NopConfig()
+	}
+	opts, ok := c.getConfig(search, key)
+	if !ok {
+		return config.NopConfig()
+	}
+	return opts
+}
+
 // wallpaperStyleAttr returns the workspace attributes of key named with
 // style before it, or of key when that is not set.
 func (c ideConfig) wallpaperStyleAttr(style, key string) term.Attributes {

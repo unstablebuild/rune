@@ -99,6 +99,16 @@ terminal:
 #     animation: "⠃⠅⠆⠘⠨⠰⠉⠒⠤⠑⠡⠢⠊⠌⠔⠇⠸⠎⠱⠣⠜⠪⠕⠋⠙⠓⠚⠍⠩⠥⠬⠖⠲⠦⠴⠏⠹⠧⠼⠫⠝⠮⠵⠺⠗⠞⠳⠛⠭⠶⠟⠻⠷⠾⠯⠽⠿"
 
 # ---------------------------------------------------------------------------
+# Search
+#
+# <meta-o> opens searchfile, so the file finder recalls previous searches
+# with it too.
+# ---------------------------------------------------------------------------
+search:
+  file:
+    history_key: "<meta-o>"
+
+# ---------------------------------------------------------------------------
 # Command prompt
 #
 # `key` opens the command prompt; `history_key` toggles between the command
@@ -126,6 +136,7 @@ command:
     "<meta-s>": "write"
     "<shift-meta-s>": "writeall"
     "<meta-o>": "searchfile"
+    "<meta-\\\\>": "searchtext"
     "<shift-meta-o>": "fexplorer"
     "<shift-meta-;>": "history"
     "<meta-/>": "cheatsheet"

@@ -415,9 +415,6 @@ func (e *ex) init(
 	}
 	e.config.CommandFallbacks["agent"] = e
 	e.config.CommandFallbacks["?"] = e
-	e.config.CommandFallbacks["searchfile"] = e
-	e.config.CommandFallbacks["searchtext"] = e
-	e.config.CommandFallbacks["searchast"] = e
 	e.config.OnTabIconClick = e.closeTabFromIcon
 	err = e.comp.Init(ed, m, e.config)
 	if err != nil {

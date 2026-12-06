@@ -28,7 +28,6 @@ dist_scripts=(
     "$repo_root/cmd/rune/dist.sh"
     "$repo_root/cmd/rune-agent/dist.sh"
     "$repo_root/cmd/runectl/dist.sh"
-    "$repo_root/cmd/extension_fuzzy_search/dist.sh"
 )
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/dist-with-src-XXXXXX")"

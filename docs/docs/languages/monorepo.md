@@ -100,8 +100,8 @@ guide. Its main entry points in a monorepo are:
 `searchtext` uses a built-in scanner by default. On an exceptionally
 large workspace, you can point it at an external tool like
 [ripgrep](https://github.com/BurntSushi/ripgrep) or the silver searcher
-instead, either per invocation or through the extension's `command`
-config key:
+instead, either per invocation or through the `search.text.command`
+setting:
 
 ```
 searchtext rg --color never -n --no-heading --max-columns 500 ""

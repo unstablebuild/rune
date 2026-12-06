@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-package extension
+package fuzzysearch
 
 import (
 	"context"
@@ -38,17 +38,16 @@ const lineHistoryDocumentID = "extension-fuzzy-line-history"
 var (
 	lineDefaultHistoryKey = term.KeyComb{Ch: '\\', Mod: term.ModCtrl}
 	cmdSearchText         = textapi.CommandManual{
-		Name: "searchtext",
+		Name: TextName,
 		Summary: "Opens a new window to perform a fuzzy search for file contents in the workspace. " +
 			"Results are sorted by match score in descending order. " +
 			"Arrow keys and <ctrl-k>/<ctrl-j> scroll up and down and <enter> opens up the selected file in a new tab. " +
 			"By default, a built-in implementation is used to scan for files in the workspace, but " +
 			"for very large workspaces, a program like ripgrep or the silver searcher " +
-			"can be used by adding the corresponding 'command' key in the extension's " +
-			"configuration or by passing an argument (i.e. searchText rg --color never -n --no-heading --max-columns 500 \"\"" +
+			"can be used by setting search.text.command " +
+			"or by passing an argument (i.e. searchtext rg --color never -n --no-heading --max-columns 500 \"\"" +
 			"). To scroll back to previous searches, " +
-			`<ctrl-\> can be used by default or a 'history_key' can be set in the extension's ` +
-			"configuration. Ctrl-c can be used to cancel a scan in progress.",
+			"press search.text.history_key. Ctrl-c can be used to cancel a scan in progress.",
 		Synopsis: "[<command>]",
 	}
 )
@@ -77,8 +76,8 @@ func lineResource(workspace workspaceapi.FileSystem, data string) (
 }
 
 func newLineHandler(
-	ctx context.Context, cmd textapi.Command,
-	clients finder.Clients, invokeWindow browserapi.Window, c config.Config,
+	ctx context.Context, cmd textapi.Command, cfg Config,
+	invokeWindow browserapi.Window, c config.Config,
 ) (finder.RedispatchHandler, error) {
 	cmdStr, err := c.GetString("command")
 	if err != nil {
@@ -96,6 +95,6 @@ func newLineHandler(
 	if len(cmd.Args) != 0 {
 		cmdStr = strings.Join(cmd.Args, " ")
 	}
-	return finder.New(ctx, clients, invokeWindow,
-		c, historyKey, lineHistoryDocumentID, cmdStr, readfiles, lineResource)
+	return finder.New(ctx, cfg.Clients, invokeWindow,
+		c, cfg.Meta().Apply(historyKey), lineHistoryDocumentID, cmdStr, readfiles, lineResource)
 }
