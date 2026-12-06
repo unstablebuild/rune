@@ -93,7 +93,8 @@ func cacheID(uri string) string {
 // again, caching its bytes for ttl as New does. Components that New
 // returns afterwards show what uri names now. When the fetch fails,
 // nothing stays cached for uri. A shader that does not compile without a
-// GPU fails as a picture that does not decode does.
+// GPU fails as a picture that does not decode does. The fragment of uri
+// is ignored, so the asset suits every URI of the same Resource.
 func refresh(
 	ctx context.Context, uri string, ttl time.Duration, storage storageapi.Service,
 ) (Asset, error) {
@@ -101,6 +102,7 @@ func refresh(
 	if err != nil {
 		return Asset{}, err
 	}
+	u, _ = withoutFragment(u)
 	// Bundled images are tied to the binary, not the persistent URI cache.
 	if u.Scheme == "builtin" {
 		img, err := readBuiltin(u)

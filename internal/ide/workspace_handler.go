@@ -3908,7 +3908,6 @@ func (h *workspaceManagerHandler) loadHUD(ctx context.Context, progress Progress
 			progress.Report(int64(read), int64(total), fmt.Sprintf("%d of %d images read", read, total))
 		}
 	}
-	report(0, len(specs))
 	hud.images = h.images.Refresh(ctx, specs, report)
 	return hud, nil
 }

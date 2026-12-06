@@ -525,8 +525,8 @@ github.com/unstablebuild/notify v0.10.4 h1:AStjrILfwMmW8RxnN656wtnTTAtXodVdyWdoQ
 github.com/unstablebuild/notify v0.10.4/go.mod h1:Q1U21KXundJt7qEvc4z4fFtzuDTZOTrhvCIJDZp5SBk=
 github.com/unstablebuild/pty v1.3.1 h1:GQSjqGKSOkOCu+X/F5yFUSuwp7Fi08xXn28DcuXhu/k=
 github.com/unstablebuild/pty v1.3.1/go.mod h1:BpzWw5G39oyDqoJhusXyOiTk9/bsAblSD4Js9K462Pw=
-github.com/unstablebuild/rune-go-sdk v0.30.2 h1:Q4b5W1XeQPP23KcZfwRuXyG8epyJtI69Jo+Iuz0Bemc=
-github.com/unstablebuild/rune-go-sdk v0.30.2/go.mod h1:EdlmGJky8A4aSdtCpEdf290Sxt0mk1XMQpAYXbAVsBU=
+github.com/unstablebuild/rune-go-sdk v0.30.3 h1:+JWBoj2bHAKOu823uhHXR61K6v0Qy1QAbKOXq02j45w=
+github.com/unstablebuild/rune-go-sdk v0.30.3/go.mod h1:EdlmGJky8A4aSdtCpEdf290Sxt0mk1XMQpAYXbAVsBU=
 github.com/unstablebuild/tcell/v3 v3.6.6 h1:ljrS4CiEDjoOO0EYreqU87V3PONvUETnEuLA/5wFLoU=
 github.com/unstablebuild/tcell/v3 v3.6.6/go.mod h1:nfcmtlSfOVfBq07+ZeP4vcEmBRMDgYnPV1Yo67gORvw=
 github.com/vishvananda/netns v0.0.0-20200728191858-db3c7e526aae/go.mod h1:DD4vA1DwXk04H54A1oHXtwZmA0grkVMdPxx/VGLCah0=

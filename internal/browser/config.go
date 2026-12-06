@@ -269,10 +269,11 @@ func (i TabImages) Images(g *tcomponent.FrameGraphics) *tcomponent.TabImages {
 }
 
 // PromptButtonImage names the image URIs of a button in one state, as
-// component.ButtonImage places them. An empty URI leaves its cells
-// without an image.
+// component.ButtonImage places them: Whole covers the whole button with
+// one picture, under the others. An empty URI leaves its cells without
+// an image.
 type PromptButtonImage struct {
-	Left, Middle, Right string
+	Whole, Left, Middle, Right string
 }
 
 // Empty reports whether i names no image.
@@ -280,8 +281,14 @@ func (i PromptButtonImage) Empty() bool {
 	return i == PromptButtonImage{}
 }
 
+// URIs returns every URI i names, the empty ones included.
+func (i PromptButtonImage) URIs() []string {
+	return []string{i.Whole, i.Left, i.Middle, i.Right}
+}
+
 func (i PromptButtonImage) image(g *tcomponent.FrameGraphics) component.ButtonImage {
 	return component.ButtonImage{
+		Whole:  g.Image(i.Whole),
 		Left:   g.Image(i.Left),
 		Middle: g.Image(i.Middle),
 		Right:  g.Image(i.Right),

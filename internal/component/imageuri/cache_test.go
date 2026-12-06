@@ -388,7 +388,7 @@ func TestCacheRefreshAndInstall(t *testing.T) {
 	r := c.Refresh(t.Context(), specs, func(read, total int) {
 		reads = append(reads, [2]int{read, total})
 	})
-	assert.Equal(t, [][2]int{{1, 2}, {2, 2}}, reads)
+	assert.Equal(t, [][2]int{{0, 2}, {1, 2}, {2, 2}}, reads)
 	assert.Equal(t, specs, r.Specs)
 	require.Contains(t, r.Images, keptURI)
 	assert.Equal(t, tall, r.Images[keptURI].Image.Bounds().Size())
@@ -430,6 +430,42 @@ func TestCacheRefreshReadsShadersOverwrittenInPlace(t *testing.T) {
 	c.Install(r)
 	assert.True(t, newCacheComponent(t, c, uri, time.Hour, nil).Loaded().IsZero(),
 		"nor is it held")
+}
+
+func TestCacheSharesOneFileAcrossFragments(t *testing.T) {
+	srv := newCacheServer(t)
+	srv.mu.Lock()
+	srv.bodies["/t.kage"] = []byte(kage("var Glow float"))
+	srv.mu.Unlock()
+	uri := srv.URL + "/t.kage"
+	specs := []imageuri.Spec{
+		{URI: uri + "#Glow=1", TTL: time.Hour},
+		{URI: uri + "#Hovered=1", TTL: time.Hour},
+	}
+	c := imageuri.NewCache(storagestub.NewInMemoryService())
+	program := func(uri string) *gshader.Program {
+		t.Helper()
+		comp := newCacheComponent(t, c, uri, time.Hour, nil)
+		require.NoError(t, comp.Err())
+		return comp.Loaded().Program
+	}
+
+	c.Prefetch(t.Context(), specs)
+	assert.Equal(t, int32(1), srv.requests.Load(), "the file is read once")
+	prefetched := program(uri + "#Glow=2")
+	require.NotNil(t, prefetched, "a URI that was not prefetched draws at once")
+	assert.Same(t, prefetched, program(uri))
+
+	var reads [][2]int
+	r := c.Refresh(t.Context(), specs, func(read, total int) {
+		reads = append(reads, [2]int{read, total})
+	})
+	assert.Equal(t, [][2]int{{0, 1}, {1, 1}}, reads, "and read again once")
+	assert.Equal(t, int32(2), srv.requests.Load())
+	require.Len(t, r.Images, 2)
+	assert.Same(t, r.Images[specs[0].URI].Program, r.Images[specs[1].URI].Program)
+	c.Install(r)
+	assert.Same(t, r.Images[specs[0].URI].Program, program(uri+"#Glow=3"))
 }
 
 func TestCacheInstallWinsOverLoadsInFlight(t *testing.T) {

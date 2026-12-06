@@ -48,8 +48,9 @@ type Refreshed struct {
 // Cache holds decoded images, and the programs of shader images, by URI
 // for the components it makes. A component made for an image the cache
 // holds draws it from its first frame. Components made for an image still
-// loading share one load and draw it once it lands. Safe for concurrent
-// use.
+// loading share one load and draw it once it lands. URIs that differ only
+// in their fragment share one entry, and so one read and one program.
+// Safe for concurrent use.
 type Cache struct {
 	storage storageapi.Service
 	sem     chan struct{}
@@ -98,7 +99,8 @@ func (c *Cache) Prefetch(ctx context.Context, specs []Spec) {
 			slog.Warn("imageuri: prefetch", "error", err)
 			continue
 		}
-		pending = append(pending, c.join(u, s.TTL))
+		res, _ := withoutFragment(u)
+		pending = append(pending, c.join(res, s.TTL))
 	}
 	for _, e := range pending {
 		select {
@@ -110,23 +112,42 @@ func (c *Cache) Prefetch(ctx context.Context, specs []Spec) {
 }
 
 // Refresh reads every image of specs again, dropping the bytes storage
-// holds for it, and reports each one read to report, which may be nil.
-// It leaves c as it is; Install applies the result.
+// holds for it. It reports to report, which may be nil, none read before
+// it starts and then each one read. Specs whose URIs differ only in their
+// fragment are read once, and count as one. It leaves c as it is;
+// Install applies the result.
 func (c *Cache) Refresh(
 	ctx context.Context, specs []Spec, report func(read, total int),
 ) Refreshed {
 	r := Refreshed{Specs: specs, Images: make(map[string]Asset, len(specs))}
+	byResource := make(map[string][]Spec)
+	var resources []string
+	for _, s := range specs {
+		res := Resource(s.URI)
+		if _, ok := byResource[res]; !ok {
+			resources = append(resources, res)
+		}
+		byResource[res] = append(byResource[res], s)
+	}
+	if report != nil {
+		report(0, len(resources))
+	}
 	var (
 		mu   sync.Mutex
 		read int
 		wg   sync.WaitGroup
 	)
-	for _, s := range specs {
+	for _, res := range resources {
+		group := byResource[res]
 		wg.Add(1)
 		go debug.CapturePanicReport(func() {
 			defer wg.Done()
+			ttl := group[0].TTL
+			for _, s := range group[1:] {
+				ttl = min(ttl, s.TTL)
+			}
 			c.sem <- struct{}{}
-			asset, err := refresh(ctx, s.URI, s.TTL, c.storage)
+			asset, err := refresh(ctx, res, ttl, c.storage)
 			<-c.sem
 
 			mu.Lock()
@@ -134,11 +155,13 @@ func (c *Cache) Refresh(
 			if err != nil {
 				slog.Warn("imageuri: refresh", "error", err)
 			} else {
-				r.Images[s.URI] = asset
+				for _, s := range group {
+					r.Images[s.URI] = asset
+				}
 			}
 			read++
 			if report != nil {
-				report(read, len(specs))
+				report(read, len(resources))
 			}
 		})
 	}
@@ -158,7 +181,8 @@ func (c *Cache) Install(r Refreshed) {
 		if err != nil {
 			continue
 		}
-		key := u.String()
+		res, _ := withoutFragment(u)
+		key := res.String()
 		asset, ok := r.Images[s.URI]
 		if !ok {
 			delete(c.entries, key)
@@ -177,8 +201,9 @@ func (c *Cache) Install(r Refreshed) {
 // New returns a component that draws the image of uri as New does. The
 // component draws it from its first frame when c holds it. Otherwise it
 // joins c's load when it starts. An image held longer than ttl still draws
-// at once, while c reads it again for the components made after.
-// interrupter may be nil.
+// at once, while c reads it again for the components made after. A shader
+// takes the uniforms the fragment of uri sets, as New's does. interrupter
+// may be nil.
 func (c *Cache) New(
 	uri string, ttl time.Duration, interrupter term.Interrupter, style Style,
 ) (*Component, error) {
@@ -192,13 +217,18 @@ func (c *Cache) New(
 	if interrupter == nil {
 		interrupter = term.NopInterrupter()
 	}
-	if asset := c.held(u, ttl); !asset.IsZero() {
+	res, fragment := withoutFragment(u)
+	if asset := c.held(res, ttl); !asset.IsZero() {
 		comp := newComponent(u.Redacted(), nil, interrupter, style)
-		comp.started, comp.asset, comp.version = true, asset, 1
+		comp.fragment, comp.started = fragment, true
+		if err := comp.setAsset(asset); err != nil {
+			comp.err = err
+			slog.Warn("imageuri: load image", "name", comp.name, "error", err)
+		}
 		return comp, nil
 	}
 	fetch := func(ctx context.Context) (Asset, error) {
-		e := c.join(u, ttl)
+		e := c.join(res, ttl)
 		select {
 		case <-e.done:
 			return e.asset, e.err
@@ -206,7 +236,9 @@ func (c *Cache) New(
 			return Asset{}, ctx.Err()
 		}
 	}
-	return newComponent(u.Redacted(), fetch, interrupter, style), nil
+	comp := newComponent(u.Redacted(), fetch, interrupter, style)
+	comp.fragment = fragment
+	return comp, nil
 }
 
 // held returns the asset c holds for u, or the zero Asset if it holds none.

@@ -128,3 +128,55 @@ func TestUniformsValues(t *testing.T) {
 		require.ErrorContains(t, err, "unsupported type ivec2")
 	})
 }
+
+func TestParseUniform(t *testing.T) {
+	tests := []struct {
+		typ, text string
+		want      any
+		wantErr   string
+	}{
+		{typ: "float", text: "0.5", want: []float32{0.5}},
+		{typ: "float", text: "-2", want: []float32{-2}},
+		{typ: "vec2", text: "1, 2", want: []float32{1, 2}},
+		{typ: "[3]float", text: "1,2,3", want: []float32{1, 2, 3}},
+		{typ: "vec4", text: "0,0.5,1,1", want: []float32{0, 0.5, 1, 1}},
+		{typ: "vec4", text: "red", want: term.ColorRed},
+		{typ: "vec4", text: "#09090a", want: term.NewHexColor(0x09090a)},
+		{typ: "vec4", text: "default", want: term.ColorDefault},
+		{typ: "int", text: "3", want: 3},
+		{typ: "int", text: "1.5", wantErr: "a int takes a whole number"},
+		{typ: "int", text: "1,2", wantErr: "a int takes 1 values, got 2"},
+		{typ: "vec2", text: "1", wantErr: "a vec2 takes 2 values, got 1"},
+		{typ: "vec3", text: "red", wantErr: `a vec3 takes numbers separated by commas, got "red"`},
+		{typ: "vec4", text: "reddish", wantErr: `unknown colour "reddish"`},
+		{typ: "vec4", text: "1,red", wantErr: "a vec4 takes numbers separated by commas"},
+		{typ: "mat2", text: "1", wantErr: "a mat2 takes 4 values, got 1"},
+		{typ: "bool", text: "1", wantErr: "unsupported type bool"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.typ+" "+tt.text, func(t *testing.T) {
+			got, err := gshader.ParseUniform(tt.typ, tt.text)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestSetByRune(t *testing.T) {
+	for _, name := range []string{
+		gshader.UniformFrame, gshader.UniformTotal, gshader.UniformProgress, gshader.UniformResolution,
+		gshader.UniformCellSize, gshader.UniformInsideColor, gshader.UniformOutsideSides,
+	} {
+		assert.True(t, gshader.SetByRune(name), name)
+	}
+	for _, name := range []string{
+		gshader.UniformBackground, gshader.UniformForeground, gshader.UniformSeed, gshader.UniformFocused,
+		gshader.UniformSelected, gshader.UniformHovered, gshader.UniformPressed, "Glow",
+	} {
+		assert.False(t, gshader.SetByRune(name), name)
+	}
+}

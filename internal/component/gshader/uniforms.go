@@ -48,7 +48,9 @@ type CellBackground term.Color
 // a shader image tells it about where it is drawn: the colour Rune fills
 // inside a frame's line, and the sides of the window a frame's slot faces,
 // combined as the bits 1 for top, 2 for right, 4 for bottom and 8 for
-// left.
+// left. Focused, Selected, Hovered and Pressed are the state of what a
+// shader image is drawn for, 1 in that state and 0 otherwise, which the
+// configuration sets on the image of each state.
 const (
 	UniformFrame        = "Frame"
 	UniformTotal        = "Total"
@@ -60,6 +62,10 @@ const (
 	UniformSeed         = "Seed"
 	UniformInsideColor  = "InsideColor"
 	UniformOutsideSides = "OutsideSides"
+	UniformFocused      = "Focused"
+	UniformSelected     = "Selected"
+	UniformHovered      = "Hovered"
+	UniformPressed      = "Pressed"
 )
 
 // builtinUniformTypes are the Kage types the built-in uniforms must be
@@ -75,6 +81,10 @@ var builtinUniformTypes = map[string]string{
 	UniformSeed:         "float",
 	UniformInsideColor:  "vec4",
 	UniformOutsideSides: "int",
+	UniformFocused:      "float",
+	UniformSelected:     "float",
+	UniformHovered:      "float",
+	UniformPressed:      "float",
 }
 
 // BuiltinUniformType returns the Kage type the built-in uniform name must
@@ -82,6 +92,60 @@ var builtinUniformTypes = map[string]string{
 func BuiltinUniformType(name string) (string, bool) {
 	typ, ok := builtinUniformTypes[name]
 	return typ, ok
+}
+
+// SetByRune reports whether Rune always sets the built-in uniform name
+// itself, from the time or from where a shader image is drawn, so that a
+// value given for it has no effect.
+func SetByRune(name string) bool {
+	switch name {
+	case UniformFrame, UniformTotal, UniformProgress, UniformResolution,
+		UniformCellSize, UniformInsideColor, UniformOutsideSides:
+		return true
+	}
+	return false
+}
+
+// ParseUniform returns the value of a uniform of Kage type typ that text
+// writes: a number, numbers separated by commas for the components of a
+// vector or array, or, for a vec4, a colour such as red, #09090a or
+// default, which follows the theme as a term.Color does. The value has
+// the number of components typ takes.
+func ParseUniform(typ, text string) (any, error) {
+	n, isInt, ok := kageComponents(typ)
+	if !ok {
+		return nil, fmt.Errorf("unsupported type %s", typ)
+	}
+	parts := strings.Split(text, ",")
+	floats := make([]float32, 0, len(parts))
+	for _, part := range parts {
+		f, err := strconv.ParseFloat(strings.TrimSpace(part), 32)
+		if err != nil {
+			floats = nil
+			break
+		}
+		floats = append(floats, float32(f))
+	}
+	switch {
+	case floats == nil && typ == "vec4" && len(parts) == 1:
+		if text == "default" {
+			return term.ColorDefault, nil
+		}
+		if c := term.GetColor(text); c != term.ColorDefault {
+			return c, nil
+		}
+		return nil, fmt.Errorf("unknown colour %q", text)
+	case floats == nil:
+		return nil, fmt.Errorf("a %s takes numbers separated by commas, got %q", typ, text)
+	case len(floats) != n:
+		return nil, fmt.Errorf("a %s takes %d values, got %d", typ, n, len(floats))
+	case isInt:
+		if floats[0] != float32(int(floats[0])) {
+			return nil, fmt.Errorf("a %s takes a whole number, got %q", typ, text)
+		}
+		return int(floats[0]), nil
+	}
+	return floats, nil
 }
 
 // Defaults are the values a device gives the built-in uniforms that a

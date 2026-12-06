@@ -16,6 +16,26 @@
 
 package imageuri
 
+import "image"
+
 // MaxShaderChildren is how many renderings of its shader a Component
 // keeps.
 const MaxShaderChildren = maxShaderChildren
+
+// Err returns why c shows no image, nil while it loads or shows one.
+func (c *Component) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+// Canvases returns the canvases of the renderings c keeps.
+func (c *Component) Canvases() []image.Point {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	canvases := make([]image.Point, len(c.children))
+	for i, child := range c.children {
+		canvases[i] = child.canvas
+	}
+	return canvases
+}

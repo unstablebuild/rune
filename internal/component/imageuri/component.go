@@ -23,12 +23,14 @@ import (
 	"image"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
@@ -63,6 +65,9 @@ type Component struct {
 	interrupter term.Interrupter
 	style       Style
 	id          term.ImageID
+	// fragment is the escaped fragment of the URI, which sets uniforms
+	// of a shader.
+	fragment string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -86,16 +91,20 @@ type Component struct {
 	// loading is set while a fetch is in flight. anim is created by the
 	// first Draw while loading, unless the style hides loading, and closed
 	// by the fetch when it settles.
-	loading  bool
-	anim     *component.Animation
-	asset    Asset
+	loading bool
+	anim    *component.Animation
+	asset   Asset
+	// preset are the uniforms fragment sets that the shader of asset
+	// declares.
+	preset   gshader.Uniforms
 	err      error
 	version  uint64
 	children []*shaderChild
 }
 
 // shaderChild renders the shader of a Component over canvas cells with
-// uniforms, the answers it declares among those it was drawn with.
+// uniforms: those of the Component's fragment, and over them the answers
+// it declares among those it was drawn with.
 type shaderChild struct {
 	canvas   image.Point
 	uniforms gshader.Uniforms
@@ -148,10 +157,14 @@ type Style struct {
 //
 // A shader renders over the component's cells, or over the canvas that
 // the Answers of the writer's context give, with the uniforms they set
-// that it declares, and is placed over the cells with style.Fit. One that
-// declares the built-in uniform Frame or Progress loops a 10 second
-// animation at gshader.DefaultFPS, in step with every other shader image;
-// any other is a still.
+// that it declares over those the fragment of uri sets (see
+// WithUniforms), and is placed over the cells with style.Fit. The
+// fragment is not part of what is fetched and cached: URIs that differ
+// only in it share one file, and one program. A shader cannot be loaded
+// when its fragment sets a uniform it declares to a value of the wrong
+// type. One that declares the built-in uniform Frame or Progress loops a
+// 10 second animation at gshader.DefaultFPS, in step with every other
+// shader image; any other is a still.
 func New(
 	uri string, ttl time.Duration, storage storageapi.Service,
 	interrupter term.Interrupter, style Style,
@@ -169,18 +182,44 @@ func New(
 	if err != nil {
 		return nil, err
 	}
+	res, fragment := withoutFragment(u)
 	p := newCachedProvider(storage, ttl)
 	fetch := func(ctx context.Context) (Asset, error) {
-		if u.Scheme == "builtin" {
-			img, err := readBuiltin(u)
+		if res.Scheme == "builtin" {
+			img, err := readBuiltin(res)
 			if err != nil {
 				return Asset{}, err
 			}
 			return Asset{Image: img}, nil
 		}
-		return p.asset(ctx, u)
+		return p.asset(ctx, res)
 	}
-	return newComponent(u.Redacted(), fetch, interrupter, style), nil
+	c := newComponent(u.Redacted(), fetch, interrupter, style)
+	c.fragment = fragment
+	return c, nil
+}
+
+// withoutFragment returns a copy of u without its fragment, and the
+// fragment, escaped.
+func withoutFragment(u *url.URL) (*url.URL, string) {
+	res := *u
+	res.Fragment, res.RawFragment = "", ""
+	return &res, u.EscapedFragment()
+}
+
+// setAsset shows asset, with the uniforms of the fragment. The caller
+// holds mu, or is the only one to see c.
+func (c *Component) setAsset(asset Asset) error {
+	var preset gshader.Uniforms
+	if asset.Program != nil {
+		var err error
+		if preset, err = fragmentUniforms(asset.Program, c.fragment); err != nil {
+			return fmt.Errorf("%s: %w", asset.Program.Name(), err)
+		}
+	}
+	c.asset, c.preset = asset, preset
+	c.version++
+	return nil
 }
 
 // ValidateURI returns the error New would fail with for uri: it must
@@ -294,7 +333,7 @@ func (c *Component) Draw(w term.Writer) {
 	c.Start()
 
 	c.mu.Lock()
-	asset, version, err := c.asset, c.version, c.err
+	asset, preset, version, err := c.asset, c.preset, c.version, c.err
 	if asset.IsZero() && err == nil {
 		if c.loading && !c.style.HideLoading {
 			if c.anim == nil {
@@ -311,7 +350,7 @@ func (c *Component) Draw(w term.Writer) {
 	case err != nil:
 		c.drawProblem(w)
 	case asset.Program != nil:
-		if !c.drawShader(w, asset.Program) {
+		if !c.drawShader(w, asset.Program, preset) {
 			c.drawProblem(w)
 		}
 	case !w.DrawImage(term.Image{
@@ -327,9 +366,9 @@ func (c *Component) Draw(w term.Writer) {
 	}
 }
 
-// drawShader draws the picture p renders, as the answers of w's context
-// ask for it, and reports whether w placed it.
-func (c *Component) drawShader(w term.Writer, p *gshader.Program) bool {
+// drawShader draws the picture p renders with preset, as the answers of
+// w's context ask for it, and reports whether w placed it.
+func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader.Uniforms) bool {
 	size := image.Pt(c.width, c.height)
 	answers := answersFromContext(w.Context())
 	child := c.last
@@ -342,7 +381,7 @@ func (c *Component) drawShader(w term.Writer, p *gshader.Program) bool {
 		if !validCanvas(canvas) {
 			canvas = size
 		}
-		child = c.shaderChild(p, canvas, a.Uniforms)
+		child = c.shaderChild(p, canvas, preset, a.Uniforms)
 		c.last, c.lastAnswers, c.lastSize = child, answers, size
 	}
 	c.draws++
@@ -357,12 +396,16 @@ func (c *Component) drawShader(w term.Writer, p *gshader.Program) bool {
 	return placed
 }
 
-// shaderChild returns the child that renders p over canvas with the
-// answers p declares among answers, made now if there is none.
+// shaderChild returns the child that renders p over canvas with preset
+// and, over them, the answers p declares among answers, made now if
+// there is none.
 func (c *Component) shaderChild(
-	p *gshader.Program, canvas image.Point, answers gshader.Uniforms,
+	p *gshader.Program, canvas image.Point, preset, answers gshader.Uniforms,
 ) *shaderChild {
 	var kept gshader.Uniforms
+	if len(preset) > 0 {
+		kept = maps.Clone(preset)
+	}
 	for name, v := range answers {
 		if p.Declares(name) {
 			if kept == nil {
@@ -408,6 +451,7 @@ func (c *Component) shaderChild(
 func (c *Component) newShader(p *gshader.Program, uniforms gshader.Uniforms) *gshader.Component {
 	cfg := gshader.Config{
 		Layer:       c.style.Layer,
+		Key:         renderID(p, uniforms),
 		Start:       shaderStart,
 		Interrupter: c.interrupter,
 		OnError:     c.reportShader,
@@ -416,6 +460,37 @@ func (c *Component) newShader(p *gshader.Program, uniforms gshader.Uniforms) *gs
 		cfg.Duration, cfg.Loop = shaderLoop, true
 	}
 	return gshader.New(nil, &lastShade{Shader: gshader.Generator(p, uniforms)}, cfg)
+}
+
+// renders numbers the renderings of shader images by program and
+// uniforms, so that images that render the same picture over a canvas of
+// the same size share one rendering, whichever Component draws them, as
+// the URIs of a file do that set uniforms the file does not declare.
+var renders = struct {
+	sync.Mutex
+	m map[renderKey]term.ImageID
+}{m: make(map[renderKey]term.ImageID)}
+
+type renderKey struct {
+	program  weak.Pointer[gshader.Program]
+	uniforms string
+}
+
+// renderID returns the number of the rendering of p with uniforms.
+func renderID(p *gshader.Program, uniforms gshader.Uniforms) term.ImageID {
+	var b strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(uniforms)) {
+		fmt.Fprintf(&b, "%s:%T=%v;", name, uniforms[name], uniforms[name])
+	}
+	k := renderKey{program: weak.Make(p), uniforms: b.String()}
+	renders.Lock()
+	defer renders.Unlock()
+	id, ok := renders.m[k]
+	if !ok {
+		id = term.NewImageID()
+		renders.m[k] = id
+	}
+	return id
 }
 
 // lastShade is Shader, which keeps the last frame it shaded: every cell a
@@ -564,11 +639,11 @@ func (c *Component) load() {
 	c.anim, c.loading = nil, false
 	cancelled := c.ctx.Err() != nil
 	if !cancelled {
+		if err == nil {
+			err = c.setAsset(asset)
+		}
 		if err != nil {
 			c.err = err
-		} else {
-			c.asset = asset
-			c.version++
 		}
 	}
 	c.mu.Unlock()

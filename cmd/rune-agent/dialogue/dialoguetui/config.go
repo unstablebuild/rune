@@ -20,6 +20,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
@@ -604,7 +605,7 @@ func ReadConfig(
 	} else if !errors.Is(err, config.ErrNotFound) {
 		slog.Warn("get 'editor_modal_start_insert' from config", "error", err)
 	}
-	ret.Focus = readFocusStyle(own, host, noti, ret.DurationPrecision)
+	ret.Focus = readFocusStyle(own, host, noti, ret.StatusBar)
 	return ret
 }
 
@@ -624,7 +625,7 @@ func ReadStyle(
 	cfg.InputBox.FrameCharSet = inputBoxFrameCharSet(own)
 	cfg.InputBox.FrameAttr, cfg.InputBox.ContentAttr, cfg.InputBackgroundColor = inputBoxColors(
 		own, readBackgroundAttr(own).Bg)
-	cfg.Focus = readFocusStyle(own, host, noti, cfg.DurationPrecision)
+	cfg.Focus = readFocusStyle(own, host, noti, bar)
 	return cfg
 }
 
@@ -635,9 +636,10 @@ func ReadStyle(
 // reading the config does.
 func StyleImages(own, host config.Config) []imageuri.Spec {
 	noti := nopNotifications{}
-	specs := statusBarImages(statusBarConfig(own, host, noti))
+	bar := statusBarConfig(own, host, noti)
+	specs := statusBarImages(bar)
 	frames := []component.FrameCharSetGraphics{inputBoxFrameCharSet(own).Graphics}
-	if focus := readFocusStyle(own, host, noti, 0); focus != nil {
+	if focus := readFocusStyle(own, host, noti, bar); focus != nil {
 		frames = append(frames, focus.FrameCharSet.Graphics)
 		if focus.StatusBar != nil {
 			specs = append(specs, statusBarImages(*focus.StatusBar)...)
@@ -658,28 +660,64 @@ func StyleImages(own, host config.Config) []imageuri.Spec {
 
 // readFocusStyle reads the focus block of own over own, which is the
 // chat's look while its window holds the focus, or nil when own has no
-// focus block. Its status bar is nil unless the block has a status_bar.
+// focus block and names no shader, which would draw the focus (see
+// tconfig.FocusOverlay). bar is the chat's own status bar. The focus
+// status bar is nil unless the block has a status_bar, or the bar's
+// layout has a shader, which is then told the focus.
 func readFocusStyle(
-	own, host config.Config, noti browserapi.Notifications, precision time.Duration,
+	own, host config.Config, noti browserapi.Notifications, bar StatusBarConfig,
 ) *ChatStyle {
 	focus, err := tconfig.FocusOverlay(own, "focus")
-	if err != nil {
-		if !errors.Is(err, config.ErrNotFound) {
-			slog.Warn("get 'focus' from extension config", "error", err)
+	found := err == nil
+	switch {
+	case errors.Is(err, config.ErrNotFound):
+		// The images of the status bar's layout may still draw the focus.
+		focus = own
+	case err != nil:
+		slog.Warn("get 'focus' from extension config", "error", err)
+		return nil
+	}
+	styled := false
+	if block, err := own.GetConfig("focus"); err == nil {
+		if _, err := block.GetMap("status_bar"); !errors.Is(err, config.ErrNotFound) {
+			precision := bar.DurationPrecision
+			bar = statusBarConfig(focus, host, noti)
+			bar.DurationPrecision = precision
+			styled = true
 		}
+	}
+	// The layout names its images in templates, which FocusOverlay does not
+	// read.
+	layout, named := focusedStatusBarLayout(bar.Layout)
+	if named {
+		bar.Layout, styled = layout, true
+	}
+	if !found && !named {
 		return nil
 	}
 	bg := readBackgroundAttr(focus).Bg
 	ret := &ChatStyle{FrameCharSet: inputBoxFrameCharSet(focus), BackgroundColor: bg}
 	ret.FrameAttr, ret.ContentAttr, ret.InputBackgroundColor = inputBoxColors(focus, bg)
-	// The overlay holds the table, as it would not have parsed otherwise.
-	block, _ := own.GetConfig("focus")
-	if _, err := block.GetMap("status_bar"); !errors.Is(err, config.ErrNotFound) {
-		bar := statusBarConfig(focus, host, noti)
-		bar.DurationPrecision = precision
+	if styled {
 		ret.StatusBar = &bar
 	}
 	return ret
+}
+
+// focusedStatusBarLayout returns a copy of layout whose images that are
+// shaders are told imageuri.StateFocused, and whether there are any.
+func focusedStatusBarLayout(layout []StatusBarComponent) ([]StatusBarComponent, bool) {
+	var ret []StatusBarComponent
+	for i, comp := range layout {
+		if comp.Type != StatusBarImage || !imageuri.IsShaderURI(comp.Image.URI) {
+			continue
+		}
+		if ret == nil {
+			ret = slices.Clone(layout)
+		}
+		ret[i].Image.URI = imageuri.StateFocused.Apply(comp.Image.URI)
+	}
+	return ret, ret != nil
 }
 
 // readBackgroundAttr reads background_attr from own, which is zero when

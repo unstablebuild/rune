@@ -271,18 +271,31 @@ func parseQuickMenuButton(
 	}, nil
 }
 
-// parseQuickMenuSprite records every error under path and reports
-// whether there were none.
+// parseQuickMenuSprite reads the sprite raw: an image URI, which is that
+// of the idle state unless it names a shader, which draws every state,
+// or a table with the URIs of the idle, hover and pressed states, and a
+// shader that draws those it leaves out, and uniforms, as a graphics
+// table has (see tconfig.GetGraphics). Every shader of a state is told
+// that state. It records every error under path and reports whether
+// there were none.
 func parseQuickMenuSprite(
 	raw any, path string, errs map[string]error,
 ) (QuickMenuSprite, bool) {
+	if uri, isString := raw.(string); isString {
+		key := "idle"
+		if imageuri.IsShaderURI(imageuri.Resource(uri)) {
+			key = tconfig.ShaderKey
+		}
+		raw = map[string]any{key: uri}
+	}
 	m, ok := raw.(map[string]any)
 	if !ok {
-		errs[path] = errors.New("expected a dict with 'idle', 'hover' " +
-			"and 'pressed' image URIs")
+		errs[path] = errors.New("expected an image URI, or a dict with 'idle', 'hover', " +
+			"'pressed' and 'shader' image URIs and 'uniforms'")
 		return QuickMenuSprite{}, false
 	}
 	var sprite QuickMenuSprite
+	var shader string
 	ok = true
 	for _, key := range slices.Sorted(maps.Keys(m)) {
 		var slot *string
@@ -293,6 +306,10 @@ func parseQuickMenuSprite(
 			slot = &sprite.Hover
 		case "pressed":
 			slot = &sprite.Pressed
+		case tconfig.ShaderKey:
+			slot = &shader
+		case "uniforms":
+			continue
 		default:
 			errs[path] = fmt.Errorf("unknown key %q", key)
 			ok = false
@@ -309,13 +326,39 @@ func parseQuickMenuSprite(
 			ok = false
 			continue
 		}
+		if slot == &shader && !imageuri.IsShaderURI(imageuri.Resource(uri)) {
+			errs[path+"."+key] = errors.New("expected the URI of a .kage shader")
+			ok = false
+			continue
+		}
 		*slot = uri
+	}
+	uniforms, err := tconfig.GetUniforms(config.MapConfig(m), "")
+	if err != nil {
+		errs[path] = errors.Join(errs[path], err)
+		ok = false
 	}
 	if !ok {
 		return QuickMenuSprite{}, false
 	}
+	for _, s := range []struct {
+		key   string
+		uri   *string
+		state imageuri.State
+	}{
+		{"idle", &sprite.Idle, 0},
+		{"hover", &sprite.Hover, imageuri.StateHovered},
+		{"pressed", &sprite.Pressed, imageuri.StateHovered | imageuri.StatePressed},
+	} {
+		if _, set := m[s.key]; !set {
+			*s.uri = shader
+		}
+		if *s.uri != "" {
+			*s.uri = s.state.Apply(imageuri.WithUniforms(*s.uri, uniforms))
+		}
+	}
 	if sprite.Idle == "" {
-		errs[path+".idle"] = errors.New("required")
+		errs[path+".idle"] = errors.New("required, unless a shader draws it")
 		return QuickMenuSprite{}, false
 	}
 	if sprite.Hover == "" {
@@ -2378,10 +2421,10 @@ func (c ideConfig) promptImages() browser.PromptImages {
 	}
 	var ret browser.PromptImages
 	if !c.buttonImages(cfg, "images", "prompt", &ret.Outset,
-		buttonImageSlot{&ret.Idle, "idle"},
-		buttonImageSlot{&ret.Selected, "selected"},
-		buttonImageSlot{&ret.Hover, "hover"},
-		buttonImageSlot{&ret.Pressed, "pressed"},
+		buttonImageSlot{&ret.Idle, "idle", 0},
+		buttonImageSlot{&ret.Selected, "selected", imageuri.StateSelected},
+		buttonImageSlot{&ret.Hover, "hover", imageuri.StateHovered},
+		buttonImageSlot{&ret.Pressed, "pressed", imageuri.StateHovered | imageuri.StatePressed},
 	) {
 		return browser.PromptImages{}
 	}
@@ -2393,17 +2436,23 @@ func (c ideConfig) promptImages() browser.PromptImages {
 	return ret
 }
 
-// buttonImageSlot is the key of a button state whose images go to dst.
+// buttonImageSlot is the key of a button state whose images go to dst,
+// and the state its shaders are told.
 type buttonImageSlot struct {
-	dst *browser.PromptButtonImage
-	key string
+	dst   *browser.PromptButtonImage
+	key   string
+	state imageuri.State
 }
 
-// buttonImages reads into each slot the left, middle and right images of
-// its key in cfg's table key, and the top, bottom and sides of that
-// table's outset into outset, reporting errors under errKey.key. It
-// reports false when any slot failed, in which case the caller draws no
-// images at all. Without the table it reports true and reads nothing.
+// buttonImages reads into each slot the shader, which covers the whole
+// button, and the left, middle and right images of its key in cfg's
+// table key, and the top, bottom and sides of that table's outset into
+// outset, reporting errors under errKey.key. The table's own shader is
+// that of every slot but one whose table names images of its own and no
+// shader, and the table's uniforms are those of every shader of a slot
+// that its own table does not set. It reports false when any slot
+// failed, in which case the caller draws no images at all. Without the
+// table it reports true and reads nothing.
 func (c ideConfig) buttonImages(
 	cfg config.Config, key, errKey string, outset *component.ButtonOutset,
 	slots ...buttonImageSlot,
@@ -2417,14 +2466,42 @@ func (c ideConfig) buttonImages(
 		}
 		return true
 	}
+	var shader string
+	if err := tconfig.GetGraphics(cfg, key, nil,
+		tconfig.GraphicsSlot{Key: tconfig.ShaderKey, URI: &shader},
+	); err != nil {
+		c.errors[name] = err
+		return false
+	}
+	// GetGraphics has reported the errors of every uniforms table.
+	uniforms, _ := tconfig.GetUniforms(images, name)
 	var errs []error
 	for _, s := range slots {
+		state, stateErr := images.GetConfig(s.key)
+		ownSlices := stateErr == nil && !hasAnyKey(state, tconfig.ShaderKey) &&
+			hasAnyKey(state, "left", "middle", "right")
+		if shader != "" && !ownSlices {
+			s.dst.Whole = s.state.Apply(shader)
+		}
 		if err := tconfig.GetGraphics(images, s.key, nil,
-			tconfig.GraphicsSlot{Key: "left", URI: &s.dst.Left},
-			tconfig.GraphicsSlot{Key: "middle", URI: &s.dst.Middle},
-			tconfig.GraphicsSlot{Key: "right", URI: &s.dst.Right},
+			tconfig.GraphicsSlot{Key: tconfig.ShaderKey, URI: &s.dst.Whole, State: s.state},
+			tconfig.GraphicsSlot{Key: "left", URI: &s.dst.Left, State: s.state},
+			tconfig.GraphicsSlot{Key: "middle", URI: &s.dst.Middle, State: s.state},
+			tconfig.GraphicsSlot{Key: "right", URI: &s.dst.Right, State: s.state},
 		); err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		inherited := maps.Clone(uniforms)
+		if stateErr == nil {
+			own, _ := tconfig.GetUniforms(state, name)
+			maps.DeleteFunc(inherited, func(k, _ string) bool { _, ok := own[k]; return ok })
+		}
+		if len(inherited) == 0 {
+			continue
+		}
+		for _, uri := range []*string{&s.dst.Whole, &s.dst.Left, &s.dst.Middle, &s.dst.Right} {
+			*uri = imageuri.WithUniforms(*uri, inherited)
 		}
 	}
 	if len(errs) > 0 {
@@ -2437,6 +2514,15 @@ func (c ideConfig) buttonImages(
 		outsetSide{&outset.Sides, "sides"},
 	)
 	return true
+}
+
+// hasAnyKey reports whether cfg sets any of keys.
+func hasAnyKey(cfg config.Config, keys ...string) bool {
+	found := false
+	cfg.Iterate(func(k string, _ any) {
+		found = found || slices.Contains(keys, k)
+	})
+	return found
 }
 
 // lineGraphics reads the graphics table key of cfg, with the start,
@@ -2466,11 +2552,11 @@ func (c ideConfig) lineGraphics(
 func (c ideConfig) tabImages(cfg config.Config, errKey string) browser.TabImages {
 	var ret browser.TabImages
 	if !c.buttonImages(cfg, "tab_images", errKey, &ret.Outset,
-		buttonImageSlot{&ret.Idle, "non_focus"},
-		buttonImageSlot{&ret.Selected, "focus"},
-		buttonImageSlot{&ret.FocusWindow, "focus_window"},
-		buttonImageSlot{&ret.Hover, "hover"},
-		buttonImageSlot{&ret.Pressed, "pressed"},
+		buttonImageSlot{&ret.Idle, "non_focus", 0},
+		buttonImageSlot{&ret.Selected, "focus", imageuri.StateSelected},
+		buttonImageSlot{&ret.FocusWindow, "focus_window", imageuri.StateSelected | imageuri.StateFocused},
+		buttonImageSlot{&ret.Hover, "hover", imageuri.StateHovered},
+		buttonImageSlot{&ret.Pressed, "pressed", imageuri.StateHovered | imageuri.StatePressed},
 	) {
 		return browser.TabImages{}
 	}
@@ -3186,9 +3272,9 @@ func (c ideConfig) scrollBarCharsets(
 		tconfig.GraphicsSlot{Key: "top_char", URI: &g.Top},
 		tconfig.GraphicsSlot{Key: "middle_char", URI: &g.Middle},
 		tconfig.GraphicsSlot{Key: "bottom_char", URI: &g.Bottom},
-		tconfig.GraphicsSlot{Key: "hover_top_char", URI: &hg.Top},
-		tconfig.GraphicsSlot{Key: "hover_middle_char", URI: &hg.Middle},
-		tconfig.GraphicsSlot{Key: "hover_bottom_char", URI: &hg.Bottom},
+		tconfig.GraphicsSlot{Key: "hover_top_char", URI: &hg.Top, State: imageuri.StateHovered},
+		tconfig.GraphicsSlot{Key: "hover_middle_char", URI: &hg.Middle, State: imageuri.StateHovered},
+		tconfig.GraphicsSlot{Key: "hover_bottom_char", URI: &hg.Bottom, State: imageuri.StateHovered},
 	); err != nil {
 		c.errors[name] = err
 		return false
@@ -3427,11 +3513,6 @@ func (c ideConfig) windowCloseIconAttr() term.Attributes {
 	return c.windowAttr("close_icon_attr", defaultWindowManagerConfig.CloseIconAttr)
 }
 
-func (c ideConfig) windowFocusFrameCharset() (cs component.FrameCharSet) {
-	return c.windowCharset("focus_frame_charset",
-		defaultWindowManagerConfig.FocusFrameCharSet)
-}
-
 func (c ideConfig) windowCharset(key string, def component.FrameCharSet) (
 	cs component.FrameCharSet,
 ) {
@@ -3593,7 +3674,6 @@ func (c ideConfig) windowManagerConfig() handler.WindowManagerConfig {
 		Dim:                   dim,
 		BW:                    bw,
 		FocusFrameAttr:        c.windowFocusFrameAttr(),
-		FocusFrameCharSet:     c.windowFocusFrameCharset(),
 		ScrollBarHoverCharSet: scrollBarHover,
 		WindowManagerConfig: tcomponent.WindowManagerConfig{
 			NoMaxSize:        c.windowNoMaxSize(),
@@ -3610,19 +3690,85 @@ func (c ideConfig) windowManagerConfig() handler.WindowManagerConfig {
 		},
 	}
 	ret.FloatingFrameCharSet = c.optionalWindowCharset("floating_frame_charset", ret.FrameCharSet)
-	ret.FocusFloatingFrameCharSet = c.optionalWindowCharset("focus_floating_frame_charset", ret.FocusFrameCharSet)
-	if cs, ok := c.windowBarCharsetWithDefault("focus_window_bar_charset", ret.WindowBarCharSet); ok {
-		ret.FocusWindowBarCharSet = &cs
-	}
 	ret.Background, _ = c.windowBackground("", tcomponent.WindowBackground{})
-	if bg, ok := c.windowBackground("focus_", ret.Background); ok {
-		ret.FocusBackground = &bg
-	}
-	if cs, hover, ok := c.focusScrollBarCharsets(scrollBar, scrollBarHover); ok {
-		ret.FocusScrollBarCharSet, ret.FocusScrollBarHoverCharSet = &cs, &hover
-	}
+	c.focusWindowManagerConfig(&ret)
 	ret.FrameGraphicsImages = c.images
 	return ret
+}
+
+// focusWindowManagerConfig reads into ret, which holds the styles of
+// windows without the focus, those of focused windows: the focus_ tables
+// of window_manager over what they inherit. Every shader of them, those
+// inherited included, is told imageuri.StateFocused, and so a table left
+// out whose base names a shader is that base, told so, rather than the
+// table's default. focus_frame_charset, which inherits nothing and which
+// the defaults set for its runes, takes the graphics of frame_charset,
+// told so, when it sets none and those name a shader.
+func (c ideConfig) focusWindowManagerConfig(ret *handler.WindowManagerConfig) {
+	fc := c.focusedWindowManager()
+	ret.FocusFrameCharSet = defaultWindowManagerConfig.FocusFrameCharSet
+	if cs := fc.optionalWindowCharset("focus_frame_charset", ret.FocusFrameCharSet); cs != nil {
+		ret.FocusFrameCharSet = *cs
+	}
+	if frame := fc.windowFrameCharset(); frame.Graphics != ret.FrameCharSet.Graphics &&
+		!c.windowManagerTableHas("focus_frame_charset", "graphics") {
+		ret.FocusFrameCharSet.Graphics = frame.Graphics
+	}
+	ret.FocusFloatingFrameCharSet = fc.optionalWindowCharset("focus_floating_frame_charset", ret.FocusFrameCharSet)
+
+	bar := fc.windowBarCharset()
+	if cs, ok := fc.windowBarCharsetWithDefault("focus_window_bar_charset", bar); ok {
+		ret.FocusWindowBarCharSet = &cs
+	} else if bar != ret.WindowBarCharSet {
+		ret.FocusWindowBarCharSet = &bar
+	}
+
+	bg, _ := fc.windowBackground("", tcomponent.WindowBackground{})
+	if focus, ok := fc.windowBackground("focus_", bg); ok {
+		ret.FocusBackground = &focus
+	} else if bg != ret.Background {
+		ret.FocusBackground = &bg
+	}
+
+	scrollBar, scrollBarHover, _ := fc.windowScrollBarCharsets()
+	if cs, hover, ok := fc.focusScrollBarCharsets(scrollBar, scrollBarHover); ok {
+		ret.FocusScrollBarCharSet, ret.FocusScrollBarHoverCharSet = &cs, &hover
+	} else if scrollBar != ret.ScrollBarCharSet || scrollBarHover != ret.ScrollBarHoverCharSet {
+		ret.FocusScrollBarCharSet, ret.FocusScrollBarHoverCharSet = &scrollBar, &scrollBarHover
+	}
+}
+
+// focusedWindowManager returns c with every shader of window_manager
+// told imageuri.StateFocused (see tconfig.WithState), or c itself when
+// it names none.
+func (c ideConfig) focusedWindowManager() ideConfig {
+	b, _ := c.cfg["browser"].(map[string]any)
+	wm, ok := b["window_manager"].(map[string]any)
+	if !ok {
+		return c
+	}
+	focused, named := tconfig.WithState(config.MapConfig(wm), imageuri.StateFocused)
+	if !named {
+		return c
+	}
+	fwm := make(map[string]any, len(wm))
+	focused.Iterate(func(k string, v any) { fwm[k] = v })
+	fb := maps.Clone(b)
+	fb["window_manager"] = fwm
+	c.cfg = maps.Clone(c.cfg)
+	c.cfg["browser"] = fb
+	return c
+}
+
+// windowManagerTableHas reports whether the table window_manager.key sets
+// sub.
+func (c ideConfig) windowManagerTableHas(key, sub string) bool {
+	cfg, ok := c.windowManager()
+	if !ok {
+		return false
+	}
+	table, err := cfg.GetConfig(key)
+	return err == nil && hasAnyKey(table, sub)
 }
 
 func (c ideConfig) browser() (config.Config, bool) {
@@ -4451,7 +4597,10 @@ func (c ideConfig) statusBarConfig(
 }
 
 // statusBarStyle reads the keys of editor.status_bar that a HUD reload
-// restyles open status bars with, and its focus block over them.
+// restyles open status bars with, and its focus block over them (see
+// tconfig.FocusOverlay). The shaders of the focus layout's images are
+// told imageuri.StateFocused, so a layout with one has a focus style,
+// block or not.
 func (c ideConfig) statusBarStyle() text.StatusBarStyle {
 	cfg, ok := c.statusBar()
 	if !ok {
@@ -4459,14 +4608,37 @@ func (c ideConfig) statusBarStyle() text.StatusBarStyle {
 	}
 	const path = "editor.status_bar"
 	style := c.statusBarStyleOf(cfg, path)
-	switch focus, err := tconfig.FocusOverlay(cfg, "focus"); {
+	focus := style
+	switch overlay, err := tconfig.FocusOverlay(cfg, "focus"); {
 	case err == nil:
-		focused := c.statusBarStyleOf(focus, path+".focus")
-		style.Focus = &focused
+		focus = c.statusBarStyleOf(overlay, path+".focus")
+		style.Focus = &focus
 	case !errors.Is(err, config.ErrNotFound):
 		c.errors[path+".focus"] = err
 	}
+	// The layout names its images in templates, which FocusOverlay does not
+	// read.
+	if layout, named := focusedStatusBarLayout(focus.Layout); named {
+		focus.Layout = layout
+		style.Focus = &focus
+	}
 	return style
+}
+
+// focusedStatusBarLayout returns a copy of layout whose images that are
+// shaders are told imageuri.StateFocused, and whether there are any.
+func focusedStatusBarLayout(layout []text.StatusBarComponent) ([]text.StatusBarComponent, bool) {
+	var ret []text.StatusBarComponent
+	for i, comp := range layout {
+		if comp.Type != text.StatusBarImage || !imageuri.IsShaderURI(comp.Image.URI) {
+			continue
+		}
+		if ret == nil {
+			ret = slices.Clone(layout)
+		}
+		ret[i].Image.URI = imageuri.StateFocused.Apply(comp.Image.URI)
+	}
+	return ret, ret != nil
 }
 
 // statusBarStyleOf reads the style of the status bar section cfg at path.
@@ -5110,12 +5282,14 @@ func (c ideConfig) intro() initShaderConfig {
 // as imageSrc0. An empty value turns its wallpaper
 // off, as the defaults do, so the logo shows when all four are empty. Its
 // Focus is the wallpaper the focus_ keys resolve to the same way, or nil
-// when none is set. The focus wallpaper takes its shader, picture, art or
-// text from the normal keys unless a focus_ one of them is set, and each
-// attribute and the density characters a focus_ key leaves out from the
-// normal key. A focus_ shader reads the image of the focus_ picture alone.
+// when none is set and the shader does not declare the Focused uniform.
+// The focus wallpaper takes its shader, picture, art or text from the
+// normal keys unless a focus_ one of them is set, and each attribute and
+// the density characters a focus_ key leaves out from the normal key. A
+// focus_ shader reads the image of the focus_ picture alone. The shader
+// of the focus wallpaper has Focused set to 1 unless its uniforms set it.
 func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
-	wallpaper, logo := c.resolveWallpaperKeys("", "")
+	wallpaper, logo := c.resolveWallpaperKeys("", "", false)
 	if c.cfg == nil {
 		return wallpaper, logo
 	}
@@ -5129,13 +5303,17 @@ func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
 	content := []string{"wallpaper_shader", "wallpaper_image", "wallpaper_image_ascii", "wallpaper_ascii"}
 	style := []string{"wallpaper_attr", "wallpaper_background_attr", "wallpaper_density_characters"}
 	if !has(content...) && !has(style...) {
+		if wallpaperShaderDeclares(cfg, "wallpaper_shader", gshader.UniformFocused) {
+			focus, _ := c.resolveWallpaperKeys("", "", true)
+			wallpaper.Focus = &focus
+		}
 		return wallpaper, logo
 	}
 	contentPrefix := ""
 	if has(content...) {
 		contentPrefix = "focus_"
 	}
-	focus, _ := c.resolveWallpaperKeys(contentPrefix, "focus_")
+	focus, _ := c.resolveWallpaperKeys(contentPrefix, "focus_", true)
 	wallpaper.Focus = &focus
 	return wallpaper, logo
 }
@@ -5143,8 +5321,8 @@ func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
 // resolveWallpaperKeys resolves a wallpaper as resolveWallpaper does, from
 // the picture, art and text keys named with content before them, and the
 // attribute and density keys named with style before them, or without it
-// when those are not set.
-func (c ideConfig) resolveWallpaperKeys(content, style string) (browser.Wallpaper, Logo) {
+// when those are not set, for focused windows if focused.
+func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (browser.Wallpaper, Logo) {
 	wallpaper := browser.NopWallpaper()
 	var logo Logo
 	var ownBackground bool
@@ -5162,7 +5340,7 @@ func (c ideConfig) resolveWallpaperKeys(content, style string) (browser.Wallpape
 		}
 		// The rest of the chain is what windows show where shaders cannot
 		// run, such as in the terminal.
-		if w, ok := c.wallpaperShader(cfg, content, wallpaper, picture); ok {
+		if w, ok := c.wallpaperShader(cfg, content, wallpaper, picture, focused); ok {
 			wallpaper, logo, ownBackground = w, Logo{}, false
 		}
 	}
@@ -5436,9 +5614,10 @@ const (
 // shows fallback. It animates, looping, when the shader reads the time and
 // animate is not false; otherwise it is a still. The shader reads picture,
 // which may be nil, and the images of the section (see
-// [ideConfig.wallpaperShaderInputs]).
+// [ideConfig.wallpaperShaderInputs]). If focused, it sets the Focused
+// uniform to 1 when the shader declares it and the section leaves it out.
 func (c ideConfig) wallpaperShader(
-	cfg config.Config, prefix string, fallback browser.Wallpaper, picture image.Image,
+	cfg config.Config, prefix string, fallback browser.Wallpaper, picture image.Image, focused bool,
 ) (browser.Wallpaper, bool) {
 	key := prefix + "wallpaper_shader"
 	errKey := "workspace." + key
@@ -5458,6 +5637,9 @@ func (c ideConfig) wallpaperShader(
 		return browser.Wallpaper{}, false
 	}
 	gcfg := c.wallpaperShaderConfig(section, errKey, program, uniforms)
+	if _, set := uniforms[gshader.UniformFocused]; focused && !set && program.Declares(gshader.UniformFocused) {
+		uniforms[gshader.UniformFocused] = float32(1)
+	}
 	gcfg.Key = term.NewImageID()
 	gcfg.Start = time.Now()
 	gcfg.Interrupter = tickInterrupter(c.scheduleNextTick)
@@ -5550,6 +5732,18 @@ func wallpaperShaderName(cfg config.Config, key string) (
 	}
 	name, err = section.GetString("shader")
 	return name, section, ".shader", err
+}
+
+// wallpaperShaderDeclares reports whether the shader the workspace key
+// names declares uniform. It leaves the errors of the key to
+// [ideConfig.wallpaperShader] to report.
+func wallpaperShaderDeclares(cfg config.Config, key, uniform string) bool {
+	name, _, _, err := wallpaperShaderName(cfg, key)
+	if err != nil || name == "" {
+		return false
+	}
+	program, _, err := wallpaperShaderProgram(name)
+	return err == nil && program.Declares(uniform)
 }
 
 // shaderFile is a .kage file the config names.
@@ -6612,9 +6806,9 @@ func (c ideConfig) statusInboxStyleOf(cfg config.Config, name string) idestatus.
 	}
 	var images browser.PromptImages
 	if c.buttonImages(cfg, "images", name, &images.Outset,
-		buttonImageSlot{&images.Idle, "idle"},
-		buttonImageSlot{&images.Selected, "selected"},
-		buttonImageSlot{&images.Hover, "hover"},
+		buttonImageSlot{&images.Idle, "idle", 0},
+		buttonImageSlot{&images.Selected, "selected", imageuri.StateSelected},
+		buttonImageSlot{&images.Hover, "hover", imageuri.StateHovered},
 	) {
 		ret.Images = images
 	}

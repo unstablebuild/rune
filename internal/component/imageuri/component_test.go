@@ -895,9 +895,15 @@ var shaderStyle = imageuri.Style{
 // width by height cells.
 func newShader(t *testing.T, decls string, irq term.Interrupter, width, height int) *imageuri.Component {
 	t.Helper()
+	return newShaderAt(t, "file:///t.kage", decls, irq, width, height)
+}
+
+// newShaderAt is newShader for the shader at uri.
+func newShaderAt(t *testing.T, uri, decls string, irq term.Interrupter, width, height int) *imageuri.Component {
+	t.Helper()
 	program := gshader.MustProgram("t.kage", []byte(kage(decls)))
-	c, err := imageuritest.NewAssetCache(map[string]imageuri.Asset{"file:///t.kage": {Program: program}}).
-		New("file:///t.kage", time.Hour, irq, shaderStyle)
+	c, err := imageuritest.NewAssetCache(map[string]imageuri.Asset{uri: {Program: program}}).
+		New(uri, time.Hour, irq, shaderStyle)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, c.Close()) })
 	c.Resize(width, height)
@@ -925,6 +931,7 @@ func TestComponentDrawsShader(t *testing.T) {
 	}
 	tests := []struct {
 		name          string
+		fragment      string
 		decls         string
 		width, height int
 		draws         []draw
@@ -1009,12 +1016,49 @@ func TestComponentDrawsShader(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:     "takes the uniforms its fragment sets that it declares",
+			fragment: "Glow=0.5&Hovered=1&Tint=red&Shade=%2309090a&Offset=1,2&Count=3&Other=4",
+			decls: "var Glow float\nvar Hovered float\nvar Tint vec4\nvar Shade vec4\n" +
+				"var Offset vec2\nvar Count int",
+			width: 1, height: 1,
+			draws: []draw{{
+				wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+				wantUniforms: gshader.Uniforms{
+					"Glow": []float32{0.5}, gshader.UniformHovered: []float32{1}, "Tint": term.ColorRed,
+					"Shade": term.NewHexColor(0x09090a), "Offset": []float32{1, 2}, "Count": 3, "Other": nil,
+				},
+			}},
+		},
+		{
+			name: "takes the answers over the uniforms of its fragment", fragment: "Glow=1",
+			decls: "var Glow float\nvar OutsideSides int", width: 1, height: 1,
+			draws: []draw{
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 2, "Glow": 0.25}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{gshader.UniformOutsideSides: 2, "Glow": 0.25},
+				},
+				{
+					wantSize: image.Pt(1, 1), wantKey: 1, wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{"Glow": []float32{1}, gshader.UniformOutsideSides: nil},
+				},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := newShader(t, tt.decls, term.NopInterrupter(), tt.width, tt.height)
+			uri := "file:///t.kage"
+			if tt.fragment != "" {
+				uri += "#" + tt.fragment
+			}
+			c := newShaderAt(t, uri, tt.decls, term.NopInterrupter(), tt.width, tt.height)
 			dev := &gshadertest.Device{CellSize: image.Pt(2, 4)}
-			keys := map[term.ImageID]int{}
+			type rendering struct {
+				key  term.ImageID
+				size image.Point
+			}
+			keys := map[rendering]int{}
 			for i, d := range tt.draws {
 				ctx := dev.Context(context.Background())
 				if d.answers != nil {
@@ -1026,10 +1070,11 @@ func TestComponentDrawsShader(t *testing.T) {
 				require.Len(t, dev.Calls, i+1, "draw %d renders once", i)
 				call := dev.Calls[i]
 				assert.Equal(t, d.wantSize, call.Size, "draw %d", i)
-				key, ok := keys[call.Key]
+				r := rendering{key: call.Key, size: call.Size}
+				key, ok := keys[r]
 				if !ok {
 					key = len(keys)
-					keys[call.Key] = key
+					keys[r] = key
 				}
 				assert.Equal(t, d.wantKey, key, "draw %d renders into rendering %d", i, d.wantKey)
 				for name, want := range d.wantUniforms {
@@ -1140,6 +1185,36 @@ func TestComponentShaderFallsBack(t *testing.T) {
 	}
 }
 
+func TestComponentRejectsTheUniformsOfABadFragment(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	tests := []struct {
+		name     string
+		fragment string
+		wantErr  string
+	}{
+		{name: "a value of the wrong type", fragment: "Glow=red", wantErr: "t.kage: uniform Glow"},
+		{name: "too many values", fragment: "Glow=1,2", wantErr: "takes 1 values, got 2"},
+		{name: "a fraction for an int", fragment: "Count=1.5", wantErr: "whole number"},
+		{name: "an unknown colour", fragment: "Tint=reddish", wantErr: `unknown colour "reddish"`},
+		{name: "a uniform Rune sets", fragment: "OutsideSides=1", wantErr: "uniform OutsideSides is set by Rune"},
+		{name: "not uniforms", fragment: "a;b", wantErr: "uniforms of the fragment"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newShaderAt(t, "file:///t.kage#"+tt.fragment,
+				"var Glow float\nvar Count int\nvar Tint vec4\nvar OutsideSides int", term.NopInterrupter(), 3, 1)
+			dev := &gshadertest.Device{}
+			w := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+			c.Draw(w)
+			assert.ErrorContains(t, c.Err(), tt.wantErr)
+			assert.Empty(t, dev.Calls)
+			assert.Empty(t, w.Images)
+			assert.Equal(t, map[term.Coordinates]rune{{X: 1, Y: 0}: '✗'}, runes(w), "the problem art is drawn in place of the picture")
+		})
+	}
+}
+
 func TestComponentAnimatesShader(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -1183,20 +1258,54 @@ func TestComponentEvictsShaderRenderings(t *testing.T) {
 
 	c := newShader(t, "", term.NopInterrupter(), 1, 1)
 	dev := &gshadertest.Device{}
-	draw := func(canvas int) term.ImageID {
+	draw := func(canvas int) {
 		ctx := imageuri.ContextWithAnswers(dev.Context(context.Background()),
 			imageuri.Answers{Canvas: image.Pt(canvas, 1)})
 		c.Draw(&gshadertest.Writer{Ctx: ctx})
-		return dev.Calls[len(dev.Calls)-1].Key
 	}
-	first := draw(1)
-	for canvas := 2; canvas <= imageuri.MaxShaderChildren; canvas++ {
+	kept := func(canvas int) bool { return slices.Contains(c.Canvases(), image.Pt(canvas, 1)) }
+	for canvas := 1; canvas <= imageuri.MaxShaderChildren; canvas++ {
 		draw(canvas)
 	}
-	assert.Equal(t, first, draw(1), "kept while there is room")
+	draw(1)
+	assert.Len(t, c.Canvases(), imageuri.MaxShaderChildren, "kept while there is room")
 	draw(imageuri.MaxShaderChildren + 1)
-	assert.NotEqual(t, draw(2), first, "the one drawn least recently is dropped")
-	assert.Equal(t, first, draw(1), "the one drawn most recently is kept")
+	assert.Len(t, c.Canvases(), imageuri.MaxShaderChildren)
+	assert.False(t, kept(2), "the one drawn least recently is dropped")
+	assert.True(t, kept(1), "the one drawn most recently is kept")
+	assert.True(t, kept(imageuri.MaxShaderChildren+1))
+}
+
+func TestComponentsShareRenderings(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	program := gshader.MustProgram("t.kage", []byte(kage("var Glow float")))
+	newImage := func(uri string) *imageuri.Component {
+		c, err := imageuritest.NewAssetCache(map[string]imageuri.Asset{uri: {Program: program}}).
+			New(uri, time.Hour, nil, shaderStyle)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, c.Close()) })
+		c.Resize(1, 1)
+		return c
+	}
+	dev := &gshadertest.Device{}
+	key := func(c *imageuri.Component) term.ImageID {
+		c.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background())})
+		return dev.Calls[len(dev.Calls)-1].Key
+	}
+	plain := key(newImage("file:///t.kage"))
+	assert.Equal(t, plain, key(newImage("file:///t.kage#Hovered=1")),
+		"a uniform the shader does not declare renders the same picture")
+	glow := key(newImage("file:///t.kage#Glow=1"))
+	assert.NotEqual(t, plain, glow)
+	assert.Equal(t, glow, key(newImage("file:///t.kage#Glow=1&Pressed=1")))
+	other := gshader.MustProgram("t.kage", []byte(kage("var Glow float")))
+	c, err := imageuritest.NewAssetCache(map[string]imageuri.Asset{"file:///t.kage": {Program: other}}).
+		New("file:///t.kage", time.Hour, nil, shaderStyle)
+	require.NoError(t, err)
+	defer c.Close() //nolint:errcheck
+	c.Resize(1, 1)
+	assert.NotEqual(t, plain, key(c), "another program renders apart")
 }
 
 func TestComponentLoadsShader(t *testing.T) {

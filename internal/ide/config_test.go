@@ -17,6 +17,7 @@
 package ide
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"image"
@@ -858,6 +859,31 @@ func TestStatusInboxStyle(t *testing.T) {
 			cfg:     map[string]any{"program_status": map[string]any{"focus": "blue"}},
 			want:    def,
 			wantErr: []string{"program_status.focus"},
+		},
+		{
+			name: "shaders draw the focus without a block",
+			cfg: map[string]any{"program_status": map[string]any{
+				"images":          map[string]any{"shader": "file:///inbox/item.kage"},
+				"marker_graphics": map[string]any{"vertical": "file:///marker/v.kage"},
+			}},
+			want: func() idestatus.InboxStyle {
+				s := def
+				s.Images = browser.PromptImages{
+					Idle:     browser.PromptButtonImage{Whole: "file:///inbox/item.kage"},
+					Selected: browser.PromptButtonImage{Whole: "file:///inbox/item.kage#Selected=1"},
+					Hover:    browser.PromptButtonImage{Whole: "file:///inbox/item.kage#Hovered=1"},
+				}
+				s.MarkerGraphics = tcomponent.LineGraphics{Middle: "file:///marker/v.kage"}
+				focus := s
+				focus.Images = browser.PromptImages{
+					Idle:     browser.PromptButtonImage{Whole: "file:///inbox/item.kage#Focused=1"},
+					Selected: browser.PromptButtonImage{Whole: "file:///inbox/item.kage#Focused=1&Selected=1"},
+					Hover:    browser.PromptButtonImage{Whole: "file:///inbox/item.kage#Focused=1&Hovered=1"},
+				}
+				focus.MarkerGraphics = tcomponent.LineGraphics{Middle: "file:///marker/v.kage#Focused=1"}
+				s.Focus = &focus
+				return s
+			}(),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3080,6 +3106,149 @@ func TestConfigOptionalFloatingCharsets(t *testing.T) {
 	}
 }
 
+func TestConfigFocusWindowShaders(t *testing.T) {
+	graphics := func(slots ...string) map[string]any {
+		g := map[string]any{}
+		for i := 0; i < len(slots); i += 2 {
+			g[slots[i]] = slots[i+1]
+		}
+		return map[string]any{"graphics": g}
+	}
+	cases := []struct {
+		name  string
+		wm    map[string]any
+		check func(t *testing.T, wm handler.WindowManagerConfig)
+	}{
+		{
+			name: "pictures leave out the focus styles their tables leave out",
+			wm: map[string]any{
+				"frame_charset":       graphics("topleft", "file:///tl.png"),
+				"window_bar_charset":  graphics("left", "file:///bar.png"),
+				"background_graphics": map[string]any{"center": "file:///bg.png"},
+				"scroll_bar_charset":  graphics("middle_char", "file:///bar.png"),
+			},
+			check: func(t *testing.T, wm handler.WindowManagerConfig) {
+				assert.Equal(t, handler.DefaultWindowManagerConfig().FocusFrameCharSet, wm.FocusFrameCharSet)
+				assert.Nil(t, wm.FocusWindowBarCharSet)
+				assert.Nil(t, wm.FocusBackground)
+				assert.Nil(t, wm.FocusScrollBarCharSet)
+				assert.Nil(t, wm.FocusScrollBarHoverCharSet)
+			},
+		},
+		{
+			name: "shaders draw the focus their tables leave out",
+			wm: map[string]any{
+				"frame_charset": map[string]any{
+					"topleft": "╭", "graphics": map[string]any{"shader": "file:///frame.kage"},
+				},
+				// As the defaults set it, with runes alone.
+				"focus_frame_charset": map[string]any{"topleft": "┏"},
+				"window_bar_charset":  graphics("left", "file:///bar.kage"),
+				"background_graphics": map[string]any{"center": "file:///bg.kage#Glow=1"},
+				"scroll_bar_charset":  graphics("middle_char", "file:///rail.kage"),
+			},
+			check: func(t *testing.T, wm handler.WindowManagerConfig) {
+				assert.Equal(t, "file:///frame.kage", wm.FrameCharSet.Graphics.TopLeft, "the base is not focused")
+				assert.Equal(t, '┏', wm.FocusFrameCharSet.TopLeft, "the focus frame keeps its runes")
+				assert.Equal(t, "file:///frame.kage#Focused=1", wm.FocusFrameCharSet.Graphics.TopLeft)
+				assert.Equal(t, "file:///frame.kage#Focused=1", wm.FocusFrameCharSet.Graphics.VerticalRight)
+				assert.Nil(t, wm.FocusFloatingFrameCharSet, "a focused floating window keeps the focus frame")
+				require.NotNil(t, wm.FocusWindowBarCharSet)
+				assert.Equal(t, "file:///bar.kage#Focused=1", wm.FocusWindowBarCharSet.Graphics.Left)
+				require.NotNil(t, wm.FocusBackground)
+				assert.Equal(t, "file:///bg.kage#Focused=1&Glow=1", wm.FocusBackground.Graphics.Center)
+				require.NotNil(t, wm.FocusScrollBarCharSet)
+				assert.Equal(t, "file:///rail.kage#Focused=1", wm.FocusScrollBarCharSet.Graphics.Middle)
+				require.NotNil(t, wm.FocusScrollBarHoverCharSet)
+				assert.Equal(t, wm.ScrollBarHoverCharSet, *wm.FocusScrollBarHoverCharSet)
+			},
+		},
+		{
+			name: "a focus frame without a table takes the frame's shaders",
+			wm:   map[string]any{"frame_charset": graphics("shader", "file:///frame.kage")},
+			check: func(t *testing.T, wm handler.WindowManagerConfig) {
+				want := handler.DefaultWindowManagerConfig().FocusFrameCharSet
+				assert.Equal(t, want.TopLeft, wm.FocusFrameCharSet.TopLeft)
+				assert.Equal(t, "file:///frame.kage#Focused=1", wm.FocusFrameCharSet.Graphics.TopLeft)
+			},
+		},
+		{
+			name: "an empty focus frame graphics table draws no images",
+			wm: map[string]any{
+				"frame_charset":       graphics("shader", "file:///frame.kage"),
+				"focus_frame_charset": map[string]any{"graphics": map[string]any{}},
+			},
+			check: func(t *testing.T, wm handler.WindowManagerConfig) {
+				assert.True(t, wm.FocusFrameCharSet.Graphics.Empty())
+			},
+		},
+		{
+			name: "focus tables tell the shaders they name and those they inherit",
+			wm: map[string]any{
+				"frame_charset": graphics("shader", "file:///frame.kage"),
+				"focus_frame_charset": map[string]any{"graphics": map[string]any{
+					"shader": "file:///focus.kage", "topleft": "file:///tl.png",
+				}},
+				"focus_floating_frame_charset": graphics("topleft", "file:///float.kage"),
+				"window_bar_charset":           graphics("left", "file:///bar.kage"),
+				"focus_window_bar_charset":     graphics("right", "file:///right.kage#Focused=0"),
+				"background_graphics":          map[string]any{"center": "file:///bg.kage"},
+				"focus_background_attr":        map[string]any{"bg": "red"},
+				"scroll_bar_charset":           graphics("middle_char", "file:///rail.kage"),
+				"focus_scroll_bar_charset":     graphics("hover_middle_char", "file:///hover.kage"),
+			},
+			check: func(t *testing.T, wm handler.WindowManagerConfig) {
+				g := wm.FocusFrameCharSet.Graphics
+				assert.Equal(t, "file:///tl.png", g.TopLeft)
+				assert.Equal(t, "file:///focus.kage#Focused=1", g.TopRight)
+				require.NotNil(t, wm.FocusFloatingFrameCharSet)
+				g = wm.FocusFloatingFrameCharSet.Graphics
+				assert.Equal(t, "file:///float.kage#Focused=1", g.TopLeft)
+				assert.Equal(t, "file:///focus.kage#Focused=1", g.TopRight)
+				require.NotNil(t, wm.FocusWindowBarCharSet)
+				assert.Equal(t, "file:///bar.kage#Focused=1", wm.FocusWindowBarCharSet.Graphics.Left)
+				assert.Equal(t, "file:///right.kage#Focused=0", wm.FocusWindowBarCharSet.Graphics.Right)
+				require.NotNil(t, wm.FocusBackground)
+				assert.Equal(t, "file:///bg.kage#Focused=1", wm.FocusBackground.Graphics.Center)
+				assert.Equal(t, term.ColorRed, wm.FocusBackground.Attr.Bg)
+				require.NotNil(t, wm.FocusScrollBarCharSet)
+				assert.Equal(t, "file:///rail.kage#Focused=1", wm.FocusScrollBarCharSet.Graphics.Middle)
+				require.NotNil(t, wm.FocusScrollBarHoverCharSet)
+				assert.Equal(t, "file:///hover.kage#Focused=1&Hovered=1",
+					wm.FocusScrollBarHoverCharSet.Graphics.Middle)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ideConfig{cfg: map[string]any{
+				"browser": map[string]any{"window_manager": tc.wm},
+			}, errors: map[string]error{}}
+			before := fmt.Sprint(cfg.cfg)
+			tc.check(t, cfg.windowManagerConfig())
+			assert.Empty(t, cfg.errors)
+			assert.Equal(t, before, fmt.Sprint(cfg.cfg), "the config is left unchanged")
+		})
+	}
+}
+
+func TestConfigFocusFrameShaderOverTheDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(
+		"browser:\n  window_manager:\n    frame_charset:\n      graphics:\n        shader: file:///frame.kage\n"),
+		0o600))
+	cfg := ideConfig{errors: map[string]error{}}
+	require.NoError(t, loadConfig(&cfg, path, "", nil,
+		DefaultConfig{src: string(readRuneStar(t)), modal: true},
+		sounds.Silent, term.ScheduleNextTick))
+
+	wm := cfg.windowManagerConfig()
+	assert.Equal(t, "file:///frame.kage", wm.FrameCharSet.Graphics.TopLeft)
+	assert.Equal(t, "file:///frame.kage#Focused=1", wm.FocusFrameCharSet.Graphics.TopLeft,
+		"the default focus_frame_charset sets runes alone")
+	assert.Empty(t, cfg.errors)
+}
+
 func TestConfigFloatingHUDImageURIs(t *testing.T) {
 	wm := map[string]any{}
 	want := []string{}
@@ -3680,6 +3849,78 @@ func TestConfigPromptImages(t *testing.T) {
 				"prompt.images": config.ErrInvalidType.Error(),
 			},
 		},
+		{
+			name:   "one shader draws every state, told which",
+			images: map[string]any{"shader": "file:///btn.kage"},
+			want: browser.PromptImages{
+				Idle:     browser.PromptButtonImage{Whole: "file:///btn.kage"},
+				Selected: browser.PromptButtonImage{Whole: "file:///btn.kage#Selected=1"},
+				Hover:    browser.PromptButtonImage{Whole: "file:///btn.kage#Hovered=1"},
+				Pressed:  browser.PromptButtonImage{Whole: "file:///btn.kage#Hovered=1&Pressed=1"},
+			},
+		},
+		{
+			name: "the uniforms of the table reach every shader, under a state's own",
+			images: map[string]any{
+				"shader":   "file:///btn.kage",
+				"uniforms": map[string]any{"Radius": 4, "Glow": 0.5},
+				"hover":    map[string]any{"uniforms": map[string]any{"Glow": 1}},
+				"pressed": map[string]any{
+					"shader": "file:///pressed.kage#Pressed=0", "left": "file:///btn/left.kage",
+				},
+			},
+			want: browser.PromptImages{
+				Idle:     browser.PromptButtonImage{Whole: "file:///btn.kage#Glow=0.5&Radius=4"},
+				Selected: browser.PromptButtonImage{Whole: "file:///btn.kage#Glow=0.5&Radius=4&Selected=1"},
+				Hover:    browser.PromptButtonImage{Whole: "file:///btn.kage#Glow=1&Hovered=1&Radius=4"},
+				Pressed: browser.PromptButtonImage{
+					Whole: "file:///pressed.kage#Glow=0.5&Hovered=1&Pressed=0&Radius=4",
+					Left:  "file:///btn/left.kage#Glow=0.5&Hovered=1&Pressed=1&Radius=4",
+				},
+			},
+		},
+		{
+			name: "a state with images of its own and no shader drops the table's",
+			images: map[string]any{
+				"shader": "file:///btn.kage",
+				"idle":   idle,
+				"hover":  map[string]any{"middle": ""},
+			},
+			want: browser.PromptImages{
+				Idle:     idleImage,
+				Selected: browser.PromptButtonImage{Whole: "file:///btn.kage#Selected=1"},
+				Pressed:  browser.PromptButtonImage{Whole: "file:///btn.kage#Hovered=1&Pressed=1"},
+			},
+		},
+		{
+			name: "an empty shader clears the table's",
+			images: map[string]any{
+				"shader":   "file:///btn.kage",
+				"selected": map[string]any{"shader": ""},
+			},
+			want: browser.PromptImages{
+				Idle:    browser.PromptButtonImage{Whole: "file:///btn.kage"},
+				Hover:   browser.PromptButtonImage{Whole: "file:///btn.kage#Hovered=1"},
+				Pressed: browser.PromptButtonImage{Whole: "file:///btn.kage#Hovered=1&Pressed=1"},
+			},
+		},
+		{
+			name:   "a shader that is a picture is reported",
+			images: map[string]any{"shader": "file:///btn.png"},
+			wantError: map[string]string{
+				"prompt.images": "images.shader: expected the URI of a .kage shader",
+			},
+		},
+		{
+			name: "a uniform that Rune sets is reported",
+			images: map[string]any{
+				"shader": "file:///btn.kage",
+				"hover":  map[string]any{"uniforms": map[string]any{"Frame": 1}},
+			},
+			wantError: map[string]string{
+				"prompt.images": "hover.uniforms.Frame: is set by Rune",
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3767,6 +4008,27 @@ func TestConfigHUDStyle(t *testing.T) {
 				assert.Equal(t, 2, wm.ScrollBarOutset)
 			},
 			wantURIs: []string{"file:///bar/hover.png", "file:///bar/middle.png"},
+		},
+		{
+			name: "one scroll bar shader draws its hover and the focus too",
+			cfg: map[string]any{"browser": map[string]any{"window_manager": map[string]any{
+				"scroll_bar_charset": map[string]any{"graphics": map[string]any{
+					"shader":   "file:///bar.kage",
+					"uniforms": map[string]any{"Tint": "red"},
+				}},
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				wm := s.browser.WindowManager
+				require.NotNil(t, wm.FocusScrollBarCharSet)
+				require.NotNil(t, wm.FocusScrollBarHoverCharSet)
+				assert.Equal(t, "file:///bar.kage#Focused=1&Tint=red", wm.FocusScrollBarCharSet.Graphics.Middle)
+				assert.Equal(t, "file:///bar.kage#Focused=1&Hovered=1&Tint=red",
+					wm.FocusScrollBarHoverCharSet.Graphics.Middle)
+			},
+			wantURIs: []string{
+				"file:///bar.kage#Focused=1&Hovered=1&Tint=red", "file:///bar.kage#Focused=1&Tint=red",
+				"file:///bar.kage#Hovered=1&Tint=red", "file:///bar.kage#Tint=red",
+			},
 		},
 		{
 			name: "window backgrounds and the focus scroll bar",
@@ -3934,6 +4196,27 @@ func TestConfigHUDStyle(t *testing.T) {
 				}, s.browser.Tabs.Images)
 			},
 			wantURIs: []string{"file:///tab/window.png"},
+		},
+		{
+			name: "one tab shader draws every tab, told its state",
+			cfg: map[string]any{"browser": map[string]any{"tab_images": map[string]any{
+				"shader": "file:///tab.kage",
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				assert.Equal(t, browser.TabImages{
+					PromptImages: browser.PromptImages{
+						Idle:     browser.PromptButtonImage{Whole: "file:///tab.kage"},
+						Selected: browser.PromptButtonImage{Whole: "file:///tab.kage#Selected=1"},
+						Hover:    browser.PromptButtonImage{Whole: "file:///tab.kage#Hovered=1"},
+						Pressed:  browser.PromptButtonImage{Whole: "file:///tab.kage#Hovered=1&Pressed=1"},
+					},
+					FocusWindow: browser.PromptButtonImage{Whole: "file:///tab.kage#Focused=1&Selected=1"},
+				}, s.browser.Tabs.Images)
+			},
+			wantURIs: []string{
+				"file:///tab.kage", "file:///tab.kage#Focused=1&Selected=1", "file:///tab.kage#Hovered=1",
+				"file:///tab.kage#Hovered=1&Pressed=1", "file:///tab.kage#Selected=1",
+			},
 		},
 		{
 			name: "an invalid tab image draws no tab images",
@@ -4160,6 +4443,41 @@ func TestConfigHUDStyle(t *testing.T) {
 				assert.Nil(t, s.statusBar.Focus.Layout)
 			},
 			wantErr: "editor.status_bar.focus.layout",
+		},
+		{
+			name: "a status bar shader draws the focus without a block",
+			cfg: map[string]any{"editor": map[string]any{"status_bar": map[string]any{
+				"layout": `{{ .Status }}{{ .Image | src "file:///bar/a.kage#Glow=1" }}` +
+					`{{ .Image | src "file:///bar/b.png" }}`,
+				"background_attr": map[string]any{"bg": "navy"},
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				require.NotNil(t, s.statusBar.Focus)
+				focus := s.statusBar.Focus
+				assert.Equal(t, term.ColorNavy, focus.BackgroundColor)
+				assert.Nil(t, focus.Focus)
+				images := s.statusBarImages()
+				require.Len(t, images, 4)
+				assert.Equal(t, []string{
+					"file:///bar/a.kage#Glow=1", "file:///bar/b.png",
+					"file:///bar/a.kage#Focused=1&Glow=1", "file:///bar/b.png",
+				}, []string{images[0].URI, images[1].URI, images[2].URI, images[3].URI})
+			},
+		},
+		{
+			name: "a status bar focus block's shaders are told the focus",
+			cfg: map[string]any{"editor": map[string]any{"status_bar": map[string]any{
+				"layout": `{{ .Status }}{{ .Image | src "file:///bar/a.png" }}`,
+				"focus": map[string]any{
+					"layout": `{{ .Status }}{{ .Image | src "file:///bar/focus.kage" }}`,
+				},
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				images := s.statusBarImages()
+				require.Len(t, images, 2)
+				assert.Equal(t, "file:///bar/a.png", images[0].URI)
+				assert.Equal(t, "file:///bar/focus.kage#Focused=1", images[1].URI)
+			},
 		},
 		{
 			name: "a status bar layout that does not parse",
@@ -4868,8 +5186,40 @@ func TestQuickMenuButtons(t *testing.T) {
 		entries:  []any{quickMenuSpriteEntry("Help", "help", map[string]any{"hover": hover})},
 		wantErrs: []string{"gui.quick_menu[0].sprite.idle"},
 	}, {
-		name:     "a sprite must be a dict",
-		entries:  []any{quickMenuSpriteEntry("Help", "help", idle)},
+		name:     "a sprite must be an image URI or a dict",
+		entries:  []any{quickMenuSpriteEntry("Help", "help", 3)},
+		wantErrs: []string{"gui.quick_menu[0].sprite"},
+	}, {
+		name:    "a picture is the sprite of every state",
+		entries: []any{quickMenuSpriteEntry("Help", "help", idle)},
+		want:    []QuickMenuButton{{Title: "Help", Command: []string{"help"}, Sprite: single}},
+	}, {
+		name:    "a shader draws every state, told which",
+		entries: []any{quickMenuSpriteEntry("Help", "help", "file:///hud/btn.kage")},
+		want: []QuickMenuButton{{Title: "Help", Command: []string{"help"}, Sprite: QuickMenuSprite{
+			Idle:    "file:///hud/btn.kage",
+			Hover:   "file:///hud/btn.kage#Hovered=1",
+			Pressed: "file:///hud/btn.kage#Hovered=1&Pressed=1",
+		}}},
+	}, {
+		name: "a sprite's shader draws the states it leaves out, with its uniforms",
+		entries: []any{quickMenuSpriteEntry("Help", "help", map[string]any{
+			"idle": idle, "shader": "file:///hud/btn.kage", "uniforms": map[string]any{"Glow": 1},
+		})},
+		want: []QuickMenuButton{{Title: "Help", Command: []string{"help"}, Sprite: QuickMenuSprite{
+			Idle:    idle,
+			Hover:   "file:///hud/btn.kage#Glow=1&Hovered=1",
+			Pressed: "file:///hud/btn.kage#Glow=1&Hovered=1&Pressed=1",
+		}}},
+	}, {
+		name:     "a sprite's shader must be one",
+		entries:  []any{quickMenuSpriteEntry("Help", "help", map[string]any{"shader": idle})},
+		wantErrs: []string{"gui.quick_menu[0].sprite.shader"},
+	}, {
+		name: "a sprite's uniforms must be valid",
+		entries: []any{quickMenuSpriteEntry("Help", "help", map[string]any{
+			"shader": "file:///hud/btn.kage", "uniforms": map[string]any{"Frame": 1},
+		})},
 		wantErrs: []string{"gui.quick_menu[0].sprite"},
 	}, {
 		name: "sprite images must be valid URIs",
@@ -5902,12 +6252,20 @@ func TestConfigFocusWallpaperShader(t *testing.T) {
 	require.NoError(t, err)
 	animation, err := filepath.Abs("testdata/wallpaper_animation.kage")
 	require.NoError(t, err)
+	focused, err := filepath.Abs("testdata/wallpaper_focused.kage")
+	require.NoError(t, err)
 	tests := []struct {
 		name      string
 		workspace map[string]any
+		// wantBase is the shader the wallpaper runs, wallpaper_still.kage
+		// when empty.
+		wantBase string
 		// wantFocus is the shader the focus wallpaper runs, empty for
 		// none, and "-" for no focus wallpaper.
 		wantFocus string
+		// wantFocused is the Focused uniform of the wallpaper and of the
+		// focus wallpaper, nil when unset.
+		wantFocused [2]any
 	}{
 		{name: "no focus keys", workspace: map[string]any{"wallpaper_shader": still}, wantFocus: "-"},
 		{
@@ -5924,6 +6282,37 @@ func TestConfigFocusWallpaperShader(t *testing.T) {
 			name:      "a focus text replaces the shader",
 			workspace: map[string]any{"wallpaper_shader": still, "focus_wallpaper_ascii": "F"},
 		},
+		{
+			name:        "a shader that declares Focused draws the focus without focus keys",
+			workspace:   map[string]any{"wallpaper_shader": focused},
+			wantBase:    "wallpaper_focused.kage",
+			wantFocus:   "wallpaper_focused.kage",
+			wantFocused: [2]any{nil, float32(1)},
+		},
+		{
+			name: "a shader's uniforms set Focused themselves",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{
+				"shader": focused, "uniforms": map[string]any{"Focused": 0.5},
+			}},
+			wantBase:    "wallpaper_focused.kage",
+			wantFocus:   "wallpaper_focused.kage",
+			wantFocused: [2]any{float32(0.5), float32(0.5)},
+		},
+		{
+			name:        "a focus shader is told the focus",
+			workspace:   map[string]any{"wallpaper_shader": still, "focus_wallpaper_shader": focused},
+			wantFocus:   "wallpaper_focused.kage",
+			wantFocused: [2]any{nil, float32(1)},
+		},
+		{
+			name: "a focus key over a shader that declares Focused",
+			workspace: map[string]any{
+				"wallpaper_shader": focused, "focus_wallpaper_background_attr": map[string]any{"bg": "navy"},
+			},
+			wantBase:    "wallpaper_focused.kage",
+			wantFocus:   "wallpaper_focused.kage",
+			wantFocused: [2]any{nil, float32(1)},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5931,7 +6320,10 @@ func TestConfigFocusWallpaperShader(t *testing.T) {
 			wallpaper := cfg.wallpaper()
 			require.Empty(t, cfg.errors)
 			call, _, _ := shadedWallpaper(t, wallpaper, &gshadertest.Device{})
-			assert.Equal(t, "wallpaper_still.kage", call.Node.(gshader.RunNode).Program.Name())
+			wantBase := cmp.Or(tc.wantBase, "wallpaper_still.kage")
+			run := call.Node.(gshader.RunNode)
+			assert.Equal(t, wantBase, run.Program.Name())
+			assert.Equal(t, tc.wantFocused[0], run.Uniforms[gshader.UniformFocused])
 			switch tc.wantFocus {
 			case "-":
 				assert.Nil(t, wallpaper.Focus)
@@ -5942,7 +6334,9 @@ func TestConfigFocusWallpaperShader(t *testing.T) {
 			default:
 				require.NotNil(t, wallpaper.Focus)
 				focus, _, _ := shadedWallpaper(t, *wallpaper.Focus, &gshadertest.Device{})
-				assert.Equal(t, tc.wantFocus, focus.Node.(gshader.RunNode).Program.Name())
+				run := focus.Node.(gshader.RunNode)
+				assert.Equal(t, tc.wantFocus, run.Program.Name())
+				assert.Equal(t, tc.wantFocused[1], run.Uniforms[gshader.UniformFocused])
 				assert.NotEqual(t, call.Key, focus.Key)
 			}
 		})

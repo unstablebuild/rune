@@ -1777,7 +1777,12 @@ func TestFrameGraphicsDrawsShaders(t *testing.T) {
 				cache := imageuri.NewCache(storagestub.NewInMemoryService())
 				g := NewFrameGraphics(cache, term.NopInterrupter())
 				t.Cleanup(func() { assert.NoError(t, g.Close()) })
-				draw := func(p *gshader.Program) map[term.ImageID]image.Point {
+				// A rendering is the device's for a key and a size.
+				type rendering struct {
+					key  term.ImageID
+					size image.Point
+				}
+				draw := func(p *gshader.Program) map[rendering]bool {
 					t.Helper()
 					imageuritest.Install(cache, map[string]imageuri.Asset{corner: {Program: p}, edge: {Program: p}})
 					g.Reload()
@@ -1788,20 +1793,21 @@ func TestFrameGraphicsDrawsShaders(t *testing.T) {
 					for _, img := range s.images {
 						assert.True(t, gshader.IsRendering(img.Src), "the image at %v", img.Pos)
 					}
-					renders := make(map[term.ImageID]image.Point)
+					renders := make(map[rendering]bool)
 					var sizes []image.Point
 					for _, call := range dev.Calls {
-						if _, ok := renders[call.Key]; !ok {
+						r := rendering{key: call.Key, size: call.Size}
+						if !renders[r] {
 							sizes = append(sizes, call.Size)
 						}
-						renders[call.Key] = call.Size
+						renders[r] = true
 					}
 					assert.ElementsMatch(t, tt.sizes, sizes)
 					return renders
 				}
 				before := draw(program)
-				for key := range draw(shaderProgram("var InsideColor vec4")) {
-					assert.NotContains(t, before, key, "a reload renders the new shader")
+				for r := range draw(shaderProgram("var InsideColor vec4")) {
+					assert.NotContains(t, before, r, "a reload renders the new shader")
 				}
 			})
 		}

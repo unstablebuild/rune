@@ -127,13 +127,13 @@ func (s hudStyle) imageURIs() []string {
 		for _, b := range []browser.PromptButtonImage{
 			images.Idle, images.Selected, images.Hover, images.Pressed,
 		} {
-			uris = append(uris, b.Left, b.Middle, b.Right)
+			uris = append(uris, b.URIs()...)
 		}
 	}
 	buttons(s.browser.Prompt.Images)
 	for _, tabs := range []browser.TabImages{s.browser.Tabs.Images, s.workspaceBar.images} {
 		buttons(tabs.PromptImages)
-		uris = append(uris, tabs.FocusWindow.Left, tabs.FocusWindow.Middle, tabs.FocusWindow.Right)
+		uris = append(uris, tabs.FocusWindow.URIs()...)
 	}
 	uris = append(uris, s.browser.Tabs.HighlightGraphics.URIs()...)
 	uris = append(uris, s.workspaceBar.highlight.URIs()...)

@@ -168,6 +168,51 @@ func TestReadConfig(t *testing.T) {
 				assert.Nil(t, got.Focus)
 			},
 		},
+		{
+			name: "shaders draw the focus without a block",
+			own: map[string]any{
+				"input_box_frame_charset": map[string]any{
+					"graphics": map[string]any{"shader": "file:///frame.kage"},
+				},
+				"status_bar": map[string]any{"layout": "{{ .Model }}"},
+			},
+			check: func(t *testing.T, got ComponentConfig) {
+				assert.Equal(t, "file:///frame.kage", got.InputBox.FrameCharSet.Graphics.TopLeft)
+				require.NotNil(t, got.Focus)
+				assert.Equal(t, "file:///frame.kage#Focused=1", got.Focus.FrameCharSet.Graphics.TopLeft)
+				assert.Nil(t, got.Focus.StatusBar, "a bar without shaders is the chat's")
+			},
+		},
+		{
+			name: "a status bar shader draws the focus without a block",
+			own: map[string]any{"status_bar": map[string]any{
+				"layout": `{{ .Model }}{{ .Image | src "file:///bar.kage" }}`,
+			}},
+			check: func(t *testing.T, got ComponentConfig) {
+				require.Len(t, got.StatusBar.Layout, 2)
+				assert.Equal(t, "file:///bar.kage", got.StatusBar.Layout[1].Image.URI)
+				require.NotNil(t, got.Focus)
+				assert.Equal(t, got.InputBox.FrameCharSet, got.Focus.FrameCharSet)
+				require.NotNil(t, got.Focus.StatusBar)
+				require.Len(t, got.Focus.StatusBar.Layout, 2)
+				assert.Equal(t, "file:///bar.kage#Focused=1", got.Focus.StatusBar.Layout[1].Image.URI)
+				assert.Equal(t, got.StatusBar.DurationPrecision, got.Focus.StatusBar.DurationPrecision)
+			},
+		},
+		{
+			name: "a focus block without a status bar tells the chat's bar shaders",
+			own: map[string]any{
+				"status_bar": map[string]any{"layout": `{{ .Image | src "file:///bar.kage" }}`},
+				"focus":      map[string]any{"background_attr": map[string]any{"bg": "blue"}},
+			},
+			check: func(t *testing.T, got ComponentConfig) {
+				require.NotNil(t, got.Focus)
+				assert.Equal(t, term.ColorBlue, got.Focus.BackgroundColor)
+				require.NotNil(t, got.Focus.StatusBar)
+				require.Len(t, got.Focus.StatusBar.Layout, 1)
+				assert.Equal(t, "file:///bar.kage#Focused=1", got.Focus.StatusBar.Layout[0].Image.URI)
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
