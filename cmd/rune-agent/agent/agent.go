@@ -64,11 +64,6 @@ type Config struct {
 	Workspace workspaceapi.URI
 	SubAgent  bool // true for sub-agent dialogues spawned by agent tool calls.
 
-	// CompactSvc, when non-nil, is used for summarization during
-	// compaction instead of the agent's own LLM service. This allows
-	// using a cheaper/faster model for conversation summaries.
-	CompactSvc llmapi.Service
-
 	// ProjectInstructions holds the content loaded from project
 	// instruction files (e.g. AGENTS.md). When non-empty it is
 	// injected as a <project-instructions> XML block prepended to
@@ -686,16 +681,14 @@ func (a *Agent) run(
 	// once and we appended a continuation message. The second
 	// invocation passes this flag in the payload and ignores blocks.
 	var stopHookActive bool
-	// autoCompactedThisRun tracks whether we have already auto-compacted
-	// during this Run() invocation. Compaction collapses the
-	// conversation into a summary; if usage *still* exceeds the
-	// threshold afterwards (realistic on small-ctx local models where
-	// the system prompt + tool schemas alone push past 85%), the next
-	// iteration would auto-compact again, then again, ad infinitum —
-	// the user only ever sees a "compacting" spinner. One compact per
-	// Run is the strongest guarantee that still lets users pin large
-	// histories down between turns.
-	autoCompactedThisRun := false
+	// An estimate alone should not trigger compaction repeatedly on small
+	// models whose system prompt and tools already occupy most of the window.
+	var autoCompactedThisRun bool
+	// overflow is the provider's rejection of the last request as larger than
+	// the context window, which its tokenizer can report even when our estimate
+	// fits. The next iteration compacts and retries the request, and ends the
+	// turn with this error if it cannot compact.
+	var overflow error
 	persistPending := func() bool {
 		if len(newMessages) == 0 {
 			return false
@@ -715,7 +708,7 @@ func (a *Agent) run(
 		checkpointStart = time.Now()
 		return true
 	}
-	for i := 0; a.config.MaxIterations == 0 || i < a.config.MaxIterations; i++ {
+	for i := 0; a.config.MaxIterations == 0 || i < a.config.MaxIterations; {
 		log.Debug("agent loop iteration",
 			"iteration", i, "messages", len(messages))
 
@@ -798,48 +791,25 @@ func (a *Agent) run(
 			"usage_pct", int(contextUsage*100),
 		)
 
-		// Auto-compact: if usage exceeds the auto-compact ratio, compact
-		// without waiting for the model to call the compact tool.
-		//
-		// Two guards prevent pathological behaviour observed with
-		// small-context local models (e.g. 8192-ctx Qwen):
-		//
-		//  1. Skip when the conversation has no prior assistant turn.
-		//     On the very first user message, the only thing
-		//     compaction *could* do is replace "hello" with a summary
-		//     of "hello" — the system prompt and tool schemas (which
-		//     dominate token usage) are static and untouched by
-		//     compaction. The user just sees a long "compacting"
-		//     spinner and the model never gets to respond.
-		//
-		//  2. Skip after we already auto-compacted in this Run. If
-		//     usage is still above threshold post-compact, compacting
-		//     again will produce the same outcome — we already
-		//     replaced the conversation with the smallest faithful
-		//     summary we can. Looping wastes time and confuses the UX.
-		//     The model will instead get the request and either
-		//     respond or report a context-window-exceeded error.
-		hasPriorAssistant := false
-		for _, m := range messages {
-			if m.Role == llmapi.RoleAssistant {
-				hasPriorAssistant = true
-				break
-			}
-		}
-		shouldAutoCompact := contextWindow > 0 &&
+		// The first request and a just-compacted request have no assistant
+		// history to shrink. This also bounds retries if a summary cannot fit.
+		hasPriorAssistant := slices.ContainsFunc(messages, func(m llmapi.Message) bool {
+			return m.Role == llmapi.RoleAssistant
+		})
+		shouldAutoCompact := overflow != nil || (contextWindow > 0 &&
 			contextUsage >= autoCompactRatio &&
 			hasPriorAssistant &&
-			!autoCompactedThisRun
+			!autoCompactedThisRun)
 		if shouldAutoCompact {
-			log.Info("auto-compacting: context usage above threshold",
-				"usage_pct", int(contextUsage*100),
-				"threshold_pct", int(autoCompactRatio*100),
-			)
-			// PreCompact (auto): a block here skips compaction for
-			// this turn. We fall through and let the iteration
-			// continue with the existing message set; the runtime
-			// will call the LLM and may legitimately fail with a
-			// context-too-large error, which is up to the operator.
+			if overflow != nil {
+				log.Info("auto-compacting: provider rejected the request", "error", overflow)
+			} else {
+				log.Info("auto-compacting: context usage above threshold",
+					"usage_pct", int(contextUsage*100),
+					"threshold_pct", int(autoCompactRatio*100),
+				)
+			}
+			var compactErr error
 			pcRes := a.config.Hooks.Run(ctx, hooks.Payload{
 				SessionID:     dialogueID,
 				Cwd:           a.config.Workspace,
@@ -851,23 +821,42 @@ func (a *Agent) run(
 			} else {
 				autoCompactedThisRun = true
 				emit(ctx, ch, Event{Type: EventCompacting})
-				dialogue.Messages = messages
-				compactedDialogue, compactErr := a.compact(ctx, ch, dialogue)
-				if compactErr != nil {
-					log.Warn("auto-compact failed, continuing without compaction", "error", compactErr)
-				} else {
-					dialogue = compactedDialogue
+				// A failed compaction must leave dialogue as persisted, since
+				// persistPending appends newMessages to it.
+				d := dialogue
+				d.Messages = messages
+				compacted, err := a.compact(ctx, ch, d)
+				if err == nil {
+					dialogue = compacted
 					hasPersistedDialogue = true
 					newMessages = nil
 					messages = append(dialogue.Messages[:len(dialogue.Messages):len(dialogue.Messages)], resourceMsgs...)
 					userMsgIdx = len(dialogue.Messages) - 1
 					lastAPITokensSent = 0
 					reads = readCoverage{}
+					overflow = nil
 					emit(ctx, ch, Event{Type: EventDone})
 					continue
 				}
+				compactErr = err
+			}
+			if overflow != nil {
+				if compactErr != nil {
+					overflow = fmt.Errorf("%w; %w", overflow, compactErr)
+				}
+				emit(ctx, ch, Event{Type: EventError, Error: overflow})
+				usage.TotalDuration = time.Since(runStart)
+				persistPending()
+				return
+			}
+			if compactErr != nil {
+				log.Warn("auto-compact failed, continuing without compaction", "error", compactErr)
+				emit(ctx, ch, Event{Type: EventError, Error: compactErr})
 			}
 		}
+		// Retrying a rejection is pointless when this request already tried
+		// compacting or has no assistant history to compact.
+		canRetryOverflow := hasPriorAssistant && !shouldAutoCompact
 
 		req := llmapi.Request{
 			Messages:        reqMessages,
@@ -889,7 +878,12 @@ func (a *Agent) run(
 		it, err := a.svc.CreateCompletion(ctx, a.config.Model, req)
 		log.Debug("created completion", "error", err, "duration", time.Since(inferenceStart))
 		if err != nil {
-			emit(ctx, ch, Event{Type: EventError, Error: fmt.Errorf("create completion: %w", err)})
+			err = fmt.Errorf("create completion: %w", err)
+			if canRetryOverflow && ctx.Err() == nil && isContextWindowExceeded(err) {
+				overflow = err
+				continue
+			}
+			emit(ctx, ch, Event{Type: EventError, Error: err})
 			usage.TotalDuration = time.Since(runStart)
 			persistPending()
 			return
@@ -902,6 +896,7 @@ func (a *Agent) run(
 		firstContent := false
 
 		// Consume stream
+	stream:
 		for {
 			ev, ok := it.Next(ctx)
 			if !ok {
@@ -943,24 +938,30 @@ func (a *Agent) run(
 					"reasoning_so_far_len", reasoningResponse.Len(),
 					"elapsed", time.Since(inferenceStart),
 				)
-				emit(ctx, ch, Event{Type: EventError, Error: fmt.Errorf("stream: %w", ev.Error)})
-				usage.TotalDuration = time.Since(runStart)
-				persistPending()
-				_ = it.Close()
-				return
+				err = fmt.Errorf("stream: %w", ev.Error)
+				break stream
 			}
 		}
 		inferenceDuration := time.Since(inferenceStart)
 
-		err = it.Err()
+		if err == nil {
+			if iterErr := it.Err(); iterErr != nil {
+				err = fmt.Errorf("stream: %w", iterErr)
+			}
+		}
+		_ = it.Close()
 		log.Debug("consumed completion response", "error", err, "duration", inferenceDuration)
 		if err != nil {
-			emit(ctx, ch, Event{Type: EventError, Error: fmt.Errorf("stream: %w", err)})
+			if canRetryOverflow && ctx.Err() == nil && isContextWindowExceeded(err) {
+				overflow = err
+				continue
+			}
+			emit(ctx, ch, Event{Type: EventError, Error: err})
 			usage.TotalDuration = time.Since(runStart)
 			persistPending()
 			return
 		}
-		_ = it.Close()
+		i++
 
 		// Build assistant message from doneData (source of truth).
 		var assistantMsg llmapi.Message
@@ -1301,6 +1302,7 @@ func (a *Agent) run(
 							compactedDialogue, compactErr := a.compact(ctx, ch, compactD,
 								WithCompactInstructions(result.CompactInstructions))
 							if compactErr != nil {
+								emit(ctx, ch, Event{Type: EventError, Error: compactErr})
 								result = ToolResult{
 									Content: fmt.Sprintf("Compaction failed: %v. Continue without compacting.", compactErr),
 									IsError: true,
@@ -1454,6 +1456,20 @@ func (a *Agent) run(
 	usage.TotalDuration = time.Since(runStart)
 	persistPending()
 	log.Warn("agent loop done: reached max iterations", "max", a.config.MaxIterations)
+}
+
+func isContextWindowExceeded(err error) bool {
+	if errors.Is(err, &llmapi.ErrContextWindowExceeded{}) {
+		return true
+	}
+	// In-band stream errors cross llmrpc as text, including rejections
+	// from providers whose tokenizer disagrees with our preflight count.
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "model context window exceeded") ||
+		strings.Contains(msg, "context_length_exceeded") ||
+		strings.Contains(msg, "input exceeds the context window") ||
+		strings.Contains(msg, "maximum context length is") ||
+		strings.Contains(msg, "prompt is too long:")
 }
 
 // normalizeMessages sanitizes a message slice loaded from storage so
@@ -1874,27 +1890,26 @@ func SummarizeMaxOutputTokens(sessionValue int, model llmapi.ModelEntry) int {
 	return 0
 }
 
-// compact summarizes the conversation, persists the compacted messages,
-// and returns them. On failure it emits EventError and returns the
-// error so the caller can fall through.
+// compact summarizes the conversation with the model CompactModelAlias
+// names at the time of the call, persists the compacted messages, and
+// returns them. EventCompacted is only emitted after persistence succeeds.
 func (a *Agent) compact(
 	ctx context.Context, ch chan<- Event,
 	d dialoguemanager.Dialogue,
 	opts ...CompactOption,
 ) (dialoguemanager.Dialogue, error) {
-	summarizeSvc := a.svc
-	if a.config.CompactSvc != nil {
-		summarizeSvc = a.config.CompactSvc
+	model, err := llmarg.Resolve(ctx, a.svc, CompactModelAlias)
+	if err != nil {
+		return dialoguemanager.Dialogue{}, fmt.Errorf("compact: %w", err)
 	}
 
 	opts = append([]CompactOption{
-		WithMaxOutputTokens(SummarizeMaxOutputTokens(a.MaxOutputTokens(), a.config.Model)),
+		WithMaxOutputTokens(SummarizeMaxOutputTokens(a.MaxOutputTokens(), model)),
 	}, opts...)
 	compactedMsgs, archivedID, err := CompactDialogue(
-		ctx, summarizeSvc, a.config.Model, a.store, d, opts...)
+		ctx, a.svc, model, a.store, d, opts...)
 	if err != nil {
-		emit(ctx, ch, Event{Type: EventError, Error: fmt.Errorf("compact: %v", err)})
-		return dialoguemanager.Dialogue{}, err
+		return dialoguemanager.Dialogue{}, fmt.Errorf("compact: %w", err)
 	}
 
 	emit(ctx, ch, Event{Type: EventCompacted, ArchivedDialogueID: archivedID})
@@ -2000,6 +2015,11 @@ const CompactResumePrefix = "Continue executing the approved plan immediately. "
 
 // CompactResumeSuffix appends an explicit encouragement to continue execution.
 const CompactResumeSuffix = "\n\nKeep implementing from this state."
+
+// CompactModelAlias names the model that summarizes conversations. It is
+// resolved on every compaction, so changing the alias takes effect without
+// restarting a chat.
+const CompactModelAlias = "compact"
 
 // defaultSummarizeMaxTokens is the fallback output-token budget for compaction
 // summaries when the session has not set an explicit max-output-token override.

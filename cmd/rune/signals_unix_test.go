@@ -74,7 +74,7 @@ func TestWatchGUISignalsDropsTSTP(t *testing.T) {
 }
 
 func TestWatchGUISignalsRequestsScreenshot(t *testing.T) {
-	config := "editor:\n  mode: modal\nworkspace:\n  wallpaper_ascii: %s\n" +
+	config := "gui:\n  quick_menu: []\neditor:\n  mode: modal\nworkspace:\n  wallpaper_ascii: %s\n" +
 		"animations:\n  intro: false\n  loading_workspace: false\n  open_workspace: false\n"
 	configured := newConfiguredBootstrapForEnvTest(t, configFilename,
 		fmt.Sprintf(config, "before-reload"), t.TempDir())

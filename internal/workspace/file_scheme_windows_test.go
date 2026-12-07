@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -82,4 +83,33 @@ func TestPrintConsoleProcesses(t *testing.T) {
 	}
 	fmt.Print(consoleProcessCount())
 	os.Exit(0)
+}
+
+func TestFileSchemeWindowsPaths(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file.txt"), []byte("x"), 0o600))
+	root, err := makeLocalURI(dir)
+	require.NoError(t, err)
+	s := &fileScheme{osStat: os.Stat, getUser: user.Current, lookupUser: user.Lookup}
+	require.NoError(t, s.init(root))
+	defer s.Close()
+
+	for _, tc := range []struct {
+		name, path string
+	}{
+		{name: "URL path", path: root.Path() + "/file.txt"},
+		{name: "URL path joined by filepath", path: filepath.Join(root.Path(), "file.txt")},
+		{name: "local path", path: filepath.Join(dir, "file.txt")},
+		{name: "relative path", path: "file.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, err := s.Stat(tc.path)
+			require.NoError(t, err)
+			assert.Equal(t, "file.txt", info.Name())
+
+			uri, err := s.URI(tc.path)
+			require.NoError(t, err)
+			assert.Equal(t, root.String()+"/file.txt", uri.String())
+		})
+	}
 }

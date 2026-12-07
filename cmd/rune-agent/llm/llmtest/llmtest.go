@@ -72,6 +72,9 @@ type Service struct {
 	// Models is the catalog returned by Models() / GetModel(). When
 	// empty, GetModel echoes the requested entry with no metadata.
 	models []llmapi.ModelEntry
+	// aliases are the router-side aliases GetModel resolves for a bare
+	// name before it consults models.
+	aliases map[string]llmapi.ModelEntry
 	// CountTokensFn, when non-nil, overrides the default CountTokens
 	// implementation. The default returns 0.
 	CountTokensFn func(model llmapi.ModelEntry, msgs []llmapi.Message) (int, error)
@@ -102,6 +105,17 @@ func (s *Service) SetModels(models []llmapi.ModelEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.models = append([]llmapi.ModelEntry(nil), models...)
+}
+
+// SetAlias makes GetModel resolve the bare name to entry, as the host
+// router does for aliases such as compact.
+func (s *Service) SetAlias(name string, entry llmapi.ModelEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.aliases == nil {
+		s.aliases = make(map[string]llmapi.ModelEntry)
+	}
+	s.aliases[name] = entry
 }
 
 // Enqueue appends scripted responses to the queue.
@@ -243,6 +257,9 @@ func (s *Service) Models() iterator.Iterator[llmapi.ModelEntry] {
 func (s *Service) GetModel(_ context.Context, model llmapi.ModelEntry) (llmapi.ModelEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if alias, ok := s.aliases[model.Name]; ok && model.Provider == "" {
+		return alias, nil
+	}
 	for _, m := range s.models {
 		if m.Name == model.Name {
 			return m, nil

@@ -48,7 +48,6 @@ import (
 	"unstable.build/rune/internal/ide/idepkg/pkgtrust"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/gui"
-	"unstable.build/rune/internal/term/gui/glassbar"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/textrpc"
 )
@@ -237,55 +236,10 @@ func TestBootstrapHandlerResizesAfterSwap(t *testing.T) {
 	require.Equal(t, 40, post.lastResizeH)
 }
 
-func TestAttachGUIInstallsQuickMenu(t *testing.T) {
-	var published []term.Event
-	bh := &bootstrapHandler{
-		inner: &fakeHandler{},
-		publishEvent: func(ev term.Event) bool {
-			published = append(published, ev)
-			return true
-		},
-		quickMenu: []ide.QuickMenuButton{
-			{Symbol: "plus", Title: "Open Project", Command: []string{"workspaceopen"}},
-		},
-	}
-
-	bh.attachGUI(nil, false)
-	require.Len(t, published, 1)
-	require.Equal(t, term.EventInterrupt, published[0].Type)
-	require.NotNil(t, published[0].UserFunc,
-		"attachGUI must publish a quick menu install without waiting for a Resize")
-}
-
 func TestQuickMenuCellsWithoutButtons(t *testing.T) {
 	b := &bootstrapHandler{}
 	require.Zero(t, b.quickMenuCells(),
 		"an empty quick menu must not reserve a grid column")
-}
-
-func TestQuickMenuToggleCollapsesReservedColumn(t *testing.T) {
-	if !glassbar.Supported() {
-		t.Skip("no native quick menu on this platform")
-	}
-	b := &bootstrapHandler{
-		publishEvent: func(term.Event) bool { return true },
-		quickMenu: []ide.QuickMenuButton{
-			{Symbol: "plus", Title: "Open Project", Command: []string{"workspaceopen"}},
-		},
-	}
-
-	require.True(t, b.quickMenuVisible())
-	require.Equal(t, quickMenuColumnCells, b.quickMenuCells())
-	require.Len(t, b.quickMenuButtons(), 1)
-
-	b.setQuickMenuVisible(false)
-	require.False(t, b.quickMenuVisible())
-	require.Zero(t, b.quickMenuCells(), "hiding must give the column back")
-	require.Empty(t, b.quickMenuButtons(), "hiding must clear the native buttons")
-
-	b.setQuickMenuVisible(true)
-	require.True(t, b.quickMenuVisible())
-	require.Equal(t, quickMenuColumnCells, b.quickMenuCells())
 }
 
 func TestQuickMenuUnavailableWithoutButtons(t *testing.T) {
@@ -298,7 +252,10 @@ func TestQuickMenuUnavailableWithoutButtons(t *testing.T) {
 }
 
 func TestReadQuickMenuKeepsValidEntries(t *testing.T) {
-	terminal := `{"symbol": "terminal", "title": "New Terminal", "command": "terminalnew"}`
+	const idle = "file:///terminal.png"
+	terminal := `{"sprite": {"idle": "` + idle + `"}, "title": "New Terminal", "command": "terminalnew"}`
+	wantButtons := []ide.QuickMenuButton{{Title: "New Terminal", Command: []string{"terminalnew"},
+		Sprite: ide.QuickMenuSprite{Idle: idle, Hover: idle, Pressed: idle}}}
 	tests := []struct {
 		name        string
 		config      string
@@ -308,18 +265,16 @@ func TestReadQuickMenuKeepsValidEntries(t *testing.T) {
 		{
 			name: "invalid buttons are dropped",
 			config: `config["gui"]["quick_menu"] = [` + terminal + `, ` +
-				`{"symbol": "not a symbol", "command": "help"}]`,
-			wantButtons: []ide.QuickMenuButton{{Symbol: "terminal",
-				Title: "New Terminal", Command: []string{"terminalnew"}}},
+				`{"command": "help"}]`,
+			wantButtons: wantButtons,
 		},
 		{
 			name: "a sound from sounds is kept and an unknown one plays none",
 			config: `config["gui"]["quick_menu"] = [` + terminal + `]` + "\n" +
 				`config["sounds"]["tick"] = "/tick.wav"` + "\n" +
 				`config["gui"]["quick_menu_sounds"] = {"hover": "tick", "click": "tikc"}`,
-			wantButtons: []ide.QuickMenuButton{{Symbol: "terminal",
-				Title: "New Terminal", Command: []string{"terminalnew"}}},
-			wantSounds: quickmenu.Sounds{Hover: "tick"},
+			wantButtons: wantButtons,
+			wantSounds:  quickmenu.Sounds{Hover: "tick"},
 		},
 	}
 	for _, tt := range tests {
@@ -356,7 +311,52 @@ func TestNewQuickMenuBarPlaysTheConfiguredSounds(t *testing.T) {
 	assert.Equal(t, []string{"help"}, activated)
 }
 
-func TestQuickMenuSpritesHaveRuneDrawTheBar(t *testing.T) {
+type quickMenuImageWriter struct {
+	term.Writer
+	img image.Image
+}
+
+func (w *quickMenuImageWriter) DrawImage(img term.Image) bool {
+	w.img = img.Src
+	return true
+}
+
+func TestQuickMenuKeepsStockArtworkAcrossThemes(t *testing.T) {
+	original := tcell.GetColorValues()
+	t.Cleanup(func() { tcell.SetColorValues(original) })
+	cfg := mustLoadConfig(t, filepath.Join(t.TempDir(), "config.star"))
+	guiCfg, err := cfg.GetConfig("gui")
+	require.NoError(t, err)
+	themes := getGUIColorThemes(nil, guiCfg)
+	buttons := ide.QuickMenuButtons(cfg)
+	require.NotEmpty(t, buttons)
+	menu := buttons[:1]
+	storage := storagestub.NewInMemoryService()
+	images := readQuickMenuImages(t.Context(), menu, storage)
+	b := &bootstrapHandler{inner: &fakeHandler{}}
+	b.quickMenuBar = newQuickMenuBar(menu, quickmenu.Sounds{}, images, storage, nil, nil, nil)
+	t.Cleanup(func() { assert.NoError(t, b.quickMenuBar.Close()) })
+	g, err := gui.New(b, gui.WithColorThemes("", themes))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+	b.Resize(80, 24)
+	draw := func() image.Image {
+		w := &quickMenuImageWriter{Writer: term.NewStringWriter(80, 24)}
+		b.Draw(w)
+		require.NotNil(t, w.img)
+		return w.img
+	}
+	stock := images[menu[0].Sprite.Idle]
+	require.Same(t, stock, draw())
+	for name := range themes {
+		_, err := g.SetTheme(name)
+		require.NoError(t, err)
+		assert.Same(t, stock, draw(), name)
+	}
+}
+
+func TestQuickMenuToggleReservesColumnAndRoutesClicks(t *testing.T) {
 	stub := stubOpenPanel(t)
 	b := newConfiguredBootstrapForEnvTest(t, configStarFilename,
 		`config["gui"]["quick_menu"] = [`+
@@ -366,7 +366,12 @@ func TestQuickMenuSpritesHaveRuneDrawTheBar(t *testing.T) {
 	require.NotNil(t, b.quickMenuBar)
 	assert.True(t, b.quickMenuVisible(), "Rune draws the bar on every platform")
 	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
-	assert.Empty(t, b.quickMenuButtons(), "the native bar must stay empty")
+	require.NoError(t, b.subscribeQuickMenuCommand(b.realIDE))
+	toggle := func() error {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.realIDE.DispatchCommand(cmdQuickMenu)
+	}
 
 	handle := func(key term.Key, x, y int) bool {
 		b.mu.Lock()
@@ -384,13 +389,18 @@ func TestQuickMenuSpritesHaveRuneDrawTheBar(t *testing.T) {
 	require.Len(t, stub.opts, 1, "the click must run the button's command")
 	assert.Equal(t, appMenuPanelCommands["workspaceopen"], stub.opts[0])
 
-	b.mu.Lock()
-	b.setQuickMenuVisible(false)
-	b.mu.Unlock()
+	require.NoError(t, toggle())
 	assert.Zero(t, b.realIDE.RightInset())
 	handle(term.MouseLeft, 76, 4)
 	handle(term.MouseRelease, 76, 4)
 	assert.Len(t, stub.opts, 1, "a hidden bar must not take clicks")
+
+	require.NoError(t, toggle())
+	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	require.True(t, handle(term.MouseLeft, 76, 4))
+	require.True(t, handle(term.MouseRelease, 76, 4))
+	require.Len(t, stub.opts, 2)
+	assert.Equal(t, appMenuPanelCommands["workspaceopen"], stub.opts[1])
 }
 
 // pointingHandler shows the text pointer for every mouse event.
@@ -676,20 +686,12 @@ func reloadHUD(t *testing.T, b *bootstrapHandler) {
 }
 
 func TestReloadHUDAppliesQuickMenu(t *testing.T) {
-	const (
-		none   = "gui:\n  quick_menu: []\n"
-		native = "gui:\n  quick_menu:\n" +
-			"    - {symbol: plus, title: Open Project, command: workspaceopen}\n"
-	)
+	const none = "gui:\n  quick_menu: []\n"
 	sprite := func(uri string) string {
 		return "gui:\n  quick_menu:\n" +
 			"    - {title: Open Project, command: workspaceopen, sprite: {idle: " + uri + "}}\n"
 	}
 	const spriteA, spriteB = "file:///nonexistent/a.png", "file:///nonexistent/b.png"
-	nativeInset, nativeButtons := 0, 0
-	if glassbar.Supported() {
-		nativeInset, nativeButtons = quickMenuColumnCells, 1
-	}
 	tests := []struct {
 		name          string
 		before, after string
@@ -697,13 +699,8 @@ func TestReloadHUDAppliesQuickMenu(t *testing.T) {
 		wantDrawn     bool
 		wantIdle      string
 		wantInset     int
-		wantNative    int
 		wantSounds    quickmenu.Sounds
 	}{
-		{name: "sprites replace the native bar", before: native, after: sprite(spriteA),
-			wantDrawn: true, wantIdle: spriteA, wantInset: quickMenuColumnCells},
-		{name: "the native bar replaces sprites", before: sprite(spriteA), after: native,
-			wantInset: nativeInset, wantNative: nativeButtons},
 		{name: "new sprites", before: sprite(spriteA), after: sprite(spriteB),
 			wantDrawn: true, wantIdle: spriteB, wantInset: quickMenuColumnCells},
 		{name: "a new menu reserves its column", before: none, after: sprite(spriteA),
@@ -744,7 +741,6 @@ func TestReloadHUDAppliesQuickMenu(t *testing.T) {
 				assert.Nil(t, b.quickMenuBar)
 			}
 			assert.Equal(t, tt.wantInset, b.realIDE.RightInset())
-			assert.Len(t, b.quickMenuButtons(), tt.wantNative)
 			assert.Equal(t, tt.hide, b.quickMenuOff)
 			assert.Equal(t, tt.wantSounds, b.quickMenuSounds)
 		})
@@ -1073,6 +1069,84 @@ func TestReloadHUDAppliesAppIcon(t *testing.T) {
 			assert.Equal(t, step.wantIcon, b.g.AppIcon() != nil)
 		})
 	}
+}
+
+func TestSetWindowTitle(t *testing.T) {
+	var ticks []func()
+	publish := func(ev term.Event) bool {
+		ticks = append(ticks, ev.UserFunc)
+		return true
+	}
+
+	t.Run("without a GUI there is no window to title", func(t *testing.T) {
+		b := &bootstrapHandler{publishEvent: publish}
+		b.setWindowTitle("api")
+		assert.Empty(t, ticks)
+	})
+
+	b := &bootstrapHandler{g: new(gui.GUI), publishEvent: publish}
+	steps := []struct {
+		name      string
+		workspace string
+		wantTicks int
+		want      string
+	}{
+		{name: "a workspace titles the window on a later tick",
+			workspace: "api", wantTicks: 1, want: "api"},
+		{name: "the title the window has costs no tick",
+			workspace: "api", want: "api"},
+		{name: "no workspace titles the window after Rune",
+			workspace: "", wantTicks: 1, want: defaultWindowTitle},
+	}
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			before := b.g.WindowTitle()
+			b.setWindowTitle(step.workspace)
+			require.Len(t, ticks, step.wantTicks)
+			assert.Equal(t, before, b.g.WindowTitle(), "the GUI is only told on the tick")
+			for _, tick := range ticks {
+				tick()
+			}
+			ticks = nil
+			assert.Equal(t, step.want, b.g.WindowTitle())
+		})
+	}
+}
+
+func TestWindowTitleFollowsTheFocusedWorkspace(t *testing.T) {
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n",
+		t.TempDir())
+	g, err := gui.New(b)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+
+	dir := filepath.Join(t.TempDir(), "My Project")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	dispatch := func(cmd string, args ...string) {
+		t.Helper()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NoError(t, b.realIDE.DispatchCommand(cmd, args...))
+	}
+	requireTitle := func(want string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.g.WindowTitle() == want
+		}, 10*time.Second, 10*time.Millisecond, "the window is not titled %q", want)
+	}
+
+	dispatch("workspaceopen", dir)
+	b.realIDE.WaitWorkspaces()
+	requireTitle("My Project")
+
+	dispatch("workspacerename", "billing")
+	requireTitle("billing")
+
+	dispatch("workspaceclose")
+	requireTitle(defaultWindowTitle)
 }
 
 func TestApplyHUDIgnoresTheGUIConfigOfAnOlderHUD(t *testing.T) {

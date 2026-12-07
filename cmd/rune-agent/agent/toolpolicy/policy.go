@@ -548,7 +548,7 @@ func (l layer) checkCommand(plan shellplan.Plan) error {
 					describe(prog), l.denyCmds[i].String()))
 			}
 		}
-		if !restrict || prog.Role == shellplan.RoleBound || l.allowsProgram(plan, prog) {
+		if !restrict || prog.Role == shellplan.RoleBound || l.allowsProgram(prog) {
 			continue
 		}
 		return l.reject(fmt.Sprintf("%q matches no allowed pattern", describe(prog)))
@@ -564,15 +564,15 @@ func (l layer) checkCommand(plan shellplan.Plan) error {
 	return nil
 }
 
-// allowsProgram reports whether a program the command plan is of runs
-// may run when the layer restricts commands.
-func (l layer) allowsProgram(plan shellplan.Plan, prog shellplan.Program) bool {
+// allowsProgram reports whether a program a command runs may run when
+// the layer restricts commands.
+func (l layer) allowsProgram(prog shellplan.Program) bool {
 	if prog.Shell >= 0 && harmlessBuiltins[prog.Name] {
 		return true
 	}
 	// A relative path names another program once the directory changes.
 	relative := strings.Contains(prog.Name, "/") && !path.IsAbs(prog.Name)
-	if !relative || !plan.DirChanged && prog.Dir == "" {
+	if !relative || prog.Dir == "" && prog.Chdir == "" {
 		if slices.ContainsFunc(l.allowCmds, func(r shellplan.Rule) bool { return r.Match(prog) }) {
 			return true
 		}

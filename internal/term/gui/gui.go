@@ -182,6 +182,13 @@ type GUI struct {
 	// application icon, or the default icon when there are none. It
 	// must run on the main thread.
 	setAppIcon func(images []image.Image)
+
+	// windowTitle is the title Run or SetWindowTitle set last, which
+	// Update has yet to show while windowTitlePending.
+	windowTitle        string
+	windowTitlePending bool
+	// setWindowTitle titles the window. It must run on the main thread.
+	setWindowTitle func(title string)
 }
 
 // appIconSizes are the sides of the pictures of an AppIcon, from the
@@ -319,6 +326,7 @@ func newGUI(handler tui.Handler, offscreen *offscreenSize, options []Option) (*G
 		defaultWidth:     defaultWidth,
 		defaultHeight:    defaultHeight,
 		setAppIcon:       showAppIcon,
+		setWindowTitle:   ebiten.SetWindowTitle,
 	}
 	ret.shaders = shaderdevice.New(ret.renderCells)
 	ret.shaderClock = time.Now
@@ -366,10 +374,14 @@ func newGUI(handler tui.Handler, offscreen *offscreenSize, options []Option) (*G
 }
 
 // Run starts the main loop and runs the graphical TUI with the specified
-// options. It closes g once the loop returns. A panic on the loop
-// propagates with g left open, as Close would run the ticks still queued
-// over state the panic interrupted.
+// options, in a window titled title until SetWindowTitle changes it. It
+// closes g once the loop returns. A panic on the loop propagates with g
+// left open, as Close would run the ticks still queued over state the
+// panic interrupted.
 func (g *GUI) Run(title string) error {
+	// Before the loop, so the window is titled when it first shows.
+	g.windowTitle = title
+	g.setWindowTitle(title)
 	ebiten.SetScreenClearedEveryFrame(false)
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetRunnableOnUnfocused(true)
@@ -570,6 +582,23 @@ func (g *GUI) AppIcon() *AppIcon {
 	return g.appIcon
 }
 
+// SetWindowTitle titles the window title from the next Update on: the name
+// that the taskbar, the window switcher and Mission Control show for it.
+// It must run on the GUI event loop.
+func (g *GUI) SetWindowTitle(title string) {
+	if title == g.windowTitle {
+		return
+	}
+	g.windowTitle = title
+	g.windowTitlePending = true
+}
+
+// WindowTitle returns the title Run or SetWindowTitle set last. It must
+// run on the GUI event loop.
+func (g *GUI) WindowTitle() string {
+	return g.windowTitle
+}
+
 // PublishEvent returns true only if ev's UserFunc will run exactly once.
 func (g *GUI) PublishEvent(ev term.Event) bool {
 	if ev.Type == term.EventInterrupt && ev.Raw == nil && ev.UserFunc == nil {
@@ -680,7 +709,8 @@ func (g *GUI) Update() error {
 	// with the extension RPC goroutines that need it, and the loop holds
 	// it for the whole tick. An empty queue means no interrupt was
 	// pending either, so no draw and no echo wait can be owed.
-	if len(g.pendingEvents) == 0 && !needsDraw && g.drag.idle() && !g.appIconPending {
+	if len(g.pendingEvents) == 0 && !needsDraw && g.drag.idle() &&
+		!g.appIconPending && !g.windowTitlePending {
 		g.prevTickKey = false
 		g.iteration++
 		return nil
@@ -779,6 +809,10 @@ func (g *GUI) Update() error {
 			images = g.appIcon.images
 		}
 		g.setAppIcon(images)
+	}
+	if g.windowTitlePending {
+		g.windowTitlePending = false
+		g.setWindowTitle(g.windowTitle)
 	}
 
 	// Zero the slots before truncating: term.Event contains heap pointers
@@ -1176,19 +1210,6 @@ func (g *GUI) SetCursorEffect(src []byte, duration time.Duration) error {
 func (g *GUI) CellPixelSize() (width, height int) {
 	packed := g.cellPixelSize.Load()
 	return int(packed >> 32), int(packed & 0xffffffff)
-}
-
-// CellRect returns the origin and size, in points relative to the
-// window's content area, of the cell grid region starting at cell
-// (x, y) and spanning width by height cells. Native overlays use it to
-// align themselves with the grid.
-func (g *GUI) CellRect(x, y, width, height int) (px, py, pw, ph float64) {
-	scale := g.deviceScale
-	if scale <= 0 {
-		scale = 1
-	}
-	return g.fontManager.PixelX(x) / scale, g.fontManager.PixelY(y) / scale,
-		g.fontManager.PixelX(width) / scale, g.fontManager.PixelY(height) / scale
 }
 
 func (g *GUI) log(level log.Level, msg string, args ...any) {

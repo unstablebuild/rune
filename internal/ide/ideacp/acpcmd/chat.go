@@ -76,8 +76,7 @@ type chatConfig struct {
 	WindowManager browserapi.WindowManager
 	Interrupter   term.Interrupter
 	Parser        syntaxapi.Parser
-	// Root is the workspace root path, which relative attachment paths
-	// are in.
+	// Root is the fallback directory for sessions without a working directory.
 	Root string
 }
 
@@ -102,6 +101,8 @@ type chat struct {
 	ready   chan struct{}
 	session acpapi.Session
 	openErr error
+	// cwd is published to submitters by ready; UI callbacks read it under mu.
+	cwd string
 
 	stateMu sync.Mutex
 	state   acpapi.SessionState
@@ -138,7 +139,7 @@ func initChat(cfg chatConfig) *chat {
 		cfg:       cfg,
 		ctx:       ctx,
 		cancel:    cancel,
-		comp:      dialoguetui.NewComponent(cfg.Component),
+		cwd:       cfg.Root,
 		ready:     make(chan struct{}),
 		resolved:  make(map[acpapi.PermissionID]bool),
 		tools:     make(map[toolKey]*toolCall),
@@ -146,6 +147,10 @@ func initChat(cfg chatConfig) *chat {
 		messages:  make(map[messageKey]*sessionMessage),
 		running:   make(map[string]bool),
 	}
+	if cfg.Component.OnLinkClick != nil {
+		cfg.Component.OnLinkClick = c.onLinkClick
+	}
+	c.comp = dialoguetui.NewComponent(cfg.Component)
 	c.h, c.tx, c.rx = dialoguetui.Handler(ctx, &c.mu, c.comp, cfg.Interrupter,
 		dialoguetui.WithCommands(c),
 		dialoguetui.WithToolCallOpener(c),
@@ -160,6 +165,14 @@ func initChat(cfg chatConfig) *chat {
 func (c *chat) start() {
 	go debug.CapturePanicReport(c.run)
 	go debug.CapturePanicReport(c.submits)
+}
+
+func (c *chat) onLinkClick(link *url.URL) bool {
+	if c.cwd != "" && link.Scheme == "" && link.Host == "" && link.Path != "" && !path.IsAbs(link.Path) {
+		base := url.URL{Path: strings.TrimSuffix(c.cwd, "/") + "/"}
+		link = base.ResolveReference(link)
+	}
+	return c.cfg.Component.OnLinkClick(link)
 }
 
 // content returns the chat as a tab's content. Closing it ends the chat
@@ -231,6 +244,14 @@ func (c *chat) waitSession(ctx context.Context) (acpapi.Session, error) {
 func (c *chat) run() {
 	defer close(c.tx)
 	s, err := c.cfg.Open(c.ctx)
+	if managed, ok := s.(interface{ Cwd() string }); err == nil && ok {
+		if dir := managed.Cwd(); dir != "" {
+			c.mu.Lock()
+			c.cwd = dir
+			c.comp.SetMarkdownDir(dir)
+			c.mu.Unlock()
+		}
+	}
 	c.session, c.openErr = s, err
 	close(c.ready)
 	if err != nil {
@@ -753,7 +774,7 @@ func (c *chat) promptContent(msg dialoguetui.SubmitMessage) []acp.ContentBlock {
 		case a.Path != "":
 			p := a.Path
 			if !path.IsAbs(p) {
-				p = path.Join(c.cfg.Root, p)
+				p = path.Join(c.cwd, p)
 			}
 			name := a.Label
 			if name == "" {

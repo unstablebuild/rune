@@ -130,8 +130,8 @@ gui:
 config["gui"]["quick_menu_sounds"] = {"hover": "ding", "click": "success"}
 ```
 
-- The quick menu plays sounds only when its buttons set a `sprite`. The
-  native macOS quick menu plays none.
+- These sounds apply to both the 17 default buttons and custom buttons on
+  every GUI platform.
 - Rune reports an unknown sound name as a config error, and that event plays
   nothing.
 - A change applies when you save the config.

@@ -600,6 +600,11 @@ func TestNew(t *testing.T) {
 		wantErr       string
 	}{
 		{name: "file", uri: "file:///tmp/a.png", ttl: time.Hour},
+		{name: "bundled sprite", uri: "builtin://quickmenu/idle/agent.png"},
+		{name: "unknown bundled sprite", uri: "builtin://quickmenu/idle/missing.png", wantErr: "unknown bundled image"},
+		{name: "bundled directory", uri: "builtin://quickmenu/idle", wantErr: "unknown bundled image"},
+		{name: "bundled traversal", uri: "builtin://quickmenu/idle/../hover/agent.png", wantErr: "unknown bundled image"},
+		{name: "unknown collection", uri: "builtin://elsewhere/idle/agent.png", wantErr: "invalid bundled image URI"},
 		{name: "http with zero ttl", uri: "http://example.com/a.png"},
 		{name: "upper-case https", uri: "HTTPS://example.com/a.png", ttl: time.Minute},
 		{name: "negative ttl", uri: "file:///tmp/a.png", ttl: -time.Second, wantErr: "negative ttl"},

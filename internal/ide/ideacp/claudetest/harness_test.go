@@ -163,11 +163,10 @@ func (h *harness) openChat(t *testing.T, name string) *chat {
 	return h.chat(t, name, name)
 }
 
-// openSecondChat runs acp open --new name, and returns the second chat on
-// session name for t.
+// openSecondChat returns a second tab on the same live session.
 func (h *harness) openSecondChat(t *testing.T, name string) *chat {
 	t.Helper()
-	require.NoError(t, h.run("open", "--new", name))
+	require.NoError(t, h.run("mirror", name))
 	return h.chat(t, name, name+" (2)")
 }
 

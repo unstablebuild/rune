@@ -19,6 +19,7 @@ package imageuri
 import (
 	"context"
 	"crypto/sha256"
+	"embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -40,6 +41,17 @@ const (
 	defaultMaxBytes    = 16 << 22
 	defaultHTTPTimeout = 30 * time.Second
 )
+
+//go:embed quickmenu/*/*.png
+var bundledImages embed.FS
+
+func readBuiltin(u *url.URL) (image.Image, error) {
+	data, err := bundledImages.ReadFile(u.Host + u.Path)
+	if err != nil {
+		return nil, err
+	}
+	return decode(data)
+}
 
 // cacheDoc is the storage record for the encoded bytes of one URI.
 type cacheDoc struct {
@@ -87,6 +99,10 @@ func Refresh(
 	u, err := parseURI(uri)
 	if err != nil {
 		return nil, err
+	}
+	// Bundled images are tied to the binary, not the persistent URI cache.
+	if u.Scheme == "builtin" {
+		return readBuiltin(u)
 	}
 	key := u.String()
 	id := cacheID(key)

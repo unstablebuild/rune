@@ -936,6 +936,68 @@ func TestSetAppIcon(t *testing.T) {
 	})
 }
 
+func TestSetWindowTitle(t *testing.T) {
+	newGUI := func(t *testing.T) (*GUI, *[]string) {
+		mock := mockHandler{
+			assertDraw:  func(term.Writer) {},
+			assertEvent: func(term.Event) (bool, bool) { return false, true },
+		}
+		g, _ := newTestGUI(t, &mock)
+		shown := new([]string)
+		g.setWindowTitle = func(title string) { *shown = append(*shown, title) }
+		return g, shown
+	}
+
+	t.Run("a title set before the first frame shows once", func(t *testing.T) {
+		g, shown := newGUI(t)
+		g.SetWindowTitle("api")
+		assert.Equal(t, "api", g.WindowTitle())
+		require.NoError(t, g.Update())
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"api"}, *shown)
+	})
+
+	t.Run("an idle frame shows a pending title", func(t *testing.T) {
+		g, shown := newGUI(t)
+		require.NoError(t, g.Update())
+		g.SetWindowTitle("api")
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"api"}, *shown)
+	})
+
+	t.Run("the title the window has is not shown again", func(t *testing.T) {
+		g, shown := newGUI(t)
+		g.SetWindowTitle("")
+		require.NoError(t, g.Update())
+		assert.Empty(t, *shown)
+		g.SetWindowTitle("api")
+		require.NoError(t, g.Update())
+		g.SetWindowTitle("api")
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"api"}, *shown)
+	})
+
+	t.Run("the last title of a tick shows", func(t *testing.T) {
+		g, shown := newGUI(t)
+		g.SetWindowTitle("api")
+		g.SetWindowTitle("web")
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"web"}, *shown)
+		assert.Equal(t, "web", g.WindowTitle())
+	})
+
+	t.Run("a title a UserFunc sets shows in its tick", func(t *testing.T) {
+		g, shown := newGUI(t)
+		require.NoError(t, g.Update())
+		require.True(t, g.PublishEvent(term.Event{
+			Type:     term.EventInterrupt,
+			UserFunc: func() { g.SetWindowTitle("api") },
+		}))
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"api"}, *shown)
+	})
+}
+
 func TestRootHandlerSynchronization(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

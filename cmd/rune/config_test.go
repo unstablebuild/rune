@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"go.uber.org/mock/gomock"
 
@@ -230,15 +231,21 @@ func TestDefaultQuickMenuButtons(t *testing.T) {
 	require.NoError(t, err)
 	entries, err := guiCfg.GetSlice("quick_menu")
 	require.NoError(t, err)
-	require.NotEmpty(t, entries)
+	require.Len(t, entries, 17)
 
 	buttons := ide.QuickMenuButtons(cfg)
 	assert.Len(t, buttons, len(entries),
 		"every shipped quick menu entry must survive validation")
 
+	images := readQuickMenuImages(t.Context(), buttons, storagestub.NewInMemoryService())
+	require.Len(t, images, 3*len(buttons), "each stock button ships distinct idle, hover and pressed sprites")
 	seen := make(map[string]bool, len(buttons))
 	for _, button := range buttons {
-		assert.NotEmpty(t, button.Symbol, "%q has no symbol", button.ID())
+		for _, uri := range []string{button.Sprite.Idle, button.Sprite.Hover, button.Sprite.Pressed} {
+			require.Contains(t, uri, "builtin://quickmenu/")
+			require.NotNil(t, images[uri], "%s must decode offline", uri)
+			assert.Equal(t, image.Pt(96, 96), images[uri].Bounds().Size(), uri)
+		}
 		assert.NotEmpty(t, button.Title, "%q has no title", button.ID())
 		assert.False(t, seen[button.ID()], "duplicate command %q", button.ID())
 		seen[button.ID()] = true

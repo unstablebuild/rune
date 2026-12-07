@@ -55,7 +55,6 @@ import (
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/gui"
 	"unstable.build/rune/internal/term/gui/appmenu"
-	"unstable.build/rune/internal/term/gui/glassbar"
 	"unstable.build/rune/internal/term/gui/openpanel"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/textrpc"
@@ -121,8 +120,7 @@ type bootstrapHandler struct {
 	quickMenu []ide.QuickMenuButton
 	// quickMenuSounds are the sounds quickMenuBar plays.
 	quickMenuSounds quickmenu.Sounds
-	// quickMenuBar draws quickMenu in place of the native bar when its
-	// buttons have sprites, and is nil otherwise.
+	// quickMenuBar is nil when no buttons are configured.
 	quickMenuBar *quickmenu.Bar
 	// quickMenuOff is set while the user has toggled the bar off with
 	// the quickmenu command.
@@ -135,6 +133,8 @@ type bootstrapHandler struct {
 	defaultTheme string
 	// afterFunc runs f after d, off the event loop.
 	afterFunc func(d time.Duration, f func())
+	// windowTitle is the title setWindowTitle handed the GUI last.
+	windowTitle string
 }
 
 func newBootstrapHandler(
@@ -281,6 +281,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithScheme(workspace.DocsScheme, newDocsSchemeFunc(b.configPath)),
 		ide.WithTrustedWorkspaceConfig(docsConfigYAML),
 		ide.WithTabsClickCallback(b.handleTabsClick),
+		ide.WithWindowTitleHook(b.setWindowTitle),
 		ide.WithConfigChangeHook(b.configChangeHook),
 		ide.WithDispatchOnPreview(cmdThemeColors, b.previewTheme),
 	}
@@ -314,7 +315,6 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 func (b *bootstrapHandler) attachGUI(g *gui.GUI, transparentWindow bool) {
 	b.g = g
 	b.transparentWindow = transparentWindow
-	b.publishQuickMenuInstall()
 }
 
 // setupPreIDE registers the GUI command family on the pre-config IDE
@@ -585,6 +585,27 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 
 func (b *bootstrapHandler) scheduleNextTick(fn func()) bool {
 	return b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: fn})
+}
+
+// defaultWindowTitle titles the OS window while no workspace is focused.
+const defaultWindowTitle = "Rune"
+
+// setWindowTitle titles the OS window after workspace, the name of the
+// focused workspace, or defaultWindowTitle when it is empty, so that the
+// desktop tells several Rune windows apart. The IDE reports the name with
+// the UI lock held but not always on the event loop, where the GUI wants
+// its title set, so a title that changed is handed over on a later tick.
+func (b *bootstrapHandler) setWindowTitle(workspace string) {
+	title := workspace
+	if title == "" {
+		title = defaultWindowTitle
+	}
+	if b.g == nil || title == b.windowTitle {
+		return
+	}
+	if b.scheduleNextTick(func() { b.g.SetWindowTitle(title) }) {
+		b.windowTitle = title
+	}
 }
 
 // hudLoadTimeout leaves the screenshot time to land within the 5s that
@@ -875,19 +896,6 @@ func (b *bootstrapHandler) Resize(w, h int) {
 	if b.quickMenuBar != nil {
 		b.quickMenuBar.Resize(w, h)
 	}
-	b.positionQuickMenu(w)
-}
-
-// positionQuickMenu keeps the native quick menu aligned with the grid
-// column browser.Config.RightInset reserves for it. GUI resizes run on
-// the main thread, which is where AppKit requires the frame change.
-func (b *bootstrapHandler) positionQuickMenu(width int) {
-	cells := b.quickMenuCells()
-	if cells == 0 || width <= cells || !b.hasWindow() {
-		return
-	}
-	x, y, w, _ := b.g.CellRect(width-cells, quickMenuTopCell, cells, 1)
-	glassbar.SetFrame(x, y, w)
 }
 
 func (b *bootstrapHandler) Draw(w term.Writer) {
@@ -963,7 +971,6 @@ func (b *bootstrapHandler) performSwap() error {
 		b.preIDE = nil
 	}
 	b.publishAppMenuInstall()
-	b.publishQuickMenuInstall()
 	return errors.Join(setupErr, closeErr)
 }
 
@@ -1002,7 +1009,7 @@ func (b *bootstrapHandler) appMenuModels() []string {
 }
 
 // hasWindow reports whether there is a GUI window for native platform UI
-// such as the menu bar and the native quick menu.
+// such as the application menu bar.
 func (b *bootstrapHandler) hasWindow() bool {
 	return b.g != nil && !b.g.Offscreen()
 }
@@ -1036,22 +1043,6 @@ func (b *bootstrapHandler) mergedRecentWorkspaces() []recentEntry {
 // editor preset, so the menu is rebuilt after the IDE swap.
 func (b *bootstrapHandler) publishAppMenuInstall() {
 	b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: b.installAppMenu})
-}
-
-// publishQuickMenuInstall installs the native quick menu on the main
-// thread, once the application window exists. Installing also replays
-// the last frame, and repositioning here covers the install landing
-// before the first Resize, which would otherwise leave the bar
-// invisible until the window was resized.
-func (b *bootstrapHandler) publishQuickMenuInstall() {
-	b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: func() {
-		if !b.hasWindow() {
-			return
-		}
-		glassbar.Install(quickMenuGlassButtons(b.quickMenuButtons()),
-			b.activateQuickMenuButton)
-		b.positionQuickMenu(b.lastResizeW)
-	}})
 }
 
 func (b *bootstrapHandler) activateQuickMenuButton(id string) {
@@ -1284,7 +1275,7 @@ const (
 const (
 	optVimYes   = "    vim    "
 	optHelix    = "   helix   "
-	optStandard = " standard "
+	optStandard = "   standard   "
 	optEmacs    = "   emacs   "
 )
 
@@ -1299,12 +1290,12 @@ var (
 )
 
 const (
-	optWelcomeGo = " Let's go "
+	optWelcomeGo = "   Let's go   "
 )
 
 const (
-	optTelemetryYes = " yes "
-	optTelemetryNo  = " no thanks "
+	optTelemetryYes = "   yes   "
+	optTelemetryNo  = "   no thanks   "
 )
 
 var (
@@ -1320,14 +1311,14 @@ var (
 )
 
 const (
-	optCapsLockYes = " yes "
-	optCapsLockNo  = " no "
+	optCapsLockYes = "   yes   "
+	optCapsLockNo  = "   no   "
 )
 
 const (
-	optAltLeft  = " left \u2325 "
-	optAltRight = " right \u2325 "
-	optAltNone  = " neither "
+	optAltLeft  = "   left \u2325   "
+	optAltRight = "   right \u2325   "
+	optAltNone  = "   neither   "
 )
 
 func (b *bootstrapHandler) openBootstrapFlow() {
@@ -1473,10 +1464,10 @@ func (b *bootstrapHandler) metaOptions() []keymeta.Meta {
 	return keymeta.Options(b.hostOS(), mode)
 }
 
-// metaOptionLabel is the prompt label of m, such as " ctrl+super ". Its
-// first letter is the option's key.
+// metaOptionLabel returns the padded prompt label for m. Its first letter
+// is the option's key.
 func metaOptionLabel(m keymeta.Meta) string {
-	return " " + strings.ToLower(m.Name()) + " "
+	return "   " + strings.ToLower(m.Name()) + "   "
 }
 
 // metaPromptMessage explains the <meta> choices offered to editor on goos.

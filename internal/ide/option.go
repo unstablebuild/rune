@@ -133,6 +133,17 @@ func WithWatchedFilesChangeHook(hook func(int)) Option {
 	}
 }
 
+// WithWindowTitleHook installs a hook invoked with the title for the OS
+// window that shows the IDE, each time the IDE lays its workspaces out: the
+// name of the focused workspace, or "" while none is focused. Most calls
+// repeat the title of the call before. The hook runs with the locker of
+// WithLocker held, on the event loop or off it.
+func WithWindowTitleHook(hook func(title string)) Option {
+	return func(opts *options) {
+		opts.windowTitleHook = hook
+	}
+}
+
 // WithCommandDispatchHook installs a hook invoked once for every editor
 // command that is dispatched, whether it came from the command prompt or a
 // key binding. Aliases report each expanded step.
@@ -623,6 +634,8 @@ type options struct {
 	configChangeHook func(ConfigChange) (ConfigChangeResult, error)
 
 	watchedFilesChangeHook func(int)
+
+	windowTitleHook func(string)
 
 	commandDispatchHook func()
 

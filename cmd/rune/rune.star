@@ -45,6 +45,13 @@ GUI_FRAME_CHARSET = {
     "bottomright":      "🭿",
 }
 
+def quick_menu_button(icon, title, command):
+    return {
+        "title": title, "command": command,
+        "sprite": {state: "builtin://quickmenu/" + state + "/" + icon + ".png"
+                   for state in ["idle", "hover", "pressed"]},
+    }
+
 def merge(base, overrides):
     """Recursive dict merge; `overrides` values win at every level."""
     out = dict(base)
@@ -454,46 +461,33 @@ config = {
         # Buttons of the quick menu, the vertical bar of buttons floating
         # over the right edge of the window. Order is top to bottom, and an
         # empty list removes the bar along with the column it reserves.
-        # Without sprites it is a bar of native buttons (macOS only; ignored
-        # elsewhere); with them Rune draws it, on every platform.
-        #   symbol  — SF Symbol name drawn as the native button image. Not
-        #             needed with a sprite.
         #   title   — hover tooltip.
         #   command — any Rune command line, as a space-separated string or
         #             a list of words. It also identifies the button, so it
         #             must be unique across the menu.
-        #   sprite  — the button's images, as file:// or http(s) URIs:
+        #   sprite  — the button's images, as builtin://quickmenu/, file:// or http(s) URIs:
         #             {"idle": uri, "hover": uri, "pressed": uri}. hover
-        #             defaults to idle and pressed to hover. Set it on every
-        #             button or on none.
+        #             defaults to idle and pressed to hover.
         "quick_menu": [
-            {"symbol": "command", "title": "Command Prompt", "command": "echo {prompt}"},
-            {"symbol": "plus", "title": "Open Project", "command": "workspaceopen"},
-            {"symbol": "sidebar.left", "title": "File Explorer", "command": "fexplorer"},
-            {"symbol": "apple.terminal", "title": "New Terminal", "command": "terminalnewtab"},
-            {"symbol": "rectangle.lefthalf.filled", "title": "Split Left",
-             "command": "windownew left"},
-            {"symbol": "rectangle.righthalf.filled", "title": "Split Right",
-             "command": "windownew right"},
-            {"symbol": "rectangle.tophalf.filled", "title": "Split Up",
-             "command": "windownew up"},
-            {"symbol": "rectangle.bottomhalf.filled", "title": "Split Down",
-             "command": "windownew down"},
-            {"symbol": "arrow.up.left.and.arrow.down.right", "title": "Toggle Maximize",
-             "command": "windowtogglemaximize"},
-            {"symbol": "arrow.triangle.branch", "title": "New Worktree",
-             "command": "echo {prompt}worktreenew<space>"},
-            {"symbol": "sparkles", "title": "Agent", "command": "agent"},
-            {"symbol": "document.viewfinder", "title": "Find File", "command": "searchfile"},
-            {"symbol": "text.viewfinder", "title": "Find in Files", "command": "searchtext"},
-            {"symbol": "ellipsis.curlybraces", "title": "Find Definition",
-                "command": "echo {prompt}lsp<space>definition<space>"},
-            {"symbol": "bolt", "title": "Console", "command": "console help"},
-            {"symbol": "gearshape", "title": "Settings", "command": "config"},
-            {"symbol": "questionmark.circle", "title": "Rune Help", "command": "help"},
+            quick_menu_button("command", "Command Prompt", "echo {prompt}"),
+            quick_menu_button("project", "Open Project", "workspaceopen"),
+            quick_menu_button("explorer", "File Explorer", "fexplorer"),
+            quick_menu_button("terminal", "New Terminal", "terminalnewtab"),
+            quick_menu_button("split-left", "Split Left", "windownew left"),
+            quick_menu_button("split-right", "Split Right", "windownew right"),
+            quick_menu_button("split-up", "Split Up", "windownew up"),
+            quick_menu_button("split-down", "Split Down", "windownew down"),
+            quick_menu_button("maximize", "Toggle Maximize", "windowtogglemaximize"),
+            quick_menu_button("worktree", "New Worktree", "echo {prompt}worktreenew<space>"),
+            quick_menu_button("agent", "Agent", "agent"),
+            quick_menu_button("find-file", "Find File", "searchfile"),
+            quick_menu_button("find-text", "Find in Files", "searchtext"),
+            quick_menu_button("definition", "Find Definition", "echo {prompt}lsp<space>definition<space>"),
+            quick_menu_button("console", "Console", "console help"),
+            quick_menu_button("settings", "Settings", "config"),
+            quick_menu_button("help", "Rune Help", "help"),
         ],
-        # The sounds the quick menu plays when Rune draws it, that is with
-        # sprites: "hover" when the pointer moves onto a button and "click"
+        # The sounds the quick menu plays: "hover" when the pointer moves onto a button and "click"
         # when one is clicked. Each is a name from `sounds`, or "" for none.
         "quick_menu_sounds": {
             "hover": "",
@@ -684,6 +678,7 @@ config = {
             "string":               attr(fg = "magenta"),
             "escape":               attr(fg = "default"),
             "number":               attr(fg = "red"),
+            "boolean":              attr(fg = "red"),
             "constant.builtin":     attr(fg = "default"),
             "comment":              attr(fg = "blue"),
             "tag":                  attr(fg = "cyan"),

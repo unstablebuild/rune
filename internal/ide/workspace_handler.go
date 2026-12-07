@@ -213,6 +213,7 @@ type workspaceManagerHandler struct {
 	configChange            configChangeState
 	configWatcher           *configWatcher
 	watchedFilesChangeHook  func(int)
+	windowTitleHook         func(string)
 	tutorialsInstalled      func(names []string) ([]string, error)
 	onboardingActive        func() bool
 	commandObserver         *commandObserverRegistry
@@ -1346,6 +1347,25 @@ func (h *workspaceManagerHandler) makeWorkspaceTabName(
 	return h.workspaceDisplayPath(w.uri)
 }
 
+// windowTitle names the focused workspace for the OS window that shows it:
+// the name workspacerename gave it, or else the last element of its path,
+// as the taskbars and window switchers that show the title cut it short.
+// A root has no last element and is named in full. The title is empty
+// while no workspace is focused.
+func (h *workspaceManagerHandler) windowTitle() string {
+	w := h.workspaces[h.focus]
+	if w == nil {
+		return ""
+	}
+	if w.tabname != "" {
+		return w.tabname
+	}
+	if name := path.Base(w.uri.Path()); name != "/" && name != "." {
+		return name
+	}
+	return h.workspaceDisplayPath(w.uri)
+}
+
 // workspaceDisplayPath renders uri for humans, shortening the user's
 // home directory to ~.
 func (h *workspaceManagerHandler) workspaceDisplayPath(
@@ -1387,6 +1407,11 @@ func (h *workspaceManagerHandler) Resize(width, height int) {
 	h.bar.SetFocus(barFocusIdx)
 	h.bar.SetHighlight(barFocusIdx)
 	h.decorateWorkspaceBar()
+	// Every change of the focused workspace or of its name lays the bar
+	// out again, so the title is reported here rather than at each of them.
+	if h.windowTitleHook != nil {
+		h.windowTitleHook(h.windowTitle())
+	}
 	h.empty.Resize(width, height)
 	// bar needs to be drawn last so frame union characters
 	// are drawn last

@@ -782,10 +782,27 @@ color:
 
 ### Quick menu
 
-`gui.quick_menu` lists the buttons down the right edge of the window, with
-the command each one runs. Give every button a `sprite`, with `idle`, `hover`
-and `pressed` images, and Rune draws the menu itself with them. Set sprites
-on all buttons or on none. `gui.quick_menu_sounds` plays sounds on them:
+Rune draws the same 17 quick menu buttons down the right edge of the window
+on every GUI platform. The bundled sprites (`builtin://quickmenu/...`) use
+one gray set across all themes. Sprites you supply by file or URL keep their
+original colors.
+
+Each `gui.quick_menu` entry needs a `command` and a `sprite.idle` image.
+The optional `title` sets the tooltip; it defaults to the command line.
+`hover` defaults to `idle`, and `pressed` defaults to
+`hover`. If you're migrating a `symbol` entry, replace `symbol` with `sprite`.
+You can keep built-in sprites alongside your own. For example, to change just
+the first button's art while keeping all 17 commands:
+
+```python
+config["gui"]["quick_menu"][0]["sprite"] = {
+    "idle": "file://$RUNE_DATADIR/hud/violet-ledger/quickmenu/idle/command.png",
+}
+```
+
+To replace the whole list instead, specify the buttons in display order.
+This example keeps just Command Prompt and Agent. For hover and click sounds,
+see [Quick menu sounds](./sounds.md#quick-menu).
 
 ```yaml tab
 gui:

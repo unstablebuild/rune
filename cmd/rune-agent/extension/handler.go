@@ -116,9 +116,8 @@ const (
 // Each is managed through `models alias` and falls back to `default`
 // when unset.
 const (
-	queryModelAlias   = "query"
-	compactModelAlias = "compact"
-	dreamModelAlias   = "dream"
+	queryModelAlias = "query"
+	dreamModelAlias = "dream"
 )
 
 func registerOpenAITools(
@@ -371,8 +370,6 @@ func newCommandEventHandler(
 
 	ret.queryDefaultModel = queryModelAlias
 
-	ret.compactModel = compactModelAlias
-
 	ret.db = db
 	ret.cfg.StatusBar.Storage = storageapi.WithPartition(db, statusBarImagesPartition)
 	ret.cfg.InputBox.GraphicsStorage = storageapi.WithPartition(db, frameImagesPartition)
@@ -392,16 +389,6 @@ func newCommandEventHandler(
 	ret.resources = make(map[string]string)
 
 	ret.dialogueStore = dialogueStore
-
-	if compactSvc, _, cerr := ret.modelService(ctx, ret.compactModel); cerr != nil {
-		_, _ = noti.Notify(browserapi.LevelWarn,
-			"failed to create backend for compact model (%v), compaction will use the chat model",
-			cerr)
-		ret.compactModel = ""
-		ret.compactSvc = nil
-	} else {
-		ret.compactSvc = compactSvc
-	}
 
 	queryService, queryEntry, err := ret.modelService(ctx, ret.queryDefaultModel)
 	if err != nil {
@@ -423,7 +410,6 @@ func newCommandEventHandler(
 		ret.dialogueStore, agent.NoMemory(), agent.Config{
 			MaxToolOutputBytes:  ret.maxToolOutputBytes,
 			AutoCompactRatio:    ret.autoCompactRatio,
-			CompactSvc:          ret.compactSvc,
 			SystemPrompt:        agent.QuerySystemPrompt(ret.cwd) + agent.ProviderToolAddendum(queryEntry.Provider),
 			Attribution:         ret.attribution,
 			ProjectInstructions: ret.projectInstructions,
@@ -634,8 +620,6 @@ type aiEditorHandler struct {
 	dialogueStore       dialoguemanager.Store
 	queryAgent          *agent.Agent
 	queryDefaultModel   string
-	compactModel        string // empty means use the chat model
-	compactSvc          llmapi.Service
 	toolRegistry        *agent.Registry
 	systemPrompt        string
 	attribution         agent.Attribution
@@ -1769,7 +1753,6 @@ func (h *aiEditorHandler) startChat(
 		h.dialogueStore, memRecaller, agent.Config{
 			MaxToolOutputBytes:  h.maxToolOutputBytes,
 			AutoCompactRatio:    h.autoCompactRatio,
-			CompactSvc:          h.compactSvc,
 			SystemPrompt:        h.systemPrompt + agent.ProviderToolAddendum(chatEntry.Provider),
 			Attribution:         h.attribution,
 			ProjectInstructions: h.projectInstructions,
@@ -2981,8 +2964,10 @@ func createAgentCompletions(
 				}
 			}
 			if err := it.Err(); err != nil {
-				if !errors.Is(err, context.Canceled) &&
-					!(eventErrorSent && strings.HasPrefix(err.Error(), "stream:")) {
+				// The agent's iterators end with the last error they sent as
+				// an event, which the turn already showed and judged; the turn
+				// may have recovered from it.
+				if !errors.Is(err, context.Canceled) && !eventErrorSent {
 					if outcome == turnOutcomeNone || outcome == turnOutcomeCompleted {
 						outcome = turnOutcomeError
 						outcomeReason = err.Error()

@@ -75,17 +75,34 @@ acp new claude
 
 starts a session with the `claude` agent and opens it in a tab of the
 focused window. Sessions get a random name, such as `brave-otter`, shown
-in the tab. Give one yourself with `acp new claude review`.
+in the tab. To choose a local name, run `acp new claude review`. `new`
+always starts fresh and never searches the agent's history. If a running
+chat already uses that local name, choose another or use `acp open review`.
+
+To resume a saved conversation, type `acp open claude ` (including the
+space). If `claude` supports listing and loading sessions, Tab offers
+IDs such as `sess_42` from its history, including sessions
+started in another directory or by another client. Tab inserts the choice;
+Enter opens it. You can also type the command directly:
+
+```
+acp open claude sess_42
+```
+
+Rune replays the conversation using the directory the agent recorded,
+without switching workspaces. If the session is already running in Rune,
+the command opens or focuses its tab instead. If the ID is missing or the
+agent cannot load it, Rune reports the error. `open` never creates a conversation.
 
 ```
 acp open brave-otter
 ```
 
-opens a running session in a tab, or focuses its tab when it is already
+opens a running Rune session by its local name, or focuses its tab when it is already
 open. The tab replays the whole conversation, then follows along.
-`acp open --new brave-otter` opens another tab on the same session, to
-watch it from a second window, say. Every tab on a session shows the same
-conversation, at its own size, and sends to it.
+To see the same conversation in a second window, run `acp mirror brave-otter`
+in that window. Messages sent from either tab appear in both. Mirroring
+does not copy the history or start another agent session.
 
 ```
 acp close brave-otter
@@ -117,7 +134,8 @@ your message; `/` completes the commands the agent advertises.
 ## How agents run
 
 Each configured agent runs as **one process per workspace**, started the
-first time you open a session with it and kept until the workspace closes.
+first time you list or open its sessions and kept until the workspace closes.
+Listing saved sessions does not start a conversation.
 All of the agent's sessions share that process, so a second `acp new`
 starts no new process.
 

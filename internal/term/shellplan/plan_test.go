@@ -275,6 +275,11 @@ func TestPlanCommand(t *testing.T) {
 			want: []string{"~/bin/bash", "builtin read -r -p x:  line", "ls"}},
 		{name: "dangerous printf", cmd: bash(`printf -v PATH %s /tmp; ls`),
 			want: []string{"opaque: it sets PATH"}},
+		{name: "CDPATH moves where cd goes", cmd: bash("CDPATH=/src; cd sub && ./run"),
+			want: []string{"opaque: it sets CDPATH"}},
+		{name: "CDPATH in the environment the command starts with",
+			cmd:  []string{"env", "CDPATH=/src", "bash", "-c", "cd sub && ./run"},
+			want: []string{"opaque: it sets CDPATH"}},
 		{name: "nameref", cmd: bash(`declare -n r=PATH; r=/tmp; ls`),
 			want: []string{"opaque: namerefs hide the variables they set"}},
 		{name: "mapfile callback", cmd: bash(`mapfile -C 'rm -rf x' -c 1 a < f`),
@@ -684,6 +689,8 @@ func TestPlanCommandZsh(t *testing.T) {
 			want: []string{"~/bin/zsh", "builtin read line?Name: ", "ls …"}},
 		{name: "read with a prompt into a dangerous variable", cmd: zsh(`read 'path?Name: '; ls`),
 			want: []string{"opaque: it sets path"}},
+		{name: "cdpath moves where cd goes", cmd: zsh(`cdpath=(/src); cd sub && ./run`),
+			want: []string{"opaque: it sets cdpath"}},
 		{name: "arithmetic on an argument of the script",
 			cmd:  []string{"/bin/zsh", "-c", "echo $(($1)); ls", "_", "a[$(id)]"},
 			want: []string{"opaque: its arithmetic may run command substitutions hidden in strings"}},
@@ -818,23 +825,79 @@ func TestPlanCommandBenchmarkComparisonScript(t *testing.T) {
 	assert.Equal(t, "python3 -c … ⚠0", got[3])
 	assert.True(t, strings.HasPrefix(got[4], "python3 -c \nimport sys,collections"), got[4])
 	assert.True(t, strings.HasSuffix(got[4], " ⚠0"), got[4])
-	assert.True(t, plan.DirChanged)
+	for _, inv := range plan.Programs[2:] {
+		assert.Equal(t, "handler/search", inv.Chdir, inv.Name)
+	}
 }
 
-func TestPlanCommandDirChanged(t *testing.T) {
+func TestPlanCommandDirs(t *testing.T) {
 	t.Parallel()
 
-	const findDir = "find runs it in the directory of each file it finds"
-	const fdDir = "fd runs it in its base directory"
+	const findDir = "?find runs it in the directory of each file it finds"
+	const fdDir = "?fd runs it in its base directory"
+	const lost = "?" + scriptChangesDir
+	bash := func(script string) []string { return []string{"bash", "-c", script} }
+	cdpath := func(value string, known bool) EnvLookup {
+		return func(name string) (string, bool, bool) {
+			if name == "CDPATH" {
+				return value, true, known
+			}
+			return "", false, true
+		}
+	}
 	cases := []struct {
-		cmd         []string
-		wantChanged bool
-		// wantDir is the Dir of the last program.
+		cmd []string
+		env EnvLookup
+		// wantDir is the Chdir of the last program, or its Dir after a "?".
 		wantDir string
 	}{
-		{cmd: []string{"bash", "-c", "./run"}},
-		{cmd: []string{"bash", "-c", "cd /tmp && ./run"}, wantChanged: true},
-		{cmd: []string{"bash", "-c", "pushd /tmp; ls"}, wantChanged: true},
+		{cmd: bash("./run")},
+		{cmd: bash("cd sub && ./run"), wantDir: "sub"},
+		{cmd: bash("cd sub/dir && make && cd x && ./run"), wantDir: "sub/dir/x"},
+		{cmd: bash("cd ./sub/ && ./run"), wantDir: "sub"},
+		{cmd: bash("cd . && ./run")},
+		{cmd: bash("cd sub 2>/dev/null && ./run"), wantDir: "sub"},
+		{cmd: bash("cd sub && { ./run; }"), wantDir: "sub"},
+		{cmd: bash("cd sub && (./run)"), wantDir: "sub"},
+		{cmd: bash("cd sub && echo $(./run)"), wantDir: "sub"},
+		{cmd: bash("cd test && ../bin/ox --test $(cat ../bin/files.txt) t.lua > ../bin/log 2>&1; " +
+			"echo rc=$?; awk '/^FAIL/' ../bin/log; ../bin/run"), wantDir: lost},
+		{cmd: bash("cd test && ../bin/ox --test $(../bin/run) t.lua > ../bin/log 2>&1"),
+			wantDir: "test"},
+		{cmd: bash("cd sub && ./run &"), wantDir: "sub"},
+		{cmd: bash("cd sub && xargs ./run"), wantDir: "sub"},
+		{cmd: bash("cd sub && bash -c ./run"), wantDir: "sub"},
+		{cmd: bash("cd sub && bash -c 'cd x && ./run'"), wantDir: "sub/x"},
+		{cmd: bash("bash -c 'cd sub' && ./run")},
+		{cmd: bash("./run; cd sub")},
+		{cmd: bash("cd sub && find . -execdir ./run ';'"), wantDir: findDir},
+		{cmd: []string{"zsh", "-c", "cd sub && ./run"}, wantDir: "sub"},
+		{cmd: bash("cd sub && ./run"), env: cdpath("", true), wantDir: "sub"},
+		{cmd: bash("cd sub && ./run"), env: cdpath("/src", false), wantDir: "sub"},
+		{cmd: bash("cd sub && ./run"), env: cdpath("/src", true), wantDir: lost},
+		{cmd: bash("cd sub; ./run"), wantDir: lost},
+		{cmd: bash("cd sub && make; ./run"), wantDir: lost},
+		{cmd: bash("cd sub && make || ./run"), wantDir: lost},
+		{cmd: bash("! cd sub && ./run"), wantDir: lost},
+		{cmd: bash("cd /tmp && ./run"), wantDir: lost},
+		{cmd: bash("cd .. && ./run"), wantDir: lost},
+		{cmd: bash("cd sub/../.. && ./run"), wantDir: lost},
+		{cmd: bash("cd ~/sub && ./run"), wantDir: lost},
+		{cmd: bash("cd - && ./run"), wantDir: lost},
+		{cmd: bash(`cd "$d" && ./run`), wantDir: lost},
+		{cmd: bash("cd sub* && ./run"), wantDir: lost},
+		{cmd: bash("cd -P sub && ./run"), wantDir: lost},
+		{cmd: bash("pushd sub && ./run"), wantDir: lost},
+		{cmd: bash("command cd sub && ./run"), wantDir: lost},
+		{cmd: bash("(cd sub) && ./run"), wantDir: lost},
+		{cmd: bash("if true; then cd sub; fi; ./run"), wantDir: lost},
+		{cmd: bash("for d in a b; do cd sub && ./run; done"), wantDir: lost},
+		{cmd: bash("./run && bash -c 'cd /tmp'"), wantDir: lost},
+		{cmd: bash("f() { ./run; }; cd sub && f"), wantDir: lost},
+		{cmd: bash("cd() { :; }; cd sub && ./run")},
+		{cmd: bash(`cd() { builtin cd "$@"; }; cd sub && ./run`), wantDir: lost},
+		{cmd: bash("if true; then cd() { :; }; fi; cd sub && ./run"), wantDir: lost},
+		{cmd: []string{"zsh", "-c", "chdir sub && ./run"}, wantDir: lost},
 		{cmd: []string{"find", ".", "-exec", "./run", ";"}},
 		{cmd: []string{"find", ".", "-execdir", "./run", ";"}, wantDir: findDir},
 		{cmd: []string{"find", ".", "-okdir", "make", ";"}, wantDir: findDir},
@@ -843,10 +906,14 @@ func TestPlanCommandDirChanged(t *testing.T) {
 		{cmd: []string{"fd", "--base-directory=x", "-x", "./run"}, wantDir: fdDir},
 	}
 	for _, tc := range cases {
-		plan := Command(tc.cmd[0], tc.cmd[1:], nil, nil)
-		require.False(t, plan.Opaque, tc.cmd)
-		assert.Equal(t, tc.wantChanged, plan.DirChanged, tc.cmd)
-		assert.Equal(t, tc.wantDir, plan.Programs[len(plan.Programs)-1].Dir, tc.cmd)
+		plan := Command(tc.cmd[0], tc.cmd[1:], nil, tc.env)
+		require.False(t, plan.Opaque, "%v: %s", tc.cmd, plan.Reason)
+		last := plan.Programs[len(plan.Programs)-1]
+		got := last.Chdir
+		if last.Dir != "" {
+			got = "?" + last.Dir
+		}
+		assert.Equal(t, tc.wantDir, got, tc.cmd)
 		assert.Empty(t, plan.Programs[0].Dir, "%v runs in the directory of the command", tc.cmd)
 	}
 }

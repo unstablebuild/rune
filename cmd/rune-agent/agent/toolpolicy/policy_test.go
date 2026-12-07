@@ -602,6 +602,7 @@ func TestCheckCommand(t *testing.T) {
 		{cmd: "./mycli a", allowed: []string{"bash(mycli *)"}, wantErr: `"./mycli a"`},
 		{cmd: "./mycli a", allowed: []string{"bash(./mycli *)"}},
 		{cmd: "cd x && ./mycli a", allowed: []string{"bash(./mycli *)"}, wantErr: `"./mycli a"`},
+		{cmd: "cd x; ./mycli a", allowed: []string{"bash(./mycli *)"}, wantErr: `"./mycli a"`},
 		{cmd: "cd x && mycli a", allowed: []string{"bash(mycli a *)"}},
 		{cmd: "echo hi; printf x; test -f a; pwd; read l; type ls", allowed: []string{"bash(mycli *)"}},
 		{cmd: "kill 1", allowed: []string{"bash(mycli *)"}, wantErr: `"kill 1"`},
