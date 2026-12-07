@@ -28,6 +28,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/component/comptest"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
 
 func TestTabsDraw(t *testing.T) {
@@ -580,13 +582,12 @@ i1iONEiv2vTWOv      `,
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
-			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			loaded := make(map[string]image.Image)
 			for _, name := range "LRishtv" {
 				loaded[pics.uris[string(name)]] = pics.imgs[name]
 			}
-			g.Reload(loaded)
+			g := NewFrameGraphics(imageuritest.NewCache(loaded), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			state := func(name rune) component.ButtonImage {
 				if name == 0 {
 					return component.ButtonImage{}
@@ -760,13 +761,12 @@ iiiii  ━━━━━  vvvvv
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
-			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			loaded := make(map[string]image.Image)
 			for _, name := range "isvp" {
 				loaded[pics.uris[string(name)]] = pics.imgs[name]
 			}
-			g.Reload(loaded)
+			g := NewFrameGraphics(imageuritest.NewCache(loaded), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			state := func(name rune) component.ButtonImage {
 				if name == 0 {
 					return component.ButtonImage{}
@@ -898,7 +898,7 @@ func TestTabsOutsetLayout(t *testing.T) {
 	for _, border := range []bool{false, true} {
 		for width := 10; width <= 24; width++ {
 			t.Run(fmt.Sprintf("border %v width %d", border, width), func(t *testing.T) {
-				g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+				g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), term.NopInterrupter())
 				t.Cleanup(func() { assert.NoError(t, g.Close()) })
 				l := NewTabs()
 				l.SetBorder(border)

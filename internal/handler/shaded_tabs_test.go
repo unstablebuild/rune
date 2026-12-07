@@ -23,11 +23,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"go.uber.org/goleak"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
 	"unstable.build/rune/internal/handler/handlertest"
@@ -175,9 +175,8 @@ func TestShadedTabsSetDefAttr(t *testing.T) {
 func TestShadedTabsDrawsImagesWhileRunning(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	const uri = "file:///tab.png"
-	g := tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+	g := tcomponent.NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{uri: image.NewRGBA(image.Rect(0, 0, 1, 1))}), term.NopInterrupter())
 	defer func() { assert.NoError(t, g.Close()) }()
-	g.Reload(map[string]image.Image{uri: image.NewRGBA(image.Rect(0, 0, 1, 1))})
 	img := g.Image(uri)
 	s := newTestShadedTabs(ShadedTabsConfig{
 		Shader:      "pulse",

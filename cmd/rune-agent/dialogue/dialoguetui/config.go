@@ -17,16 +17,13 @@
 package dialoguetui
 
 import (
-	"context"
 	"errors"
-	stdimage "image"
 	"log/slog"
 	"net/url"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
@@ -277,7 +274,7 @@ type ComponentConfig struct {
 
 // ChatStyle is what of a chat's look ComponentConfig.Focus replaces.
 type ChatStyle struct {
-	// StatusBar replaces ComponentConfig.StatusBar, whose Storage it takes
+	// StatusBar replaces ComponentConfig.StatusBar, whose Images it takes
 	// when it has none. Nil keeps the chat's status bar.
 	StatusBar *StatusBarConfig
 	// FrameCharSet, FrameAttr and ContentAttr replace those of
@@ -457,10 +454,10 @@ type InputBoxConfig struct {
 	FrameAttr         term.Attributes
 	FrameCharSet      component.FrameCharSet
 	ContentAttr       term.Attributes
-	// GraphicsStorage caches the images that FrameCharSet.Graphics
-	// names, which the compose box draws over its frame once a Handler
-	// wraps the Component. Without it the frame shows its runes alone.
-	GraphicsStorage storageapi.Service
+	// Images holds the images that FrameCharSet.Graphics names, which the
+	// compose box draws over its frame once a Handler wraps the
+	// Component. Without it the frame shows its runes alone.
+	Images *imageuri.Cache
 }
 
 // ReadConfig returns the chat that own, the rune-agent extension's config,
@@ -613,38 +610,50 @@ func ReadConfig(
 
 // ReadStyle returns cfg with the status bar, the compose box frame, the
 // compose box colours and the focus style ReadConfig reads from own and
-// host, and the images of the frames of the compose box. They are what of
-// a chat's look Component.SetStatusBarConfig,
+// host. They are what of a chat's look Component.SetStatusBarConfig,
 // Component.SetInputBoxFrameCharSet, Component.SetInputBoxColors and
-// Component.SetFocusStyle change while it is open. Their images are read
-// again rather than taken from the copies cfg's storage caches, so an
-// image overwritten in place shows; an image that does not load is left
-// out.
+// Component.SetFocusStyle change while it is open. Their images come from
+// the caches cfg names, where StyleImages lists what to install first.
 func ReadStyle(
-	ctx context.Context, cfg ComponentConfig, own, host config.Config, noti browserapi.Notifications,
-) (ComponentConfig, map[string]stdimage.Image) {
+	cfg ComponentConfig, own, host config.Config, noti browserapi.Notifications,
+) ComponentConfig {
 	bar := statusBarConfig(own, host, noti)
 	bar.DurationPrecision = cfg.DurationPrecision
-	bar.Storage = cfg.StatusBar.Storage
-	bar.Images = refreshStatusBarImages(ctx, bar.Layout, bar.Storage)
+	bar.Images = cfg.StatusBar.Images
 	cfg.StatusBar = bar
 	cfg.InputBox.FrameCharSet = inputBoxFrameCharSet(own)
 	cfg.InputBox.FrameAttr, cfg.InputBox.ContentAttr, cfg.InputBackgroundColor = inputBoxColors(
 		own, readBackgroundAttr(own).Bg)
 	cfg.Focus = readFocusStyle(own, host, noti, cfg.DurationPrecision)
-	frames := []component.FrameCharSetGraphics{cfg.InputBox.FrameCharSet.Graphics}
-	if cfg.Focus != nil {
-		frames = append(frames, cfg.Focus.FrameCharSet.Graphics)
-		if focusBar := cfg.Focus.StatusBar; focusBar != nil {
-			focusBar.Storage = bar.Storage
-			focusBar.Images = refreshStatusBarImages(ctx, focusBar.Layout, bar.Storage)
+	return cfg
+}
+
+// StyleImages returns the images of the compose box frames and the status
+// bars, those of the focus style included, that ReadConfig and ReadStyle
+// read from own and host, for the caller to load into the chat's caches
+// before the chat draws them. It tells the user of no config error:
+// reading the config does.
+func StyleImages(own, host config.Config) []imageuri.Spec {
+	noti := nopNotifications{}
+	specs := statusBarImages(statusBarConfig(own, host, noti))
+	frames := []component.FrameCharSetGraphics{inputBoxFrameCharSet(own).Graphics}
+	if focus := readFocusStyle(own, host, noti, 0); focus != nil {
+		frames = append(frames, focus.FrameCharSet.Graphics)
+		if focus.StatusBar != nil {
+			specs = append(specs, statusBarImages(*focus.StatusBar)...)
 		}
 	}
-	var frameImages map[string]stdimage.Image
-	if cfg.InputBox.GraphicsStorage != nil {
-		frameImages = refreshFrameImages(ctx, cfg.InputBox.GraphicsStorage, frames...)
+	for _, g := range frames {
+		for _, uri := range []string{
+			g.TopLeft, g.TopRight, g.BottomLeft, g.BottomRight,
+			g.HorizontalTop, g.HorizontalBottom, g.VerticalLeft, g.VerticalRight,
+		} {
+			if uri != "" {
+				specs = append(specs, imageuri.Spec{URI: uri, TTL: template.DefaultImageTTL})
+			}
+		}
 	}
-	return cfg, frameImages
+	return specs
 }
 
 // readFocusStyle reads the focus block of own over own, which is the
@@ -723,34 +732,6 @@ func inputBoxFrameCharSet(own config.Config) component.FrameCharSet {
 		slog.Warn("get 'input_box_frame_charset' from extension config", "error", err)
 	}
 	return cs
-}
-
-// refreshFrameImages reads the images gs name again, dropping the copies
-// storage caches, and returns them by URI. An image that does not load
-// is left out.
-func refreshFrameImages(
-	ctx context.Context, storage storageapi.Service, gs ...component.FrameCharSetGraphics,
-) map[string]stdimage.Image {
-	images := make(map[string]stdimage.Image)
-	tried := make(map[string]struct{})
-	for _, g := range gs {
-		for _, uri := range []string{
-			g.TopLeft, g.TopRight, g.BottomLeft, g.BottomRight,
-			g.HorizontalTop, g.HorizontalBottom, g.VerticalLeft, g.VerticalRight,
-		} {
-			if _, ok := tried[uri]; ok || uri == "" {
-				continue
-			}
-			tried[uri] = struct{}{}
-			img, err := imageuri.Refresh(ctx, uri, template.DefaultImageTTL, storage)
-			if err != nil {
-				slog.Warn("reload frame image", "error", err)
-				continue
-			}
-			images[uri] = img
-		}
-	}
-	return images
 }
 
 // resolveInputBackgroundColor returns the compose input background color.

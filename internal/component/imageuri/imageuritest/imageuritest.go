@@ -16,7 +16,8 @@
 
 // Package imageuritest provides a real 194x179 picture, encoded in every
 // format imageuri decodes, for tests that display images, and two
-// translucent overlays for tests that draw images over a status bar.
+// translucent overlays for tests that draw images over a status bar. It
+// also makes caches that hold images already, for tests that draw them.
 //
 // SampleWebP is lossless, so it decodes to the same pixels as SamplePNG.
 // SampleJPEG and SampleGIF are lossy and quantized respectively, so they
@@ -28,11 +29,30 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"image"
 	"testing"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"unstable.build/rune/internal/component/imageuri"
 )
+
+// heldTTL keeps the images NewCache holds from ever being read again.
+const heldTTL = 1000 * time.Hour
+
+// NewCache returns a cache over in-memory storage that holds images by
+// URI, so that the components it makes for them draw them from their
+// first frame without reading anything.
+func NewCache(images map[string]image.Image) *imageuri.Cache {
+	c := imageuri.NewCache(storagestub.NewInMemoryService())
+	r := imageuri.Refreshed{Images: images}
+	for uri := range images {
+		r.Specs = append(r.Specs, imageuri.Spec{URI: uri, TTL: heldTTL})
+	}
+	c.Install(r)
+	return c
+}
 
 // Cache stores data in storage as the encoded image at uri, so that
 // imageuri.New serves it from storage without fetching uri.

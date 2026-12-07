@@ -1714,7 +1714,7 @@ func (f *maxWidthFloating) Dimensions() (width, height int) {
 // Component opens, as Config.PromptConfig.Images names them, for buttons
 // drawn elsewhere to match. It is nil when no image is named or the
 // window manager draws no images, which is without
-// WindowManagerConfig.FrameGraphicsStorage or Interrupter.
+// WindowManagerConfig.FrameGraphicsImages or Interrupter.
 func (c *Component) ButtonImages() *component.ButtonImages {
 	return c.config.PromptConfig.Images.ButtonImages(c.wm.FrameGraphics())
 }

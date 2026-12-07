@@ -48,6 +48,7 @@ import (
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/gshader/kageshader"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/term/gui/shaderdevice"
 )
@@ -1719,7 +1720,7 @@ func BenchmarkWallpaperTile(b *testing.B) {
 			cfg := tcomponent.DefaultWindowManagerConfig()
 			cfg.WindowBar = false
 			// Frames show a wallpaper under them only where they can draw pictures.
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			cfg.Interrupter = nopInterrupter{}
 			wm, left := tcomponent.NewWindowManager(&codeContent{}, cfg)
 			right, _ := wm.SplitVertical(left, wallpaper)

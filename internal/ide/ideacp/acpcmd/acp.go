@@ -167,15 +167,16 @@ func New(m Manager, cfg Config) *Handler {
 
 // Restyle gives the open chats, and those opened from now on, the status
 // bar, compose box frame and compose box colours dialoguetui.ReadStyle
-// reads from own and host. It reads their images in the background; a
-// Restyle still reading when another is called applies nothing.
+// reads from own and host, which take their images from the chat's
+// caches. It restyles the open chats in the background; a Restyle still
+// pending when another is called applies nothing.
 func (h *Handler) Restyle(own, host config.Config) {
 	h.mu.Lock()
 	h.restyles++
 	n, base := h.restyles, h.cfg.Chat
 	h.mu.Unlock()
 	go debug.CapturePanicReport(func() {
-		cfg, frameImages := dialoguetui.ReadStyle(context.Background(), base, own, host, h.cfg.Notifications)
+		cfg := dialoguetui.ReadStyle(base, own, host, h.cfg.Notifications)
 		h.mu.Lock()
 		if n != h.restyles {
 			h.mu.Unlock()
@@ -193,7 +194,7 @@ func (h *Handler) Restyle(own, host config.Config) {
 		}
 		h.mu.Unlock()
 		for _, c := range chats {
-			c.restyle(cfg, frameImages)
+			c.restyle(cfg)
 		}
 	})
 }

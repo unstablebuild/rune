@@ -21,10 +21,10 @@ import (
 	"image"
 	"slices"
 
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 // WindowManagerConfig represents the configuration for a WindowManager
@@ -64,12 +64,12 @@ type WindowManagerConfig struct {
 	// Window.SetBackground gives none of its own.
 	Background WindowBackground
 
-	// FrameGraphicsStorage caches the images of FrameCharSet.Graphics,
+	// FrameGraphicsImages holds the images of FrameCharSet.Graphics,
 	// ScrollBarCharSet.Graphics, WindowBarCharSet.Graphics and the
 	// windows' background graphics. Without it, or without Interrupter,
 	// frames and window bars draw their runes only, and backgrounds their
 	// colour only.
-	FrameGraphicsStorage storageapi.Service
+	FrameGraphicsImages *imageuri.Cache
 	// Interrupter is signalled each time an image of the frames'
 	// graphics loads, so the host repaints with it.
 	Interrupter term.Interrupter
@@ -840,7 +840,7 @@ func (wm *WindowManager) drawFloatingBorder(f *floatingNode, w term.Writer) {
 
 // FrameGraphics returns the images that the frames' graphics are drawn
 // with, to draw the same images elsewhere. It is nil when the config
-// has no FrameGraphicsStorage or Interrupter, which draws no images.
+// has no FrameGraphicsImages or Interrupter, which draws no images.
 func (wm *WindowManager) FrameGraphics() *FrameGraphics {
 	return wm.graphics
 }
@@ -871,8 +871,8 @@ func (wm *WindowManager) Init(
 	wm.minimizedDirty = true
 	wm.config = config
 	wm.minimizedPos = make(map[uint64]windowPos)
-	if config.FrameGraphicsStorage != nil && config.Interrupter != nil {
-		wm.graphics = NewFrameGraphics(config.FrameGraphicsStorage, config.Interrupter)
+	if config.FrameGraphicsImages != nil && config.Interrupter != nil {
+		wm.graphics = NewFrameGraphics(config.FrameGraphicsImages, config.Interrupter)
 	}
 
 	if wm.config.Frame {
@@ -1258,7 +1258,7 @@ func (wm *WindowManager) FloatingWindow(
 // window bar attributes and charsets, ScrollBarOutset, close icon,
 // Background and whether floating windows draw the window bar, which
 // takes their top frame row either way. What changes the layout or how
-// images load, Frame, NoMaxSize, FrameGraphicsStorage and Interrupter,
+// images load, Frame, NoMaxSize, FrameGraphicsImages and Interrupter,
 // stays c's.
 func (c WindowManagerConfig) Restyled(s WindowManagerConfig) WindowManagerConfig {
 	c.FrameAttr = s.FrameAttr

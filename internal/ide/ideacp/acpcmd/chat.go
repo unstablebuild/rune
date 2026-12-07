@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	stdimage "image"
 	"net/url"
 	"path"
 	"slices"
@@ -349,16 +348,15 @@ func (c *chat) showError(msg string) {
 }
 
 // restyle draws the chat with the status bar, compose box frame, compose
-// box colours and focus style of style, whose frame images by URI are
-// frameImages, unless the chat closed.
-func (c *chat) restyle(style dialoguetui.ComponentConfig, frameImages map[string]stdimage.Image) {
+// box colours and focus style of style, unless the chat closed.
+func (c *chat) restyle(style dialoguetui.ComponentConfig) {
 	c.mu.Lock()
 	if c.ctx.Err() != nil {
 		c.mu.Unlock()
 		return
 	}
 	c.comp.SetStatusBarConfig(style.StatusBar)
-	c.comp.SetInputBoxFrameCharSet(style.InputBox.FrameCharSet, frameImages)
+	c.comp.SetInputBoxFrameCharSet(style.InputBox.FrameCharSet)
 	c.comp.SetInputBoxColors(style.InputBox.FrameAttr, style.InputBox.ContentAttr, style.InputBackgroundColor)
 	c.comp.SetFocusStyle(style.Focus)
 	c.mu.Unlock()

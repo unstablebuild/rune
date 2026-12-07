@@ -89,11 +89,11 @@ func cacheID(uri string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Refresh drops what storage caches for uri, then fetches and decodes it
+// refresh drops what storage caches for uri, then fetches and decodes it
 // again, caching its bytes for ttl as New does. Components that New
 // returns afterwards show what uri names now. When the fetch fails,
 // nothing stays cached for uri.
-func Refresh(
+func refresh(
 	ctx context.Context, uri string, ttl time.Duration, storage storageapi.Service,
 ) (image.Image, error) {
 	u, err := parseURI(uri)

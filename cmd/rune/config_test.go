@@ -34,6 +34,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"unstable.build/rune/internal/browser/browsertest"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/ide"
 	"unstable.build/rune/internal/ide/idestatus"
 	"unstable.build/rune/internal/sounds"
@@ -237,7 +238,14 @@ func TestDefaultQuickMenuButtons(t *testing.T) {
 	assert.Len(t, buttons, len(entries),
 		"every shipped quick menu entry must survive validation")
 
-	images := readQuickMenuImages(t.Context(), buttons, storagestub.NewInMemoryService())
+	var specs []imageuri.Spec
+	for _, button := range buttons {
+		for _, uri := range []string{button.Sprite.Idle, button.Sprite.Hover, button.Sprite.Pressed} {
+			specs = append(specs, imageuri.Spec{URI: uri})
+		}
+	}
+	images := imageuri.NewCache(storagestub.NewInMemoryService()).
+		Refresh(t.Context(), specs, nil).Images
 	require.Len(t, images, 3*len(buttons), "each stock button ships distinct idle, hover and pressed sprites")
 	seen := make(map[string]bool, len(buttons))
 	for _, button := range buttons {

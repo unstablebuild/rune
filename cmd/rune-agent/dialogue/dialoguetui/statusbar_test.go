@@ -35,6 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/term/graphemecluster"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/handler/handlerrpc/handlerrpctest"
 )
@@ -761,11 +762,11 @@ func TestStatusBarPreloadedImageDrawsFromTheFirstFrame(t *testing.T) {
 	const uri = "file:///nowhere/preloaded.png"
 	parsed, err := ParseStatusBarLayout(fmt.Sprintf(`{{ .Image | src %q | width 2 }}`, uri))
 	require.NoError(t, err)
-	// No storage or interrupter: the bar cannot download anything.
+	// No interrupter: the bar cannot repaint for an image that loads.
 	bar := NewStatusBar(StatusBarConfig{
 		Enabled: true,
 		Layout:  parsed,
-		Images:  map[string]image.Image{uri: image.NewRGBA(image.Rect(0, 0, 4, 2))},
+		Images:  imageuritest.NewCache(map[string]image.Image{uri: image.NewRGBA(image.Rect(0, 0, 4, 2))}),
 	}, nil)
 	t.Cleanup(func() { assert.NoError(t, bar.Close()) })
 	bar.Resize(10, 1)
@@ -787,7 +788,7 @@ func newImageStatusBar(t *testing.T, layout string, irq interrupts) *StatusBar {
 		Enabled:         true,
 		Layout:          parsed,
 		ForegroundColor: term.ColorSilver,
-		Storage:         storagestub.NewInMemoryService(),
+		Images:          imageuri.NewCache(storagestub.NewInMemoryService()),
 	}, irq)
 	t.Cleanup(func() { assert.NoError(t, bar.Close()) })
 	bar.SetState(func(s *StatusBarState) {

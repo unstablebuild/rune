@@ -343,7 +343,7 @@ func TestRefresh(t *testing.T) {
 				uri = tt.uri
 			}
 
-			img, err = Refresh(t.Context(), uri, time.Hour, storage)
+			img, err = refresh(t.Context(), uri, time.Hour, storage)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
@@ -391,7 +391,7 @@ func TestFileURIDataDir(t *testing.T) {
 			require.NoError(t, ValidateURI(tt.uri))
 
 			img, err := loadNew(t, tt.uri, storagestub.NewInMemoryService())
-			refreshed, refreshErr := Refresh(t.Context(), tt.uri, time.Hour, storagestub.NewInMemoryService())
+			refreshed, refreshErr := refresh(t.Context(), tt.uri, time.Hour, storagestub.NewInMemoryService())
 			if tt.wantErr != "" {
 				assert.ErrorContains(t, err, tt.wantErr)
 				assert.ErrorContains(t, refreshErr, tt.wantErr)

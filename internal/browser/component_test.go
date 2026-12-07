@@ -45,6 +45,7 @@ import (
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
 	thandler "unstable.build/rune/internal/handler"
 	rhandlertest "unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/term/programstatus"
@@ -688,7 +689,7 @@ func TestComponentTabGraphics(t *testing.T) {
 		Selected: PromptButtonImage{Left: focus, Middle: focus, Right: focus},
 	}}
 	cfg.FocusTabHighlightGraphics = tcomponent.LineGraphics{Middle: highlight}
-	cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	loaded := make(loadInterrupter, 8)
 	cfg.Interrupter = loaded
 	b := NewComponent(cfg)
@@ -789,7 +790,7 @@ func TestComponentFocusWindowTabImages(t *testing.T) {
 				cfg.TabImages.FocusWindow = button(window)
 				loads++
 			}
-			cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			loaded := make(loadInterrupter, 8)
 			cfg.Interrupter = loaded
 			b := NewComponent(cfg)

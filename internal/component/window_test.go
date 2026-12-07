@@ -25,6 +25,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 func TestWindowContentSize(t *testing.T) {
@@ -98,7 +99,7 @@ func TestWindowSetWindowBarCharSet(t *testing.T) {
 	cfg.WindowBar = true
 	cfg.CloseIcon = 0
 	cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(WindowBarGraphics{Left: "L", Horizontal: "L", Right: "L"})
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(interruptCounter, 8)
 	cfg.Interrupter = irq
 	wm, root := NewWindowManager(&component.TestComponent{Ch: 'C'}, cfg)

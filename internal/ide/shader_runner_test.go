@@ -560,6 +560,124 @@ func (s *swappable) swap(c tui.Component) {
 	s.Component = c
 }
 
+func TestShaderRunnerLoadingCover(t *testing.T) {
+	const cols, rows = 20, 6
+	defAttr := term.Attributes{Fg: term.ColorWhite, Bg: term.ColorNavy}
+	// The shaders are told apart by how many frames they play.
+	const loadingFrames, openFrames, introFrames = 10, 9, 8
+	tests := []struct {
+		name string
+		// settledFirst closes the images before the cover goes up.
+		settledFirst bool
+		// noLoading configures no loading animation.
+		noLoading bool
+		// drawn draws the cover before the images settle.
+		drawn    bool
+		introDue bool
+		// loading opens a workspace under the cover.
+		loading bool
+		// want is how many frames the shader playing once the cover is
+		// gone plays, 0 for the one that played when it went up.
+		want int
+	}{
+		{name: "images settled already put up no cover", settledFirst: true},
+		{name: "no loading animation puts up no cover", noLoading: true},
+		{name: "images that settle before the first frame reveal nothing"},
+		{name: "a drawn cover reveals the screen from the cover", drawn: true, want: openFrames},
+		{name: "a drawn cover ends into the intro that was due", drawn: true, introDue: true,
+			want: introFrames},
+		{name: "the intro plays even if the cover was not seen", introDue: true, want: introFrames},
+		{name: "a drawn cover ends into the loading shader of a workspace opening", drawn: true,
+			loading: true, want: loadingFrames},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loading := loadingShaderConfig{
+				shader: fakeLoadingShader(), fps: 1, duration: loadingFrames * time.Second,
+			}
+			if tt.noLoading {
+				loading = loadingShaderConfig{}
+			}
+			r := new(shaderRunner)
+			r.init(handler.NopFromComponent(&filled{ch: 'O'}), term.NopInterrupter(), defAttr,
+				nopShutdownShaderConfig(), loading,
+				openShaderConfig{
+					shader: func(attr term.Attributes, from shader.Snapshot) shader.Shader {
+						params := shader.DefaultBurnParams()
+						params.From = from
+						return shader.Burn(params, attr)
+					},
+					fps: 1, duration: openFrames * time.Second,
+				},
+				component.FrameCharSetDefault())
+			r.initShaderCfg = initShaderConfig{
+				shader:   func(term.Attributes, component.FrameCharSet) shader.Shader { return shader.Nop() },
+				fps:      1,
+				duration: introFrames * time.Second,
+			}
+			t.Cleanup(func() { _ = r.Close() })
+			r.Resize(cols, rows)
+			draw := func() [][]term.Cell {
+				buf := cell.NewBufferWriter(context.Background(), cols, rows)
+				r.Draw(buf)
+				return buf.RawCells()
+			}
+			// screen counts the cells of frame that show the screen
+			// rather than the cover.
+			screen := func(frame [][]term.Cell) int {
+				n := 0
+				for _, row := range frame {
+					for _, c := range row {
+						if c.Ch == 'O' {
+							n++
+						}
+					}
+				}
+				return n
+			}
+
+			images := make(chan struct{})
+			if tt.settledFirst {
+				close(images)
+			}
+			initial := r.shader
+			r.waitForImages(images)
+			if tt.settledFirst || tt.noLoading {
+				assert.Nil(t, r.cover)
+				assert.Equal(t, cols*rows, screen(draw()))
+				return
+			}
+			require.NotNil(t, r.cover)
+			assert.Equal(t, loadingFrames, r.cover.anim.Total(), "the cover plays the loading animation")
+			if tt.introDue {
+				r.runIntro()
+				assert.Same(t, initial, r.shader, "the intro waits for the screen to show")
+			}
+			if tt.drawn {
+				assert.Zero(t, screen(draw()), "the cover hides the screen")
+			}
+			if tt.loading {
+				r.startLoading()
+				assert.Zero(t, screen(draw()), "the cover hides the loading shader")
+			}
+			close(images)
+			first := draw()
+			assert.Nil(t, r.cover)
+			assert.False(t, r.introDue)
+			if tt.want == 0 {
+				assert.Same(t, initial, r.shader)
+				assert.Equal(t, cols*rows, screen(first))
+				return
+			}
+			assert.Equal(t, tt.want, r.shader.Total())
+			if tt.want == openFrames {
+				assert.Less(t, screen(first), cols*rows/4,
+					"the first frame of the reveal shows the cover")
+			}
+		})
+	}
+}
+
 const testIdleTimeout = 10 * time.Minute
 
 // idleRunner is a shaderRunner with a screensaver whose clock, timers and

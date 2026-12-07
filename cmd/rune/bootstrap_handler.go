@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -45,6 +44,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"unstable.build/rune/cmd/rune/ide/apiclient"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/quickmenu"
 	"unstable.build/rune/internal/ide"
@@ -71,9 +71,12 @@ type bootstrapPrompter interface {
 }
 
 type bootstrapHandler struct {
-	inner             tui.Handler
-	dataDir           string
-	storage           storageapi.Service
+	inner   tui.Handler
+	dataDir string
+	storage storageapi.Service
+	// images holds the images of the HUD, shared by the quick menu and by
+	// every IDE.
+	images            *imageuri.Cache
 	configPath        string
 	workspace         string
 	shellRCDir        string
@@ -176,8 +179,9 @@ func newBootstrapHandler(
 	}
 	bh.notifications = bootstrapNotifications{b: bh}
 	bh.recent = newRecentWorkspaces(bh.storage)
+	bh.images = ide.NewImageCache(bh.storage)
 	bh.quickMenu, bh.quickMenuSounds = readQuickMenu(configPath)
-	bh.quickMenuBar = newQuickMenuBar(bh.quickMenu, bh.quickMenuSounds, nil, bh.storage,
+	bh.quickMenuBar = newQuickMenuBar(bh.quickMenu, bh.quickMenuSounds, bh.images,
 		publishEvent, sounds.PlayerFunc(bh.playSound), bh.activateQuickMenuButton)
 	bh.rootCfg = rootCfg
 
@@ -239,6 +243,7 @@ func (b *bootstrapHandler) buildPreIDE() (*ide.IDE, error) {
 		ide.WithTabsClickCallback(b.handleTabsClick),
 		ide.WithClipboard(b.clip),
 		ide.WithSystemURLOpener(b.openBrowser),
+		ide.WithImageCache(b.images),
 		sponsorsOption(),
 	}
 	preIDE, err := ide.New("", b.configPath, b.dataDir, b.trust, b.storage, opts...)
@@ -284,6 +289,8 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithWindowTitleHook(b.setWindowTitle),
 		ide.WithConfigChangeHook(b.configChangeHook),
 		ide.WithDispatchOnPreview(cmdThemeColors, b.previewTheme),
+		ide.WithImageCache(b.images),
+		ide.WithStartupCover(),
 	}
 	opts = append(opts, embeddedTutorialOptions()...)
 	if startingTutorial {
@@ -670,7 +677,7 @@ func (b *bootstrapHandler) loadHUD(
 		log.Errorf("reload the HUD: %v", err)
 		return nil, guiAssets{}, err
 	}
-	return hud, readGUIAssets(ctx, hud.Config(), b.storage), nil
+	return hud, readGUIAssets(hud.Config()), nil
 }
 
 // installHUD installs in i what loadHUD returned, or notifies loadErr. i
@@ -774,8 +781,6 @@ func (b *bootstrapHandler) queueScreenshot(signalled int, done func(path string,
 // guiAssets are the files a HUD reload reads for applyGUIConfig, off the
 // event loop because reading them is slow.
 type guiAssets struct {
-	// menuImages are the quick menu's sprites.
-	menuImages map[string]image.Image
 	// appIcon is the icon of gui.app_icon, nil for the default one, and
 	// appIconErr why its image did not load.
 	appIcon    *gui.AppIcon
@@ -783,10 +788,8 @@ type guiAssets struct {
 }
 
 // readGUIAssets reads the files the gui section of cfg names.
-func readGUIAssets(ctx context.Context, cfg config.Config, storage storageapi.Service) guiAssets {
-	assets := guiAssets{
-		menuImages: readQuickMenuImages(ctx, ide.QuickMenuButtons(cfg), storage),
-	}
+func readGUIAssets(cfg config.Config) guiAssets {
+	var assets guiAssets
 	// applyGUIConfig reports a gui that is not a section.
 	if guiCfg, ok, err := getGUIConfig(cfg); err == nil && ok {
 		assets.appIcon, assets.appIconErr = loadGUIAppIcon(guiCfg)
@@ -813,7 +816,7 @@ func (b *bootstrapHandler) applyHUD(i *ide.IDE, hud *ide.HUD, assets guiAssets) 
 // last. It must run on the event loop.
 func (b *bootstrapHandler) applyGUIConfig(cfg config.Config, assets guiAssets) {
 	menu, menuSounds := quickMenuConfig(cfg)
-	b.setQuickMenu(menu, menuSounds, assets.menuImages)
+	b.setQuickMenu(menu, menuSounds)
 
 	guiCfg, ok, err := getGUIConfig(cfg)
 	if err != nil {
@@ -900,6 +903,11 @@ func (b *bootstrapHandler) Resize(w, h int) {
 
 func (b *bootstrapHandler) Draw(w term.Writer) {
 	b.inner.Draw(w)
+	// Drawn after the IDE, which takes its loading cover down as it draws
+	// once the images it waits for are in.
+	if i := b.currentIDE(); i != nil && i.LoadingImages() {
+		return
+	}
 	if bar := b.visibleQuickMenuBar(); bar != nil {
 		bar.Draw(w)
 	}

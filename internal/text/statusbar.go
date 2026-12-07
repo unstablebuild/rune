@@ -20,14 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
-	"maps"
 
 	"github.com/ernestrc/go-multierror"
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/blue/logging"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
@@ -35,6 +32,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/syntax"
@@ -100,10 +98,10 @@ type StatusBarConfig struct {
 	BackgroundColor term.Color
 	ErrorColor      term.Color
 	GitService      vctrl.Service
-	// Storage caches the images the layout downloads. It is required
-	// when Layout has a StatusBarImage component, and is used as-is: the
-	// caller owns its partitioning and lifetime.
-	Storage storageapi.Service
+	// Images holds the images of the layout, so that those it holds draw
+	// from the bar's first frame. It is required when Layout has a
+	// StatusBarImage component.
+	Images *imageuri.Cache
 	// Interrupter is signalled whenever an image of the layout changes
 	// what it draws. It is required when Layout has a StatusBarImage
 	// component.
@@ -143,9 +141,8 @@ func (s StatusBarStyle) focused(focused bool) StatusBarStyle {
 // their StatusBarConfig.Styles. Its methods must be called from the
 // event loop.
 type StatusBarStyles struct {
-	style  StatusBarStyle
-	images map[string]image.Image
-	bars   map[*StatusBar]struct{}
+	style StatusBarStyle
+	bars  map[*StatusBar]struct{}
 }
 
 // NewStatusBarStyles returns the styles that create bars with style.
@@ -159,15 +156,12 @@ func (s *StatusBarStyles) Current() StatusBarStyle {
 }
 
 // Restyle draws the open bars with style from their next Draw on, and
-// creates the later ones with it. images holds, by URI, the images of
-// the StatusBarImage components of style and its Focus that are drawn
-// from the first frame as given, without being fetched; the others load
-// as they do in a new bar. The open bars keep their status message, and
-// what they last learned about their file.
-func (s *StatusBarStyles) Restyle(style StatusBarStyle, images map[string]image.Image) {
-	s.style, s.images = style, images
+// creates the later ones with it. The open bars keep their status
+// message, and what they last learned about their file.
+func (s *StatusBarStyles) Restyle(style StatusBarStyle) {
+	s.style = style
 	for bar := range s.bars {
-		bar.restyle(style, images)
+		bar.restyle(style)
 	}
 }
 
@@ -180,12 +174,10 @@ func WithStatusBar(
 	if cfg.Publisher == nil || cfg.ScheduleNextTick == nil {
 		panic("statusbar configuration is missing key dependencies")
 	}
-	var images map[string]image.Image
 	if cfg.Styles != nil {
 		style := cfg.Styles.style
 		cfg.Layout, cfg.BackgroundColor, cfg.ErrorColor, cfg.Focus = style.Layout,
 			style.BackgroundColor, style.ErrorColor, style.Focus
-		images = cfg.Styles.images
 	}
 	ret := new(StatusBar)
 	ret.buf = buf
@@ -204,7 +196,6 @@ func WithStatusBar(
 		Layout: cfg.Layout, BackgroundColor: cfg.BackgroundColor,
 		ErrorColor: cfg.ErrorColor, Focus: cfg.Focus,
 	}
-	ret.styleImages = images
 
 	b := new(cell.Buffer)
 	b.InitPerformance(1, 200, ' ')
@@ -226,7 +217,7 @@ func WithStatusBar(
 	ret.cursorY = component.NewFloatingReference(nil)
 	ret.totalLines = component.NewFloatingReference(nil)
 
-	ret.initLayout(cfg, images)
+	ret.initLayout(cfg)
 	ret.SetStatus("", term.Attributes{})
 
 	buf.Subscribe((*statusBarSubscriber)(ret))
@@ -261,12 +252,6 @@ type StatusBar struct {
 	// the focus, which config holds the fields of when focused is set.
 	style   StatusBarStyle
 	focused bool
-	// styleImages are the images style was given with, and loaded those
-	// the bar loaded itself since, both by URI, which it shows again
-	// without a fetch when it switches between its focused and normal
-	// style.
-	styleImages map[string]image.Image
-	loaded      map[string]image.Image
 
 	file        workspaceapi.URI
 	buf         *cell.Buffer
@@ -492,8 +477,8 @@ func (b *StatusBar) rebuildBarAll() {
 
 // restyle rebuilds the bar with style, keeping its subscriptions and
 // what it last learned.
-func (b *StatusBar) restyle(style StatusBarStyle, images map[string]image.Image) {
-	b.style, b.styleImages, b.loaded = style, images, nil
+func (b *StatusBar) restyle(style StatusBarStyle) {
+	b.style = style
 	b.focused = b.focused && style.Focus != nil
 	b.relayout()
 	b.rebuildBarAll()
@@ -502,14 +487,6 @@ func (b *StatusBar) restyle(style StatusBarStyle, images map[string]image.Image)
 // setFocused rebuilds the bar with its focused style, or its normal one,
 // from what it last learned.
 func (b *StatusBar) setFocused(focused bool) {
-	for _, img := range b.images {
-		if uri, loaded := img.Loaded(); loaded != nil {
-			if b.loaded == nil {
-				b.loaded = make(map[string]image.Image)
-			}
-			b.loaded[uri] = loaded
-		}
-	}
 	b.focused = focused
 	b.relayout()
 	b.rebuildBarEdit()
@@ -536,12 +513,7 @@ func (b *StatusBar) relayout() {
 	b.config.Layout = style.Layout
 	b.config.BackgroundColor = style.BackgroundColor
 	b.config.ErrorColor = style.ErrorColor
-	images := b.styleImages
-	if len(b.loaded) > 0 {
-		images = maps.Clone(b.loaded)
-		maps.Copy(images, b.styleImages)
-	}
-	b.initLayout(b.config, images)
+	b.initLayout(b.config)
 	b.SetStatus(b.statusMessage, b.statusAttrs)
 	if b.lastGit.known {
 		if b.lastGit.err {
@@ -886,9 +858,8 @@ func (b *StatusBar) streamSyntaxState() {
 	})
 }
 
-// initLayout lays out cfg.Layout. images holds, by URI, the images its
-// StatusBarImage components draw as loaded.
-func (b *StatusBar) initLayout(cfg StatusBarConfig, images map[string]image.Image) {
+// initLayout lays out cfg.Layout.
+func (b *StatusBar) initLayout(cfg StatusBarConfig) {
 	if cfg.Layout == nil {
 		// the default layout is backwards compatible
 		// with previous less-based bar.
@@ -948,15 +919,8 @@ func (b *StatusBar) initLayout(cfg StatusBarConfig, images map[string]image.Imag
 			toappend = b.totalLines
 			b.totalLinesTemplate = comp
 		case StatusBarImage:
-			var img *template.ImageElement
-			var err error
-			if loaded, ok := images[comp.Image.URI]; ok {
-				img, err = template.NewLoadedImageElement(comp.Image, loaded,
-					comp.Template, comp.Attributes, cfg.BackgroundColor)
-			} else {
-				img, err = template.NewImageElement(comp.Image, comp.Template,
-					comp.Attributes, cfg.BackgroundColor, cfg.Storage, cfg.Interrupter)
-			}
+			img, err := template.NewImageElement(comp.Image, comp.Template,
+				comp.Attributes, cfg.BackgroundColor, cfg.Images, cfg.Interrupter)
 			if err != nil {
 				b.log(log.WarnLevel, "status bar image: %v", err)
 				continue

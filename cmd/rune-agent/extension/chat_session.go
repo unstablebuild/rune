@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	stdimage "image"
 	"log/slog"
 	"slices"
 	"strings"
@@ -591,11 +590,10 @@ func (s *chatSession) attachToFocused(a dialoguetui.Attachment) {
 }
 
 // restyle draws every view with the status bar, compose box frame and
-// compose box colours of style, whose frame images by URI are
-// frameImages.
-func (s *chatSession) restyle(style dialoguetui.ComponentConfig, frameImages map[string]stdimage.Image) {
+// compose box colours of style.
+func (s *chatSession) restyle(style dialoguetui.ComponentConfig) {
 	for _, v := range s.showing() {
-		v.restyle(style, frameImages)
+		v.restyle(style)
 	}
 }
 

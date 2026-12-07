@@ -35,6 +35,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/sounds"
 )
@@ -345,9 +347,8 @@ func TestBarDrawsTheImagesItIsGiven(t *testing.T) {
 		Buttons:     []Button{pics.button("First", "missing", "missing", "missing")},
 		Columns:     testColumns,
 		Top:         testTop,
-		Storage:     storagestub.NewInMemoryService(),
+		Images:      imageuritest.NewCache(map[string]image.Image{pics.uris["missing"]: img}),
 		Interrupter: term.NopInterrupter(),
-		Images:      map[string]image.Image{pics.uris["missing"]: img},
 	})
 	t.Cleanup(func() { assert.NoError(t, b.Close()) })
 	b.Resize(testWidth, testHeight)
@@ -397,7 +398,7 @@ func TestBarSnapsToCellsWithoutACellSize(t *testing.T) {
 		Buttons:     []Button{pics.button("First", "a", "a", "a")},
 		Columns:     testColumns,
 		Top:         testTop,
-		Storage:     storagestub.NewInMemoryService(),
+		Images:      imageuri.NewCache(storagestub.NewInMemoryService()),
 		Interrupter: term.NopInterrupter(),
 	})
 	t.Cleanup(func() { assert.NoError(t, b.Close()) })
@@ -720,7 +721,7 @@ func newTestBar(t *testing.T, activate func(int), buttons ...Button) *Bar {
 		Buttons:     buttons,
 		Columns:     testColumns,
 		Top:         testTop,
-		Storage:     storagestub.NewInMemoryService(),
+		Images:      imageuri.NewCache(storagestub.NewInMemoryService()),
 		Interrupter: irq,
 		Activate:    activate,
 	})

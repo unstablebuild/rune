@@ -393,6 +393,9 @@ type ideConfig struct {
 	// and shared across workspaces. May be nil during validation paths
 	// or in tests that don't store anything.
 	storage storageapi.Service
+	// images holds the images of the HUD, shared across workspaces. Nil
+	// draws none, as in validation paths and tests that draw none.
+	images *imageuri.Cache
 	// goos overrides runtime.GOOS for the gui.meta_key options; see hostOS.
 	goos string
 }
@@ -3618,9 +3621,7 @@ func (c ideConfig) windowManagerConfig() handler.WindowManagerConfig {
 	if cs, hover, ok := c.focusScrollBarCharsets(scrollBar, scrollBarHover); ok {
 		ret.FocusScrollBarCharSet, ret.FocusScrollBarHoverCharSet = &cs, &hover
 	}
-	if c.storage != nil {
-		ret.FrameGraphicsStorage = storageapi.WithPartition(c.storage, frameImagesPartition)
-	}
+	ret.FrameGraphicsImages = c.images
 	return ret
 }
 
@@ -4444,9 +4445,7 @@ func (c ideConfig) statusBarConfig(
 		GitService:       svc,
 		Layout:           style.Layout,
 		Focus:            style.Focus,
-	}
-	if c.storage != nil {
-		ret.Storage = storageapi.WithPartition(c.storage, statusBarImagesPartition)
+		Images:           c.images,
 	}
 	return ret
 }
@@ -4479,15 +4478,20 @@ func (c ideConfig) statusBarStyleOf(cfg config.Config, path string) text.StatusB
 	}
 }
 
-// statusBarImagesPartition caches the images status bar layouts download.
-const statusBarImagesPartition = "status_bar_images"
-
 // markdownImagesPartition caches the images markdown view tabs download.
 const markdownImagesPartition = "markdown_images"
 
 // frameImagesPartition caches the images that frame charsets name in
 // their graphics.
 const frameImagesPartition = "frame_images"
+
+// NewImageCache returns the cache of the images of the HUD over storage,
+// the storage an IDE is made with, for WithImageCache. It keeps what it
+// downloads where the IDE does.
+func NewImageCache(storage storageapi.Service) *imageuri.Cache {
+	return imageuri.NewCache(storageapi.WithPartition(
+		storageapi.WithPartition(storage, "ide"), frameImagesPartition))
+}
 
 func (c ideConfig) auxiliaryBarFolds() bool {
 	cfg, ok := c.auxiliaryBar()

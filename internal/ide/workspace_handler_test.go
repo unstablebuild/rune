@@ -28,6 +28,7 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -40,6 +41,7 @@ import (
 	"syscall"
 	"time"
 
+	"net/http/httptest"
 	_ "net/http/pprof"
 	"sync"
 	"testing"
@@ -78,9 +80,11 @@ import (
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
 	"unstable.build/rune/internal/component/fileexplorer/fileexplorertest"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/component/shader"
+	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
@@ -14104,8 +14108,8 @@ func TestLoadHUD(t *testing.T) {
 		writeHUDTestPNG(t, imgPath, color.White)
 		i, _ := newHUDTestIDE(t, "", configPath)
 		pixel := func(hud *HUD) color.Color {
-			require.Contains(t, hud.images, uri)
-			return color.NRGBAModel.Convert(hud.images[uri].At(0, 0))
+			require.Contains(t, hud.images.Images, uri)
+			return color.NRGBAModel.Convert(hud.images.Images[uri].At(0, 0))
 		}
 
 		first, err := i.LoadHUD(ctx, nil)
@@ -14123,7 +14127,9 @@ func TestLoadHUD(t *testing.T) {
 		require.NoError(t, os.Remove(imgPath))
 		missing, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
-		assert.NotContains(t, missing.images, uri)
+		assert.NotContains(t, missing.images.Images, uri)
+		assert.Contains(t, missing.images.Specs, imageuri.Spec{URI: uri, TTL: template.DefaultImageTTL},
+			"installing it drops the image that did not load")
 	})
 
 	t.Run("status bar images are read again", func(t *testing.T) {
@@ -14138,15 +14144,14 @@ func TestLoadHUD(t *testing.T) {
 		writeHUDTestPNG(t, imgPath, color.White)
 		i, _ := newHUDTestIDE(t, "", configPath)
 		pixel := func(hud *HUD) color.Color {
-			require.Contains(t, hud.statusBarImages, uri)
-			return color.NRGBAModel.Convert(hud.statusBarImages[uri].At(0, 0))
+			require.Contains(t, hud.images.Images, uri)
+			return color.NRGBAModel.Convert(hud.images.Images[uri].At(0, 0))
 		}
 
 		first, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Empty(t, first.configErrs)
 		assert.Equal(t, color.NRGBAModel.Convert(color.White), pixel(first))
-		assert.NotContains(t, first.images, uri, "status bar images are cached apart")
 
 		red := color.NRGBA{R: 255, A: 255}
 		writeHUDTestPNG(t, imgPath, red)
@@ -14157,7 +14162,7 @@ func TestLoadHUD(t *testing.T) {
 		require.NoError(t, os.Remove(imgPath))
 		missing, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
-		assert.NotContains(t, missing.statusBarImages, uri)
+		assert.NotContains(t, missing.images.Images, uri)
 	})
 
 	t.Run("the images read are reported", func(t *testing.T) {
@@ -14783,6 +14788,132 @@ func TestNotificationGraphicsIntegration(t *testing.T) {
 │1 1  2 2                              │
 └─────━━━──────────────────────────────┘`, draw(),
 		"a notification posted afterwards draws the reloaded images")
+}
+
+// frameImageConfig returns the test config whose window frames draw uri
+// at their top left corner.
+func frameImageConfig(uri string) ideConfig {
+	cfg := defaultConfigWithWrap(false)
+	wm := cfg.cfg["browser"].(map[string]any)["window_manager"].(map[string]any)
+	wm["frame_charset"] = map[string]any{"graphics": map[string]any{"topleft": uri}}
+	return cfg
+}
+
+// drawFirstFrame draws m once at width by height and returns what it drew.
+func drawFirstFrame(t *testing.T, m *testWorkspaceManagerHandler, width, height int) *imageRecorder {
+	t.Helper()
+	h := newSafeHandler(m)
+	h.Resize(width, height)
+	w := &imageRecorder{Writer: term.NewStringWriter(width, height)}
+	h.Draw(w)
+	return w
+}
+
+func TestWorkspaceOpenedAfterAReloadDrawsItsHUDImagesOnItsFirstFrame(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	frame := filepath.Join(dir, "frame.png")
+	gray := color.Gray{Y: 128}
+	writeHUDTestPNG(t, frame, gray)
+	m := newTestWorkspaceManagerHandlerWithDir(t, defaultConfigWithWrap(false), dir,
+		nopShutdownShaderConfig())
+	t.Cleanup(func() { _ = m.Close() })
+	reloaded := frameImageConfig("file://" + frame)
+	m.reloadConfig = func() (ideConfig, error) {
+		ret := reloaded
+		ret.errors = map[string]error{}
+		return ret, nil
+	}
+	hud, err := m.loadHUD(context.Background(), nil)
+	require.NoError(t, err)
+	m.locked(func() { m.applyHUD(hud) })
+	// Only the image the reload read can draw from here on.
+	require.NoError(t, os.Remove(frame))
+
+	wsURI, err := workspaceapi.ParseURI("file://" + dir)
+	require.NoError(t, err)
+	require.NoError(t, m.addOrCreateWorkspace(wsURI))
+	m.waitForWorkspace(t, wsURI)
+	assert.True(t, drawFirstFrame(t, m, 40, 8).drew(gray),
+		"the workspace draws the reloaded frame image on its first frame")
+}
+
+func TestWorkspaceBuildWaitsForItsHUDImages(t *testing.T) {
+	gray := color.Gray{Y: 128}
+	spritePath := filepath.Join(t.TempDir(), "frame.png")
+	writeHUDTestPNG(t, spritePath, gray)
+	sprite, err := os.ReadFile(spritePath)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		// arrives reports whether the image is served once the build
+		// waits for it.
+		arrives  bool
+		wantDrew bool
+	}{
+		{name: "installs once the images land", timeout: time.Minute, arrives: true, wantDrew: true},
+		{name: "installs at the timeout without them", timeout: 100 * time.Millisecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gate := make(chan struct{})
+			var release sync.Once
+			open := func() { release.Do(func() { close(gate) }) }
+			requested := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case requested <- struct{}{}:
+				default:
+				}
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "image/png")
+				_, _ = w.Write(sprite)
+			}))
+			t.Cleanup(srv.Close)
+			// Before srv.Close, which waits for the request in flight.
+			t.Cleanup(open)
+
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			m := newTestWorkspaceManagerHandlerWithDir(t, defaultConfigWithWrap(false), dir,
+				nopShutdownShaderConfig())
+			t.Cleanup(func() { _ = m.Close() })
+			m.workspaceImagesTimeout = tt.timeout
+			withImage := frameImageConfig(srv.URL + "/frame.png")
+			m.reloadConfig = func() (ideConfig, error) {
+				ret := withImage
+				ret.errors = map[string]error{}
+				return ret, nil
+			}
+
+			wsURI, err := workspaceapi.ParseURI("file://" + dir)
+			require.NoError(t, err)
+			require.NoError(t, m.addOrCreateWorkspace(wsURI))
+			select {
+			case <-requested:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the build did not fetch its HUD images")
+			}
+			if tt.arrives {
+				time.Sleep(200 * time.Millisecond)
+				m.mu.Lock()
+				_, installed := m.findInstalledSlot(wsURI)
+				pending := m.isPending(wsURI)
+				m.mu.Unlock()
+				assert.False(t, installed, "the workspace waits for its images")
+				assert.True(t, pending, "the loading animation keeps playing")
+				open()
+			}
+			m.waitForWorkspace(t, wsURI)
+			assert.Equal(t, tt.wantDrew, drawFirstFrame(t, m, 40, 8).drew(gray))
+		})
+	}
 }
 
 // hudTestStyle is the HUD style of a config whose window frames start with

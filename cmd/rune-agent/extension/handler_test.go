@@ -70,6 +70,7 @@ import (
 	runemcp "unstable.build/rune/cmd/rune-agent/mcp"
 	"unstable.build/rune/internal/browser/browsertest"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
 )
@@ -4559,10 +4560,11 @@ func TestReloadStatusBar(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			images := imageuri.NewCache(storagestub.NewInMemoryService())
 			initial := dialoguetui.StatusBarConfig{
-				Enabled: true, Layout: modelLayout, Storage: storagestub.NewInMemoryService(),
+				Enabled: true, Layout: modelLayout, Images: images,
 			}
-			h := &aiEditorHandler{n: stubNotifications{}, p: term.NopInterrupter()}
+			h := &aiEditorHandler{n: stubNotifications{}, p: term.NopInterrupter(), images: images}
 			h.cfg.StatusBar = initial
 			s, _ := openBareChat(t, h, "open")
 			s.setStatusBarState(func(s *dialoguetui.StatusBarState) { s.Model, s.Effort = "opus", "high" })
@@ -4585,7 +4587,7 @@ func TestReloadStatusBar(t *testing.T) {
 			next := h.dialogueConfig(new(sync.Mutex)).StatusBar
 			assert.Equal(t, tt.wantEnabled, next.Enabled, "a chat opened next")
 			assert.Equal(t, tt.wantLayout, next.Layout, "a chat opened next")
-			assert.NotNil(t, next.Storage, "the bar keeps caching its images")
+			assert.Same(t, images, next.Images, "the bar keeps its image cache")
 		})
 	}
 }
@@ -4695,10 +4697,13 @@ func TestReloadStyleInputBoxFrame(t *testing.T) {
 				}
 				return nil
 			})
-			h := &aiEditorHandler{n: stubNotifications{}, p: p}
+			h := &aiEditorHandler{
+				n: stubNotifications{}, p: p,
+				images: imageuri.NewCache(storagestub.NewInMemoryService()),
+			}
 			h.cfg = dialoguetui.DefaultComponentConfig()
-			h.cfg.InputBox.GraphicsStorage = storagestub.NewInMemoryService()
-			h.cfg, _ = dialoguetui.ReadStyle(context.Background(), h.cfg, own, config.NopConfig(), stubNotifications{})
+			h.cfg.InputBox.Images = h.images
+			h.cfg = dialoguetui.ReadStyle(h.cfg, own, config.NopConfig(), stubNotifications{})
 			_, c := openBareChat(t, h, "open")
 			dh := c.content
 			dh.Resize(width, height)
@@ -4716,7 +4721,11 @@ func TestReloadStyleInputBoxFrame(t *testing.T) {
 			nextH, nextTx, _ := dialoguetui.Handler(context.Background(), nextMu, next, p)
 			defer close(nextTx)
 			nextH.Resize(width, height)
-			awaitChat(t, nextH, width, height, interrupts, tt.expected)
+			w := asciiart.NewStringWriter(width, height, asciiart.DefaultConfig())
+			nextH.Draw(w)
+			require.NoError(t, w.Flush())
+			assert.Equal(t, tt.expected, w.String(),
+				"a chat opened next draws the images read again on its first frame")
 		})
 	}
 }
@@ -4776,7 +4785,10 @@ func TestReloadStyleInputBoxColors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := &aiEditorHandler{n: stubNotifications{}, p: term.NopInterrupter()}
+			h := &aiEditorHandler{
+				n: stubNotifications{}, p: term.NopInterrupter(),
+				images: imageuri.NewCache(storagestub.NewInMemoryService()),
+			}
 			h.cfg = dialoguetui.DefaultComponentConfig()
 			h.cfg.InputBackgroundColor = term.ColorRed
 			_, c := openBareChat(t, h, "open")
@@ -4825,7 +4837,10 @@ func TestReloadStyleFocus(t *testing.T) {
 		t.Fatal("the compose box is drawn")
 		return 0
 	}
-	h := &aiEditorHandler{n: stubNotifications{}, p: term.NopInterrupter()}
+	h := &aiEditorHandler{
+		n: stubNotifications{}, p: term.NopInterrupter(),
+		images: imageuri.NewCache(storagestub.NewInMemoryService()),
+	}
 	h.cfg = dialoguetui.DefaultComponentConfig()
 	_, c := openBareChat(t, h, "open")
 	c.content.Handle(term.Event{Type: term.EventKey, Ch: 'h'})
@@ -4925,7 +4940,10 @@ func TestOwnConfig(t *testing.T) {
 }
 
 func TestWatchReloadFetchesTheConfigOnEachSignal(t *testing.T) {
-	h := &aiEditorHandler{n: stubNotifications{}, p: term.NopInterrupter()}
+	h := &aiEditorHandler{
+		n: stubNotifications{}, p: term.NopInterrupter(),
+		images: imageuri.NewCache(storagestub.NewInMemoryService()),
+	}
 	h.cfg.StatusBar = dialoguetui.StatusBarConfig{Enabled: true}
 	ctx, cancel := context.WithCancel(context.Background())
 	reload := make(chan os.Signal)

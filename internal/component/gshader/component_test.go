@@ -35,6 +35,7 @@ import (
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 // clock is a fake clock whose timers fire only when the test fires them.
@@ -202,10 +203,10 @@ func TestComponentBackdrop(t *testing.T) {
 			w := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
 			if tt.framed {
 				wm, _ := tcomponent.NewWindowManager(c, tcomponent.WindowManagerConfig{
-					Frame:                true,
-					Background:           tcomponent.WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}},
-					FrameGraphicsStorage: storagestub.NewInMemoryService(),
-					Interrupter:          new(interrupter),
+					Frame:               true,
+					Background:          tcomponent.WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}},
+					FrameGraphicsImages: imageuri.NewCache(storagestub.NewInMemoryService()),
+					Interrupter:         new(interrupter),
 				})
 				t.Cleanup(func() { assert.NoError(t, wm.Close()) })
 				wm.Resize(8, 5)

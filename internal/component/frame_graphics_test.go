@@ -37,6 +37,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
 
@@ -198,7 +199,7 @@ LRRRRL`,
 			f.Resize(tt.width, tt.height)
 
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			loads := pics.loads(tt.graphics)
 			if tt.width < 3 || tt.height < 3 {
@@ -296,12 +297,11 @@ xx -- -- -- 00 10
 		t.Run(tt.name, func(t *testing.T) {
 			// Each part of the corner picture is 2 by 1 pixels.
 			cw, ch := max(1, tt.graphics.CornerWidth), max(1, tt.graphics.CornerHeight)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
-			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(map[string]image.Image{
+			g := NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{
 				corner: image.NewRGBA(image.Rect(0, 0, 2*cw, ch)),
 				edge:   image.NewRGBA(image.Rect(0, 0, 1, 1)),
-			})
+			}), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			f := component.NewFrame(&component.TestComponent{Ch: 'x'})
 			f.Graphics = tt.graphics
 			f.Resize(tt.width, tt.height)
@@ -383,7 +383,7 @@ func TestFrameGraphicsDrawSeparator(t *testing.T) {
 				*uri = pics.uris[*uri]
 			}
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			uris := map[string]bool{}
 			for _, uri := range []string{cs.Graphics.Left, cs.Graphics.Horizontal, cs.Graphics.Right, f.Graphics.VerticalLeft, f.Graphics.VerticalRight} {
@@ -432,7 +432,7 @@ func TestFrameGraphicsSeparatorOutsets(t *testing.T) {
 			f.Resize(tt.width, tt.height)
 			cs := SeparatorCharSet{Graphics: SeparatorGraphics{Left: pics.uris["L"], Horizontal: pics.uris["R"], Right: pics.uris["L"], Outset: tt.outset}}
 			irq := make(interruptCounter, 4)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			for _, uri := range []string{cs.Graphics.Left, cs.Graphics.Horizontal} {
 				img := g.Image(uri)
@@ -463,7 +463,7 @@ func TestFrameGraphicsSeparatorOutsets(t *testing.T) {
 func TestFrameGraphicsSharesOneImagePerURI(t *testing.T) {
 	pics := newFramePictures(t)
 	irq := make(interruptCounter, 16)
-	g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+	g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 	t.Cleanup(func() { assert.NoError(t, g.Close()) })
 
 	frames := make([]*component.Frame, 2)
@@ -569,7 +569,7 @@ func TestFrameGraphicsDrawBackground(t *testing.T) {
 				*slot = pics.uris[*slot]
 			}
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			g.DrawBackground(term.NewStringWriter(6, 5), gr, tt.area, nil)
 			irq.wait(t, tt.loads)
@@ -593,7 +593,8 @@ func TestFrameGraphicsDrawBackground(t *testing.T) {
 func TestFrameGraphicsBackgroundImages(t *testing.T) {
 	pics := newFramePictures(t)
 	irq := make(interruptCounter, 16)
-	g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+	cache := imageuri.NewCache(storagestub.NewInMemoryService())
+	g := NewFrameGraphics(cache, irq)
 	t.Cleanup(func() { assert.NoError(t, g.Close()) })
 	area := image.Rect(0, 0, 1, 1)
 	filled := BackgroundGraphics{Center: pics.uris["s"]}
@@ -613,7 +614,11 @@ func TestFrameGraphicsBackgroundImages(t *testing.T) {
 	assert.Equal(t, before.ID, draw(filled).ID, "a URI and fit share one ImageID")
 	assert.NotEqual(t, before.ID, draw(tiled).ID, "another fit gets its own")
 
-	g.Reload(map[string]image.Image{pics.uris["s"]: pics.imgs['p']})
+	cache.Install(imageuri.Refreshed{
+		Specs:  []imageuri.Spec{{URI: pics.uris["s"], TTL: time.Hour}},
+		Images: map[string]image.Image{pics.uris["s"]: pics.imgs['p']},
+	})
+	g.Reload()
 	after := draw(filled)
 	assert.NotEqual(t, before.ID, after.ID, "a reload replaces the image")
 	assert.Equal(t, 'p', pics.name(after), "the reloaded picture draws at once")
@@ -645,9 +650,10 @@ func TestFrameGraphicsDrawCell(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+			g := NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{
+				pics.uris["L"]: pics.imgs['L'],
+			}), term.NopInterrupter())
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(map[string]image.Image{pics.uris["L"]: pics.imgs['L']})
 
 			s := newImageScreen(3, 1)
 			s.noImages = tt.noImages
@@ -717,9 +723,10 @@ nnnn`,
 			if tt.graphics != nil {
 				gr = *tt.graphics
 			}
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+			g := NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{
+				pics.uris["L"]: pics.imgs['L'],
+			}), term.NopInterrupter())
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(map[string]image.Image{pics.uris["L"]: pics.imgs['L']})
 
 			s := newImageScreen(4, 3)
 			s.noImages = tt.noImages
@@ -856,12 +863,11 @@ func TestFrameGraphicsDrawLine(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
-			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(map[string]image.Image{
+			g := NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{
 				pics.uris["L"]: pics.imgs['L'], pics.uris["R"]: pics.imgs['R'],
 				pics.uris["s"]: pics.imgs['s'], pics.uris["t"]: pics.imgs['t'],
-			})
+			}), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			lg := tt.graphics
 			for _, uri := range []*string{&lg.Start, &lg.Middle, &lg.End} {
 				*uri = pics.uris[*uri]
@@ -931,11 +937,10 @@ L─┐
 └─┘`,
 		},
 		{
-			name:      "a URI missing from the reload is fetched again",
-			before:    "L",
-			slot:      "L",
-			reload:    map[string]rune{"R": 'R'},
-			wantLoads: 1,
+			name:   "a URI missing from the reload draws at once as the cache holds it",
+			before: "L",
+			slot:   "L",
+			reload: map[string]rune{"R": 'R'},
 			expected: `
 L─┐
 │x│
@@ -943,7 +948,7 @@ L─┐
 			wantNewID: true,
 		},
 		{
-			name:      "an image held before the reload is closed",
+			name:      "an image made before the reload is closed",
 			held:      true,
 			slot:      "L",
 			reload:    map[string]rune{"R": 'R'},
@@ -972,7 +977,8 @@ L─┐
 			f.Graphics = pics.resolve(component.FrameCharSetGraphics{TopLeft: tt.slot})
 			f.Resize(width, height)
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			cache := imageuri.NewCache(storagestub.NewInMemoryService())
+			g := NewFrameGraphics(cache, irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 
 			var old tui.Component
@@ -990,11 +996,13 @@ L─┐
 				old = g.Image(f.Graphics.TopLeft)
 			}
 
-			images := make(map[string]image.Image, len(tt.reload))
+			reload := imageuri.Refreshed{Images: make(map[string]image.Image, len(tt.reload))}
 			for name, pic := range tt.reload {
-				images[pics.uris[name]] = pics.imgs[pic]
+				reload.Specs = append(reload.Specs, imageuri.Spec{URI: pics.uris[name], TTL: time.Hour})
+				reload.Images[pics.uris[name]] = pics.imgs[pic]
 			}
-			g.Reload(images)
+			cache.Install(reload)
+			g.Reload()
 			if old != nil {
 				assert.NotSame(t, old, g.Image(f.Graphics.TopLeft), "the old image is replaced")
 			}
@@ -1251,7 +1259,7 @@ RRRRRR
 			f.Resize(width, height)
 
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			loads := pics.loadsScrollBar(tt.cs.Graphics)
 			if tt.notScroll {

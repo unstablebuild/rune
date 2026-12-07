@@ -17,13 +17,7 @@
 package dialoguetui
 
 import (
-	"bytes"
-	"context"
-	stdimage "image"
-	"image/png"
-	"net/url"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -35,6 +29,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"gopkg.in/yaml.v3"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/template"
 )
 
 // agentYAMLPath is the config Rune Agent ships with.
@@ -191,11 +187,7 @@ func TestReadConfig(t *testing.T) {
 }
 
 func TestReadStyle(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "corner.png")
-	var buf bytes.Buffer
-	require.NoError(t, png.Encode(&buf, stdimage.NewRGBA(stdimage.Rect(0, 0, 1, 1))))
-	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o600))
-	corner := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+	const corner = "file:///corner.png"
 	own := config.MapConfig(map[string]any{
 		"status_bar": map[string]any{"layout": "{{ .Model }}"},
 		"input_box_frame_charset": map[string]any{
@@ -203,21 +195,20 @@ func TestReadStyle(t *testing.T) {
 		},
 		"user_msg_icon": "",
 	})
-	barStorage, frameStorage := storagestub.NewInMemoryService(), storagestub.NewInMemoryService()
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
 	cfg := DefaultComponentConfig()
 	cfg.DurationPrecision = time.Second
-	cfg.StatusBar.Storage = barStorage
-	cfg.InputBox.GraphicsStorage = frameStorage
+	cfg.StatusBar.Images = images
+	cfg.InputBox.Images = images
 
-	got, frameImages := ReadStyle(context.Background(), cfg, own, config.NopConfig(), nopNotifications{})
+	got := ReadStyle(cfg, own, config.NopConfig(), nopNotifications{})
 
 	assert.Equal(t, []StatusBarComponent{{Type: StatusBarModel, Template: "%s"}}, got.StatusBar.Layout)
 	assert.True(t, got.StatusBar.Enabled)
-	assert.Equal(t, barStorage, got.StatusBar.Storage)
+	assert.Same(t, images, got.StatusBar.Images)
 	assert.Equal(t, time.Second, got.StatusBar.DurationPrecision)
 	assert.EqualValues(t, '╓', got.InputBox.FrameCharSet.TopLeft)
-	assert.Equal(t, frameStorage, got.InputBox.GraphicsStorage)
-	require.Contains(t, frameImages, corner)
+	assert.Same(t, images, got.InputBox.Images)
 	assert.Equal(t, cfg.SendMessageIcon, got.SendMessageIcon, "only the bar and the frame change")
 	assert.Nil(t, got.Focus)
 
@@ -228,18 +219,62 @@ func TestReadStyle(t *testing.T) {
 			"input_box_frame_charset": map[string]any{"graphics": map[string]any{"topright": corner, "topleft": ""}},
 		},
 	})
-	got, frameImages = ReadStyle(context.Background(), cfg, focused, config.NopConfig(), nopNotifications{})
+	got = ReadStyle(cfg, focused, config.NopConfig(), nopNotifications{})
 	require.NotNil(t, got.Focus)
 	require.NotNil(t, got.Focus.StatusBar)
-	assert.Equal(t, barStorage, got.Focus.StatusBar.Storage)
 	assert.Equal(t, time.Second, got.Focus.StatusBar.DurationPrecision)
-	assert.Contains(t, got.Focus.StatusBar.Images, corner, "the focus bar's images are read again")
 	assert.Equal(t, corner, got.Focus.FrameCharSet.Graphics.TopRight)
-	assert.Contains(t, frameImages, corner, "and so are those of the focus frame")
+}
 
-	cfg.InputBox.GraphicsStorage = nil
-	_, frameImages = ReadStyle(context.Background(), cfg, own, config.NopConfig(), nopNotifications{})
-	assert.Nil(t, frameImages, "a frame without storage draws no images")
+func TestStyleImages(t *testing.T) {
+	const (
+		corner = "file:///corner.png"
+		edge   = "file:///edge.png"
+		logo   = "file:///logo.png"
+		focus  = "file:///focus.png"
+	)
+	day := imageuri.Spec{URI: corner, TTL: template.DefaultImageTTL}
+	tests := []struct {
+		name string
+		own  map[string]any
+		want []imageuri.Spec
+	}{
+		{name: "nothing configured", own: map[string]any{}},
+		{
+			name: "the compose box frame",
+			own: map[string]any{"input_box_frame_charset": map[string]any{
+				"graphics": map[string]any{"topleft": corner, "horizontaltop": edge},
+			}},
+			want: []imageuri.Spec{day, {URI: edge, TTL: template.DefaultImageTTL}},
+		},
+		{
+			name: "the status bar with the TTL it names",
+			own: map[string]any{"status_bar": map[string]any{
+				"layout": `{{ .Model }}{{ .Image | src "` + logo + `" | ttl "1m" }}`,
+			}},
+			want: []imageuri.Spec{{URI: logo, TTL: time.Minute}},
+		},
+		{
+			name: "a disabled status bar names none",
+			own: map[string]any{"status_bar": map[string]any{
+				"enabled": false,
+				"layout":  `{{ .Image | src "` + logo + `" }}`,
+			}},
+		},
+		{
+			name: "the focus style's frame and status bar",
+			own: map[string]any{"focus": map[string]any{
+				"status_bar":              map[string]any{"layout": `{{ .Image | src "` + focus + `" }}`},
+				"input_box_frame_charset": map[string]any{"graphics": map[string]any{"topleft": corner}},
+			}},
+			want: []imageuri.Spec{{URI: focus, TTL: template.DefaultImageTTL}, day},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, StyleImages(config.MapConfig(tt.own), config.NopConfig()))
+		})
+	}
 }
 
 func TestReadStyleInputBoxColors(t *testing.T) {
@@ -281,7 +316,7 @@ func TestReadStyleInputBoxColors(t *testing.T) {
 			cfg.InputBox.FrameAttr = term.Attributes{Fg: term.ColorLime, Bg: term.ColorGray}
 			cfg.InputBox.ContentAttr = term.Attributes{Fg: term.ColorLime}
 			cfg.InputBackgroundColor = term.ColorGray
-			got, _ := ReadStyle(context.Background(), cfg, config.MapConfig(tt.own), config.NopConfig(), nopNotifications{})
+			got := ReadStyle(cfg, config.MapConfig(tt.own), config.NopConfig(), nopNotifications{})
 			assert.Equal(t, tt.wantFrame, got.InputBox.FrameAttr)
 			assert.Equal(t, tt.wantContent, got.InputBox.ContentAttr)
 			assert.Equal(t, tt.wantBg, got.InputBackgroundColor)

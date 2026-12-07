@@ -31,11 +31,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"go.uber.org/goleak"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/template"
 )
@@ -45,13 +45,12 @@ func TestNewImageElement(t *testing.T) {
 
 	const cells, pixels = template.MaxImageCells, template.MaxImagePixelOffset
 	tests := []struct {
-		name          string
-		tmpl          string
-		spec          func(*template.Image)
-		noStorage     bool
-		noInterrupter bool
-		wantErr       string
-		wantSize      [2]int
+		name     string
+		tmpl     string
+		spec     func(*template.Image)
+		noImages bool
+		wantErr  string
+		wantSize [2]int
 	}{
 		{
 			name: "with the defaults of an image directive",
@@ -92,27 +91,22 @@ func TestNewImageElement(t *testing.T) {
 		{name: "with an unknown fit", spec: func(img *template.Image) { img.Fit = 9 }, wantErr: "fit must be contain or fill, got 9"},
 		{name: "with an escape sequence in its alt", spec: func(img *template.Image) { img.Alt = "\x1b[2J" }, wantErr: `got "\x1b[2J"`},
 		{name: "with a negative ttl", spec: func(img *template.Image) { img.TTL = -time.Hour }, wantErr: "ttl must not be negative, got -1h0m0s"},
-		{name: "without storage", noStorage: true, wantErr: "imageuri: nil storage"},
-		{name: "without an interrupter", noInterrupter: true, wantErr: "imageuri: nil interrupter"},
+		{name: "without an image cache", noImages: true, wantErr: "nil image cache"},
 		{
-			name:      "with an invalid spec and without storage",
-			spec:      func(img *template.Image) { img.Height = 0 },
-			noStorage: true,
-			wantErr:   "height must be from 1 to 4096, got 0",
+			name:     "with an invalid spec and without an image cache",
+			spec:     func(img *template.Image) { img.Height = 0 },
+			noImages: true,
+			wantErr:  "height must be from 1 to 4096, got 0",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var storage storageapi.Service = storagestub.NewInMemoryService()
-			if tt.noStorage {
-				storage = nil
-			}
-			var irq term.Interrupter = term.NopInterrupter()
-			if tt.noInterrupter {
-				irq = nil
+			images := imageuri.NewCache(storagestub.NewInMemoryService())
+			if tt.noImages {
+				images = nil
 			}
 			el, err := template.NewImageElement(imageSpec(t, tt.spec), tt.tmpl,
-				term.Attributes{}, term.ColorDefault, storage, irq)
+				term.Attributes{}, term.ColorDefault, images, term.NopInterrupter())
 			if tt.wantErr != "" {
 				assert.ErrorContains(t, err, tt.wantErr)
 				assert.Nil(t, el)
@@ -126,51 +120,25 @@ func TestNewImageElement(t *testing.T) {
 	}
 }
 
-func TestNewLoadedImageElement(t *testing.T) {
+func TestImageElementDrawsHeldImagesOnTheirFirstFrame(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	src := image.NewRGBA(image.Rect(0, 0, 4, 2))
-	tests := []struct {
-		name     string
-		spec     func(*template.Image)
-		wantErr  string
-		wantSize [2]int
-	}{
-		{name: "draws the image it is given from its first frame", wantSize: [2]int{6, 1}},
-		{
-			name: "reads nothing from its URI",
-			spec: func(img *template.Image) {
-				img.URI = "file:///does/not/exist.png"
-			},
-			wantSize: [2]int{6, 1},
-		},
-		{name: "fails for an invalid spec", spec: func(img *template.Image) { img.Height = 0 }, wantErr: "height must be from 1 to 4096, got 0"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			spec := imageSpec(t, tt.spec)
-			el, err := template.NewLoadedImageElement(spec, src, "ab%scd",
-				term.Attributes{}, term.ColorDefault)
-			if tt.wantErr != "" {
-				assert.ErrorContains(t, err, tt.wantErr)
-				assert.Nil(t, el)
-				return
-			}
-			require.NoError(t, err)
-			defer func() { assert.NoError(t, el.Close()) }()
-			w, h := el.Dimensions()
-			assert.Equal(t, tt.wantSize, [2]int{w, h})
+	spec := imageSpec(t, func(img *template.Image) {
+		img.URI = "file:///does/not/exist.png"
+	})
+	el, err := template.NewImageElement(spec, "ab%scd", term.Attributes{}, term.ColorDefault,
+		imageuritest.NewCache(map[string]image.Image{spec.URI: src}), nil)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, el.Close()) }()
+	w, h := el.Dimensions()
+	assert.Equal(t, [2]int{6, 1}, [2]int{w, h})
 
-			template.PlaceImages([]component.Floating{el}, 0, 20, 20, 3)
-			rec := &recorder{}
-			el.DrawImage(rec, false)
-			require.Len(t, rec.images, 1)
-			assert.Same(t, src, rec.images[0].Src)
-			uri, loaded := el.Loaded()
-			assert.Equal(t, spec.URI, uri)
-			assert.Same(t, src, loaded)
-		})
-	}
+	template.PlaceImages([]component.Floating{el}, 0, 20, 20, 3)
+	rec := &recorder{}
+	el.DrawImage(rec, false)
+	require.Len(t, rec.images, 1)
+	assert.Same(t, src, rec.images[0].Src)
 }
 
 func TestImageElementLiterals(t *testing.T) {
@@ -282,7 +250,7 @@ func TestImageElementStylesLiterals(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			el, err := template.NewImageElement(imageSpec(t, func(img *template.Image) {
 				img.Reserve = 1
-			}), "a%s█", tt.attrs, tt.bg, storagestub.NewInMemoryService(), term.NopInterrupter())
+			}), "a%s█", tt.attrs, tt.bg, imageuri.NewCache(storagestub.NewInMemoryService()), term.NopInterrupter())
 			require.NoError(t, err)
 			defer func() { assert.NoError(t, el.Close()) }()
 			w := term.NewStringWriter(3, 1)
@@ -1081,7 +1049,7 @@ func FuzzImageElement(f *testing.F) {
 			return
 		}
 		el, err := template.NewImageElement(act.Image, tmpl, act.Attributes, term.ColorDefault,
-			storagestub.NewInMemoryService(), term.NopInterrupter())
+			imageuri.NewCache(storagestub.NewInMemoryService()), term.NopInterrupter())
 		require.NoError(t, err, "a parsed image is valid")
 		defer func() { assert.NoError(t, el.Close()) }()
 
@@ -1149,7 +1117,7 @@ func newImageElementWith(
 ) *template.ImageElement {
 	t.Helper()
 	el, err := template.NewImageElement(spec, tmpl, term.Attributes{}, term.ColorDefault,
-		storagestub.NewInMemoryService(), irq)
+		imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, el.Close()) })
 	return el

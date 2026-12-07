@@ -23,6 +23,7 @@ import (
 	"image/color"
 	"image/png"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -41,6 +42,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/tcell/v3"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/handler/quickmenu"
 	"unstable.build/rune/internal/ide"
@@ -294,7 +296,7 @@ func TestNewQuickMenuBarPlaysTheConfiguredSounds(t *testing.T) {
 		Sprite: ide.QuickMenuSprite{Idle: idle, Hover: idle, Pressed: idle}}}
 	var played, activated []string
 	bar := newQuickMenuBar(menu, quickmenu.Sounds{Hover: "tick", Click: "clack"},
-		nil, storagestub.NewInMemoryService(), func(term.Event) bool { return true },
+		imageuri.NewCache(storagestub.NewInMemoryService()), func(term.Event) bool { return true },
 		sounds.PlayerFunc(func(name string) { played = append(played, name) }),
 		func(id string) { activated = append(activated, id) })
 	t.Cleanup(func() { assert.NoError(t, bar.Close()) })
@@ -331,10 +333,13 @@ func TestQuickMenuKeepsStockArtworkAcrossThemes(t *testing.T) {
 	buttons := ide.QuickMenuButtons(cfg)
 	require.NotEmpty(t, buttons)
 	menu := buttons[:1]
-	storage := storagestub.NewInMemoryService()
-	images := readQuickMenuImages(t.Context(), menu, storage)
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
+	idle := menu[0].Sprite.Idle
+	read := images.Refresh(t.Context(), []imageuri.Spec{{URI: idle}}, nil)
+	images.Install(read)
 	b := &bootstrapHandler{inner: &fakeHandler{}}
-	b.quickMenuBar = newQuickMenuBar(menu, quickmenu.Sounds{}, images, storage, nil, nil, nil)
+	b.quickMenuBar = newQuickMenuBar(menu, quickmenu.Sounds{}, images,
+		func(term.Event) bool { return true }, nil, nil)
 	t.Cleanup(func() { assert.NoError(t, b.quickMenuBar.Close()) })
 	g, err := gui.New(b, gui.WithColorThemes("", themes))
 	require.NoError(t, err)
@@ -347,13 +352,71 @@ func TestQuickMenuKeepsStockArtworkAcrossThemes(t *testing.T) {
 		require.NotNil(t, w.img)
 		return w.img
 	}
-	stock := images[menu[0].Sprite.Idle]
+	stock := read.Images[idle]
+	require.NotNil(t, stock)
 	require.Same(t, stock, draw())
 	for name := range themes {
 		_, err := g.SetTheme(name)
 		require.NoError(t, err)
 		assert.Same(t, stock, draw(), name)
 	}
+}
+
+func TestQuickMenuHidesWhileTheIDELoadsItsImages(t *testing.T) {
+	red := color.NRGBA{R: 255, A: 255}
+	img := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, red)
+	var spritePNG bytes.Buffer
+	require.NoError(t, png.Encode(&spritePNG, img))
+	gate := make(chan struct{})
+	var release sync.Once
+	open := func() { release.Do(func() { close(gate) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The frame image keeps the IDE loading; the sprite is at hand.
+		if r.URL.Path == "/frame.png" {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(spritePNG.Bytes())
+	}))
+	t.Cleanup(srv.Close)
+	// Before srv.Close, which waits for the requests in flight.
+	t.Cleanup(open)
+
+	spriteURI := srv.URL + "/open.png"
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n"+
+		"browser:\n  window_manager:\n    frame_charset:\n      graphics:\n"+
+		"        topleft: "+srv.URL+"/frame.png\n"+
+		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
+		"sprite: {idle: "+spriteURI+"}}\n", t.TempDir())
+	// draw reports whether the frame drew the sprite, and whether the IDE
+	// covered the screen.
+	draw := func() (sprite, loading bool) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.Resize(80, 24)
+		w := &quickMenuImageWriter{Writer: term.NewStringWriter(80, 24)}
+		b.Draw(w)
+		sprite = w.img != nil && color.NRGBAModel.Convert(w.img.At(0, 0)) == red
+		return sprite, b.realIDE.LoadingImages()
+	}
+
+	b.images.Prefetch(t.Context(), []imageuri.Spec{{URI: spriteURI}})
+	// The bar's own wait for the sprite wakes along with Prefetch's.
+	time.Sleep(100 * time.Millisecond)
+	drew, loading := draw()
+	assert.True(t, loading, "the IDE covers the screen while its images load")
+	assert.False(t, drew, "the quick menu hides under the cover")
+
+	open()
+	require.Eventually(t, func() bool {
+		sprite, loading := draw()
+		return sprite && !loading
+	}, 10*time.Second, 10*time.Millisecond, "the quick menu shows once the images are in")
 }
 
 func TestQuickMenuToggleReservesColumnAndRoutesClicks(t *testing.T) {
@@ -416,14 +479,13 @@ func TestQuickMenuBarRoutesTheMouse(t *testing.T) {
 	idle := "file:///nonexistent/help.png"
 	menu := []ide.QuickMenuButton{{Title: "Help", Command: []string{"help"},
 		Sprite: ide.QuickMenuSprite{Idle: idle, Hover: idle, Pressed: idle}}}
-	storage := storagestub.NewInMemoryService()
 	publish := func(term.Event) bool { return true }
 	b := &bootstrapHandler{
 		inner:        inner,
-		storage:      storage,
+		storage:      storagestub.NewInMemoryService(),
 		publishEvent: publish,
 		quickMenu:    menu,
-		quickMenuBar: newQuickMenuBar(menu, quickmenu.Sounds{}, nil, storage, publish,
+		quickMenuBar: newQuickMenuBar(menu, quickmenu.Sounds{}, nil, publish,
 			sounds.Silent, func(string) {}),
 	}
 	t.Cleanup(func() { assert.NoError(t, b.Close()) })
@@ -747,15 +809,10 @@ func TestReloadHUDAppliesQuickMenu(t *testing.T) {
 	}
 }
 
-func TestReadQuickMenuImagesReadsOverwrittenSprites(t *testing.T) {
-	ctx := context.Background()
+func TestReloadHUDDrawsOverwrittenQuickMenuSprites(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	path := filepath.Join(dir, "open.png")
-	uri := "file://" + path
-	menu := []ide.QuickMenuButton{{Title: "Open Project", Command: []string{"workspaceopen"},
-		Sprite: ide.QuickMenuSprite{Idle: uri, Hover: uri, Pressed: uri}}}
-	storage := storagestub.NewInMemoryService()
 	writePNG := func(c color.Color) {
 		img := image.NewNRGBA(image.Rect(0, 0, 1, 1))
 		img.Set(0, 0, c)
@@ -763,23 +820,25 @@ func TestReadQuickMenuImagesReadsOverwrittenSprites(t *testing.T) {
 		require.NoError(t, png.Encode(&buf, img))
 		require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o644))
 	}
-	pixel := func(images map[string]image.Image) color.Color {
-		require.Contains(t, images, uri)
-		return color.NRGBAModel.Convert(images[uri].At(0, 0))
-	}
-
 	writePNG(color.White)
-	assert.Equal(t, color.NRGBAModel.Convert(color.White),
-		pixel(readQuickMenuImages(ctx, menu, storage)))
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n"+
+		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
+		"sprite: {idle: file://"+path+"}}\n", t.TempDir())
+	firstFrame := func() color.Color {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NotNil(t, b.quickMenuBar)
+		b.quickMenuBar.Resize(80, 24)
+		w := &quickMenuImageWriter{Writer: term.NewStringWriter(80, 24)}
+		b.quickMenuBar.Draw(w)
+		require.NotNil(t, w.img, "the sprite must draw on the bar's first frame")
+		return color.NRGBAModel.Convert(w.img.At(0, 0))
+	}
 
 	red := color.NRGBA{R: 255, A: 255}
 	writePNG(red)
-	assert.Equal(t, red, pixel(readQuickMenuImages(ctx, menu, storage)),
-		"a sprite overwritten in place")
-
-	require.NoError(t, os.Remove(path))
-	assert.Empty(t, readQuickMenuImages(ctx, menu, storage))
-	assert.Empty(t, readQuickMenuImages(ctx, menu, nil))
+	reloadHUD(t, b)
+	assert.Equal(t, red, firstFrame(), "a sprite overwritten in place")
 }
 
 func TestQuickMenuCommandWorksOnceAReloadAddsSprites(t *testing.T) {

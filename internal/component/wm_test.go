@@ -39,6 +39,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 func TestSetWidthHeight(t *testing.T) {
@@ -2892,7 +2893,7 @@ RRRRRRRRRRRR`,
 			}
 			cfg.FrameCharSet.Graphics = tt.graphics
 			if !tt.noStorage {
-				cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+				cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			}
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
@@ -3039,7 +3040,7 @@ func TestWindowBarGraphics(t *testing.T) {
 			cfg.WindowBar = true
 			cfg.FrameAttr = attr
 			cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(tt.graphics)
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C', Attributes: tileAttr}, cfg)
@@ -3173,7 +3174,7 @@ func TestWindowBarGraphicsOutset(t *testing.T) {
 			cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(WindowBarGraphics{
 				Left: "L", Horizontal: "R", Right: "L", Outset: tt.outset,
 			})
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C'}, cfg)
@@ -3315,7 +3316,7 @@ func TestWindowBarGraphicsCornerWidth(t *testing.T) {
 			cfg.WindowBar = true
 			cfg.FrameAttr = attr
 			cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(tt.graphics)
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C'}, cfg)
@@ -3506,7 +3507,7 @@ func TestWindowManagerFloatingGraphicsShowWhatIsUnder(t *testing.T) {
 			floating := cfg.FrameCharSet
 			floating.Graphics = tt.graphics
 			cfg.FloatingFrameCharSet = &floating
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C', Attributes: tileAttr}, cfg)
@@ -3835,7 +3836,7 @@ wwwwwwww`,
 			cfg := testWindowManagerConfig()
 			cfg.Frame = !tt.noFrame
 			cfg.Background = tt.background
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&stripedContent{shifted: tt.shifted, gap: tt.gap}, cfg)
@@ -3877,7 +3878,7 @@ func TestWindowManagerFloatingBackground(t *testing.T) {
 	pics := newFramePictures(t)
 	cfg := testWindowManagerConfig()
 	cfg.Background = WindowBackground{Graphics: BackgroundGraphics{Center: pics.uris["i"]}}
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(interruptCounter, 16)
 	cfg.Interrupter = irq
 	wm, tile := NewWindowManager(&component.TestComponent{Ch: ' '}, cfg)
@@ -4110,7 +4111,7 @@ nnnnnnnn`,
 			cfg := testWindowManagerConfig()
 			cfg.Background = tt.background
 			cfg.FrameCharSet.Graphics = tt.graphics
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&stripedContent{}, cfg)
@@ -4133,7 +4134,7 @@ func BenchmarkWindowManagerDrawFramed(b *testing.B) {
 	cfg := testWindowManagerConfig()
 	cfg.Background = WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
 	cfg.FrameCharSet.Graphics = lineSprites(b)
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(interruptCounter, 16)
 	cfg.Interrupter = irq
 	wm, left := NewWindowManager(&stripedContent{}, cfg)
@@ -4256,7 +4257,7 @@ func TestWindowManagerFrameBackdrop(t *testing.T) {
 			if !tt.glyphs {
 				cfg.FrameCharSet.Graphics = lineSprites(t)
 			}
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			content := &backdropContent{}
@@ -4385,7 +4386,7 @@ wwwwwwwww`, colorMap(s, func(c term.Cell) term.Color { return c.Bg }),
 func TestWindowManagerFloatingBorderInsides(t *testing.T) {
 	cfg := testWindowManagerConfig()
 	cfg.FrameCharSet.Graphics = lineSprites(t)
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(interruptCounter, 16)
 	cfg.Interrupter = irq
 	wm, _ := NewWindowManager(&component.TestComponent{
@@ -4518,7 +4519,7 @@ func TestWindowManagerFloatingBorderOverAPicture(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testWindowManagerConfig()
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			var content component.Floating = &statusRowContent{}
@@ -4648,7 +4649,7 @@ func (c *statusBarContent) Draw(w term.Writer) {
 func TestWindowManagerFloatingBorderOverAMovedRow(t *testing.T) {
 	cfg := testWindowManagerConfig()
 	cfg.FrameCharSet.Graphics = lineSprites(t)
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(interruptCounter, 16)
 	cfg.Interrupter = irq
 	wm, _ := NewWindowManager(&statusBarContent{}, cfg)
@@ -4753,7 +4754,7 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 								cfg.FrameAttr = colour.attr
 								cfg.FrameCharSet.Graphics = frame.graphics
 								cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(bar.graphics)
-								cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+								cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 								irq := make(interruptCounter, 16)
 								cfg.Interrupter = irq
 								pane := under.pane()
@@ -4909,7 +4910,7 @@ func TestWindowManagerMovedRowOverFloatingBorder(t *testing.T) {
 				t.Run(row.name+"/"+under.name+"/"+bg.name, func(t *testing.T) {
 					cfg := testWindowManagerConfig()
 					cfg.FrameCharSet.Graphics = sprites
-					cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+					cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 					irq := make(interruptCounter, 16)
 					cfg.Interrupter = irq
 					wm, _ := NewWindowManager(under.pane(), cfg)

@@ -38,7 +38,6 @@ import (
 	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
@@ -51,6 +50,7 @@ import (
 	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/gshader/kageshader"
 	"unstable.build/rune/internal/component/imagecomp"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/handler"
@@ -1973,6 +1973,7 @@ func TestConfigSetting(t *testing.T) {
 	initConfig(&cfg, m, nil,
 		sounds.Silent, term.ScheduleNextTick, "")
 	cfg.storage = storagestub.NewInMemoryService()
+	cfg.images = imageuri.NewCache(storagestub.NewInMemoryService())
 
 	assert.Equal(t, 4, cfg.editorTabspaces())
 	assert.Equal(t, 72, cfg.editorRuler())
@@ -2025,15 +2026,8 @@ func TestConfigSetting(t *testing.T) {
 		FocusFrameCharSet: handler.DefaultWindowManagerConfig().FrameCharSet,
 	}
 	wmConfig := cfg.windowManagerConfig()
-	// Frame images are cached in a partition of their own.
-	require.NotNil(t, wmConfig.FrameGraphicsStorage)
-	require.NoError(t, wmConfig.FrameGraphicsStorage.Set(context.Background(), "frame", map[string]any{"a": 1}))
-	frameImages, err := cfg.storage.Partition("frame_images")
-	require.NoError(t, err)
-	var frameDoc map[string]any
-	require.NoError(t, frameImages.Get(context.Background(), "frame", &frameDoc))
-	assert.ErrorIs(t, cfg.storage.Get(context.Background(), "frame", &frameDoc), storageapi.ErrNotFound)
-	wmConfig.FrameGraphicsStorage = nil
+	assert.Same(t, cfg.images, wmConfig.FrameGraphicsImages, "frames take their images from the HUD's cache")
+	wmConfig.FrameGraphicsImages = nil
 	assert.Equal(t, expectedConfig, wmConfig)
 	assert.True(t, cfg.frameUnion())
 
@@ -2209,15 +2203,8 @@ func TestConfigSetting(t *testing.T) {
 	statusBarCfg := cfg.statusBarConfig(workspaceapi.URI{}, nil, nil, nil)
 	assert.NotNil(t, statusBarCfg.ScheduleNextTick)
 	statusBarCfg.ScheduleNextTick = nil
-	// Images are cached in a partition of their own.
-	require.NotNil(t, statusBarCfg.Storage)
-	require.NoError(t, statusBarCfg.Storage.Set(context.Background(), "image", map[string]any{"a": 1}))
-	images, err := cfg.storage.Partition("status_bar_images")
-	require.NoError(t, err)
-	var doc map[string]any
-	require.NoError(t, images.Get(context.Background(), "image", &doc))
-	assert.ErrorIs(t, cfg.storage.Get(context.Background(), "image", &doc), storageapi.ErrNotFound)
-	statusBarCfg.Storage = nil
+	assert.Same(t, cfg.images, statusBarCfg.Images, "status bars take their images from the HUD's cache")
+	statusBarCfg.Images = nil
 	assert.Equal(t, text.StatusBarConfig{
 		BackgroundColor: term.ColorMaroon,
 		Layout: []text.StatusBarComponent{
@@ -3005,7 +2992,7 @@ func TestConfigWindowFrameGraphics(t *testing.T) {
 				cs = wmCfg.FocusFrameCharSet
 			}
 			assert.Equal(t, tc.want, cs.Graphics)
-			assert.Nil(t, wmCfg.FrameGraphicsStorage, "no storage without ideConfig.storage")
+			assert.Nil(t, wmCfg.FrameGraphicsImages, "no images without ideConfig.images")
 			errKey := "window_manager." + tc.key
 			if tc.wantError == "" {
 				assert.Equal(t, '╭', cs.TopLeft)
@@ -3760,7 +3747,7 @@ func TestConfigHUDStyle(t *testing.T) {
 				union := s.browser.FrameUnionCharSet
 				assert.Equal(t, wm.FrameCharSet, union.FrameCharSet)
 				assert.Equal(t, '┬', union.Top)
-				assert.Nil(t, wm.FrameGraphicsStorage)
+				assert.Nil(t, wm.FrameGraphicsImages)
 			},
 			wantURIs: []string{"file:///focus/r.png", "file:///frame/tl.png"},
 		},
@@ -5896,9 +5883,9 @@ func TestConfigWallpaperShaderUnderFrame(t *testing.T) {
 			assert.Equal(t, wantErrs, configErrs(cfg.errors))
 
 			wm, _ := tcomponent.NewWindowManager(comp, tcomponent.WindowManagerConfig{
-				Frame:                true,
-				FrameGraphicsStorage: storagestub.NewInMemoryService(),
-				Interrupter:          term.NopInterrupter(),
+				Frame:               true,
+				FrameGraphicsImages: imageuri.NewCache(storagestub.NewInMemoryService()),
+				Interrupter:         term.NopInterrupter(),
 			})
 			t.Cleanup(func() { _ = wm.Close() })
 			wm.Resize(8, 5)

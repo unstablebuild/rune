@@ -72,6 +72,7 @@ import (
 
 	runemcp "unstable.build/rune/cmd/rune-agent/mcp"
 	"unstable.build/rune/cmd/rune-agent/memory"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/vctrl"
@@ -380,8 +381,11 @@ func newCommandEventHandler(
 	ret.queryDefaultModel = queryModelAlias
 
 	ret.db = db
-	ret.cfg.StatusBar.Storage = storageapi.WithPartition(db, statusBarImagesPartition)
-	ret.cfg.InputBox.GraphicsStorage = storageapi.WithPartition(db, frameImagesPartition)
+	ret.images = imageuri.NewCache(storageapi.WithPartition(db, frameImagesPartition))
+	ret.cfg.StatusBar.Images = ret.images
+	ret.cfg.InputBox.Images = ret.images
+	styleImages := dialoguetui.StyleImages(pconfig, hostConfig)
+	go debug.CapturePanicReport(func() { ret.images.Prefetch(ctx, styleImages) })
 	ret.imageCache = storageapi.WithPartition(db, transcriptImagesPartition)
 	if auditEnabled, _ := pconfig.GetBool("audit_enabled"); auditEnabled {
 		ret.auditStore = audit.NewStore(ret.db)
@@ -604,11 +608,9 @@ func isLocationField(f string) bool {
 
 const transcriptImagesPartition = "transcript-images"
 
-// frameImagesPartition caches the images of the compose box frame.
+// frameImagesPartition caches the images of the compose box frame and of
+// the status bar.
 const frameImagesPartition = "frame_images"
-
-// statusBarImagesPartition caches the images status bar layouts download.
-const statusBarImagesPartition = "status_bar_images"
 
 // dialogueConfig returns the config for a dialogue whose handler is given
 // mu, which the dialogue holds while it calls OnLinkClick.
@@ -639,8 +641,11 @@ type aiEditorHandler struct {
 	defaultModel string
 	// statusBarMu guards cfg.StatusBar, cfg.InputBox and
 	// cfg.InputBackgroundColor, which a config reload replaces.
-	statusBarMu         sync.Mutex
-	cfg                 dialoguetui.ComponentConfig
+	statusBarMu sync.Mutex
+	cfg         dialoguetui.ComponentConfig
+	// images holds the images of the chats' compose box frames and status
+	// bars.
+	images              *imageuri.Cache
 	dialogueStore       dialoguemanager.Store
 	outputStore         agent.Outputs
 	queryAgent          *agent.Agent
@@ -1078,12 +1083,14 @@ func (h *aiEditorHandler) reloadStyle(ctx context.Context, host config.Config) e
 	if err != nil {
 		return err
 	}
+	images := h.images.Refresh(ctx, dialoguetui.StyleImages(own, host), nil)
 	h.statusBarMu.Lock()
 	cfg := h.cfg
 	h.statusBarMu.Unlock()
-	cfg, frameImages := dialoguetui.ReadStyle(ctx, cfg, own, host, h.n)
+	cfg = dialoguetui.ReadStyle(cfg, own, host, h.n)
 
 	h.statusBarMu.Lock()
+	h.images.Install(images)
 	h.cfg.StatusBar = cfg.StatusBar
 	h.cfg.InputBox.FrameCharSet = cfg.InputBox.FrameCharSet
 	h.cfg.InputBox.FrameAttr = cfg.InputBox.FrameAttr
@@ -1095,7 +1102,7 @@ func (h *aiEditorHandler) reloadStyle(ctx context.Context, host config.Config) e
 		// Chats still opening hold no component yet; they read the
 		// config they open with afterwards.
 		if s, ok := v.(*chatSession); ok {
-			s.restyle(cfg, frameImages)
+			s.restyle(cfg)
 		}
 		return true
 	})

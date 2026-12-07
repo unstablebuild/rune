@@ -179,6 +179,16 @@ type shaderRunner struct {
 	// screensaverNext indexes the shader the next screensaver plays.
 	screensaverNext int
 	closed          bool
+
+	// cover plays the loading shader in place of the screen until images
+	// is closed.
+	cover  *loadingCover
+	images <-chan struct{}
+	// coverOver is the shader that played when the cover went up.
+	coverOver *shader.Component
+	// introDue is set when the intro was due while the cover was up, to
+	// play once it is gone.
+	introDue bool
 }
 
 func (r *shaderRunner) HandleCommand(ctx context.Context, cmd textapi.Command) (
@@ -585,6 +595,52 @@ func (r *shaderRunner) runInitShader() bool {
 	return true
 }
 
+// runIntro runs the init shader, or, while the cover is up, once the
+// cover is gone, when the screen shows.
+func (r *shaderRunner) runIntro() {
+	if r.cover != nil {
+		r.introDue = true
+		return
+	}
+	r.runInitShader()
+}
+
+// waitForImages plays the loading shader in place of the screen until
+// done is closed, unless it is closed already or there is no loading
+// shader.
+func (r *shaderRunner) waitForImages(done <-chan struct{}) {
+	if r.loadingShaderCfg.shader == nil {
+		return
+	}
+	select {
+	case <-done:
+		return
+	default:
+	}
+	r.images = done
+	r.coverOver = r.shader
+	r.cover = newLoadingCover(r.interrupter, r.defAttr, r.loadingShaderCfg)
+	r.cover.Resize(r.width, r.height)
+}
+
+// endCover takes the cover down for what it hid: a shader started under
+// it, such as the loading shader of a workspace still opening, the intro
+// that was due, or else the open shader revealing the screen from the
+// cover, if the cover was seen, as it reveals a workspace that loaded.
+func (r *shaderRunner) endCover() {
+	cover := r.cover
+	r.cover, r.images = nil, nil
+	defer func() { _ = cover.Close() }()
+	switch {
+	case r.loading() || (r.shader != r.coverOver && !r.shader.Done()):
+	case r.introDue:
+		r.introDue = false
+		r.runInitShader()
+	case cover.drawn() && r.openShaderCfg.shader != nil:
+		r.runOpenShader(cover.snapshot())
+	}
+}
+
 func (r *shaderRunner) runShutdownShader() {
 	r.runShader(
 		r.shutdownShaderCfg.shader(r.defAttr),
@@ -633,22 +689,40 @@ func (r *shaderRunner) stopLoading() {
 	if gf, ok := loadingShaderInst.(*shader.GrayFadeShader); ok {
 		from.Desaturation = gf.Progress()
 	}
-	openShader := r.openShaderCfg.shader(r.defAttr, from)
+	r.runOpenShader(from)
+}
+
+// runOpenShader runs the open shader, revealing the screen from from.
+func (r *shaderRunner) runOpenShader(from shader.Snapshot) {
 	duration := r.openShaderCfg.duration
 	if duration <= 0 {
 		duration = defaultOpenShaderDuration
 	}
-	r.runShader(openShader, r.openShaderCfg.fps, duration)
+	r.runShader(r.openShaderCfg.shader(r.defAttr, from), r.openShaderCfg.fps, duration)
 }
 
 func (r *shaderRunner) Draw(w term.Writer) {
 	r.pixelSize, _ = cell.PixelSizeFromContext(w.Context())
+	// Checked as the screen is drawn, so that images that settle before
+	// the first frame show no cover.
+	if r.cover != nil {
+		select {
+		case <-r.images:
+			r.endCover()
+		default:
+			r.cover.Draw(w)
+			return
+		}
+	}
 	r.shader.Draw(w)
 }
 
 func (r *shaderRunner) Resize(width, height int) {
 	r.width = width
 	r.height = height
+	if r.cover != nil {
+		r.cover.Resize(width, height)
+	}
 	r.shader.Resize(width, height)
 }
 
@@ -656,6 +730,10 @@ func (r *shaderRunner) Close() error {
 	r.closed = true
 	if r.idleTimer != nil {
 		r.idleTimer.Stop()
+	}
+	if r.cover != nil {
+		_ = r.cover.Close()
+		r.cover = nil
 	}
 	return r.shader.Close()
 }

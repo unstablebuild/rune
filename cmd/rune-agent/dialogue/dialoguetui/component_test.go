@@ -38,6 +38,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/markdown"
 )
 
@@ -5256,20 +5258,20 @@ func TestComponentInputBoxFrameGraphics(t *testing.T) {
 	gray.Set(0, 0, color.Gray{Y: 128})
 
 	tests := []struct {
-		name      string
-		noStorage bool
-		expected  string
+		name     string
+		noImages bool
+		expected string
 	}{
 		{
-			name: "a reloaded image draws over the frame",
+			name: "an image installed in the cache draws over the frame",
 			expected: "                        \n" +
 				"  a──────────────────┐  \n" +
 				"  │                  │  \n" +
 				"  └──────────────────┘  ",
 		},
 		{
-			name:      "without storage the frame shows its runes alone",
-			noStorage: true,
+			name:     "without a cache the frame shows its runes alone",
+			noImages: true,
 			expected: "                        \n" +
 				"  ╓──────────────────┐  \n" +
 				"  │                  │  \n" +
@@ -5278,11 +5280,10 @@ func TestComponentInputBoxFrameGraphics(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := ComponentConfig{InputBox: InputBoxConfig{
-				GraphicsStorage: storagestub.NewInMemoryService(),
-			}}
-			if tt.noStorage {
-				cfg.InputBox.GraphicsStorage = nil
+			images := imageuri.NewCache(storagestub.NewInMemoryService())
+			cfg := ComponentConfig{InputBox: InputBoxConfig{Images: images}}
+			if tt.noImages {
+				cfg.InputBox.Images = nil
 			}
 			comp := NewComponent(cfg)
 			t.Cleanup(func() { assert.NoError(t, comp.Close()) })
@@ -5290,9 +5291,13 @@ func TestComponentInputBoxFrameGraphics(t *testing.T) {
 			defer close(tx)
 			h.Resize(width, height)
 
-			comp.SetInputBoxFrameCharSet(cs, nil)
+			comp.SetInputBoxFrameCharSet(cs)
 			h.Draw(term.NewStringWriter(width, height))
-			comp.SetInputBoxFrameCharSet(cs, map[string]image.Image{uri: gray})
+			images.Install(imageuri.Refreshed{
+				Specs:  []imageuri.Spec{{URI: uri, TTL: time.Hour}},
+				Images: map[string]image.Image{uri: gray},
+			})
+			comp.SetInputBoxFrameCharSet(cs)
 			w := asciiart.NewStringWriter(width, height, asciiart.DefaultConfig())
 			h.Draw(w)
 			require.NoError(t, w.Flush())
@@ -5344,17 +5349,16 @@ func TestComponentInputBoxFrameInside(t *testing.T) {
 				BackgroundColor:      term.ColorNavy,
 				InputBackgroundColor: tt.inputBg,
 				InputBox: InputBoxConfig{
-					FrameAttr:       tt.frame,
-					GraphicsStorage: storagestub.NewInMemoryService(),
+					FrameAttr: tt.frame,
+					Images:    imageuritest.NewCache(map[string]image.Image{uri: line}),
 				},
 			})
 			t.Cleanup(func() { assert.NoError(t, comp.Close()) })
 			h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp, term.NopInterrupter())
 			defer close(tx)
 			h.Resize(width, height)
-			comp.SetInputBoxFrameCharSet(tt.cs, nil)
+			comp.SetInputBoxFrameCharSet(tt.cs)
 			h.Draw(term.NewStringWriter(width, height))
-			comp.SetInputBoxFrameCharSet(tt.cs, map[string]image.Image{uri: line})
 
 			w := &fillRecorder{StringWriter: term.NewStringWriter(width, height)}
 			h.Draw(w)

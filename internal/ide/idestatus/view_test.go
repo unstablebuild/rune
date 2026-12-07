@@ -35,7 +35,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
@@ -44,6 +43,7 @@ import (
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/term/programstatus"
 )
@@ -2184,9 +2184,8 @@ func TestViewDrawGraphics(t *testing.T) {
 				store.updateDetached(ws, statusStoreTestURI(t, "file:///"+path),
 					func(r *programstatus.Store) { r.Apply(report) })
 			}
-			g := tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+			g := tcomponent.NewFrameGraphics(imageuritest.NewCache(pictures), term.NopInterrupter())
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(pictures)
 			store.graphics = g
 			style := statusTestStyle()
 			tt.style(&style)
@@ -2414,9 +2413,8 @@ func TestViewSidebarRenderOffset(t *testing.T) {
 		host.previews[statusKey{ws.String(), uri.String()}] = views.preview()
 		store.updateDetached(ws, uri, func(r *programstatus.Store) { r.Apply(report) })
 	}
-	g := tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+	g := tcomponent.NewFrameGraphics(imageuritest.NewCache(pictures), term.NopInterrupter())
 	t.Cleanup(func() { assert.NoError(t, g.Close()) })
-	g.Reload(pictures)
 	store.graphics = g
 	style := statusTestStyle()
 	style.SidebarMargin = m
@@ -2483,9 +2481,8 @@ func TestViewFocusStyle(t *testing.T) {
 			_, store, ws := newStatusStoreTestWith(t, statusViewTestConfig(), nil)
 			store.updateDetached(ws, statusStoreTestURI(t, "file:///a"),
 				func(r *programstatus.Store) { r.Apply(detachedTestReport(programstatus.Done, "")) })
-			g := tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+			g := tcomponent.NewFrameGraphics(imageuritest.NewCache(pictures), term.NopInterrupter())
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(pictures)
 			store.graphics = g
 			style := statusTestStyle()
 			style.SidebarAttr = term.Attributes{Bg: term.ColorOlive}

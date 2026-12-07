@@ -67,6 +67,7 @@ import (
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/debug"
@@ -4821,6 +4822,11 @@ func newExForTestingWithWorkspace(
 		notifications, uri, emulatorCfg, plugin.DefaultBarConfig(),
 		publishEvent, 0, clip, nil, nil, ex.Browser(), nil, testPromptEditor(), testNameGenerator, finalOpts...))
 	ex.subscribeCommands()
+	if ex.config.WindowManagerConfig.FrameGraphicsImages == nil {
+		// The IDE always hands an ex the HUD's image cache.
+		ex.config.WindowManagerConfig.FrameGraphicsImages =
+			imageuri.NewCache(storagestub.NewInMemoryService())
+	}
 	ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 		return newTestVteWithConfig(args), nil
 	}
@@ -5242,7 +5248,8 @@ func TestExRestyle(t *testing.T) {
 	const notificationURI = "file:///nonexistent/hud/notification.png"
 	const tabURI = "file:///nonexistent/hud/tab.png"
 	wmCfg := thandler.DefaultWindowManagerConfig()
-	wmCfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
+	wmCfg.FrameGraphicsImages = images
 	wmCfg.Interrupter = term.NopInterrupter()
 	b := newExForTesting(t, texttest.NopEditor(), text.WithWindowManagerConfig(wmCfg))
 	t.Cleanup(func() { _ = b.Close() })
@@ -5281,11 +5288,16 @@ func TestExRestyle(t *testing.T) {
 	require.Empty(t, cfg.errors)
 	b.ex.statusBars = text.NewStatusBarStyles(text.StatusBarStyle{})
 
-	b.ex.restyle(style, map[string]image.Image{
+	reloaded := imageuri.Refreshed{Images: map[string]image.Image{
 		uri:             image.NewRGBA(image.Rect(0, 0, 1, 1)),
 		notificationURI: image.NewRGBA(image.Rect(0, 0, 1, 1)),
 		tabURI:          image.NewRGBA(image.Rect(0, 0, 1, 1)),
-	}, nil)
+	}}
+	for u := range reloaded.Images {
+		reloaded.Specs = append(reloaded.Specs, imageuri.Spec{URI: u, TTL: time.Hour})
+	}
+	images.Install(reloaded)
+	b.ex.restyle(style)
 
 	assert.Equal(t, '╭', b.ex.config.FrameCharSet.TopLeft)
 	assert.Equal(t, '=', b.ex.config.FocusTabHighlightChar)
@@ -5460,7 +5472,7 @@ func TestExFocusBackgroundFollowsTheTheme(t *testing.T) {
 		}, errors: map[string]error{}}
 		style := cfg.hudStyle()
 		require.Empty(t, cfg.errors)
-		b.ex.restyle(style, nil, nil)
+		b.ex.restyle(style)
 	}
 
 	screen, _ := cells(themeBg)
@@ -7152,33 +7164,14 @@ type closeCountingStorage struct {
 	storageapi.Service
 	partitionCalls int
 	closeCalls     int
-	partitions     map[string]*closeCountingPartitionStorage
 }
 
 func (s *closeCountingStorage) Partition(name string) (storageapi.Service, error) {
 	s.partitionCalls++
-	if s.partitions == nil {
-		s.partitions = make(map[string]*closeCountingPartitionStorage)
-	}
-	svc, err := s.Service.Partition(name)
-	if err != nil {
-		return nil, err
-	}
-	s.partitions[name] = &closeCountingPartitionStorage{Service: svc}
-	return s.partitions[name], nil
+	return s.Service.Partition(name)
 }
 
 func (s *closeCountingStorage) Close() error {
-	s.closeCalls++
-	return s.Service.Close()
-}
-
-type closeCountingPartitionStorage struct {
-	storageapi.Service
-	closeCalls int
-}
-
-func (s *closeCountingPartitionStorage) Close() error {
 	s.closeCalls++
 	return s.Service.Close()
 }
@@ -7199,21 +7192,15 @@ func TestExUsesSharedIDEStorage(t *testing.T) {
 	require.Equal(t, 0, storage.partitionCalls)
 	require.Same(t, storage, ex.storage)
 
-	// The command prompt's frame images live in their own partition,
-	// opened on demand and released with the ex so cached backend
-	// handles are not leaked per workspace.
+	// The command prompt's frame images come from the IDE's cache, so
+	// the ex opens no storage of its own for them.
 	ex.frameGraphics()
-	ex.frameGraphics()
-	require.Equal(t, 1, storage.partitionCalls)
-	frameImages := storage.partitions[frameImagesPartition]
-	require.NotNil(t, frameImages)
+	require.Equal(t, 0, storage.partitionCalls)
 
 	require.NoError(t, ex.Close())
 	require.Equal(t, 0, storage.closeCalls)
-	require.Equal(t, 1, frameImages.closeCalls)
 	require.NoError(t, ex.Close())
 	require.Equal(t, 0, storage.closeCalls)
-	require.Equal(t, 1, frameImages.closeCalls)
 }
 
 func TestFullScreen(t *testing.T) {

@@ -403,8 +403,8 @@ func (c *Component) focusStatusBar() *StatusBarConfig {
 		return nil
 	}
 	cfg := *c.cfg.Focus.StatusBar
-	if cfg.Storage == nil {
-		cfg.Storage = c.cfg.StatusBar.Storage
+	if cfg.Images == nil {
+		cfg.Images = c.cfg.StatusBar.Images
 	}
 	return &cfg
 }
@@ -471,8 +471,6 @@ func (c *Component) SetStatusBarConfig(cfg StatusBarConfig) {
 
 // SetFocusStyle draws the chat with focus while its window holds the
 // focus, from the next Draw on, or with its own look when focus is nil.
-// The frame of focus draws the images it names as SetInputBoxFrameCharSet
-// last loaded them, and fetches the others.
 func (c *Component) SetFocusStyle(focus *ChatStyle) {
 	c.cfg.Focus = focus
 	c.focused = c.focused && focus != nil
@@ -482,16 +480,14 @@ func (c *Component) SetFocusStyle(focus *ChatStyle) {
 
 // SetInputBoxFrameCharSet draws the compose box frame with cs from the
 // next Draw on, or with component.FrameCharSetDefault when cs is zero.
-// The frame draws images, by URI, without fetching them, and fetches any
-// other image cs names again. The focus style's frame stays drawn while
-// the chat has the focus.
-func (c *Component) SetInputBoxFrameCharSet(
-	cs component.FrameCharSet, images map[string]image.Image,
-) {
+// The frame takes its images from ComponentConfig.InputBox.Images again,
+// so that it draws those installed there since. The focus style's frame
+// stays drawn while the chat has the focus.
+func (c *Component) SetInputBoxFrameCharSet(cs component.FrameCharSet) {
 	c.cfg.InputBox.FrameCharSet = cs
 	c.applyBoxStyle()
 	if c.boxGraphics != nil {
-		c.boxGraphics.Reload(images)
+		c.boxGraphics.Reload()
 	}
 }
 
@@ -572,13 +568,13 @@ func (c *Component) setFocused(focused bool) {
 }
 
 // frameGraphics returns what draws the images of the compose box frame,
-// or nil when it names none or cannot fetch them.
+// or nil when it names none or has nowhere to take them from.
 func (c *Component) frameGraphics() *tcomponent.FrameGraphics {
-	if c.box.Graphics.Empty() || c.cfg.InputBox.GraphicsStorage == nil || c.interrupter == nil {
+	if c.box.Graphics.Empty() || c.cfg.InputBox.Images == nil || c.interrupter == nil {
 		return nil
 	}
 	if c.boxGraphics == nil {
-		c.boxGraphics = tcomponent.NewFrameGraphics(c.cfg.InputBox.GraphicsStorage, c.interrupter)
+		c.boxGraphics = tcomponent.NewFrameGraphics(c.cfg.InputBox.Images, c.interrupter)
 	}
 	return c.boxGraphics
 }

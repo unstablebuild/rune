@@ -20,16 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/imageuri"
-	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/handler/quickmenu"
 	"unstable.build/rune/internal/ide"
 	"unstable.build/rune/internal/sounds"
@@ -44,10 +41,6 @@ const (
 	quickMenuTopCell     = 3
 
 	cmdQuickMenu = "quickmenu"
-
-	// quickMenuImagesPartition caches the images of the quick menu's
-	// sprites.
-	quickMenuImagesPartition = "quick_menu_images"
 
 	// quickMenuTooltipDelay matches the hover delay of desktop toolkits'
 	// tooltips.
@@ -77,43 +70,13 @@ func quickMenuConfig(cfg config.Config) ([]ide.QuickMenuButton, quickmenu.Sounds
 	return ide.QuickMenuButtons(cfg), quickmenu.Sounds{Hover: hover, Click: click}
 }
 
-// readQuickMenuImages reads the sprites of menu again, dropping their
-// cached copies so that a sprite overwritten in place shows. It returns
-// those it could read, by URI. It must not run on the event loop.
-func readQuickMenuImages(
-	ctx context.Context, menu []ide.QuickMenuButton, storage storageapi.Service,
-) map[string]image.Image {
-	images := make(map[string]image.Image)
-	if storage == nil {
-		return images
-	}
-	storage = storageapi.WithPartition(storage, quickMenuImagesPartition)
-	defer storage.Close() //nolint:errcheck
-	read := make(map[string]struct{})
-	for _, button := range menu {
-		for _, uri := range []string{button.Sprite.Idle, button.Sprite.Hover, button.Sprite.Pressed} {
-			if _, ok := read[uri]; ok || uri == "" {
-				continue
-			}
-			read[uri] = struct{}{}
-			img, err := imageuri.Refresh(ctx, uri, template.DefaultImageTTL, storage)
-			if err != nil {
-				log.Warnf("reload quick menu image: %v", err)
-				continue
-			}
-			images[uri] = img
-		}
-	}
-	return images
-}
-
 // newQuickMenuBar returns nil for an empty menu.
-// images are sprites read already, which draw without loading. player
-// plays sounds by name, and activate is called with the ID of the
-// clicked button.
+// The sprites images holds draw from the bar's first frame. player plays
+// sounds by name, and activate is called with the ID of the clicked
+// button.
 func newQuickMenuBar(
-	menu []ide.QuickMenuButton, soundNames quickmenu.Sounds, images map[string]image.Image,
-	storage storageapi.Service, publishEvent func(term.Event) bool,
+	menu []ide.QuickMenuButton, soundNames quickmenu.Sounds, images *imageuri.Cache,
+	publishEvent func(term.Event) bool,
 	player sounds.Player, activate func(id string),
 ) *quickmenu.Bar {
 	if len(menu) == 0 {
@@ -132,23 +95,21 @@ func newQuickMenuBar(
 		Buttons:      buttons,
 		Columns:      quickMenuColumnCells,
 		Top:          quickMenuTopCell,
-		Storage:      storageapi.WithPartition(storage, quickMenuImagesPartition),
+		Images:       images,
 		Interrupter:  redrawInterrupter(publishEvent),
 		TooltipDelay: quickMenuTooltipDelay,
 		Player:       player,
 		Sounds:       soundNames,
-		Images:       images,
 		Activate:     func(i int) { activate(menu[i].ID()) },
 	})
 }
 
 // setQuickMenu replaces the quick menu with menu, whose bar plays
-// soundNames and draws images. A Rune-drawn bar is rebuilt even when
-// the menu is unchanged, to draw sprites overwritten in place. It keeps
-// the bar hidden if the user hid it. It must run on the event loop.
-func (b *bootstrapHandler) setQuickMenu(
-	menu []ide.QuickMenuButton, soundNames quickmenu.Sounds, images map[string]image.Image,
-) {
+// soundNames. A Rune-drawn bar is rebuilt even when the menu is
+// unchanged, to draw the sprites the HUD reload installed in the image
+// cache. It keeps the bar hidden if the user hid it. It must run on the
+// event loop.
+func (b *bootstrapHandler) setQuickMenu(menu []ide.QuickMenuButton, soundNames quickmenu.Sounds) {
 	wasAvailable := b.quickMenuAvailable()
 	if b.quickMenuBar != nil {
 		if err := b.quickMenuBar.Close(); err != nil {
@@ -156,7 +117,7 @@ func (b *bootstrapHandler) setQuickMenu(
 		}
 	}
 	b.quickMenu, b.quickMenuSounds = menu, soundNames
-	b.quickMenuBar = newQuickMenuBar(menu, soundNames, images, b.storage, b.publishEvent,
+	b.quickMenuBar = newQuickMenuBar(menu, soundNames, b.images, b.publishEvent,
 		sounds.PlayerFunc(b.playSound), b.activateQuickMenuButton)
 	if b.quickMenuBar != nil {
 		b.quickMenuBar.Resize(b.lastResizeW, b.lastResizeH)

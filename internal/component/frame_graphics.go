@@ -23,7 +23,6 @@ import (
 	"log/slog"
 	"slices"
 
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
@@ -188,17 +187,14 @@ func (g BackgroundGraphics) slices(area image.Rectangle) [9]backgroundSlice {
 
 // FrameGraphics draws the images that FrameCharSet.Graphics names over
 // the border of a component.Frame. It keeps one image per URI, so a URI
-// is fetched and decoded once and shares one ImageID across every frame
-// and slot it is drawn in. The images of window backgrounds are kept per
-// URI and fit, apart from those of frames.
+// shares one ImageID across every frame and slot it is drawn in. The
+// images of window backgrounds are kept per URI and fit, apart from those
+// of frames.
 type FrameGraphics struct {
-	storage     storageapi.Service
+	cache       *imageuri.Cache
 	interrupter term.Interrupter
 	images      map[string]*imageuri.Component
 	backgrounds map[backgroundKey]*imageuri.Component
-	// reloaded holds the images of the last Reload, which backgrounds
-	// first drawn since are made from instead of fetched.
-	reloaded map[string]image.Image
 }
 
 type backgroundKey struct {
@@ -212,13 +208,14 @@ var frameImageStyle = imageuri.Style{
 	HideLoading: true,
 }
 
-// NewFrameGraphics returns a FrameGraphics that caches the downloaded
-// images in storage and signals interrupter when one settles.
+// NewFrameGraphics returns a FrameGraphics that takes its images from
+// cache and signals interrupter when one that was still loading settles.
+// A nil cache draws no image.
 func NewFrameGraphics(
-	storage storageapi.Service, interrupter term.Interrupter,
+	cache *imageuri.Cache, interrupter term.Interrupter,
 ) *FrameGraphics {
 	return &FrameGraphics{
-		storage:     storage,
+		cache:       cache,
 		interrupter: interrupter,
 		images:      make(map[string]*imageuri.Component),
 		backgrounds: make(map[backgroundKey]*imageuri.Component),
@@ -623,7 +620,7 @@ func (g *FrameGraphics) DrawBackground(
 // background returns the image of a background slice, or nil if uri is
 // empty or cannot be displayed.
 func (g *FrameGraphics) background(uri string, fit term.ImageFit) *imageuri.Component {
-	if uri == "" {
+	if uri == "" || g.cache == nil {
 		return nil
 	}
 	key := backgroundKey{uri: uri, fit: fit}
@@ -631,13 +628,8 @@ func (g *FrameGraphics) background(uri string, fit term.ImageFit) *imageuri.Comp
 	if ok {
 		return img
 	}
-	style := imageuri.Style{Fit: fit, Layer: term.ImageLayerBelowBackground, HideLoading: true}
-	var err error
-	if src, ok := g.reloaded[uri]; ok {
-		img, err = imageuri.NewLoaded(uri, src, style)
-	} else {
-		img, err = imageuri.New(uri, template.DefaultImageTTL, g.storage, g.interrupter, style)
-	}
+	img, err := g.cache.New(uri, template.DefaultImageTTL, g.interrupter,
+		imageuri.Style{Fit: fit, Layer: term.ImageLayerBelowBackground, HideLoading: true})
 	if err != nil {
 		slog.Warn("frame graphics: new background image", "error", err)
 	}
@@ -674,32 +666,21 @@ func (g *FrameGraphics) Close() error {
 	return errors.Join(errs...)
 }
 
-// Reload replaces every image g holds with images: g draws each without
-// fetching it, and fetches any other URI again, through storage, the
-// next time it draws it, in frames and backgrounds alike. The images it
-// held are closed.
-func (g *FrameGraphics) Reload(images map[string]image.Image) {
-	old := g.images
-	g.images = make(map[string]*imageuri.Component, len(images))
-	for uri, src := range images {
-		img, err := imageuri.NewLoaded(uri, src, frameImageStyle)
-		if err != nil {
-			slog.Warn("frame graphics: reload image", "error", err)
-		}
-		g.images[uri] = img
-	}
-	for _, img := range old {
+// Reload closes every image g holds, so that g takes each from its cache
+// again the next time it draws it, in frames and backgrounds alike.
+func (g *FrameGraphics) Reload() {
+	for _, img := range g.images {
 		if img != nil {
 			_ = img.Close()
 		}
 	}
+	clear(g.images)
 	for _, img := range g.backgrounds {
 		if img != nil {
 			_ = img.Close()
 		}
 	}
 	clear(g.backgrounds)
-	g.reloaded = images
 }
 
 // Image returns the image of uri, the one that g draws wherever uri is
@@ -717,12 +698,14 @@ func (g *FrameGraphics) Image(uri string) tui.Component {
 
 // image returns the image for uri, or nil if it cannot be displayed.
 func (g *FrameGraphics) image(uri string) *imageuri.Component {
+	if g.cache == nil {
+		return nil
+	}
 	img, ok := g.images[uri]
 	if ok {
 		return img
 	}
-	img, err := imageuri.New(uri, template.DefaultImageTTL, g.storage,
-		g.interrupter, frameImageStyle)
+	img, err := g.cache.New(uri, template.DefaultImageTTL, g.interrupter, frameImageStyle)
 	if err != nil {
 		slog.Warn("frame graphics: new image", "error", err)
 	}

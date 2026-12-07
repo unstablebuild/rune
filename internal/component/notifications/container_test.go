@@ -26,11 +26,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/component/comptest"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
 
 func TestComponentDraw(t *testing.T) {
@@ -724,9 +724,8 @@ func TestComponentDrawGraphicsOverWhatIsUnder(t *testing.T) {
 		line.Set(x, 1, color.NRGBA{R: 0x80, A: 0xff})
 	}
 	const uri = "file:///line.png"
-	g := tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+	g := tcomponent.NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{uri: line}), term.NopInterrupter())
 	t.Cleanup(func() { assert.NoError(t, g.Close()) })
-	g.Reload(map[string]image.Image{uri: line})
 	frame := component.FrameCharSetDefault()
 	frame.Graphics = component.FrameCharSetGraphics{HorizontalTop: uri}
 	c := New(&component.TestComponent{Ch: 'X', Attributes: term.Attributes{Bg: term.ColorTeal}}, Config{
@@ -790,9 +789,8 @@ func TestComponentDrawProgressGraphicsOverWhatIsUnder(t *testing.T) {
 		bar.Set(x, 2, color.NRGBA{A: 0x66})
 	}
 	const uri = "file:///bar.png"
-	g := tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+	g := tcomponent.NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{uri: bar}), term.NopInterrupter())
 	t.Cleanup(func() { assert.NoError(t, g.Close()) })
-	g.Reload(map[string]image.Image{uri: bar})
 
 	tests := []struct {
 		name    string
@@ -1007,11 +1005,7 @@ type pictures struct {
 }
 
 func newPictures(t *testing.T, names ...rune) pictures {
-	p := pictures{
-		colors: make(map[rune]color.RGBA),
-		g:      tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter()),
-	}
-	t.Cleanup(func() { assert.NoError(t, p.g.Close()) })
+	p := pictures{colors: make(map[rune]color.RGBA)}
 	images := make(map[string]image.Image)
 	for i, name := range names {
 		c := color.RGBA{R: uint8(i + 1), A: 0xff}
@@ -1020,7 +1014,8 @@ func newPictures(t *testing.T, names ...rune) pictures {
 		p.colors[name] = c
 		images[p.uri(name)] = img
 	}
-	p.g.Reload(images)
+	p.g = tcomponent.NewFrameGraphics(imageuritest.NewCache(images), term.NopInterrupter())
+	t.Cleanup(func() { assert.NoError(t, p.g.Close()) })
 	return p
 }
 

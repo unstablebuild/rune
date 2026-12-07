@@ -17,16 +17,20 @@
 package ide
 
 import (
-	"image"
+	"context"
 	"slices"
+	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/component/template"
+	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/ide/idestatus"
 	"unstable.build/rune/internal/text"
@@ -165,6 +169,70 @@ func (s hudStyle) statusBarImages() []template.Image {
 	return ret
 }
 
+// hudImages returns, once each, the images of the HUD of c whose style is
+// s: those s names, those of the quick menu and those of the agent
+// chats. An image named with several TTLs takes the shortest. It must
+// run on the goroutine that owns c, as reading c records its errors.
+func (c ideConfig) hudImages(s hudStyle) []imageuri.Spec {
+	var specs []imageuri.Spec
+	add := func(uri string, ttl time.Duration) {
+		specs = append(specs, imageuri.Spec{URI: uri, TTL: ttl})
+	}
+	for _, uri := range s.imageURIs() {
+		add(uri, template.DefaultImageTTL)
+	}
+	for _, img := range s.statusBarImages() {
+		add(img.URI, img.TTL)
+	}
+	for _, button := range QuickMenuButtons(config.MapConfig(c.cfg)) {
+		add(button.Sprite.Idle, template.DefaultImageTTL)
+		add(button.Sprite.Hover, template.DefaultImageTTL)
+		add(button.Sprite.Pressed, template.DefaultImageTTL)
+	}
+	specs = append(specs, dialoguetui.StyleImages(c.agentChatConfig())...)
+	return uniqueImages(specs)
+}
+
+// uniqueImages returns specs once each by URI, in the order they first
+// appear, each with the shortest TTL it is named with, and without those
+// that name no URI.
+func uniqueImages(specs []imageuri.Spec) []imageuri.Spec {
+	at := make(map[string]int, len(specs))
+	ret := make([]imageuri.Spec, 0, len(specs))
+	for _, s := range specs {
+		if s.URI == "" {
+			continue
+		}
+		if i, ok := at[s.URI]; ok {
+			ret[i].TTL = min(ret[i].TTL, s.TTL)
+			continue
+		}
+		at[s.URI] = len(ret)
+		ret = append(ret, s)
+	}
+	return ret
+}
+
+// prefetchImages loads specs into images, and returns a channel closed
+// once they have settled, timeout passed or ctx ended. The loads outlive
+// the wait.
+func prefetchImages(
+	ctx context.Context, images *imageuri.Cache, specs []imageuri.Spec, timeout time.Duration,
+) <-chan struct{} {
+	done := make(chan struct{})
+	if len(specs) == 0 {
+		close(done)
+		return done
+	}
+	go debug.CapturePanicReport(func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		images.Prefetch(ctx, specs)
+	})
+	return done
+}
+
 // HUD holds what IDE.LoadHUD read from the config file for ApplyHUD to
 // install: the keys of window frames, scroll bars, floating window bars,
 // frame unions, the command prompt frame, separator and manual, prompt
@@ -180,12 +248,11 @@ type HUD struct {
 	workspaces map[string]hudStyle
 	// skip holds the workspaces whose overlay failed to decode, which
 	// keep their style.
-	skip   map[string]struct{}
-	images map[string]image.Image
-	// statusBarImages holds, by URI, the images of the status bar
-	// layouts, which are cached apart from images.
-	statusBarImages map[string]image.Image
-	configErrs      map[string]error
+	skip map[string]struct{}
+	// images are the images of every style, read again, for applyHUD to
+	// install.
+	images     imageuri.Refreshed
+	configErrs map[string]error
 	// cfg is the user's config the HUD was read from.
 	cfg map[string]any
 	// workspaceCfgs holds, by URI, the config of the workspaces in

@@ -275,11 +275,10 @@ func newTutorialPromptStyle(i *IDE) idetutorial.PromptStyle {
 }
 
 // tutorialFrameGraphics returns the images of the tutorials' buttons,
-// nil without storage to cache them in.
+// nil without a cache to take them from.
 func (i *IDE) tutorialFrameGraphics() *tcomponent.FrameGraphics {
-	if i.tutorialGraphics == nil && i.ideConfig.storage != nil {
-		i.tutorialGraphicsStorage = storageapi.WithPartition(i.ideConfig.storage, frameImagesPartition)
-		i.tutorialGraphics = tcomponent.NewFrameGraphics(i.tutorialGraphicsStorage, i)
+	if i.tutorialGraphics == nil && i.ideConfig.images != nil {
+		i.tutorialGraphics = tcomponent.NewFrameGraphics(i.ideConfig.images, i)
 	}
 	return i.tutorialGraphics
 }

@@ -30,7 +30,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
@@ -71,14 +70,13 @@ type Config struct {
 	// Columns is the width of the column the buttons fill at the right
 	// edge of the window, and Top the row the first one starts at.
 	Columns, Top int
-	// Storage caches the images, and Interrupter is signalled whenever
-	// one settles or a title is due.
-	Storage     storageapi.Service
+	// Images holds the images of Buttons, so that those it holds draw
+	// from the first frame. Nil draws every button as its title's first
+	// letter.
+	Images *imageuri.Cache
+	// Interrupter is signalled whenever an image settles or a title is
+	// due.
 	Interrupter term.Interrupter
-	// Images holds, by URI, images of Buttons that are drawn as given
-	// from the first frame, without being fetched; the others load
-	// through Storage.
-	Images map[string]image.Image
 	// TooltipDelay is how long the pointer must rest on a button before
 	// its title is shown. Zero shows it at once.
 	TooltipDelay time.Duration
@@ -132,19 +130,16 @@ func New(cfg Config) *Bar {
 			if _, ok := b.images[uri]; ok {
 				continue
 			}
-			style := imageuri.Style{
-				Fit:         term.ImageFitContain,
-				Layer:       term.ImageLayerAboveText,
-				HideLoading: true,
+			if cfg.Images == nil {
+				b.images[uri] = nil
+				continue
 			}
-			var img *imageuri.Component
-			var err error
-			if loaded, ok := cfg.Images[uri]; ok {
-				img, err = imageuri.NewLoaded(uri, loaded, style)
-			} else {
-				img, err = imageuri.New(uri, template.DefaultImageTTL,
-					cfg.Storage, cfg.Interrupter, style)
-			}
+			img, err := cfg.Images.New(uri, template.DefaultImageTTL, cfg.Interrupter,
+				imageuri.Style{
+					Fit:         term.ImageFitContain,
+					Layer:       term.ImageLayerAboveText,
+					HideLoading: true,
+				})
 			if err != nil {
 				slog.Warn("quick menu: new image", "error", err)
 			} else {

@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
 	"maps"
 	"net/http"
 	"net/url"
@@ -214,14 +213,10 @@ type ex struct {
 	commandPromptCfg commandPromptConfig
 	// graphics draws the images of the command prompt and of the
 	// notifications. It is nil until either names one.
-	graphics        *tcomponent.FrameGraphics
-	graphicsStorage storageapi.Service
+	graphics *tcomponent.FrameGraphics
 	// acpChats is the acp command, whose chats restyleChats restyles. It
 	// is nil until the workspace's extensions are built.
 	acpChats *acpcmd.Handler
-	// acpChatImages caches the images of the acp chats' status bars and
-	// compose box frames.
-	acpChatImages storageapi.Service
 	// renameSubscribers hear of the files the file explorer renames or
 	// moves.
 	renameSubscribers []fileRenameSubscriber
@@ -4030,16 +4025,7 @@ func (e *ex) Close() (ret error) {
 		if err := e.graphics.Close(); err != nil {
 			ret = multierror.Append(ret, err)
 		}
-		if err := e.graphicsStorage.Close(); err != nil {
-			ret = multierror.Append(ret, err)
-		}
-		e.graphics, e.graphicsStorage = nil, nil
-	}
-	if e.acpChatImages != nil {
-		if err := e.acpChatImages.Close(); err != nil {
-			ret = multierror.Append(ret, err)
-		}
-		e.acpChatImages = nil
+		e.graphics = nil
 	}
 	if err := e.container.Close(); err != nil {
 		ret = multierror.Append(ret, err)
@@ -4054,8 +4040,8 @@ func (e *ex) cleanPartialReissueState() {
 
 func (e *ex) frameGraphics() *tcomponent.FrameGraphics {
 	if e.graphics == nil {
-		e.graphicsStorage = storageapi.WithPartition(e.storage, frameImagesPartition)
-		e.graphics = tcomponent.NewFrameGraphics(e.graphicsStorage, e)
+		e.graphics = tcomponent.NewFrameGraphics(
+			e.config.Config.WindowManagerConfig.FrameGraphicsImages, e)
 	}
 	return e.graphics
 }
@@ -4071,12 +4057,11 @@ func (e *ex) promptFrameCharSets() (frame, radar component.FrameCharSet) {
 
 // restyle draws e with s from the next Draw on, as browser.Component.Restyle
 // does, and the command prompts it opens later, and its notifications,
-// open and later. Its frames, prompt buttons and notifications draw
-// images as tcomponent.FrameGraphics.Reload takes them.
-// Its editor status bars, open and later, draw statusBarImages as
-// text.StatusBarStyles.Restyle takes them, and its terminals, open and
-// later, ring the bell with s's sound.
-func (e *ex) restyle(s hudStyle, images, statusBarImages map[string]image.Image) {
+// open and later, and its editor status bars, open and later. Its frames,
+// prompt buttons and notifications take their images from the HUD's
+// cache again, and its terminals, open and later, ring the bell with s's
+// sound.
+func (e *ex) restyle(s hudStyle) {
 	e.config.Config = e.config.Config.Restyled(s.browser)
 	e.config.CommandOverlay.ShowManual = s.commandShowManual
 	e.commandPromptCfg.frameCharSet = s.commandPromptFrame
@@ -4090,7 +4075,7 @@ func (e *ex) restyle(s hudStyle, images, statusBarImages map[string]image.Image)
 		e.comp.Browser().FrameGraphics(), e.cmdV.C.FrameGraphics(), e.graphics,
 	} {
 		if g != nil {
-			g.Reload(images)
+			g.Reload()
 		}
 	}
 	style := s.browser
@@ -4101,7 +4086,7 @@ func (e *ex) restyle(s hudStyle, images, statusBarImages map[string]image.Image)
 	e.cmdV.C.Restyle(cmdStyle)
 	e.container.Restyle(s.notifications)
 	if e.statusBars != nil {
-		e.statusBars.Restyle(s.statusBar, statusBarImages)
+		e.statusBars.Restyle(s.statusBar)
 	}
 }
 
