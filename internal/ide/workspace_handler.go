@@ -1355,7 +1355,7 @@ func (h *workspaceManagerHandler) makeWorkspaceTabName(
 	if w == nil {
 		return strconv.Itoa(i + 1)
 	}
-	return h.workspaceDisplayPath(w.uri)
+	return h.workspaceTabPath(w.uri)
 }
 
 // windowTitle names the focused workspace for the OS window that shows it:
@@ -1375,6 +1375,25 @@ func (h *workspaceManagerHandler) windowTitle() string {
 		return name
 	}
 	return h.workspaceDisplayPath(w.uri)
+}
+
+// workspaceTabPath renders uri for the workspace bar. A remote workspace
+// keeps its scheme, host and folder, but drops the user and elides the
+// directories above the folder when there are two or more, as remote paths
+// seldom fit the bar: ssh://me@box/home/me/src/api reads ssh://box/.../api.
+func (h *workspaceManagerHandler) workspaceTabPath(
+	uri workspaceapi.URI,
+) string {
+	switch uri.Scheme() {
+	case workspace.SSHScheme, workspace.RuneScheme, workspace.TailscaleScheme:
+	default:
+		return h.workspaceDisplayPath(uri)
+	}
+	dir, folder := path.Split(path.Clean("/" + uri.Path()))
+	if strings.Count(dir, "/") > 2 {
+		dir = "/.../"
+	}
+	return uri.Scheme() + "://" + uri.Host() + dir + folder
 }
 
 // workspaceDisplayPath renders uri for humans, shortening the user's

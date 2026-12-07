@@ -1445,6 +1445,47 @@ func TestWindowTitle(t *testing.T) {
 	})
 }
 
+func TestMakeWorkspaceTabName(t *testing.T) {
+	tests := []struct {
+		name    string
+		uri     string
+		tabname string
+		want    string
+	}{
+		{name: "a local workspace shortens the home directory",
+			uri: "file:///home/me/src/api", want: "~/src/api"},
+		{name: "a tailscale workspace elides the directories above its folder",
+			uri: "tailscale://ub-linux/home/me/src/blue", want: "tailscale://ub-linux/.../blue"},
+		{name: "a rune workspace elides the directories above its folder",
+			uri: "rune://laptop/home/me/src/blue", want: "rune://laptop/.../blue"},
+		{name: "an ssh workspace drops its user but keeps its port",
+			uri: "ssh://me@build.example:2222/srv/www/api", want: "ssh://build.example:2222/.../api"},
+		{name: "a trailing separator is not part of the folder",
+			uri: "ssh://build/home/me/api/", want: "ssh://build/.../api"},
+		{name: "a single directory above the folder is not elided",
+			uri: "ssh://build/srv/api", want: "ssh://build/srv/api"},
+		{name: "a folder at the root is named in full",
+			uri: "ssh://build/srv", want: "ssh://build/srv"},
+		{name: "a remote root is named in full",
+			uri: "ssh://me@build/", want: "ssh://build/"},
+		{name: "a remote workspace without a path is named after its host",
+			uri: "rune://laptop", want: "rune://laptop/"},
+		{name: "other schemes are named in full",
+			uri: "memory:///named/workspace/here", want: "memory:///named/workspace/here"},
+		{name: "the name of the workspace wins over its path",
+			uri: "ssh://build/home/me/api", tabname: "billing", want: "billing"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			uri, err := workspaceapi.ParseURI(tc.uri)
+			require.NoError(t, err)
+			h := &workspaceManagerHandler{userHome: "/home/me", workspaceBarKind: workspaceBarKindPaths}
+			w := &workspaceHandler{uri: uri, tabname: tc.tabname}
+			assert.Equal(t, tc.want, h.makeWorkspaceTabName(0, w))
+		})
+	}
+}
+
 func TestWindowTitleHook(t *testing.T) {
 	m, other := newActivityTestManager(t, defaultConfigWithWrap(false))
 	t.Cleanup(func() { require.NoError(t, m.Close()) })
