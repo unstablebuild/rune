@@ -52,6 +52,11 @@ type fakeChild struct {
 	// server that is not reading its input.
 	release chan struct{}
 
+	// onNotify, when set, runs after a notify is recorded, outside the
+	// lock, so tests can react like a server (e.g. publish diagnostics
+	// after didOpen).
+	onNotify func(method string, params any)
+
 	// callResult, when set, is written into the raw result of call so
 	// response-shape decoding can be exercised without a real server.
 	callResult json.RawMessage
@@ -97,7 +102,6 @@ func (f *fakeChild) notify(_ context.Context, method string, params any) error {
 		<-f.release
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.notifs = append(f.notifs, method)
 	f.events = append(f.events, "notify:"+method)
 	if p, ok := params.(semanticapi.DidOpenTextDocumentParams); ok {
@@ -108,6 +112,10 @@ func (f *fakeChild) notify(_ context.Context, method string, params any) error {
 	}
 	if p, ok := params.(semanticapi.RenameFilesParams); ok {
 		f.renames = append(f.renames, p)
+	}
+	f.mu.Unlock()
+	if f.onNotify != nil {
+		f.onNotify(method, params)
 	}
 	return nil
 }
