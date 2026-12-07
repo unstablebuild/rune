@@ -1487,6 +1487,179 @@ func TestFindImplementationsTwoMatches(t *testing.T) {
 	assert.Contains(t, got.Content, "# b/x.go:2")
 }
 
+func TestSymbolToolsAlternateSeeds(t *testing.T) {
+	const (
+		taggedURI = "file:///workspace/osv/ingest_test.go"
+		usageURI  = "file:///workspace/osv/puller.go"
+		defURI    = "file:///workspace/signals/signals.go"
+		otherURI  = "file:///workspace/other/other.go"
+	)
+	errNoMetadata := fmt.Errorf("no package metadata for file %s", taggedURI)
+	tagged := syntaxapi.Match{URI: taggedURI, Pos: term.Coordinates{X: 11, Y: 5}}
+	usage := syntaxapi.Match{URI: usageURI, Pos: term.Coordinates{X: 11, Y: 41}}
+	sym := func(name, uri string, line uint32) semanticapi.SymbolInformation {
+		return semanticapi.SymbolInformation{Name: name, Location: loc(uri, line, 5)}
+	}
+	tests := []struct {
+		name string
+		// seeds are what the resolver picks; the language server cannot
+		// analyze taggedURI, failing with taggedErr or answering nothing.
+		seeds     []syntaxapi.Match
+		taggedErr error
+		// symbols answers workspace symbol queries by query.
+		symbols     map[string][]semanticapi.SymbolInformation
+		wantQueries []string
+		// want is the location the answer must come from, or empty when
+		// no location can answer.
+		want    string
+		wantErr bool
+	}{
+		{
+			name:      "gopls answers the dotted name with qualified names",
+			seeds:     []syntaxapi.Match{tagged},
+			taggedErr: errNoMetadata,
+			symbols: map[string][]semanticapi.SymbolInformation{"signals.Puller": {
+				sym("signals.PullerConfig", defURI, 20),
+				sym("other.Puller", otherURI, 3),
+				sym("example.com/signals.Puller", defURI, 9),
+			}},
+			wantQueries: []string{"signals.Puller"},
+			want:        "signals/signals.go:10",
+		},
+		{
+			name:  "rust-analyzer and clangd scope the :: path and answer bare names",
+			seeds: []syntaxapi.Match{tagged},
+			symbols: map[string][]semanticapi.SymbolInformation{
+				"signals::Puller": {sym("Puller", defURI, 9)},
+			},
+			wantQueries: []string{"signals.Puller", "signals::Puller"},
+			want:        "signals/signals.go:10",
+		},
+		{
+			name:      "a bare name matches only in a file named after the qualifier",
+			seeds:     []syntaxapi.Match{tagged},
+			taggedErr: errNoMetadata,
+			symbols: map[string][]semanticapi.SymbolInformation{
+				"Puller": {sym("Puller", otherURI, 3), sym("Puller", defURI, 9)},
+			},
+			wantQueries: []string{"signals.Puller", "signals::Puller", "Puller"},
+			want:        "signals/signals.go:10",
+		},
+		{
+			name:  "a seed answering nothing is dropped for another seed's answer",
+			seeds: []syntaxapi.Match{tagged, usage},
+			symbols: map[string][]semanticapi.SymbolInformation{
+				"Puller": {sym("Puller", otherURI, 3)},
+			},
+			wantQueries: []string{"signals.Puller", "signals::Puller", "Puller"},
+			want:        "osv/puller.go:42",
+		},
+		{
+			name:      "every location failing is an error",
+			seeds:     []syntaxapi.Match{tagged},
+			taggedErr: errNoMetadata,
+			symbols: map[string][]semanticapi.SymbolInformation{
+				"Puller": {sym("Puller", otherURI, 3)},
+			},
+			wantQueries: []string{"signals.Puller", "signals::Puller", "Puller"},
+			wantErr:     true,
+		},
+		{
+			name:        "every location answering nothing is an empty answer",
+			seeds:       []syntaxapi.Match{tagged},
+			wantQueries: []string{"signals.Puller", "signals::Puller", "Puller"},
+		},
+	}
+	cwd := dirURI("/workspace")
+	tools := []struct {
+		name  string
+		op    string
+		empty string
+		tool  func(*stubLSP, syntaxapi.Parser) agent.Tool
+	}{
+		{"find_definition", "definition", "no results found", func(lsp *stubLSP, p syntaxapi.Parser) agent.Tool {
+			return &findDefinitionTool{lsp: lsp, fs: localFS{}, parser: p, cwd: cwd, tracker: NewFileTracker()}
+		}},
+		{"find_implementations", "implementation", "no results found", func(lsp *stubLSP, p syntaxapi.Parser) agent.Tool {
+			return &findImplementationsTool{lsp: lsp, fs: localFS{}, parser: p, cwd: cwd, tracker: NewFileTracker()}
+		}},
+		{"find_references", "references", "no references found", func(lsp *stubLSP, p syntaxapi.Parser) agent.Tool {
+			return &findReferencesTool{lsp: lsp, fs: localFS{}, parser: p, cwd: cwd, tracker: NewFileTracker()}
+		}},
+		{"describe_symbol", "hover", "no information available", func(lsp *stubLSP, p syntaxapi.Parser) agent.Tool {
+			return &describeSymbolTool{lsp: lsp, parser: p, cwd: cwd}
+		}},
+	}
+	for _, tt := range tests {
+		for _, tool := range tools {
+			t.Run(tt.name+"/"+tool.name, func(t *testing.T) {
+				var queries []string
+				// Every analyzable location answers with itself, so the
+				// answer names the location it came from.
+				answer := func(uri string, pos semanticapi.Position) (*semanticapi.Location, error) {
+					if uri != taggedURI {
+						l := loc(uri, pos.Line, 0)
+						return &l, nil
+					}
+					return nil, tt.taggedErr
+				}
+				lsp := &stubLSP{
+					workspaceSymbolFn: func(p semanticapi.WorkspaceSymbolParams) ([]semanticapi.SymbolInformation, error) {
+						queries = append(queries, p.Query)
+						return tt.symbols[p.Query], nil
+					},
+					definitionFn: func(p semanticapi.DefinitionParams) (semanticapi.LocationResult, error) {
+						l, err := answer(p.TextDocument.URI, p.Position)
+						return semanticapi.LocationResult{Location: l}, err
+					},
+					implementationFn: func(p semanticapi.ImplementationParams) (semanticapi.LocationResult, error) {
+						l, err := answer(p.TextDocument.URI, p.Position)
+						return semanticapi.LocationResult{Location: l}, err
+					},
+					referencesFn: func(p semanticapi.ReferenceParams) ([]semanticapi.Location, error) {
+						l, err := answer(p.TextDocument.URI, p.Position)
+						if l == nil {
+							return nil, err
+						}
+						return []semanticapi.Location{*l}, err
+					},
+					hoverFn: func(p semanticapi.HoverParams) (*semanticapi.Hover, error) {
+						l, err := answer(p.TextDocument.URI, p.Position)
+						if l == nil {
+							return nil, err
+						}
+						return &semanticapi.Hover{Contents: semanticapi.MarkupContent{
+							Value: formatLocation(*l, cwd),
+						}}, nil
+					},
+				}
+				parser := &fakeParser{resolveFn: func(string) ([]syntaxapi.Match, error) {
+					return tt.seeds, nil
+				}}
+				got := tool.tool(lsp, parser).Execute(context.Background(), `{"symbol":"signals.Puller"}`)
+
+				assert.Equal(t, tt.wantQueries, queries)
+				switch {
+				case tt.wantErr:
+					assert.True(t, got.IsError)
+					assert.Equal(t, fmt.Sprintf("error: %s: osv/ingest_test.go:6: %v", tool.op, errNoMetadata), got.Content)
+				case tt.want == "":
+					assert.False(t, got.IsError, got.Content)
+					assert.Equal(t, tool.empty, got.Content)
+				default:
+					assert.False(t, got.IsError, got.Content)
+					assert.True(t, strings.HasPrefix(got.Content, tt.want), got.Content)
+					assert.NotContains(t, got.Content, "other/other.go")
+					assert.NotContains(t, got.Content, "#", "an answer from one location has no header")
+					if tt.taggedErr != nil {
+						assert.Contains(t, got.Content, "osv/ingest_test.go:6: no package metadata")
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestResolveSymbolCapsWorkspaceSymbol(t *testing.T) {
 	// (e) maxSymbolMatches cap: WorkspaceSymbol returns 50 → at most
 	//     8 follow-ups + truncation marker.
