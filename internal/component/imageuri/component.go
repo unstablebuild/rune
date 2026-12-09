@@ -106,6 +106,7 @@ type Component struct {
 // uniforms: those of the Component's fragment, and over them the answers
 // it declares among those it was drawn with.
 type shaderChild struct {
+	program  *gshader.Program
 	canvas   image.Point
 	uniforms gshader.Uniforms
 	comp     *gshader.Component
@@ -372,7 +373,7 @@ func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader
 	size := image.Pt(c.width, c.height)
 	answers := answersFromContext(w.Context())
 	child := c.last
-	if child == nil || answers != c.lastAnswers || size != c.lastSize {
+	if child == nil || child.program != p || answers != c.lastAnswers || size != c.lastSize {
 		var a Answers
 		if answers != nil {
 			a = *answers
@@ -416,12 +417,12 @@ func (c *Component) shaderChild(
 	}
 	c.mu.Lock()
 	for _, child := range c.children {
-		if child.canvas == canvas && child.uniforms.Equal(kept) {
+		if child.program == p && child.canvas == canvas && child.uniforms.Equal(kept) {
 			c.mu.Unlock()
 			return child
 		}
 	}
-	child := &shaderChild{canvas: canvas, uniforms: kept, comp: c.newShader(p, kept)}
+	child := &shaderChild{program: p, canvas: canvas, uniforms: kept, comp: c.newShader(p, kept)}
 	child.comp.Resize(canvas.X, canvas.Y)
 	var drop *shaderChild
 	switch {
@@ -599,6 +600,31 @@ func (c *Component) Close() error {
 		errs = append(errs, child.comp.Close())
 	}
 	return errors.Join(errs...)
+}
+
+// swap shows asset in place of what c shows, unless Close came first, and
+// closes the renderings of the shader it replaces.
+func (c *Component) swap(asset Asset) {
+	c.mu.Lock()
+	if c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	err := c.setAsset(asset)
+	c.err = err
+	children := c.children
+	c.children = nil
+	c.mu.Unlock()
+
+	for _, child := range children {
+		_ = child.comp.Close()
+	}
+	if err != nil {
+		slog.Warn("imageuri: load image", "name", c.name, "error", err)
+	}
+	if err := c.interrupter.Interrupt(c.ctx); err != nil {
+		slog.Debug("imageuri: interrupt", "error", err)
+	}
 }
 
 func (c *Component) drawProblem(w term.Writer) {

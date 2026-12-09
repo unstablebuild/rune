@@ -616,7 +616,8 @@ func (b *bootstrapHandler) setWindowTitle(workspace string) {
 }
 
 // hudLoadTimeout leaves the screenshot time to land within the 5s that
-// runectl waits for it.
+// runectl waits for it. Images still being read then keep showing what
+// they showed, and change once read.
 const hudLoadTimeout = 3 * time.Second
 
 // extensionReloadSettle is how long a screenshot waits for the extensions

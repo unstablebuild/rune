@@ -43,6 +43,20 @@ type Refreshed struct {
 	Specs []Spec
 	// Images holds, by the URI of their spec, only the assets that loaded.
 	Images map[string]Asset
+	// late holds, by the Resource of their specs, the reads still in
+	// flight when Refresh returned.
+	late map[string]*lateRead
+}
+
+// lateRead is a read of Cache.Refresh. asset and err are safe to read
+// once done is closed.
+type lateRead struct {
+	done  chan struct{}
+	asset Asset
+	err   error
+	// recorded is set, guarded by Refresh's lock, once the read is part
+	// of Refreshed.Images or failed before Refresh returned.
+	recorded bool
 }
 
 // Cache holds decoded images, and the programs of shader images, by URI
@@ -73,6 +87,9 @@ type entry struct {
 	// loaded is when asset was read, for its ttl.
 	loaded       time.Time
 	revalidating bool
+	// stale is what the cache held before, for components to draw while
+	// the entry loads.
+	stale Asset
 }
 
 // NewCache returns an empty cache that keeps the bytes it downloads in
@@ -115,11 +132,16 @@ func (c *Cache) Prefetch(ctx context.Context, specs []Spec) {
 // holds for it. It reports to report, which may be nil, none read before
 // it starts and then each one read. Specs whose URIs differ only in their
 // fragment are read once, and count as one. It leaves c as it is;
-// Install applies the result.
+// Install applies the result. It returns once every image is read or ctx
+// ends, whichever comes first: the reads still in flight go on, are not
+// reported, and land in c only once Install has applied the result.
 func (c *Cache) Refresh(
 	ctx context.Context, specs []Spec, report func(read, total int),
 ) Refreshed {
-	r := Refreshed{Specs: specs, Images: make(map[string]Asset, len(specs))}
+	r := Refreshed{
+		Specs: specs, Images: make(map[string]Asset, len(specs)),
+		late: make(map[string]*lateRead),
+	}
 	byResource := make(map[string][]Spec)
 	var resources []string
 	for _, s := range specs {
@@ -133,30 +155,39 @@ func (c *Cache) Refresh(
 		report(0, len(resources))
 	}
 	var (
-		mu   sync.Mutex
-		read int
-		wg   sync.WaitGroup
+		mu       sync.Mutex
+		read     int
+		returned bool
 	)
-	for _, res := range resources {
+	reads := make([]*lateRead, len(resources))
+	for i, res := range resources {
 		group := byResource[res]
-		wg.Add(1)
+		lr := &lateRead{done: make(chan struct{})}
+		reads[i] = lr
 		go debug.CapturePanicReport(func() {
-			defer wg.Done()
+			defer close(lr.done)
 			ttl := group[0].TTL
 			for _, s := range group[1:] {
 				ttl = min(ttl, s.TTL)
 			}
 			c.sem <- struct{}{}
-			asset, err := refresh(ctx, res, ttl, c.storage)
+			// Not ctx: a read that ctx outlasts still replaces what the
+			// cache holds once it lands.
+			lr.asset, lr.err = refresh(context.Background(), res, ttl, c.storage)
 			<-c.sem
+			if lr.err != nil {
+				slog.Warn("imageuri: refresh", "error", lr.err)
+			}
 
 			mu.Lock()
 			defer mu.Unlock()
-			if err != nil {
-				slog.Warn("imageuri: refresh", "error", err)
-			} else {
+			if returned {
+				return
+			}
+			lr.recorded = true
+			if lr.err == nil {
 				for _, s := range group {
-					r.Images[s.URI] = asset
+					r.Images[s.URI] = lr.asset
 				}
 			}
 			read++
@@ -165,17 +196,37 @@ func (c *Cache) Refresh(
 			}
 		})
 	}
-	wg.Wait()
+wait:
+	for _, lr := range reads {
+		select {
+		case <-lr.done:
+		case <-ctx.Done():
+			break wait
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	returned = true
+	for i, lr := range reads {
+		if !lr.recorded {
+			r.late[resources[i]] = lr
+		}
+	}
 	return r
 }
 
 // Install makes the images r read the ones c holds for their URIs, and
-// forgets those of r.Specs that did not load. A load still in flight for
-// one of them no longer updates c when it lands.
+// forgets those of r.Specs whose read failed. An image whose read was
+// still in flight when Refresh returned stays as c holds it until the
+// read lands, and is then replaced, or forgotten if the read failed.
+// Components made for it meanwhile draw what c held from their first
+// frame, and swap in what lands. A load still in flight for one of
+// r.Specs no longer updates c when it lands.
 func (c *Cache) Install(r Refreshed) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	late := make(map[string]*entry)
 	for _, s := range r.Specs {
 		u, err := parseURI(s.URI)
 		if err != nil {
@@ -183,7 +234,33 @@ func (c *Cache) Install(r Refreshed) {
 		}
 		res, _ := withoutFragment(u)
 		key := res.String()
+		if e := late[key]; e != nil {
+			e.ttl = min(e.ttl, s.TTL)
+			continue
+		}
 		asset, ok := r.Images[s.URI]
+		lr := r.late[Resource(s.URI)]
+		if !ok && lr != nil {
+			select {
+			case <-lr.done:
+				asset, ok = lr.asset, lr.err == nil
+			default:
+				e := &entry{done: make(chan struct{}), ttl: s.TTL}
+				if old := c.entries[key]; old != nil {
+					e.ttl = min(e.ttl, old.ttl)
+					e.stale = old.stale
+					if old.settled {
+						e.stale = old.asset
+					}
+				}
+				c.entries[key], late[key] = e, e
+				go debug.CapturePanicReport(func() {
+					<-lr.done
+					c.settle(key, e, lr.asset, lr.err)
+				})
+				continue
+			}
+		}
 		if !ok {
 			delete(c.entries, key)
 			continue
@@ -202,8 +279,10 @@ func (c *Cache) Install(r Refreshed) {
 // component draws it from its first frame when c holds it. Otherwise it
 // joins c's load when it starts. An image held longer than ttl still draws
 // at once, while c reads it again for the components made after. A shader
-// takes the uniforms the fragment of uri sets, as New's does. interrupter
-// may be nil.
+// takes the uniforms the fragment of uri sets, as New's does. While c reads
+// again an image it held, after Refresh ran out of time, the component
+// draws what c held from its first frame, and what the read gives once it
+// lands, unless the read fails. interrupter may be nil.
 func (c *Cache) New(
 	uri string, ttl time.Duration, interrupter term.Interrupter, style Style,
 ) (*Component, error) {
@@ -218,12 +297,15 @@ func (c *Cache) New(
 		interrupter = term.NopInterrupter()
 	}
 	res, fragment := withoutFragment(u)
-	if asset := c.held(res, ttl); !asset.IsZero() {
+	if asset, next := c.held(res, ttl); !asset.IsZero() {
 		comp := newComponent(u.Redacted(), nil, interrupter, style)
 		comp.fragment, comp.started = fragment, true
 		if err := comp.setAsset(asset); err != nil {
 			comp.err = err
 			slog.Warn("imageuri: load image", "name", comp.name, "error", err)
+		}
+		if next != nil {
+			go debug.CapturePanicReport(func() { follow(comp, next) })
 		}
 		return comp, nil
 	}
@@ -242,15 +324,36 @@ func (c *Cache) New(
 }
 
 // held returns the asset c holds for u, or the zero Asset if it holds none.
-func (c *Cache) held(u *url.URL, ttl time.Duration) Asset {
+// While u loads in place of an asset c held before, it returns that one,
+// and next, the entry that settles once the load lands.
+func (c *Cache) held(u *url.URL, ttl time.Duration) (asset Asset, next *entry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.entries[u.String()]
-	if e == nil || !e.settled {
-		return Asset{}
+	switch {
+	case e == nil:
+		return Asset{}, nil
+	case !e.settled:
+		if e.stale.IsZero() {
+			return Asset{}, nil
+		}
+		return e.stale, e
 	}
 	c.use(u, e, ttl)
-	return e.asset
+	return e.asset, nil
+}
+
+// follow shows in comp what e gives once it settles, unless comp is
+// closed first or e fails, which leaves comp as it is.
+func follow(comp *Component, e *entry) {
+	select {
+	case <-e.done:
+	case <-comp.ctx.Done():
+		return
+	}
+	if e.err == nil {
+		comp.swap(e.asset)
+	}
 }
 
 // join returns the entry of u, starting its load if c has none.
@@ -286,8 +389,12 @@ func (c *Cache) load(u *url.URL, e *entry) {
 	ttl := e.ttl
 	c.mu.Unlock()
 	asset, err := c.read(u, ttl)
+	c.settle(u.String(), e, asset, err)
+}
 
-	key := u.String()
+// settle records what the load of e gave, forgetting e when the load
+// failed and c maps it to key.
+func (c *Cache) settle(key string, e *entry, asset Asset, err error) {
 	c.mu.Lock()
 	e.settled, e.asset, e.err, e.loaded = true, asset, err, c.now()
 	if err != nil && c.entries[key] == e {

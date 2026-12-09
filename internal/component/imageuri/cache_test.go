@@ -485,6 +485,126 @@ func TestCacheInstallWinsOverLoadsInFlight(t *testing.T) {
 	assert.Equal(t, tall, heldSize(t, c, uri, time.Hour))
 }
 
+// refreshLate refreshes specs in c with reads that the server holds past
+// Refresh's context, installs what it read, and returns what releases
+// the reads.
+func refreshLate(t *testing.T, srv *cacheServer, c *imageuri.Cache, specs []imageuri.Spec) (release func()) {
+	t.Helper()
+	release = srv.hold(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	var reads [][2]int
+	r := c.Refresh(ctx, specs, func(read, total int) {
+		reads = append(reads, [2]int{read, total})
+	})
+	assert.Equal(t, [][2]int{{0, len(specs)}}, reads, "Refresh returns once its context ends")
+	assert.Empty(t, r.Images)
+	c.Install(r)
+	return release
+}
+
+func TestCacheInstallKeepsHeldImagesUntilLateReadsLand(t *testing.T) {
+	tests := []struct {
+		name string
+		// gone serves nothing for the late read, which then fails.
+		gone bool
+		want image.Point
+	}{
+		{name: "the read lands", want: tall},
+		{name: "the read fails", gone: true, want: wide},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newCacheServer(t)
+			uri := srv.serve(t, "/img.png", wide)
+			specs := []imageuri.Spec{{URI: uri, TTL: time.Hour}}
+			c := imageuri.NewCache(storagestub.NewInMemoryService())
+			c.Prefetch(t.Context(), specs)
+			if tt.gone {
+				srv.mu.Lock()
+				delete(srv.bodies, "/img.png")
+				srv.mu.Unlock()
+			} else {
+				srv.serve(t, "/img.png", tall)
+			}
+
+			release := refreshLate(t, srv, c, specs)
+			irq := make(interrupts, 1)
+			comp := newCacheComponent(t, c, uri, time.Hour, irq)
+			require.False(t, comp.Loaded().IsZero(), "the held image draws from the first frame")
+			assert.Equal(t, wide, comp.Loaded().Image.Bounds().Size())
+
+			release()
+			if tt.gone {
+				require.Eventually(t, func() bool {
+					return heldSize(t, c, uri, time.Hour) == image.Point{}
+				}, testTimeout, time.Millisecond, "a failed read is forgotten, so the next use reads again")
+				assert.Empty(t, irq, "nothing changes on screen")
+			} else {
+				receive(t, irq, "the read to land")
+				assert.Equal(t, tall, heldSize(t, c, uri, time.Hour))
+			}
+			assert.Equal(t, tt.want, comp.Loaded().Image.Bounds().Size())
+			assert.Equal(t, int32(2), srv.requests.Load())
+		})
+	}
+}
+
+func TestCacheComponentsJoinLateReads(t *testing.T) {
+	srv := newCacheServer(t)
+	uri := srv.serve(t, "/img.png", wide)
+	c := imageuri.NewCache(storagestub.NewInMemoryService())
+
+	release := refreshLate(t, srv, c, []imageuri.Spec{{URI: uri, TTL: time.Hour}})
+	comp := newCacheComponent(t, c, uri, time.Hour, nil)
+	assert.True(t, comp.Loaded().IsZero(), "nothing was held before")
+	comp.Start()
+	release()
+	assert.Equal(t, wide, awaitSize(t, comp))
+	assert.Equal(t, int32(1), srv.requests.Load(), "the component joined the late read")
+}
+
+func TestCacheSwapsLateShadersIntoTheirComponents(t *testing.T) {
+	srv := newCacheServer(t)
+	set := func(src string) []byte {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		srv.bodies["/t.kage"] = []byte(src)
+		return []byte(src)
+	}
+	still := set(kage(""))
+	uri := srv.URL + "/t.kage"
+	specs := []imageuri.Spec{{URI: uri, TTL: time.Hour}}
+	c := imageuri.NewCache(storagestub.NewInMemoryService())
+	c.Prefetch(t.Context(), specs)
+	glowing := set(kage("var Glow float"))
+
+	release := refreshLate(t, srv, c, specs)
+	irq := make(interrupts, 1)
+	comp, err := c.New(uri+"#Glow=1", time.Hour, irq, shaderStyle)
+	require.NoError(t, err)
+	defer comp.Close() //nolint:errcheck
+	dev := &gshadertest.Device{}
+	w := &gshadertest.Writer{Ctx: dev.Context(t.Context())}
+	ran := func() []byte {
+		t.Helper()
+		require.NotEmpty(t, dev.Calls)
+		run, ok := dev.Calls[len(dev.Calls)-1].Node.(gshader.RunNode)
+		require.True(t, ok)
+		return run.Program.Source()
+	}
+	comp.Resize(4, 2)
+	comp.Draw(w)
+	assert.Equal(t, still, ran(), "the held shader renders on the first frame")
+
+	release()
+	receive(t, irq, "the shader to land")
+	comp.Draw(w)
+	assert.Equal(t, glowing, ran(), "the shader that landed renders in its place")
+	assert.Equal(t, []float32{1}, gshadertest.Uniform(t, dev.Calls[len(dev.Calls)-1].Node, "Glow"),
+		"with the uniforms of the fragment")
+}
+
 func TestCacheNew(t *testing.T) {
 	c := imageuri.NewCache(storagestub.NewInMemoryService())
 	tests := []struct {
