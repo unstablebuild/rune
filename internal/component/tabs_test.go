@@ -18,6 +18,7 @@ package component
 
 import (
 	"fmt"
+	"image"
 	"strings"
 	"testing"
 
@@ -893,47 +894,59 @@ func TestTabsDrawHoverAttr(t *testing.T) {
 }
 
 func TestTabsOutsetLayout(t *testing.T) {
-	const sides = 3
-	for _, border := range []bool{false, true} {
-		for width := 10; width <= 24; width++ {
-			t.Run(fmt.Sprintf("border %v width %d", border, width), func(t *testing.T) {
-				g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), term.NopInterrupter())
-				t.Cleanup(func() { assert.NoError(t, g.Close()) })
-				l := NewTabs()
-				l.SetBorder(border)
-				l.Resize(width, 4)
-				l.Add('1', "ONE")
-				l.Add('2', "TWO")
-				l.ResetFocus()
-				l.SetFocus(1)
-				l.SetGraphics(g, &TabImages{ButtonImages: component.ButtonImages{
-					Outset: component.ButtonOutset{Sides: sides},
-				}}, LineGraphics{})
-				l.Draw(term.NewStringWriter(width, 4))
-				require.NotEmpty(t, l.layout.cells)
+	for _, tc := range []struct {
+		name string
+		// sides is how far the tab images reach past each side of a tab,
+		// and padding the room kept past that.
+		sides, padding int
+	}{
+		{name: "images", sides: 3},
+		{name: "padding", padding: 3},
+		{name: "images and padding", sides: 1, padding: 2},
+	} {
+		margin := tc.sides + tc.padding
+		for _, border := range []bool{false, true} {
+			for width := 10; width <= 24; width++ {
+				t.Run(fmt.Sprintf("%s border %v width %d", tc.name, border, width), func(t *testing.T) {
+					g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), term.NopInterrupter())
+					t.Cleanup(func() { assert.NoError(t, g.Close()) })
+					l := NewTabs()
+					l.SetBorder(border)
+					l.Resize(width, 4)
+					l.Add('1', "ONE")
+					l.Add('2', "TWO")
+					l.ResetFocus()
+					l.SetFocus(1)
+					l.SetGraphics(g, &TabImages{ButtonImages: component.ButtonImages{
+						Outset: component.ButtonOutset{Sides: tc.sides},
+					}}, LineGraphics{})
+					l.SetPadding(tc.padding)
+					l.Draw(term.NewStringWriter(width, 4))
+					require.NotEmpty(t, l.layout.cells)
 
-				left, right := 0, width
-				if border {
-					left, right = 1, width-1
-				}
-				first, last := l.layout.cells[0], l.layout.cells[len(l.layout.cells)-1]
-				start, _, ok := l.tabBounds(first.idx)
-				require.True(t, ok)
-				assert.Equal(t, left+sides, start, "the first tab leaves room for its left outset")
-				start, w, ok := l.tabBounds(last.idx)
-				require.True(t, ok)
-				assert.LessOrEqual(t, start+w+sides, right, "the last tab leaves room for its right outset")
+					left, right := 0, width
+					if border {
+						left, right = 1, width-1
+					}
+					first, last := l.layout.cells[0], l.layout.cells[len(l.layout.cells)-1]
+					start, _, ok := l.tabBounds(first.idx)
+					require.True(t, ok)
+					assert.Equal(t, left+margin, start, "the first tab leaves room for its left outset")
+					start, w, ok := l.tabBounds(last.idx)
+					require.True(t, ok)
+					assert.LessOrEqual(t, start+w+margin, right, "the last tab leaves room for its right outset")
 
-				idx, ok := l.TabAt(term.Coordinates{X: left})
-				assert.True(t, ok)
-				assert.Equal(t, first.idx, idx, "the outset before the first tab is part of it")
-				for _, cell := range l.layout.cells {
-					start, _, _ := l.tabBounds(cell.idx)
-					idx, ok := l.TabAt(term.Coordinates{X: start})
+					idx, ok := l.TabAt(term.Coordinates{X: left})
 					assert.True(t, ok)
-					assert.Equal(t, cell.idx, idx)
-				}
-			})
+					assert.Equal(t, first.idx, idx, "the outset before the first tab is part of it")
+					for _, cell := range l.layout.cells {
+						start, _, _ := l.tabBounds(cell.idx)
+						idx, ok := l.TabAt(term.Coordinates{X: start})
+						assert.True(t, ok)
+						assert.Equal(t, cell.idx, idx)
+					}
+				})
+			}
 		}
 	}
 }
@@ -1303,6 +1316,72 @@ func TestTabsTabRect(t *testing.T) {
 				}
 			}
 			_, _, ok = l.TabRect(len(tc.tabs))
+			assert.False(t, ok, "an index past the tabs is not laid out")
+		})
+	}
+}
+
+func TestTabsTabBox(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		width, height int
+		border        bool
+		// sides is how far the tab images reach past each side of a tab.
+		sides int
+		want  map[int]image.Rectangle
+	}{
+		{
+			name: "every row of a bordered bar", width: 20, height: 3, border: true,
+			want: map[int]image.Rectangle{0: image.Rect(1, 0, 8, 3), 1: image.Rect(10, 0, 16, 3)},
+		},
+		{
+			name: "a single row", width: 20, height: 1,
+			want: map[int]image.Rectangle{0: image.Rect(0, 0, 7, 1), 1: image.Rect(9, 0, 15, 1)},
+		},
+		{
+			name: "as far as the images reach", width: 20, height: 2, sides: 1,
+			want: map[int]image.Rectangle{0: image.Rect(0, 0, 9, 2), 1: image.Rect(9, 0, 17, 2)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := NewTabs()
+			l.SetBorder(tc.border)
+			l.Resize(tc.width, tc.height)
+			if tc.sides > 0 {
+				g := NewFrameGraphics(imageuritest.NewCache(nil), term.NopInterrupter())
+				t.Cleanup(func() { assert.NoError(t, g.Close()) })
+				l.SetGraphics(g, &TabImages{ButtonImages: component.ButtonImages{
+					Outset: component.ButtonOutset{Sides: tc.sides},
+				}}, LineGraphics{})
+			}
+			names := []string{"alpha", "beta"}
+			for _, name := range names {
+				l.Add(rune(name[0]-'a'+'A'), name)
+			}
+			l.ResetFocus()
+			l.SetFocus(0)
+
+			_, ok := l.TabBox(0)
+			assert.False(t, ok, "no layout before the first draw")
+
+			w := term.NewStringWriter(tc.width, tc.height)
+			l.Draw(w)
+			cells := w.Cells()
+			for idx, name := range names {
+				box, ok := l.TabBox(idx)
+				want, visible := tc.want[idx]
+				require.Equal(t, visible, ok, "tab %d", idx)
+				if !visible {
+					continue
+				}
+				assert.Equal(t, want, box, "tab %d", idx)
+				// The tab opens on its icon past the reach of its images.
+				label, _, _ := l.TabRect(idx)
+				row := cells[label.Y*tc.width : (label.Y+1)*tc.width]
+				assert.Equal(t, rune(name[0]-'a'+'A'), row[label.X-2].Ch, "tab %d", idx)
+				assert.Equal(t, label.X-2-tc.sides, box.Min.X, "tab %d", idx)
+			}
+			_, ok = l.TabBox(len(names))
 			assert.False(t, ok, "an index past the tabs is not laid out")
 		})
 	}

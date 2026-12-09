@@ -6,11 +6,16 @@ sidebar_position: 4
 
 Rune plays short animations when it starts, while a workspace opens, over the
 command prompt, over tabs whose program is working, while you are away, and
-when the cursor jumps. They come in two kinds:
+when the cursor jumps. They come in three kinds:
 
 - **Cell shaders** animate the characters and colors of the cells on screen.
   They are built into Rune, and play in the GUI and when Rune runs in a
   terminal.
+- **[Kage shaders](#kage-shaders)** draw over the pixels of the window. You
+  write or install them as `.kage` files, and give the path of one wherever a
+  workspace loads or opens, over the command prompt or working tabs, or in
+  the screensaver, in place of a cell shader's name. They play in the GUI,
+  and a cell shader plays in their place in a terminal.
 - **The cursor effect** is a shader that draws over the pixels of the window
   when the cursor jumps. It plays in the GUI only, and you can install more
   cursor shaders or write your own.
@@ -22,7 +27,9 @@ reads them when it starts, so restart it after changing them.
 
 Run `shaderrun <name> [<duration>] [<fps>]` to play any of them over the
 screen, such as `shaderrun thunderstorm 10s`. They play for 1s at 30 frames per
-second unless you say otherwise. Click a shader's name below to watch it play
+second unless you say otherwise. Give the path of a `.kage` file in place of
+`<name>` to play a [Kage shader](#kage-shaders), such as
+`shaderrun ~/.rune/reveal.kage 2s`. Click a shader's name below to watch it play
 over two editor windows, or see them all side by side in
 [Make Rune Yours](./styling.md#cell-shaders).
 
@@ -98,10 +105,16 @@ those that take settings, set `enabled: false` in its section.
 - `animations.loading_workspace` fades the screen to gray while a workspace
   loads. Turning it off also turns off `open_workspace`, which takes over from
   it.
+  - `shader`: a cell shader, by name, or the path of a
+    [Kage shader](#kage-shaders), to play in place of the fade.
+  - `duration`: how long `shader` plays, such as `"500ms"`. Defaults to `"1s"`.
+    It then holds its last frame until the workspace has loaded.
 - `animations.open_workspace` reveals the workspace once it has loaded. By
   default, a quick `burn` sweeps over the screen the workspace takes over.
-  - `shader`: any cell shader, by name. The [reveals](#reveals) uncover the
-    workspace from the screen it takes over.
+  - `shader`: any cell shader, by name, or the path of a
+    [Kage shader](#kage-shaders). The [reveals](#reveals) uncover the
+    workspace from the screen it takes over, and so can a Kage shader, which
+    reads both.
   - `duration`: how long it plays, such as `"1500ms"`.
 
 ```yaml tab
@@ -126,7 +139,11 @@ from the settings below with `color: yellow`.
 - `color`: the color the sweep lights the frame in.
 - `angular_width`: more than 0 and up to 1: how much of a full turn the sweep
   covers.
-- `cycles`: how many turns it makes, 1 or more.
+- `cycles`: how many turns it makes a loop, 1 or more.
+- `loop`: how long a loop lasts, such as `"2s"`. Defaults to `"1200ms"`.
+- `shader`: the path of a [Kage shader](#kage-shaders) to play over the
+  prompt in place of the sweep, a loop at a time. The sweep plays in its
+  place in a terminal, unless `fallback` is `false`.
 
 ```yaml tab
 animations:
@@ -150,14 +167,26 @@ it is [working](../learn/terminal/program-status.md), and
 take the same keys:
 
 - `enabled`: set to `false` to turn the effect off.
-- `shader`: one of `blaze`, `burn`, `inferno`, `pulse` or `shine`.
+- `shader`: one of `blaze`, `burn`, `inferno`, `pulse` or `shine`, or the
+  path of a [Kage shader](#kage-shaders) to play over each working tab, a
+  loop at a time. The effects play over the tab's label, and a Kage shader
+  over the whole tab, its icon and every row of the bar included. `pulse`
+  plays in its place in a terminal, unless `fallback` names another of
+  them, or is `false`.
+- `outset`: how many cells past each side of a working tab a Kage shader
+  plays, so that a glow can spill over the tabs next to it and the bar's
+  frame. Defaults to `1`. The bar keeps that many cells free before its
+  first tab and after its last, so the tabs at its ends have room too. It
+  stays within the bar, and two working tabs close together split the
+  cells between them.
 - `fps`: how many times per second the effect redraws.
 - `loop`: how long one loop of the effect lasts, such as `"2400ms"`. The
   flames of `blaze` and `inferno` take a few dozen loops to come round, so a
   shorter loop makes the fire faster.
 
 Settings that only apply to one shader go under a key named after it, and are
-only used while that shader is selected. All of them are optional:
+only used while that shader is selected, or is the `fallback` of a Kage
+shader. All of them are optional:
 
 | Shader | Setting | Effect |
 | --- | --- | --- |
@@ -204,9 +233,12 @@ after the last one. The shader plays a pass at a time, over and over, until
 input stops it. Each shader decides what it draws, including whether your
 workspace still shows through.
 
-- `shaders`: the [cell shaders](#cell-shaders) to play, by name, such as
-  `matrix`, `rain` or `inferno`. A single name, such as `shaders: inferno`,
-  plays just that one. An empty list means there is no screensaver.
+- `shaders`: the shaders to play: [cell shaders](#cell-shaders) by name, such
+  as `matrix`, `rain` or `inferno`, the paths of
+  [Kage shaders](#kage-shaders), or sections with the `shader`, `uniforms`,
+  `images` and `fallback` of a Kage shader. A single one, such as
+  `shaders: inferno`, plays just that one. An empty list means there is no
+  screensaver.
 - `idle_timeout`: how long Rune waits without input before it starts, such as
   `"10m"` (the default).
 - `duration`: how long one pass lasts. Defaults to `"1m"`. The fires, `blaze`
@@ -241,6 +273,113 @@ config["animations"]["screensaver"]["idle_timeout"] = "5m"
 config["animations"]["screensaver"]["duration"] = "30s"
 config["animations"]["screensaver"]["time_shader"] = "ping_pong"
 ```
+
+## Kage shaders
+
+A Kage shader is a `.kage` file written in
+[Kage](https://ebitengine.org/en/documents/shader.html), the Go-like shading
+language of Ebitengine, which draws Rune's window. Give its path as the
+`shader` of `loading_workspace`, `open_workspace`, `command_prompt`,
+`active_content_tab` or `active_workspace_tab`, or as one of the screensaver's
+`shaders`. `$VARS` and `~` in the path are expanded. The section that sets it
+can also set:
+
+| Key | Value |
+| --- | --- |
+| `uniforms` | Values for the uniforms the shader declares: a number for a `float` or an `int`, a list of numbers for a vector, a matrix or an array, and a color, such as `"blue"` or `"#D34728"`, for a `vec4`. Colors follow the theme. |
+| `images` | The paths of PNGs for the inputs that the animation leaves to you, which the shader reads at their own size, as a [wallpaper shader](./wallpaper.md#use-images-in-a-shader) reads its images. |
+| `fallback` | The cell shader to play in its place in a terminal, or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, working tabs to `pulse` or another of [their effects](#over-working-tabs), the command prompt to its radar sweep alone, and the screensaver to none, which leaves the screen as it is. |
+
+```yaml tab
+animations:
+  open_workspace:
+    shader: ~/.rune/reveal.kage
+    duration: 600ms
+    uniforms:
+      Edge: "#7aa2f7"
+    fallback: rain
+  active_workspace_tab:
+    shader: ~/.rune/glow.kage
+    loop: 2s
+    fallback: shine
+  screensaver:
+    shaders:
+      - matrix
+      - ~/.rune/aurora.kage
+```
+
+```python tab
+config["animations"]["open_workspace"] = {
+    "shader": "~/.rune/reveal.kage",
+    "duration": "600ms",
+    "uniforms": {"Edge": "#7aa2f7"},
+    "fallback": "rain",
+}
+config["animations"]["active_workspace_tab"] = {
+    "shader": "~/.rune/glow.kage",
+    "loop": "2s",
+    "fallback": "shine",
+}
+config["animations"]["screensaver"]["shaders"] = ["matrix", "~/.rune/aurora.kage"]
+```
+
+The shader draws every pixel of what it plays over while it plays: the
+window, each working tab and the cells its `outset` adds, or the command
+prompt, frame and all. It reads what it plays over from the inputs below,
+at `srcPos`. The inputs that follow them are the `images` you set:
+
+| Animation | `imageSrc0` | `imageSrc1` | `images` |
+| --- | --- | --- | --- |
+| `loading_workspace` | The screen, as it changes. | | From `imageSrc1`. |
+| `open_workspace` | The workspace that opened, as it changes. | The screen it takes over, as loading left it. | From `imageSrc2`. |
+| `command_prompt` | The command prompt, as it changes. | | From `imageSrc1`. |
+| `active_content_tab`, `active_workspace_tab` | The tab and the cells around it, as they change. | | From `imageSrc1`. |
+| Screensaver | The screen, as it changes. | | From `imageSrc1`. |
+
+Declare `//kage:unit pixels` so that positions are in window pixels, and
+return colors premultiplied by their alpha. Rune sets these uniforms, which
+you declare only if you use them:
+
+| Uniform | Type | Value |
+| --- | --- | --- |
+| `Progress` | `float` | How far the animation is, from 0 at its start. It reaches 1 when a loading shader holds its last frame, and just under 1 on the last frame of the others. Over the command prompt and tabs, it runs from 0 again every `loop`. |
+| `Frame` | `float` | The frame of the animation, from 0. |
+| `Total` | `float` | The number of frames the animation lasts, or a loop of it over the command prompt and tabs. |
+| `Resolution` | `vec2` | The size in pixels of what the shader plays over. |
+| `CellSize` | `vec2` | The size of a cell in pixels. |
+| `Background` | `vec4` | The theme's background color, as the window paints it. |
+| `Foreground` | `vec4` | The theme's foreground color. |
+| `Tab` | `vec4` | Over a working tab, where the tab lies in what the shader plays over, in pixels from its top-left corner: the tab's left, top, right and bottom edges. The cells its `outset` adds lie around it. |
+
+When an open shader's run ends, Rune shows the workspace as it is, so end
+on `imageSrc0` for the reveal not to jump. A screensaver plays a pass of
+`duration` at a time through its `time_shader`, which sets `Progress`, so a
+pass that ends where it starts loops seamlessly, as does a loop over the
+command prompt or tabs. This shader dissolves the screen a workspace takes
+over into the workspace, block by block, lighting the edge of each block as
+it turns:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Progress float
+var Edge vec4
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	n := fract(sin(dot(floor(dstPos.xy/4), vec2(12.9898, 78.233))) * 43758.5453)
+	reveal := smoothstep(n-0.1, n, Progress*1.1)
+	glow := Edge * (reveal * (1 - reveal) * 4)
+	return mix(imageSrc1At(srcPos), imageSrc0At(srcPos), reveal) + glow
+}
+```
+
+A shader that cannot be read, or that declares one of these uniforms with
+another type, shows the error when Rune starts, and the animation plays as if
+it had no `shader`. One that fails to compile shows the error when it first
+plays, and its `fallback` plays in its place. Rune reads the shader when it
+starts, so restart it to see your changes, or try them with `shaderrun`.
 
 ## Cursor effect
 

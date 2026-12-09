@@ -59,7 +59,6 @@ import (
 	fileexplorercomp "unstable.build/rune/internal/component/fileexplorer"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/component/notifications"
-	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/debug"
 	thandler "unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
@@ -209,7 +208,7 @@ type ex struct {
 	// prompt handling path so a drag that leaves the prompt rect and
 	// releases outside is not mistaken for an outside click.
 	promptMouseDown  bool
-	promptShader     *shader.Component
+	promptShader     animation
 	commandPromptCfg commandPromptConfig
 	// graphics draws the images of the command prompt and of the
 	// notifications. It is nil until either names one.

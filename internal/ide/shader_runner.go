@@ -17,9 +17,11 @@
 package ide
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"time"
 
@@ -42,6 +44,9 @@ const (
 	defaultShaderDuration        = 1 * time.Second
 	defaultLoadingShaderDuration = 10 * time.Second
 	defaultOpenShaderDuration    = 1 * time.Second
+	// defaultLoadingShaderRun is how long a loading shader that the
+	// configuration sets plays before it holds its last frame.
+	defaultLoadingShaderRun = 1 * time.Second
 
 	defaultScreensaverIdleTimeout = 10 * time.Minute
 	defaultScreensaverDuration    = time.Minute
@@ -73,15 +78,142 @@ func nopShutdownShaderConfig() shutdownShaderConfig {
 }
 
 type loadingShaderConfig struct {
-	shader   func(term.Attributes) shader.Shader
+	shader func(term.Attributes) shader.Shader
+	// kage, when set, plays in place of shader where it can run, and
+	// shader, when set, elsewhere. It plays over run and then holds its
+	// last frame, or plays over duration when run is not positive.
+	kage     *kageAnimation
+	run      time.Duration
 	fps      int
 	duration time.Duration
 }
 
 type openShaderConfig struct {
-	shader   func(term.Attributes, shader.Snapshot) shader.Shader
+	shader func(term.Attributes, shader.Snapshot) shader.Shader
+	// kage, when set, plays in place of shader where it can run, and
+	// shader, when set, elsewhere.
+	kage     *kageAnimation
 	fps      int
 	duration time.Duration
+}
+
+// withShader returns c playing spec in place of its own shader, over run
+// and then holding its last frame. Its own shader stays as what plays in
+// place of a Kage program where it cannot run, unless spec names another
+// or none. fc is the frame of windows, which some cell shaders draw over.
+func (c loadingShaderConfig) withShader(
+	spec animationShaderSpec, run time.Duration, fc component.FrameCharSet,
+) loadingShaderConfig {
+	fps := cmp.Or(c.fps, defaultShaderFPS)
+	frames := max(1, int(run*time.Duration(fps)/time.Second))
+	named := func(name string) func(term.Attributes) shader.Shader {
+		return func(defAttr term.Attributes) shader.Shader {
+			s, _ := buildNamedShader(name, defAttr, fc, shader.Snapshot{}, fps)
+			return holdCellShader{inner: s, frames: frames}
+		}
+	}
+	switch {
+	case spec.kage == nil:
+		c.shader = named(spec.name)
+	case spec.noFallback:
+		c.shader = nil
+	case spec.fallback != "":
+		c.shader = named(spec.fallback)
+	}
+	c.kage, c.run = spec.kage, run
+	return c
+}
+
+// plays reports whether c has a shader to play.
+func (c loadingShaderConfig) plays() bool {
+	return c.shader != nil || c.kage != nil
+}
+
+// play returns what plays c's shader, which it must have, over screen,
+// and the cell shader it plays, nil for a Kage program.
+func (c loadingShaderConfig) play(
+	screen tui.Component, interrupter term.Interrupter, defAttr term.Attributes,
+) (animation, shader.Shader) {
+	duration := cmp.Or(max(0, c.duration), defaultLoadingShaderDuration)
+	if c.kage == nil {
+		s := c.shader(defAttr)
+		return shader.New(screen, s, interrupter, c.fps, duration), s
+	}
+	sh := c.kage.shader()
+	if c.run > 0 {
+		fps := cmp.Or(c.fps, gshader.DefaultFPS)
+		sh = holdShader{inner: sh, frames: max(1, int(c.run*time.Duration(fps)/time.Second))}
+	}
+	var fallback func() shader.Shader
+	if c.shader != nil {
+		fallback = func() shader.Shader { return c.shader(defAttr) }
+	}
+	return newKage(screen, interrupter, sh, c.kage.onError, c.fps, duration, fallback), nil
+}
+
+// withShader returns c playing spec in place of its own shader, which
+// stays as what plays in place of a Kage program where it cannot run,
+// unless spec names another or none. fc is the frame of windows, which
+// some cell shaders draw over.
+func (c openShaderConfig) withShader(spec animationShaderSpec, fc component.FrameCharSet) openShaderConfig {
+	// shader.New plays it at the default fps when none is set.
+	fps := cmp.Or(c.fps, defaultShaderFPS)
+	named := func(name string) func(term.Attributes, shader.Snapshot) shader.Shader {
+		// The showroom defaults exposed by :shaderrun, revealing the
+		// screen the workspace takes over.
+		return func(defAttr term.Attributes, from shader.Snapshot) shader.Shader {
+			s, _ := buildNamedShader(name, defAttr, fc, from, fps)
+			return s
+		}
+	}
+	switch {
+	case spec.kage == nil:
+		c.shader = named(spec.name)
+	case spec.noFallback:
+		c.shader = nil
+	case spec.fallback != "":
+		c.shader = named(spec.fallback)
+	}
+	c.kage = spec.kage
+	return c
+}
+
+// plays reports whether c has a shader to play.
+func (c openShaderConfig) plays() bool {
+	return c.shader != nil || c.kage != nil
+}
+
+// animationShaderSpec is a shader an animation plays, as configured: a
+// cell shader by name, or a Kage program, which plays in the GUI, with a
+// cell shader to play in its place elsewhere.
+type animationShaderSpec struct {
+	// name is the cell shader, empty for a Kage program.
+	name string
+	kage *kageAnimation
+	// fallback is the cell shader that plays in place of kage where it
+	// cannot run, empty for the animation's own, or for none when
+	// noFallback is set.
+	fallback   string
+	noFallback bool
+}
+
+// kageAnimation is a Kage program that an animation plays over the
+// screen, which the program reads as imageSrc0.
+type kageAnimation struct {
+	program  *gshader.Program
+	uniforms gshader.Uniforms
+	// images are the inputs that follow those the animation fills, as the
+	// configuration sets them.
+	images []gshader.Node
+	// onError reports the errors of the program as it runs.
+	onError func(error)
+}
+
+// shader returns the shader that runs k's program over the screen, then
+// over filled, the inputs the animation fills after it, and then over k's
+// images.
+func (k *kageAnimation) shader(filled ...gshader.Node) gshader.Shader {
+	return gshader.FromProgramOver(k.program, k.uniforms, append(filled, k.images...)...)
 }
 
 // screensaverConfig is the screensaver that starts once the IDE has had
@@ -89,7 +221,7 @@ type openShaderConfig struct {
 // duration at a time through the time shader named by timeShader, until
 // input stops it. There is no screensaver without shaders.
 type screensaverConfig struct {
-	shaders     []string
+	shaders     []animationShaderSpec
 	idleTimeout time.Duration
 	duration    time.Duration
 	fps         int
@@ -108,6 +240,18 @@ var screensaverTimeShaders = map[string]func(shader.Shader) shader.Shader{
 	"accelerate": timeshader.Accelerate,
 	"decelerate": timeshader.Decelerate,
 	"boomerang":  timeshader.Boomerang,
+}
+
+// screensaverTimes are the times of the time shaders of
+// screensaverTimeShaders, by the same names, for Kage programs to play
+// through.
+var screensaverTimes = map[string]func(frame, total int) int{
+	"loop":       func(frame, _ int) int { return frame },
+	"ping_pong":  timeshader.PingPongTime(),
+	"reverse":    timeshader.ReverseTime(),
+	"accelerate": timeshader.AccelerateTime(),
+	"decelerate": timeshader.DecelerateTime(),
+	"boomerang":  timeshader.BoomerangTime(),
 }
 
 // play returns s played through the time shader one pass of duration at
@@ -145,11 +289,62 @@ func (c screensaverConfig) play(
 	)
 }
 
+// playKage returns s played through the time shader one pass of duration
+// at a time, as play plays a cell shader, but for the fade in, which a
+// Kage program can draw itself.
+func (c screensaverConfig) playKage(s gshader.Shader) gshader.Shader {
+	frame := time.Second / time.Duration(c.fps)
+	passes := max(1, int(shaderloop.Duration/frame)/max(1, int(c.duration/frame)))
+	loop, through := timeshader.LoopTime(passes), screensaverTimes[c.timeShader]
+	return gshader.Remap(s, func(frame, total int) int { return through(loop(frame, total), total) })
+}
+
+// animation is what the runner plays over the screen: the
+// *shader.Component of a cell shader, or the *gshader.Component of a Kage
+// program.
+type animation interface {
+	tui.Component
+	io.Closer
+	Done() bool
+}
+
+// resizedElsewhere is a component that its owner resizes, so that a cell
+// shader over it leaves its size alone.
+type resizedElsewhere struct{ tui.Component }
+
+func (resizedElsewhere) Resize(int, int) {}
+
+// holdShader plays inner over the first frames of a run, and holds its
+// last frame, at a Progress of 1, for the rest.
+type holdShader struct {
+	inner  gshader.Shader
+	frames int
+}
+
+func (s holdShader) Shade(frame, _ int, src gshader.Node) gshader.Node {
+	return s.inner.Shade(min(frame, s.frames), s.frames, src)
+}
+
+// holdCellShader plays inner over the first frames of a run, and holds
+// its last frame for the rest.
+type holdCellShader struct {
+	inner  shader.Shader
+	frames int
+}
+
+func (s holdCellShader) Shade(frame, _ int, in [][]term.Cell) {
+	s.inner.Shade(min(frame, s.frames-1), s.frames, in)
+}
+
+func (s holdCellShader) ShadeImages(frame, _ int, in [][]term.Cell, images []term.Image) []term.Image {
+	return shader.ShadeImages(s.inner, min(frame, s.frames-1), s.frames, in, images)
+}
+
 // used as the root tui.Handler to dynamically run shaders
 type shaderRunner struct {
 	tui.Handler
 	interrupter       term.Interrupter
-	shader            *shader.Component
+	shader            animation
 	defAttr           term.Attributes
 	fc                component.FrameCharSet
 	width, height     int
@@ -159,7 +354,15 @@ type shaderRunner struct {
 	openShaderCfg     openShaderConfig
 	openShaderCells   [][]term.Cell
 	openShaderImages  []term.Image
+	// loadingShaderInst is the cell shader that started to play when
+	// loading started, nil for a Kage program.
 	loadingShaderInst shader.Shader
+	// isLoading is set from startLoading until stopLoading while a loading
+	// shader plays.
+	isLoading bool
+	// notifyError reports the errors of the Kage programs that shaderrun
+	// plays as they run.
+	notifyError func(error)
 	// pixelSize is the cell size of the writer last drawn into, which the
 	// screen needs to draw its pictures.
 	pixelSize cell.PixelSize
@@ -175,7 +378,7 @@ type shaderRunner struct {
 	idleArmed bool
 	// screensaver is the shader started by the idle timer, nil once input
 	// woke it.
-	screensaver *shader.Component
+	screensaver animation
 	// screensaverNext indexes the shader the next screensaver plays.
 	screensaverNext int
 	closed          bool
@@ -185,7 +388,7 @@ type shaderRunner struct {
 	cover  *loadingCover
 	images <-chan struct{}
 	// coverOver is the shader that played when the cover went up.
-	coverOver *shader.Component
+	coverOver animation
 	// introDue is set when the intro was due while the cover was up, to
 	// play once it is gone.
 	introDue bool
@@ -225,9 +428,26 @@ func (r *shaderRunner) HandleCommand(ctx context.Context, cmd textapi.Command) (
 		}
 	}
 
+	path, isFile, err := wallpaperShaderFile(cmd.Args[0])
+	if err != nil {
+		return err
+	}
+	if isFile {
+		program, err := shaderProgramFile(path)
+		if err != nil {
+			return err
+		}
+		var onError func(error)
+		if notify := r.notifyError; notify != nil {
+			onError = func(err error) { notify(fmt.Errorf("shaderrun %s: %w", cmd.Args[0], err)) }
+		}
+		r.runKage(gshader.FromProgram(program, nil), onError, fps, d, nil)
+		return nil
+	}
+
 	s, ok := buildNamedShader(cmd.Args[0], r.defAttr, r.fc, shader.Snapshot{}, fps)
 	if !ok {
-		err = errors.New("expected one of the available shaders")
+		err = errors.New("expected one of the available shaders or the path of a .kage file")
 		return
 	}
 
@@ -510,19 +730,35 @@ func (r *shaderRunner) checkIdle() {
 		r.armIdle(cfg.idleTimeout)
 		return
 	}
-	r.runShader(r.newScreensaver(), cfg.fps, shaderloop.Duration)
+	r.playScreensaver()
 	r.screensaver = r.shader
 }
 
-// newScreensaver returns the next of the configured shaders, so that
-// screensavers take turns through them.
-func (r *shaderRunner) newScreensaver() shader.Shader {
+// playScreensaver plays the next of the configured shaders, so that
+// screensavers take turns through them. A Kage program shows the screen
+// as it is where it cannot run, unless its fallback names a cell shader
+// to play instead.
+func (r *shaderRunner) playScreensaver() {
 	cfg := r.screensaverCfg
-	name := cfg.shaders[r.screensaverNext]
+	spec := cfg.shaders[r.screensaverNext]
 	r.screensaverNext = (r.screensaverNext + 1) % len(cfg.shaders)
+	if spec.kage == nil {
+		r.runShader(r.screensaverShader(spec.name), cfg.fps, shaderloop.Duration)
+		return
+	}
+	var fallback func() shader.Shader
+	if spec.fallback != "" && !spec.noFallback {
+		fallback = func() shader.Shader { return r.screensaverShader(spec.fallback) }
+	}
+	r.runKage(cfg.playKage(spec.kage.shader()), spec.kage.onError, cfg.fps, shaderloop.Duration, fallback)
+}
+
+// screensaverShader returns the cell shader called name played as a
+// screensaver.
+func (r *shaderRunner) screensaverShader(name string) shader.Shader {
 	s, _ := namedShader(name, r.defAttr, r.fc, shader.Snapshot{})
 	fadeIn, _ := showroomFades(name)
-	return cfg.play(s, showroomCycle(name), fadeIn, r.defAttr)
+	return r.screensaverCfg.play(s, showroomCycle(name), fadeIn, r.defAttr)
 }
 
 // Handle satisfies tui.Handler. Input stops the screensaver and puts off
@@ -549,20 +785,57 @@ func isUserInput(ev term.Event) bool {
 	return false
 }
 
-func (r *shaderRunner) runShader(s shader.Shader, fps int, duration time.Duration) {
+// play replaces what plays with a.
+func (r *shaderRunner) play(a animation) {
 	_ = r.shader.Close()
-	r.shader = shader.New(r.Handler, s, r.interrupter, fps, duration)
+	r.shader = a
 	r.shader.Resize(r.width, r.height)
+}
+
+func (r *shaderRunner) runShader(s shader.Shader, fps int, duration time.Duration) {
+	r.play(shader.New(r.Handler, s, r.interrupter, fps, duration))
+}
+
+// runKage plays sh, a Kage program's, over the screen as newKage does.
+func (r *shaderRunner) runKage(
+	sh gshader.Shader, onError func(error), fps int, duration time.Duration, fallback func() shader.Shader,
+) {
+	r.play(newKage(r.Handler, r.interrupter, sh, onError, fps, duration, fallback))
+}
+
+// newKage returns what plays sh, a Kage program's, over screen at fps for
+// duration, reporting its errors to onError as it runs. Where it cannot
+// run, it plays the cell shader that fallback makes instead, from the
+// first frame that shows it, or shows screen as it is when fallback is
+// nil.
+func newKage(
+	screen tui.Component, interrupter term.Interrupter, sh gshader.Shader, onError func(error),
+	fps int, duration time.Duration, fallback func() shader.Shader,
+) *gshader.Component {
+	cfg := gshader.Config{FPS: fps, Duration: duration, Interrupter: interrupter, OnError: onError}
+	if fallback != nil {
+		cfg.Fallback = shader.NewLazy(func() *shader.Component {
+			// The Kage program's component resizes the screen.
+			return shader.New(resizedElsewhere{screen}, fallback(), interrupter, fps, duration)
+		})
+	}
+	return gshader.New(screen, sh, cfg)
 }
 
 // captureOpenShaderCells keeps the screen as it shows for the open shader
 // to start from. It keeps nothing unless the loading shader plays: only the
 // end of a load starts the open shader, and the capture costs a draw.
 func (r *shaderRunner) captureOpenShaderCells() {
-	if !r.loading() || r.width <= 0 || r.height <= 0 || r.Handler == nil {
+	if !r.isLoading || r.width <= 0 || r.height <= 0 || r.Handler == nil {
 		r.openShaderCells = nil
 		r.openShaderImages = nil
 		return
+	}
+	// The open shader picks up from where the loading shader got, which
+	// stopLoading applies to the screen for the built-in gray fade alone.
+	var screen tui.Component = r.Handler
+	if _, gray := r.loadingShaderInst.(*shader.GrayFadeShader); !gray {
+		screen = r.shader
 	}
 	// Drawn as on screen, so that it draws its pictures rather than what
 	// it draws for writers without images, and the frames its shaders
@@ -571,19 +844,13 @@ func (r *shaderRunner) captureOpenShaderCells() {
 	ctx := gshader.ContextWithReplay(cell.ContextWithPixelSize(context.Background(), r.pixelSize))
 	buf := cell.NewBufferWriter(ctx, r.width, r.height)
 	_ = buf.Clear(term.Attributes{})
-	r.Handler.Draw(buf)
+	screen.Draw(buf)
 	r.openShaderCells = term.CloneCells(buf.RawCells())
 	r.openShaderImages = buf.Images()
 }
 
 func (r *shaderRunner) cancel() {
 	r.runShader(shader.Nop(), defaultShaderFPS, 100*time.Millisecond)
-}
-
-// loading reports whether the loading shader plays, from startLoading
-// until stopLoading.
-func (r *shaderRunner) loading() bool {
-	return r.loadingShaderInst != nil
 }
 
 // runInitShader runs the init shader, reporting false when there is none.
@@ -609,7 +876,7 @@ func (r *shaderRunner) runIntro() {
 // done is closed, unless it is closed already or there is no loading
 // shader.
 func (r *shaderRunner) waitForImages(done <-chan struct{}) {
-	if r.loadingShaderCfg.shader == nil {
+	if !r.loadingShaderCfg.plays() {
 		return
 	}
 	select {
@@ -632,11 +899,11 @@ func (r *shaderRunner) endCover() {
 	r.cover, r.images = nil, nil
 	defer func() { _ = cover.Close() }()
 	switch {
-	case r.loading() || (r.shader != r.coverOver && !r.shader.Done()):
+	case r.isLoading || (r.shader != r.coverOver && !r.shader.Done()):
 	case r.introDue:
 		r.introDue = false
 		r.runInitShader()
-	case cover.drawn() && r.openShaderCfg.shader != nil:
+	case cover.drawn() && r.openShaderCfg.plays():
 		r.runOpenShader(cover.snapshot())
 	}
 }
@@ -651,54 +918,64 @@ func (r *shaderRunner) runShutdownShader() {
 // startLoading plays the loading shader, unless it plays already: the
 // workspaces that open while others load share their transition.
 func (r *shaderRunner) startLoading() {
-	if r.loading() {
+	if r.isLoading {
 		return
 	}
 	r.openShaderCells = nil
 	r.openShaderImages = nil
-	if r.loadingShaderCfg.shader == nil {
+	if !r.loadingShaderCfg.plays() {
 		return
 	}
-	loading := r.loadingShaderCfg.shader(r.defAttr)
-	r.loadingShaderInst = loading
-	duration := r.loadingShaderCfg.duration
-	if duration <= 0 {
-		duration = defaultLoadingShaderDuration
-	}
-	r.runShader(loading, r.loadingShaderCfg.fps, duration)
+	r.isLoading = true
+	var a animation
+	a, r.loadingShaderInst = r.loadingShaderCfg.play(r.Handler, r.interrupter, r.defAttr)
+	r.play(a)
 }
 
 // stopLoading ends the loading shader with the open shader, from the
 // screen captureOpenShaderCells kept. It does nothing unless the loading
-// shader plays.
+// shader plays. A Kage program reads the screen it kept as imageSrc1.
 func (r *shaderRunner) stopLoading() {
-	if !r.loading() {
+	if !r.isLoading {
 		return
 	}
-	openShaderCells := r.openShaderCells
-	openShaderImages := r.openShaderImages
-	r.openShaderCells = nil
-	r.openShaderImages = nil
-	loadingShaderInst := r.loadingShaderInst
+	r.isLoading = false
+	from := shader.Snapshot{Cells: r.openShaderCells, Images: r.openShaderImages}
+	r.openShaderCells, r.openShaderImages = nil, nil
+	if gf, ok := r.loadingShaderInst.(*shader.GrayFadeShader); ok {
+		from.Desaturation = gf.Progress()
+	}
 	r.loadingShaderInst = nil
-	if r.openShaderCfg.shader == nil {
+	if !r.openShaderCfg.plays() {
 		r.cancel()
 		return
-	}
-	from := shader.Snapshot{Cells: openShaderCells, Images: openShaderImages}
-	if gf, ok := loadingShaderInst.(*shader.GrayFadeShader); ok {
-		from.Desaturation = gf.Progress()
 	}
 	r.runOpenShader(from)
 }
 
-// runOpenShader runs the open shader, revealing the screen from from.
+// runOpenShader runs the open shader, which must play, revealing the
+// screen from from. A Kage program reads from as imageSrc1.
 func (r *shaderRunner) runOpenShader(from shader.Snapshot) {
-	duration := r.openShaderCfg.duration
-	if duration <= 0 {
-		duration = defaultOpenShaderDuration
+	cfg := r.openShaderCfg
+	duration := cmp.Or(max(0, cfg.duration), defaultOpenShaderDuration)
+	if cfg.kage == nil {
+		r.runShader(cfg.shader(r.defAttr, from), cfg.fps, duration)
+		return
 	}
-	r.runShader(r.openShaderCfg.shader(r.defAttr, from), r.openShaderCfg.fps, duration)
+	// Copied now, as the pictures on screen may be renderings of the
+	// device, which are valid only until it renders them again.
+	kept := from.Copied(r.defAttr)
+	taken := gshader.Solid(term.ColorDefault)
+	if len(kept.Cells) > 0 && len(kept.Cells[0]) > 0 {
+		taken = gshader.Cells(&gshader.Snapshot{Cells: kept.Cells, Images: kept.Images}, term.NewImageID())
+	}
+	var fallback func() shader.Shader
+	if cfg.shader != nil {
+		fallback = func() shader.Shader {
+			return cfg.shader(r.defAttr, shader.Snapshot{Cells: kept.Cells, Images: kept.Images})
+		}
+	}
+	r.runKage(cfg.kage.shader(taken), cfg.kage.onError, cfg.fps, duration, fallback)
 }
 
 func (r *shaderRunner) Draw(w term.Writer) {

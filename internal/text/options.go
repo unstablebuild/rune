@@ -34,6 +34,7 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/component/shader/shaderloop"
 	"unstable.build/rune/internal/handler"
@@ -811,6 +812,18 @@ func WithActiveTabShader(
 		cfg.ActiveTabShaderFPS = fps
 		cfg.ActiveTabShaderLoop = loop
 		cfg.ActiveTabShaderParams = params
+	}
+}
+
+// WithActiveTabKage runs sh over working tabs, and outset cells around
+// them, in place of the effect WithActiveTabShader names, which plays
+// instead where sh cannot run, and reports the errors of sh to onError as
+// it runs.
+func WithActiveTabKage(sh gshader.Shader, outset int, onError func(error)) Option {
+	return func(cfg *Config) {
+		cfg.ActiveTabKage = sh
+		cfg.ActiveTabKageOutset = outset
+		cfg.ActiveTabKageOnError = onError
 	}
 }
 

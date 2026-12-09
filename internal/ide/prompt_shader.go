@@ -17,6 +17,8 @@
 package ide
 
 import (
+	"cmp"
+	"image"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/component"
@@ -24,6 +26,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/component/shader/glslshader"
 	"unstable.build/rune/internal/component/shader/timeshader"
@@ -40,33 +43,56 @@ type drawFunc func(term.Writer)
 func (f drawFunc) Draw(w term.Writer) { f(w) }
 func (drawFunc) Resize(int, int)      {}
 
+// newPromptShader returns what plays over the prompt in win, offset from
+// the screen's corner, while root draws the screen: cfg's Kage program
+// over the prompt alone, with the radar where it cannot run, or the
+// radar round the prompt's frame.
 func newPromptShader(
 	charSet component.FrameCharSet, frameAttr term.Attributes,
 	separator tcomponent.SeparatorCharSet,
 	win browser.Window, offset term.Coordinates,
 	root tui.Component, interrupter term.Interrupter,
 	cfg commandPromptShaderConfig,
-) *shader.Component {
-	params := glslshader.DefaultRadarFrameParams(charSet)
-	params.Runes = []rune{
-		separator.Left, separator.HorizontalLeft,
-		separator.HorizontalRight, separator.Right,
+) animation {
+	loop := cmp.Or(cfg.loop, promptShaderLoop)
+	radar := func() *shader.Component {
+		params := glslshader.DefaultRadarFrameParams(charSet)
+		params.Runes = []rune{
+			separator.Left, separator.HorizontalLeft,
+			separator.HorizontalRight, separator.Right,
+		}
+		if cfg.colorSet {
+			params.Color = cfg.color
+		}
+		if cfg.angularWidth > 0 {
+			params.AngularWidth = cfg.angularWidth
+		}
+		if cfg.cycles > 0 {
+			params.Cycles = cfg.cycles
+		}
+		inner := glslshader.RadarFrame(params, frameAttr)
+		cycles := max(1, int(promptShaderDuration/loop))
+		virt := dynamicVirtual(timeshader.Loop(inner, cycles), win, offset)
+		return shader.New(
+			root, virt, interrupter, promptShaderFPS, promptShaderDuration,
+		)
 	}
-	if cfg.colorSet {
-		params.Color = cfg.color
+	if cfg.kage == nil {
+		return radar()
 	}
-	if cfg.angularWidth > 0 {
-		params.AngularWidth = cfg.angularWidth
+	gcfg := gshader.Config{
+		FPS: promptShaderFPS, Duration: promptShaderDuration,
+		Interrupter: interrupter, OnError: cfg.kage.onError,
+		Area: func() image.Rectangle {
+			r, _ := windowArea(win, offset)
+			return r
+		},
 	}
-	if cfg.cycles > 0 {
-		params.Cycles = cfg.cycles
+	if !cfg.noRadar {
+		gcfg.Fallback = shader.NewLazy(radar)
 	}
-	inner := glslshader.RadarFrame(params, frameAttr)
-	cycles := int(promptShaderDuration / promptShaderLoop)
-	virt := dynamicVirtual(timeshader.Loop(inner, cycles), win, offset)
-	return shader.New(
-		root, virt, interrupter, promptShaderFPS, promptShaderDuration,
-	)
+	frames := max(1, int(loop*promptShaderFPS/time.Second))
+	return gshader.New(root, gshader.Period(cfg.kage.shader(), frames), gcfg)
 }
 
 type dynamicVirtualShader struct {
@@ -112,20 +138,12 @@ func (s *dynamicVirtualShader) ShadeImages(
 func (s *dynamicVirtualShader) view(
 	cells [][]term.Cell,
 ) ([][]term.Cell, term.Coordinates, bool) {
-	if s.win == nil || s.win.Closed() {
+	r, ok := windowArea(s.win, s.offset)
+	pos := term.Coordinates{X: r.Min.X, Y: r.Min.Y}
+	if !ok || pos.X < 0 || pos.Y < 0 || pos.Y >= len(cells) {
 		return nil, term.Coordinates{}, false
 	}
-	width, height := s.win.Width(), s.win.Height()
-	if width <= 0 || height <= 0 {
-		return nil, term.Coordinates{}, false
-	}
-	pos := s.win.Position()
-	pos.X += s.offset.X
-	pos.Y += s.offset.Y
-	if pos.X < 0 || pos.Y < 0 || pos.Y >= len(cells) {
-		return nil, term.Coordinates{}, false
-	}
-	maxY := min(pos.Y+height, len(cells))
+	maxY := min(r.Max.Y, len(cells))
 	view := make([][]term.Cell, 0, maxY-pos.Y)
 	for y := pos.Y; y < maxY; y++ {
 		row := cells[y]
@@ -133,8 +151,25 @@ func (s *dynamicVirtualShader) view(
 			view = append(view, nil)
 			continue
 		}
-		end := min(pos.X+width, len(row))
+		end := min(r.Max.X, len(row))
 		view = append(view, row[pos.X:end])
 	}
 	return view, pos, true
+}
+
+// windowArea returns the cells win covers on the screen, where offset is
+// the position of win's window manager on it, reporting false while win
+// shows nowhere.
+func windowArea(win browser.Window, offset term.Coordinates) (image.Rectangle, bool) {
+	if win == nil || win.Closed() {
+		return image.Rectangle{}, false
+	}
+	width, height := win.Width(), win.Height()
+	if width <= 0 || height <= 0 {
+		return image.Rectangle{}, false
+	}
+	pos := win.Position()
+	pos.X += offset.X
+	pos.Y += offset.Y
+	return image.Rect(pos.X, pos.Y, pos.X+width, pos.Y+height), true
 }

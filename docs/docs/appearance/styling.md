@@ -2729,10 +2729,10 @@ built-in logo. Rune plays the shaders in these places:
 | Key | Plays |
 | --- | --- |
 | `animations.intro` | The intro of the built-in logo, when Rune starts. |
-| `animations.loading_workspace`, `animations.open_workspace` | A gray fade while a workspace loads, then a reveal once it has. `open_workspace` takes a `shader` and a `duration`. |
-| `animations.command_prompt` | A radar sweep round the command prompt's frame. |
-| `animations.active_content_tab`, `animations.active_workspace_tab` | A shader over tabs whose program is [working](../learn/terminal/program-status.md). |
-| `animations.screensaver` | Shaders that take turns once Rune has had no input for a while. |
+| `animations.loading_workspace`, `animations.open_workspace` | A gray fade while a workspace loads, then a reveal once it has. Both take a `shader`, a cell shader or the path of a [Kage shader](./animations.md#kage-shaders), and a `duration`. |
+| `animations.command_prompt` | A radar sweep round the command prompt's frame, or a [Kage shader](./animations.md#kage-shaders) over the prompt. |
+| `animations.active_content_tab`, `animations.active_workspace_tab` | A shader, cell or [Kage](./animations.md#kage-shaders), over tabs whose program is [working](../learn/terminal/program-status.md). |
+| `animations.screensaver` | Shaders, cell or [Kage](./animations.md#kage-shaders), that take turns once Rune has had no input for a while. |
 | `extensions.rune-agent.config.status_bar.shader` | A shader over [Rune Agent's status bar](#status-bar) while a turn runs. |
 
 All but the agent's are on by default. Set one to `false`, or set

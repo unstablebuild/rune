@@ -18,10 +18,13 @@ package ide
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
+	"maps"
 	"math"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -109,12 +112,12 @@ func TestShaderRunnerStopLoadingOncePerLoad(t *testing.T) {
 	r := newTestShaderRunner(loading, open)
 
 	r.stopLoading()
-	assert.False(t, r.loading())
+	assert.False(t, r.isLoading)
 	initial := r.shader
 	r.startLoading()
-	assert.True(t, r.loading())
+	assert.True(t, r.isLoading)
 	r.stopLoading()
-	assert.False(t, r.loading())
+	assert.False(t, r.isLoading)
 	opened := r.shader
 	assert.NotSame(t, initial, opened, "stopLoading must swap in the open shader")
 
@@ -181,7 +184,7 @@ func TestShaderRunnerStartLoadingUsesConfiguredDuration(t *testing.T) {
 	r := newTestShaderRunner(loading, loadingShaderConfig{})
 
 	r.startLoading()
-	assert.Equal(t, expect, r.shader.Total(),
+	assert.Equal(t, expect, cellTotal(t, r.shader),
 		"startLoading must use the configured duration")
 }
 
@@ -201,7 +204,7 @@ func TestShaderRunnerStopLoadingUsesConfiguredOpenDuration(t *testing.T) {
 
 	r.startLoading()
 	r.stopLoading()
-	assert.Equal(t, expect, r.shader.Total(),
+	assert.Equal(t, expect, cellTotal(t, r.shader),
 		"stopLoading must use the configured open-shader duration")
 }
 
@@ -305,7 +308,7 @@ func TestShaderRunnerReplaysTheIntro(t *testing.T) {
 	}
 	require.NoError(t, r.HandleCommand(ctx, intro))
 	assert.Equal(t, []term.Attributes{{Fg: term.ColorWhite}}, built)
-	assert.Equal(t, 60, r.shader.Total(), "the intro keeps its own length")
+	assert.Equal(t, 60, cellTotal(t, r.shader), "the intro keeps its own length")
 	assert.Equal(t, "intro", completions()[0])
 }
 
@@ -527,6 +530,236 @@ func TestShaderRunnerOpenShaderRevealsThePreviousScreen(t *testing.T) {
 	}
 }
 
+func TestShaderRunnerKageOpenShaderReadsTheScreenTakenOver(t *testing.T) {
+	const cols, rows = 8, 3
+	program := revealProgram(t)
+	logo := gshader.Resource(image.NewRGBA(image.Rect(0, 0, 2, 2)), term.NewImageID(), 1)
+	screen := &swappable{Component: &filled{ch: 'O'}}
+	r := newKageRunner(t, screen, loadingShaderConfig{}, openShaderConfig{
+		shader: burnFrom,
+		kage: &kageAnimation{
+			program: program, uniforms: gshader.Uniforms{"Softness": float32(0.25)},
+			images: []gshader.Node{logo},
+		},
+		duration: time.Second,
+	})
+	r.Resize(cols, rows)
+	dev := &gshadertest.Device{}
+	draw := func() *gshadertest.Writer {
+		w := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+		r.Draw(w)
+		return w
+	}
+
+	r.startLoading()
+	draw()
+	r.captureOpenShaderCells()
+	screen.swap(&filled{ch: 'N'})
+	r.stopLoading()
+	require.IsType(t, &gshader.Component{}, r.shader)
+	w := draw()
+
+	call := dev.Calls[len(dev.Calls)-1]
+	require.NotNil(t, call.Src)
+	assert.Equal(t, 'N', call.Src.Cells[0][0].Ch, "imageSrc0 is the workspace")
+	assert.Equal(t, 'N', w.Cells[term.Coordinates{}].Ch, "drawn under the picture")
+	run, ok := call.Node.(gshader.RunNode)
+	require.True(t, ok, gshadertest.Format(call.Node))
+	assert.Same(t, program, run.Program)
+	assert.Equal(t, float32(0.25), run.Uniforms["Softness"])
+	assert.Equal(t, float32(0), run.Uniforms[gshader.UniformProgress])
+	require.Len(t, run.Inputs, 3)
+	assert.Equal(t, gshader.Source(), run.Inputs[0])
+	taken, ok := run.Inputs[1].(gshader.CellsNode)
+	require.True(t, ok, "imageSrc1 is the screen taken over:\n%s", gshadertest.Format(call.Node))
+	assert.Equal(t, 'O', taken.Snapshot.Cells[0][0].Ch)
+	assert.Len(t, taken.Snapshot.Cells, rows)
+	assert.Equal(t, logo, run.Inputs[2], "the images follow")
+
+	draw()
+	again := dev.Calls[len(dev.Calls)-1].Node.(gshader.RunNode)
+	assert.Equal(t, taken.ID, again.Inputs[1].(gshader.CellsNode).ID, "every frame reads the same kept screen")
+}
+
+func TestShaderRunnerKageOpenShaderWhereItCannotRun(t *testing.T) {
+	const cols, rows = 40, 12
+	tests := []struct {
+		name     string
+		fallback func(term.Attributes, shader.Snapshot) shader.Shader
+		device   *gshadertest.Device
+		// wantOld is whether the first frame shows the screen taken over,
+		// as the burn does, rather than the workspace.
+		wantOld bool
+	}{
+		{name: "without a device, the fallback plays", fallback: burnFrom, wantOld: true},
+		{name: "on a device that cannot, the fallback plays", fallback: burnFrom, device: &gshadertest.Device{Unsupported: true}, wantOld: true},
+		{name: "without a fallback, the workspace shows"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			screen := &swappable{Component: &filled{ch: 'O'}}
+			r := newKageRunner(t, screen, loadingShaderConfig{}, openShaderConfig{
+				shader:   tc.fallback,
+				kage:     &kageAnimation{program: revealProgram(t)},
+				duration: 10 * time.Second,
+			})
+			r.Resize(cols, rows)
+			ctx := context.Background()
+			if tc.device != nil {
+				ctx = tc.device.Context(ctx)
+			}
+			draw := func() [][]term.Cell {
+				buf := cell.NewBufferWriter(ctx, cols, rows)
+				r.Draw(buf)
+				return buf.RawCells()
+			}
+
+			r.startLoading()
+			draw()
+			r.captureOpenShaderCells()
+			screen.swap(&filled{ch: 'N'})
+			r.stopLoading()
+			old := 0
+			for _, row := range draw() {
+				for _, c := range row {
+					if c.Ch == 'O' {
+						old++
+					}
+				}
+			}
+			if tc.wantOld {
+				assert.GreaterOrEqual(t, old, cols*rows*3/4)
+			} else {
+				assert.Zero(t, old)
+			}
+			assert.False(t, r.shader.Done(), "the fallback or the program plays on")
+		})
+	}
+}
+
+func TestShaderRunnerKageLoadingShader(t *testing.T) {
+	const cols, rows = 8, 3
+	screen := &filled{ch: 'O'}
+	r := newKageRunner(t, screen, loadingShaderConfig{
+		shader:   func(attr term.Attributes) shader.Shader { return shader.GrayFade(shader.DefaultGrayFadeParams(), attr) },
+		kage:     &kageAnimation{program: revealProgram(t)},
+		run:      time.Second,
+		duration: 10 * time.Second,
+	}, openShaderConfig{})
+	r.Resize(cols, rows)
+	dev := &gshadertest.Device{Color: color.RGBA{R: 9, G: 8, B: 7, A: 255}}
+	draw := func() {
+		r.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background())})
+	}
+
+	r.startLoading()
+	require.IsType(t, &gshader.Component{}, r.shader)
+	assert.True(t, r.isLoading)
+	draw()
+	run := dev.Calls[len(dev.Calls)-1].Node.(gshader.RunNode)
+	assert.Equal(t, float32(30), run.Uniforms[gshader.UniformTotal], "a run of a second, however long it holds")
+
+	r.captureOpenShaderCells()
+	require.Len(t, r.openShaderImages, 1, "the open shader picks up from the loading shader's picture")
+	assert.Equal(t, dev.Color, gshadertest.Pixels(t, r.openShaderImages[0].Src).RGBAAt(0, 0))
+}
+
+func TestHoldShaderHoldsItsLastFrame(t *testing.T) {
+	sh := holdShader{inner: gshader.FromProgram(revealProgram(t), nil), frames: 10}
+	for frame, want := range map[int]float32{0: 0, 5: 0.5, 9: 0.9, 10: 1, 300: 1} {
+		run := sh.Shade(frame, 300, gshader.Source()).(gshader.RunNode)
+		assert.Equal(t, want, run.Uniforms[gshader.UniformProgress], "frame %d", frame)
+	}
+}
+
+func TestScreensaverConfigPlaysKagePassesThroughTheTimeShader(t *testing.T) {
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(screensaverTimeShaders)), slices.Collect(maps.Keys(screensaverTimes)))
+	const fps = 10
+	total := int(shaderloop.Duration / (time.Second / fps))
+	program := revealProgram(t)
+	for name := range screensaverTimes {
+		t.Run(name, func(t *testing.T) {
+			cfg := screensaverConfig{duration: time.Second, fps: fps, timeShader: name}
+			kage := cfg.playKage(gshader.FromProgram(program, nil))
+			rec := new(frameRecorder)
+			cell := cfg.play(rec, 0, 0, term.Attributes{})
+			for _, frame := range []int{0, 5, 10, 15, 37} {
+				cell.Shade(frame, total, nil)
+				run := kage.Shade(frame, total, gshader.Source()).(gshader.RunNode)
+				assert.Equal(t, float32(rec.frame), run.Uniforms[gshader.UniformFrame], "frame %d", frame)
+			}
+		})
+	}
+}
+
+func TestShaderRunnerKageScreensaver(t *testing.T) {
+	tests := []struct {
+		name     string
+		fallback string
+		want     rune
+	}{
+		{name: "without a fallback, the screen shows", want: 'a'},
+		{name: "a fallback plays where the program cannot", fallback: "matrix"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ir := newIdleRunner(t)
+			ir.Handler = handler.NopFromComponent(&filled{ch: 'a'})
+			ir.screensaverCfg.shaders = []animationShaderSpec{{
+				kage: &kageAnimation{program: revealProgram(t)}, fallback: tc.fallback,
+			}}
+			ir.enableScreensaver(func(d time.Duration, fn func()) *time.Timer {
+				ir.timers = append(ir.timers, d)
+				ir.fire = fn
+				return nil
+			}, func(fn func()) bool { fn(); return true })
+			ir.startScreensaver(t)
+			require.IsType(t, &gshader.Component{}, ir.shader)
+			buf := cell.NewBufferWriter(context.Background(), 10, 4)
+			ir.Draw(buf)
+			shown := 0
+			for _, row := range buf.RawCells() {
+				for _, c := range row {
+					if c.Ch == 'a' {
+						shown++
+					}
+				}
+			}
+			if tc.want != 0 {
+				assert.Equal(t, 40, shown)
+			} else {
+				assert.Less(t, shown, 40)
+			}
+
+			ir.Handle(term.Event{Type: term.EventKey, Ch: 'x'})
+			assert.Nil(t, ir.screensaver, "input stops it")
+		})
+	}
+}
+
+func TestShaderRunnerShaderrunPlaysAKageFile(t *testing.T) {
+	reveal, err := filepath.Abs("testdata/animation_reveal.kage")
+	require.NoError(t, err)
+	r := newKageRunner(t, &filled{ch: 'a'}, loadingShaderConfig{}, openShaderConfig{})
+	var notified []error
+	r.notifyError = func(err error) { notified = append(notified, err) }
+	r.Resize(4, 2)
+	ctx := context.Background()
+
+	require.NoError(t, r.HandleCommand(ctx, textapi.Command{Name: "shaderrun", Args: []string{reveal, "2s", "10"}}))
+	require.IsType(t, &gshader.Component{}, r.shader)
+	dev := &gshadertest.Device{Err: errors.New("boom")}
+	r.Draw(&gshadertest.Writer{Ctx: dev.Context(ctx)})
+	run := dev.Calls[0].Node.(gshader.RunNode)
+	assert.Equal(t, float32(20), run.Uniforms[gshader.UniformTotal])
+	require.Len(t, notified, 1)
+	assert.EqualError(t, notified[0], "shaderrun "+reveal+": boom")
+
+	initial := r.shader
+	assert.Error(t, r.HandleCommand(ctx, textapi.Command{Name: "shaderrun", Args: []string{"./missing.kage"}}))
+	assert.Same(t, initial, r.shader)
+}
+
 // filled is a component every cell of which shows ch.
 type filled struct {
 	ch            rune
@@ -648,7 +881,7 @@ func TestShaderRunnerLoadingCover(t *testing.T) {
 				return
 			}
 			require.NotNil(t, r.cover)
-			assert.Equal(t, loadingFrames, r.cover.anim.Total(), "the cover plays the loading animation")
+			assert.Equal(t, loadingFrames, cellTotal(t, r.cover.anim), "the cover plays the loading animation")
 			if tt.introDue {
 				r.runIntro()
 				assert.Same(t, initial, r.shader, "the intro waits for the screen to show")
@@ -669,13 +902,40 @@ func TestShaderRunnerLoadingCover(t *testing.T) {
 				assert.Equal(t, cols*rows, screen(first))
 				return
 			}
-			assert.Equal(t, tt.want, r.shader.Total())
+			assert.Equal(t, tt.want, cellTotal(t, r.shader))
 			if tt.want == openFrames {
 				assert.Less(t, screen(first), cols*rows/4,
 					"the first frame of the reveal shows the cover")
 			}
 		})
 	}
+}
+
+func TestShaderRunnerKageLoadingCover(t *testing.T) {
+	const cols, rows = 8, 3
+	r := newKageRunner(t, &filled{ch: 'O'},
+		loadingShaderConfig{kage: &kageAnimation{program: revealProgram(t)}, duration: 10 * time.Second},
+		openShaderConfig{kage: &kageAnimation{program: revealProgram(t)}, duration: 10 * time.Second})
+	r.Resize(cols, rows)
+	dev := &gshadertest.Device{Color: color.RGBA{R: 9, G: 8, B: 7, A: 255}}
+	draw := func() {
+		r.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background())})
+	}
+	initial := r.shader
+
+	images := make(chan struct{})
+	r.waitForImages(images)
+	require.NotNil(t, r.cover, "a Kage loading shader covers the screen")
+	require.IsType(t, &gshader.Component{}, r.cover.anim)
+	draw()
+	require.Len(t, dev.Calls, 1, "the cover plays the program")
+	assert.Same(t, initial, r.shader)
+
+	close(images)
+	draw()
+	assert.Nil(t, r.cover)
+	require.IsType(t, &gshader.Component{}, r.shader, "the Kage open shader reveals the screen")
+	assert.NotSame(t, initial, r.shader)
 }
 
 const testIdleTimeout = 10 * time.Minute
@@ -702,11 +962,13 @@ func newIdleRunner(t *testing.T, shaders ...string) *idleRunner {
 	t.Cleanup(func() { _ = ir.Close() })
 	ir.now = func() time.Time { return ir.clock }
 	ir.screensaverCfg = screensaverConfig{
-		shaders:     shaders,
 		idleTimeout: testIdleTimeout,
 		duration:    time.Second,
 		fps:         defaultShaderFPS,
 		timeShader:  defaultScreensaverTimeShader,
+	}
+	for _, name := range shaders {
+		ir.screensaverCfg.shaders = append(ir.screensaverCfg.shaders, animationShaderSpec{name: name})
 	}
 	ir.Resize(10, 4)
 	ir.enableScreensaver(func(d time.Duration, fn func()) *time.Timer {
@@ -782,7 +1044,7 @@ func TestShaderRunnerScreensaverStartsOnceIdle(t *testing.T) {
 	ir.startScreensaver(t)
 
 	assert.NotSame(t, initial, ir.shader)
-	assert.Equal(t, int(shaderloop.Duration/(time.Second/defaultShaderFPS)), ir.shader.Total())
+	assert.Equal(t, int(shaderloop.Duration/(time.Second/defaultShaderFPS)), cellTotal(t, ir.shader))
 	assert.Len(t, ir.timers, 1, "no timer runs while the screensaver plays")
 	assert.NotPanics(t, func() { ir.Draw(cell.NewBufferWriter(context.Background(), 10, 4)) })
 }
@@ -881,7 +1143,7 @@ func TestShaderRunnerScreensaverFadesInOnlyOnce(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ir := newIdleRunner(t, name)
 			cfg := ir.screensaverCfg
-			screensaver := ir.newScreensaver()
+			screensaver := ir.screensaverShader(name)
 			bare, ok := namedShader(name, ir.defAttr, ir.fc, shader.Snapshot{})
 			require.True(t, ok)
 			frames := func(d time.Duration) int { return int(d / (time.Second / time.Duration(cfg.fps))) }
@@ -1021,4 +1283,47 @@ func TestShaderRunnerScreensaverAfterClose(t *testing.T) {
 	assert.Same(t, initial, ir.shader)
 	assert.Nil(t, ir.screensaver)
 	assert.Len(t, ir.timers, 1)
+}
+
+// cellTotal returns the frames of a, which must be a cell shader's.
+func cellTotal(t *testing.T, a animation) int {
+	t.Helper()
+	comp, ok := a.(*shader.Component)
+	require.True(t, ok, "%T is not a cell shader", a)
+	return comp.Total()
+}
+
+// revealProgram returns the program of testdata/animation_reveal.kage,
+// which reads the screen, the screen taken over and a picture.
+func revealProgram(t *testing.T) *gshader.Program {
+	t.Helper()
+	program, err := shaderProgramFile("testdata/animation_reveal.kage")
+	require.NoError(t, err)
+	return program
+}
+
+// newKageRunner returns a runner over screen that plays the gray fade
+// while loading unless loading sets a shader, and open when it ends.
+func newKageRunner(t *testing.T, screen tui.Component, loading loadingShaderConfig, open openShaderConfig) *shaderRunner {
+	t.Helper()
+	if loading.shader == nil && loading.kage == nil {
+		loading = loadingShaderConfig{
+			shader: func(attr term.Attributes) shader.Shader {
+				return shader.GrayFade(shader.DefaultGrayFadeParams(), attr)
+			},
+			fps: 1, duration: 10 * time.Second,
+		}
+	}
+	r := new(shaderRunner)
+	r.init(handler.NopFromComponent(screen), term.NopInterrupter(), term.Attributes{},
+		nopShutdownShaderConfig(), loading, open, component.FrameCharSetDefault())
+	t.Cleanup(func() { _ = r.Close() })
+	return r
+}
+
+// burnFrom burns away the screen from.
+func burnFrom(attr term.Attributes, from shader.Snapshot) shader.Shader {
+	params := shader.DefaultBurnParams()
+	params.From = from
+	return shader.Burn(params, attr)
 }

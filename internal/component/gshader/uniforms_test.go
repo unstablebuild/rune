@@ -17,6 +17,7 @@
 package gshader_test
 
 import (
+	"image"
 	"image/color"
 	"testing"
 
@@ -45,6 +46,8 @@ func TestUniformsEqual(t *testing.T) {
 		{name: "different colours", a: gshader.Uniforms{"A": red}, b: gshader.Uniforms{"A": term.ColorBlue}},
 		{name: "cell backgrounds", a: gshader.Uniforms{"A": gshader.CellBackground(red)}, b: gshader.Uniforms{"A": gshader.CellBackground(red)}, want: true},
 		{name: "cell background and colour", a: gshader.Uniforms{"A": gshader.CellBackground(red)}, b: gshader.Uniforms{"A": red}},
+		{name: "cell rects", a: gshader.Uniforms{"A": gshader.CellRect(image.Rect(0, 0, 2, 1))}, b: gshader.Uniforms{"A": gshader.CellRect(image.Rect(0, 0, 2, 1))}, want: true},
+		{name: "different cell rects", a: gshader.Uniforms{"A": gshader.CellRect(image.Rect(0, 0, 2, 1))}, b: gshader.Uniforms{"A": gshader.CellRect(image.Rect(1, 0, 2, 1))}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -58,7 +61,7 @@ func TestUniformsValues(t *testing.T) {
 	p := gshader.MustProgram("t.kage", []byte(kage(
 		"var Resolution vec2\nvar CellSize vec2\nvar Background vec4\nvar Foreground vec4\n"+
 			"var Progress float\nvar Tint vec4\nvar Count int\nvar Stops [2]vec2\nvar Mat mat2\n"+
-			"var InsideColor vec4\nvar OutsideSides int")))
+			"var InsideColor vec4\nvar OutsideSides int\nvar Tab vec4")))
 	defaults := gshader.Defaults{
 		Resolution: [2]float32{200, 100}, CellSize: [2]float32{10, 20},
 		Background: color.RGBA{A: 0xff}, Foreground: color.RGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff},
@@ -83,6 +86,7 @@ func TestUniformsValues(t *testing.T) {
 			"Stops": []float32{1, 2, 3, 4}, "Mat": [4]float32{1, 0, 0, 1},
 			"Undeclared": "ignored", "CellSize": [2]float32{1, 2},
 			"InsideColor": gshader.CellBackground(term.ColorRed), "OutsideSides": 6,
+			"Tab": gshader.CellRect(image.Rect(1, 0, 3, 2)),
 		}.Values(p, defaults, resolve)
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{
@@ -97,6 +101,8 @@ func TestUniformsValues(t *testing.T) {
 			"Mat":          []float32{1, 0, 0, 1},
 			"InsideColor":  []float32{float32(0x80) / 0xff, 0, 0, float32(0x80) / 0xff},
 			"OutsideSides": 6,
+			// In the device's cells, not those the uniforms give CellSize.
+			"Tab": []float32{10, 0, 30, 40},
 		}, got)
 	})
 	t.Run("a palette without cell backgrounds resolves them as colours", func(t *testing.T) {
@@ -114,6 +120,7 @@ func TestUniformsValues(t *testing.T) {
 		{name: "too many values", u: gshader.Uniforms{"Progress": [2]float32{}}, wantErr: "a float takes 1 values, got 2"},
 		{name: "colour for a vec2", u: gshader.Uniforms{"Resolution": term.ColorRed}, wantErr: "a vec2 cannot be set to a colour"},
 		{name: "cell background for a vec2", u: gshader.Uniforms{"Resolution": gshader.CellBackground(term.ColorRed)}, wantErr: "a vec2 cannot be set to a colour"},
+		{name: "cell rect for a vec2", u: gshader.Uniforms{"Resolution": gshader.CellRect(image.Rect(0, 0, 1, 1))}, wantErr: "a vec2 cannot be set to a rectangle, only a vec4 can"},
 		{name: "float for an int", u: gshader.Uniforms{"Count": float32(1)}, wantErr: "a int cannot be set to a float32"},
 		{name: "unsupported value", u: gshader.Uniforms{"Tint": "red"}, wantErr: "a vec4 cannot be set to a string"},
 	} {
@@ -169,7 +176,7 @@ func TestParseUniform(t *testing.T) {
 func TestSetByRune(t *testing.T) {
 	for _, name := range []string{
 		gshader.UniformFrame, gshader.UniformTotal, gshader.UniformProgress, gshader.UniformResolution,
-		gshader.UniformCellSize, gshader.UniformInsideColor, gshader.UniformOutsideSides,
+		gshader.UniformCellSize, gshader.UniformInsideColor, gshader.UniformOutsideSides, gshader.UniformTab,
 	} {
 		assert.True(t, gshader.SetByRune(name), name)
 	}

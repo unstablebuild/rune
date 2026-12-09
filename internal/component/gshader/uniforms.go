@@ -18,6 +18,7 @@ package gshader
 
 import (
 	"fmt"
+	"image"
 	"image/color"
 	"maps"
 	"slices"
@@ -30,14 +31,19 @@ import (
 // Uniforms are the values of a program's uniforms by name. A value is a
 // float32, float64, int, [2]float32, [3]float32, [4]float32, []float32,
 // term.Color or CellBackground, which the device resolves to a
-// premultiplied vec4 so that palette colours follow the theme. Values for
-// names the program does not declare are ignored.
+// premultiplied vec4 so that palette colours follow the theme, or
+// CellRect. Values for names the program does not declare are ignored.
 type Uniforms map[string]any
 
 // CellBackground is the colour of a uniform that the device resolves as
 // the window paints the background of a cell in it: translucent with the
 // window, where a term.Color other than term.ColorDefault is opaque.
 type CellBackground term.Color
+
+// CellRect is a rectangle in cells of a vec4 uniform, which the device
+// resolves to its corners in pixels, at its own cell size: min x, min y,
+// max x and max y.
+type CellRect image.Rectangle
 
 // The built-in uniforms. FromProgram sets Frame, Total and Progress. The
 // device sets the others a program declares and its Uniforms leave unset:
@@ -50,7 +56,8 @@ type CellBackground term.Color
 // combined as the bits 1 for top, 2 for right, 4 for bottom and 8 for
 // left. Focused, Selected, Hovered and Pressed are the state of what a
 // shader image is drawn for, 1 in that state and 0 otherwise, which the
-// configuration sets on the image of each state.
+// configuration sets on the image of each state. Tab is where the tab
+// that a run of Regions is for lies in the node being run, as a CellRect.
 const (
 	UniformFrame        = "Frame"
 	UniformTotal        = "Total"
@@ -66,6 +73,7 @@ const (
 	UniformSelected     = "Selected"
 	UniformHovered      = "Hovered"
 	UniformPressed      = "Pressed"
+	UniformTab          = "Tab"
 )
 
 // builtinUniformTypes are the Kage types the built-in uniforms must be
@@ -85,6 +93,7 @@ var builtinUniformTypes = map[string]string{
 	UniformSelected:     "float",
 	UniformHovered:      "float",
 	UniformPressed:      "float",
+	UniformTab:          "vec4",
 }
 
 // BuiltinUniformType returns the Kage type the built-in uniform name must
@@ -100,7 +109,7 @@ func BuiltinUniformType(name string) (string, bool) {
 func SetByRune(name string) bool {
 	switch name {
 	case UniformFrame, UniformTotal, UniformProgress, UniformResolution,
-		UniformCellSize, UniformInsideColor, UniformOutsideSides:
+		UniformCellSize, UniformInsideColor, UniformOutsideSides, UniformTab:
 		return true
 	}
 	return false
@@ -174,7 +183,7 @@ func uniformValueEqual(a, b any) bool {
 	case []float32:
 		b, ok := b.([]float32)
 		return ok && slices.Equal(a, b)
-	case float32, float64, int, [2]float32, [3]float32, [4]float32, term.Color, CellBackground:
+	case float32, float64, int, [2]float32, [3]float32, [4]float32, term.Color, CellBackground, CellRect:
 		return a == b
 	default:
 		return false
@@ -195,7 +204,7 @@ func (u Uniforms) Values(p *Program, d Defaults, palette Palette) (map[string]an
 				continue
 			}
 		}
-		value, err := uniformValue(typ, v, palette)
+		value, err := uniformValue(typ, v, d.CellSize, palette)
 		if err != nil {
 			return nil, fmt.Errorf("%s: uniform %s: %w", p.Name(), name, err)
 		}
@@ -225,8 +234,9 @@ func premultiplied(c color.RGBA) [4]float32 {
 	}
 }
 
-// uniformValue converts v for a uniform of Kage type typ.
-func uniformValue(typ string, v any, palette Palette) (any, error) {
+// uniformValue converts v for a uniform of Kage type typ, on cells of
+// cell pixels.
+func uniformValue(typ string, v any, cell [2]float32, palette Palette) (any, error) {
 	n, isInt, ok := kageComponents(typ)
 	if !ok {
 		return nil, fmt.Errorf("unsupported type %s", typ)
@@ -270,6 +280,14 @@ func uniformValue(typ string, v any, palette Palette) (any, error) {
 		}
 		c := premultiplied(resolve(term.Color(v)))
 		floats = c[:]
+	case CellRect:
+		if typ != "vec4" {
+			return nil, fmt.Errorf("a %s cannot be set to a rectangle, only a vec4 can", typ)
+		}
+		floats = []float32{
+			float32(v.Min.X) * cell[0], float32(v.Min.Y) * cell[1],
+			float32(v.Max.X) * cell[0], float32(v.Max.Y) * cell[1],
+		}
 	default:
 		return nil, fmt.Errorf("a %s cannot be set to a %T", typ, v)
 	}

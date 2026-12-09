@@ -28,8 +28,9 @@ import (
 // load: the loading-workspace animation over the default background.
 type loadingCover struct {
 	background coverBackground
-	loading    shader.Shader
-	anim       *shader.Component
+	// loading is the cell shader anim plays, nil for a Kage program.
+	loading shader.Shader
+	anim    animation
 	// shown is set once the cover is drawn, so that it was on screen.
 	shown bool
 }
@@ -39,15 +40,8 @@ type loadingCover struct {
 func newLoadingCover(
 	interrupter term.Interrupter, defAttr term.Attributes, cfg loadingShaderConfig,
 ) *loadingCover {
-	c := &loadingCover{
-		background: coverBackground{defAttr: defAttr},
-		loading:    cfg.shader(defAttr),
-	}
-	duration := cfg.duration
-	if duration <= 0 {
-		duration = defaultLoadingShaderDuration
-	}
-	c.anim = shader.New(&c.background, c.loading, interrupter, cfg.fps, duration)
+	c := &loadingCover{background: coverBackground{defAttr: defAttr}}
+	c.anim, c.loading = cfg.play(&c.background, interrupter, defAttr)
 	return c
 }
 

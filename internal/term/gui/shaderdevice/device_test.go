@@ -342,6 +342,50 @@ func TestDeviceKeepsACopyOfTheSnapshot(t *testing.T) {
 	assert.Equal(t, 2, d.stats.sources, "a writer reusing its cells changes them under the device")
 }
 
+func TestDeviceRendersKeptCellsOncePerID(t *testing.T) {
+	type rendering struct {
+		ch     rune
+		bounds image.Rectangle
+	}
+	var rendered []rendering
+	d := New(func(dst *ebiten.Image, cells [][]term.Cell, _ []term.Image) {
+		rendered = append(rendered, rendering{cells[0][0].Ch, dst.Bounds()})
+	})
+	t.Cleanup(d.Close)
+	kept := &gshader.Snapshot{Cells: [][]term.Cell{{{Ch: 'k'}, {Ch: 'k'}, {Ch: 'k'}}}}
+	id := term.NewImageID()
+	tree := func(progress float32) gshader.Node {
+		return gshader.Run(blend, gshader.Uniforms{"Progress": progress}, gshader.Source(), gshader.Cells(kept, id))
+	}
+	live := &gshader.Snapshot{Cells: [][]term.Cell{{{Ch: 'l'}, {Ch: 'l'}}, {{Ch: 'l'}, {Ch: 'l'}}}}
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(0))
+		require.NoError(t, err)
+		_, err = d.Render(1, image.Pt(2, 2), live, tree(0.5))
+		require.NoError(t, err)
+	})
+	source, keptCells := rendering{'l', image.Rect(0, 0, 20, 40)}, rendering{'k', image.Rect(0, 0, 30, 20)}
+	assert.Equal(t, []rendering{source, keptCells, source}, rendered,
+		"the source at the size of the area every render, the kept cells at their own once")
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(1))
+		require.NoError(t, err)
+	})
+	assert.Equal(t, []rendering{source, keptCells, source, source}, rendered, "nor again in later draws")
+	require.Len(t, d.kept, 1)
+
+	d.Invalidate()
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(1))
+		require.NoError(t, err)
+	})
+	assert.Equal(t, []rendering{source, keptCells, source, source, source, keptCells}, rendered,
+		"until the theme changes")
+
+	frame(t, d, px, black, func() {})
+	assert.Empty(t, d.kept, "a draw that does not use them frees them")
+}
+
 func TestDeviceRenderOutsideADraw(t *testing.T) {
 	d := newDevice(t)
 	_, err := d.Render(1, area, nil, gshader.Source())

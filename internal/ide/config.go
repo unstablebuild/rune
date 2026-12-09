@@ -18,6 +18,7 @@ package ide
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"errors"
@@ -1383,6 +1384,8 @@ func (c ideConfig) commandPromptShaderCfg() commandPromptShaderConfig {
 	if n, ok := c.animationsCommandPromptCycles(); ok {
 		out.cycles = n
 	}
+	out.kage, out.noRadar = c.animationsCommandPromptShader()
+	out.loop = c.animationsLoop("command_prompt")
 	return out
 }
 
@@ -1673,41 +1676,160 @@ func (c ideConfig) animationsDict(key string) (map[string]any, bool) {
 	return d, true
 }
 
-// animationsOpenWorkspaceShader returns the configured shader name
-// override for the open-workspace animation, if any. Records a soft
-// error under "animations.open_workspace.shader" when the value is
-// the wrong type or not a known shader name.
-func (c ideConfig) animationsOpenWorkspaceShader() (string, bool) {
+// The inputs that animations fill themselves, from imageSrc0, which their
+// images cannot set.
+const (
+	// loadingWorkspaceInputs is the screen.
+	loadingWorkspaceInputs = 1
+	// openWorkspaceInputs are the workspace and the screen it takes over.
+	openWorkspaceInputs = 2
+	// screensaverInputs is the screen.
+	screensaverInputs = 1
+	// activeTabInputs is the label of a tab.
+	activeTabInputs = 1
+	// commandPromptInputs is the command prompt.
+	commandPromptInputs = 1
+)
+
+// animationsOpenWorkspaceShader returns the shader that
+// animations.open_workspace sets, if any, which reads the workspace as
+// imageSrc0 and the screen it takes over as imageSrc1.
+func (c ideConfig) animationsOpenWorkspaceShader() (animationShaderSpec, bool) {
 	d, ok := c.animationsDict("open_workspace")
 	if !ok {
-		return "", false
+		return animationShaderSpec{}, false
 	}
-	v, ok := d["shader"]
-	if !ok {
-		return "", false
-	}
-	name, ok := v.(string)
-	if !ok {
-		c.errors["animations.open_workspace.shader"] = fmt.Errorf(
-			"expected string, got %T", v)
-		return "", false
-	}
-	if name == "" {
-		return "", false
-	}
-	if !slices.Contains(namedShaderNames(), name) {
-		c.errors["animations.open_workspace.shader"] = fmt.Errorf(
-			"unknown shader %q", name)
-		return "", false
-	}
-	return name, true
+	return c.animationShader(config.MapConfig(d), "animations.open_workspace", openWorkspaceInputs, namedShaderNames())
 }
 
-// animationsOpenWorkspaceDuration returns the configured duration
-// override for the open-workspace animation, if any. Accepts any Go
-// duration string. Records a soft error on type/parse failure.
-func (c ideConfig) animationsOpenWorkspaceDuration() (time.Duration, bool) {
-	d, ok := c.animationsDict("open_workspace")
+// animationsLoadingWorkspaceShader returns the shader that
+// animations.loading_workspace sets, if any, which reads the screen as
+// imageSrc0.
+func (c ideConfig) animationsLoadingWorkspaceShader() (animationShaderSpec, bool) {
+	d, ok := c.animationsDict("loading_workspace")
+	if !ok {
+		return animationShaderSpec{}, false
+	}
+	return c.animationShader(config.MapConfig(d), "animations.loading_workspace", loadingWorkspaceInputs, namedShaderNames())
+}
+
+// animationsCommandPromptShader returns the Kage program that
+// animations.command_prompt sets under shader, if any, which reads the
+// prompt as imageSrc0, and whether its fallback is false, for no radar.
+func (c ideConfig) animationsCommandPromptShader() (*kageAnimation, bool) {
+	d, ok := c.animationsDict("command_prompt")
+	if !ok {
+		return nil, false
+	}
+	spec, ok := c.animationShader(config.MapConfig(d), "animations.command_prompt", commandPromptInputs, nil)
+	if !ok {
+		return nil, false
+	}
+	return spec.kage, spec.noFallback
+}
+
+// animationShader reads the shader that the section of an animation at
+// errKey sets under shader, as animationShaderNamed reads it. It reports
+// false when the section sets none, or one that is invalid, which it
+// records.
+func (c ideConfig) animationShader(
+	section config.Config, errKey string, reserved int, cells []string,
+) (animationShaderSpec, bool) {
+	name, err := section.GetString("shader")
+	if err == config.ErrNotFound || err == nil && name == "" {
+		return animationShaderSpec{}, false
+	}
+	if err == nil {
+		var spec animationShaderSpec
+		if spec, err = c.animationShaderNamed(name, section, errKey, reserved, cells); err == nil {
+			return spec, true
+		}
+	} else if len(cells) == 0 {
+		err = errors.New("expected the path of a .kage file")
+	} else {
+		err = errors.New("expected a cell shader by name or the path of a .kage file")
+	}
+	c.errors[errKey+".shader"] = err
+	return animationShaderSpec{}, false
+}
+
+// animationShaderNamed returns the shader name names: one of cells, the
+// cell shaders the animation takes, or a .kage file, which reads the
+// images that the images of section, at errKey, set from
+// imageSrc<reserved> on, the inputs before being the animation's own,
+// takes the uniforms its uniforms set, and plays in the GUI alone, the
+// cell shader its fallback names, or none for false, playing in its place
+// elsewhere. It records the errors of those keys.
+func (c ideConfig) animationShaderNamed(
+	name string, section config.Config, errKey string, reserved int, cells []string,
+) (animationShaderSpec, error) {
+	path, isFile, err := wallpaperShaderFile(name)
+	if err != nil {
+		return animationShaderSpec{}, err
+	}
+	if !isFile {
+		if len(cells) == 0 {
+			return animationShaderSpec{}, fmt.Errorf("expected the path of a .kage file, got %q", name)
+		}
+		if !slices.Contains(cells, name) {
+			return animationShaderSpec{}, fmt.Errorf(
+				"unknown shader %q, expected one of %s or the path of a .kage file",
+				name, strings.Join(cells, ", "))
+		}
+		section.Iterate(func(key string, _ any) {
+			switch key {
+			case "uniforms", "images", "fallback":
+				c.errors[errKey+"."+key] = fmt.Errorf("only a .kage shader takes %s", key)
+			}
+		})
+		return animationShaderSpec{name: name}, nil
+	}
+	program, err := shaderProgramFile(path)
+	if err != nil {
+		return animationShaderSpec{}, err
+	}
+	uniforms := gshader.Uniforms{}
+	c.shaderUniforms(section, errKey, program, uniforms)
+	srcs, _ := c.shaderImages(section, errKey, program, reserved)
+	spec := animationShaderSpec{kage: &kageAnimation{
+		program:  program,
+		uniforms: uniforms,
+		images:   shaderResources(srcs[:], program, reserved),
+		onError:  c.shaderErrors(errKey),
+	}}
+	spec.fallback, spec.noFallback = c.animationFallback(section, errKey, cells)
+	return spec, nil
+}
+
+// animationFallback returns the cell shader, one of cells, that the
+// fallback of the section at errKey names, empty for the animation's own,
+// and whether it is false, for none. Without cells, the animation falls
+// back to its own or to none alone.
+func (c ideConfig) animationFallback(section config.Config, errKey string, cells []string) (string, bool) {
+	if on, err := section.GetBool("fallback"); err == nil {
+		return "", !on
+	}
+	name, err := section.GetString("fallback")
+	switch {
+	case err == config.ErrNotFound:
+	case len(cells) == 0:
+		c.errors[errKey+".fallback"] = errors.New("expected false, for no fallback")
+	case err != nil:
+		c.errors[errKey+".fallback"] = errors.New("expected a cell shader by name, or false for none")
+	case !slices.Contains(cells, name):
+		c.errors[errKey+".fallback"] = fmt.Errorf(
+			"unknown cell shader %q, expected one of %s", name, strings.Join(cells, ", "))
+	default:
+		return name, false
+	}
+	return "", false
+}
+
+// animationsDuration returns the duration that animations.<key> sets, if
+// any. Accepts any Go duration string. Records a soft error on type/parse
+// failure.
+func (c ideConfig) animationsDuration(key string) (time.Duration, bool) {
+	d, ok := c.animationsDict(key)
 	if !ok {
 		return 0, false
 	}
@@ -1717,13 +1839,13 @@ func (c ideConfig) animationsOpenWorkspaceDuration() (time.Duration, bool) {
 	}
 	s, ok := v.(string)
 	if !ok {
-		c.errors["animations.open_workspace.duration"] = fmt.Errorf(
+		c.errors["animations."+key+".duration"] = fmt.Errorf(
 			"expected duration string, got %T", v)
 		return 0, false
 	}
 	dur, err := time.ParseDuration(s)
 	if err != nil {
-		c.errors["animations.open_workspace.duration"] = err
+		c.errors["animations."+key+".duration"] = err
 		return 0, false
 	}
 	return dur, true
@@ -1731,11 +1853,12 @@ func (c ideConfig) animationsOpenWorkspaceDuration() (time.Duration, bool) {
 
 // screensaver returns the screensaver configured under
 // animations.screensaver, which has no shaders when it is disabled.
-// shaders is a list of names, or a single name standing for a list of
-// one. Shaders that are unknown or not strings are recorded as soft
-// errors and skipped, and an idle_timeout, duration, fps or time_shader
-// that is malformed, not positive or unknown is recorded and falls back
-// to its default.
+// shaders is a list of shaders, each a cell shader by name, the path of a
+// .kage file or a section with its shader as an animation takes it, or a
+// single one standing for a list of one. Shaders that are invalid are
+// recorded as soft errors and skipped, and an idle_timeout, duration, fps
+// or time_shader that is malformed, not positive or unknown is recorded
+// and falls back to its default.
 func (c ideConfig) screensaver() screensaverConfig {
 	ret := screensaverConfig{
 		idleTimeout: defaultScreensaverIdleTimeout,
@@ -1801,28 +1924,38 @@ func (c ideConfig) screensaver() screensaverConfig {
 		return ret
 	}
 	if err != nil {
-		name, serr := cfg.GetString("shaders")
-		if serr != nil {
-			c.errors[prefix+"shaders"] = fmt.Errorf("expected a shader name or a list of them: %w", err)
+		switch one := d["shaders"].(type) {
+		case string, map[string]any:
+			vals = []any{one}
+		default:
+			c.errors[prefix+"shaders"] = fmt.Errorf("expected a shader or a list of them: %w", err)
 			return ret
 		}
-		vals = []any{name}
 	}
-	names := namedShaderNames()
 	var errs error
 	for i, v := range vals {
-		name, ok := v.(string)
-		if !ok {
-			errs = multierr.Append(errs, fmt.Errorf("shaders[%d]: expected string, got %T", i, v))
+		var name string
+		section := config.MapConfig(map[string]any{})
+		switch v := v.(type) {
+		case string:
+			name = v
+		case map[string]any:
+			section = config.MapConfig(v)
+			if name, err = section.GetString("shader"); err != nil {
+				errs = multierr.Append(errs, fmt.Errorf("shaders[%d].shader: expected a shader", i))
+				continue
+			}
+		default:
+			errs = multierr.Append(errs, fmt.Errorf("shaders[%d]: expected a shader or a section, got %T", i, v))
 			continue
 		}
-		if !slices.Contains(names, name) {
-			errs = multierr.Append(errs, fmt.Errorf(
-				"shaders[%d]: unknown shader %q, expected one of %s",
-				i, name, strings.Join(names, ", ")))
+		spec, err := c.animationShaderNamed(
+			name, section, fmt.Sprintf("%sshaders[%d]", prefix, i), screensaverInputs, namedShaderNames())
+		if err != nil {
+			errs = multierr.Append(errs, fmt.Errorf("shaders[%d]: %w", i, err))
 			continue
 		}
-		ret.shaders = append(ret.shaders, name)
+		ret.shaders = append(ret.shaders, spec)
 	}
 	if errs != nil {
 		c.errors[prefix+"shaders"] = errs
@@ -1842,36 +1975,47 @@ const (
 	defaultActiveTabShader = "pulse"
 )
 
-// animationsActiveTabShader returns the continuous effect configured
-// under animations.<key>, one of animActiveContentTab or
-// animActiveWorkspaceTab. It returns "" when the animation is disabled.
-// An unknown name is recorded as a soft error and falls back to the
-// default.
-func (c ideConfig) animationsActiveTabShader(key string) string {
+// activeTabShader is what runs over the labels of active tabs: the cell
+// effect name names from shaderloop.Names, and kage, a Kage program that
+// runs in its place where it can. name is empty for no effect.
+type activeTabShader struct {
+	name string
+	kage *kageAnimation
+}
+
+// kageShader returns the shader of s's Kage program, which reads a label
+// as imageSrc0, and what reports its errors, nil without one.
+func (s activeTabShader) kageShader() (gshader.Shader, func(error)) {
+	if s.kage == nil {
+		return nil, nil
+	}
+	return s.kage.shader(), s.kage.onError
+}
+
+// animationsActiveTabShader returns what runs over active tabs as
+// animations.<key> sets it, where key is animActiveContentTab or
+// animActiveWorkspaceTab: nothing when the animation is disabled. An
+// unknown shader is recorded as a soft error and falls back to the
+// default effect, which also plays in place of a Kage program unless its
+// fallback names another effect or is false.
+func (c ideConfig) animationsActiveTabShader(key string) activeTabShader {
 	if !c.animationsBool(key) {
-		return ""
+		return activeTabShader{}
 	}
 	d, ok := c.animationsDict(key)
 	if !ok {
-		return defaultActiveTabShader
+		return activeTabShader{name: defaultActiveTabShader}
 	}
-	name, err := config.MapConfig(d).GetString("shader")
-	if err != nil {
-		if err != config.ErrNotFound {
-			c.errors["animations."+key+".shader"] = err
-		}
-		return defaultActiveTabShader
+	spec, ok := c.animationShader(config.MapConfig(d), "animations."+key, activeTabInputs, shaderloop.Names())
+	switch {
+	case !ok:
+		return activeTabShader{name: defaultActiveTabShader}
+	case spec.kage == nil:
+		return activeTabShader{name: spec.name}
+	case spec.noFallback:
+		return activeTabShader{kage: spec.kage}
 	}
-	if name == "" {
-		return defaultActiveTabShader
-	}
-	if !slices.Contains(shaderloop.Names(), name) {
-		c.errors["animations."+key+".shader"] = fmt.Errorf(
-			"unknown shader %q, expected one of %s",
-			name, strings.Join(shaderloop.Names(), ", "))
-		return defaultActiveTabShader
-	}
-	return name
+	return activeTabShader{name: cmp.Or(spec.fallback, defaultActiveTabShader), kage: spec.kage}
 }
 
 // animationsActiveTabFPS returns the cadence of the effect configured
@@ -1896,9 +2040,36 @@ func (c ideConfig) animationsActiveTabFPS(key string) int {
 	return fps
 }
 
-// animationsActiveTabLoop returns how long one visual loop of the
-// effect configured under animations.<key> lasts.
-func (c ideConfig) animationsActiveTabLoop(key string) time.Duration {
+// defaultActiveTabOutset is how many cells past a working tab its Kage
+// shader reaches unless animations.<key>.outset sets another.
+const defaultActiveTabOutset = 1
+
+// animationsActiveTabOutset returns how many cells past each working tab
+// the Kage shader configured under animations.<key> reaches.
+func (c ideConfig) animationsActiveTabOutset(key string) int {
+	d, ok := c.animationsDict(key)
+	if !ok {
+		return defaultActiveTabOutset
+	}
+	outset, err := config.MapConfig(d).GetInt("outset")
+	if err != nil {
+		if err != config.ErrNotFound {
+			c.errors["animations."+key+".outset"] = err
+		}
+		return defaultActiveTabOutset
+	}
+	if outset < 0 {
+		c.errors["animations."+key+".outset"] = fmt.Errorf(
+			"expected a non-negative integer, got %d", outset)
+		return defaultActiveTabOutset
+	}
+	return outset
+}
+
+// animationsLoop returns how long one visual loop of the continuous
+// effect configured under animations.<key> lasts, shaderloop.DefaultLoop
+// unless its loop sets another.
+func (c ideConfig) animationsLoop(key string) time.Duration {
 	d, ok := c.animationsDict(key)
 	if !ok {
 		return shaderloop.DefaultLoop
@@ -5643,7 +5814,7 @@ func (c ideConfig) wallpaperShader(
 	gcfg.Key = term.NewImageID()
 	gcfg.Start = time.Now()
 	gcfg.Interrupter = tickInterrupter(c.scheduleNextTick)
-	gcfg.OnError = c.wallpaperShaderErrors(errKey)
+	gcfg.OnError = c.shaderErrors(errKey)
 	sh := gshader.Generator(program, uniforms, c.wallpaperShaderInputs(section, errKey, program, picture)...)
 	return browser.Wallpaper{
 		NewComponent: func() browser.ComponentCloser {
@@ -5662,24 +5833,37 @@ func (c ideConfig) wallpaperShader(
 func (c ideConfig) wallpaperShaderInputs(
 	section config.Config, errKey string, program *gshader.Program, picture image.Image,
 ) []gshader.Node {
-	srcs := [gshader.MaxInputs]image.Image{picture}
+	srcs, set := c.shaderImages(section, errKey, program, 0)
+	if !set[0] {
+		srcs[0] = picture
+	}
+	return shaderResources(srcs[:], program, 0)
+}
+
+// shaderImages returns the images that the images map of the section at
+// errKey sets by input, for the inputs program reads from imageSrc<from>
+// on, and which of them it sets. An input set to "" or to an image that
+// does not open has no pixels.
+func (c ideConfig) shaderImages(
+	section config.Config, errKey string, program *gshader.Program, from int,
+) (srcs [gshader.MaxInputs]image.Image, set [gshader.MaxInputs]bool) {
 	paths, err := section.GetMap("images")
 	if err != nil && err != config.ErrNotFound {
-		c.errors[errKey+".images"] = fmt.Errorf("must map imageSrc0 to imageSrc%d to the paths of images",
-			gshader.MaxInputs-1)
+		c.errors[errKey+".images"] = fmt.Errorf("must map imageSrc%d to imageSrc%d to the paths of images",
+			from, gshader.MaxInputs-1)
 	}
 	for name, raw := range paths {
 		key := errKey + ".images." + name
 		i, ok := wallpaperShaderInput(name)
-		if !ok {
-			c.errors[key] = fmt.Errorf("is not one of imageSrc0 to imageSrc%d", gshader.MaxInputs-1)
+		if !ok || i < from {
+			c.errors[key] = fmt.Errorf("is not one of imageSrc%d to imageSrc%d", from, gshader.MaxInputs-1)
 			continue
 		}
 		if !program.Reads(i) {
 			c.errors[key] = fmt.Errorf("%s does not read %s", program.Name(), name)
 			continue
 		}
-		srcs[i] = nil
+		set[i] = true
 		path, ok := raw.(string)
 		if !ok {
 			c.errors[key] = errors.New("must be the path of an image")
@@ -5693,16 +5877,25 @@ func (c ideConfig) wallpaperShaderInputs(
 			c.errors[key] = err
 		}
 	}
+	return srcs, set
+}
+
+// shaderResources returns srcs, from the input from up to the last one
+// program reads, as resources. A nil image has no pixels.
+func shaderResources(srcs []image.Image, program *gshader.Program, from int) []gshader.Node {
 	last := -1
 	for i := range srcs {
 		if program.Reads(i) {
 			last = i
 		}
 	}
-	inputs := make([]gshader.Node, last+1)
+	if last < from {
+		return nil
+	}
+	inputs := make([]gshader.Node, last+1-from)
 	for i := range inputs {
 		// Shared by every window, so the GPU keeps one copy of the pixels.
-		inputs[i] = gshader.Resource(srcs[i], term.NewImageID(), 1)
+		inputs[i] = gshader.Resource(srcs[from+i], term.NewImageID(), 1)
 	}
 	return inputs
 }
@@ -5840,15 +6033,20 @@ func wallpaperShaderProgram(name string) (*gshader.Program, gshader.Uniforms, er
 		}
 		return b.Program, b.Uniforms, nil
 	}
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read shader: %w", err)
-	}
-	program, err := gshader.NewProgram(filepath.Base(path), src)
+	program, err := shaderProgramFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
 	return program, gshader.Uniforms{}, nil
+}
+
+// shaderProgramFile returns the program of the .kage file at path.
+func shaderProgramFile(path string) (*gshader.Program, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read shader: %w", err)
+	}
+	return gshader.NewProgram(filepath.Base(path), src)
 }
 
 // wallpaperShaderConfig returns how the section of the workspace key errKey
@@ -5893,7 +6091,7 @@ func (c ideConfig) wallpaperShaderConfig(
 	} else if err != config.ErrNotFound {
 		c.errors[errKey+".under_frame"] = err
 	}
-	c.wallpaperShaderUniforms(section, errKey, program, uniforms)
+	c.shaderUniforms(section, errKey, program, uniforms)
 	return gcfg
 }
 
@@ -5913,11 +6111,10 @@ func (c ideConfig) wallpaperShaderSeed(section config.Config, errKey string) (fl
 	return float32(seed), true
 }
 
-// wallpaperShaderUniforms sets in uniforms the values that the uniforms map
-// of the section of the workspace key errKey sets: numbers, lists of
-// numbers, and colours for vec4 uniforms, each checked against the type
-// program declares.
-func (c ideConfig) wallpaperShaderUniforms(
+// shaderUniforms sets in uniforms the values that the uniforms map of the
+// section at errKey sets: numbers, lists of numbers, and colours for vec4
+// uniforms, each checked against the type program declares.
+func (c ideConfig) shaderUniforms(
 	section config.Config, errKey string, program *gshader.Program, uniforms gshader.Uniforms,
 ) {
 	values, err := section.GetMap("uniforms")
@@ -5992,10 +6189,10 @@ func configUniform(typ string, raw any) (any, error) {
 	return float32(f), nil
 }
 
-// wallpaperShaderErrors returns what reports the errors of the shader of
-// the workspace key errKey as it runs: each once, to the log and the user,
-// however many windows show it.
-func (c ideConfig) wallpaperShaderErrors(errKey string) func(error) {
+// shaderErrors returns what reports the errors of the shader of the key
+// errKey as it runs: each once, to the log and the user, however many
+// windows show it.
+func (c ideConfig) shaderErrors(errKey string) func(error) {
 	var mu sync.Mutex
 	reported := map[string]bool{}
 	notify := c.notifyError
@@ -6008,7 +6205,7 @@ func (c ideConfig) wallpaperShaderErrors(errKey string) func(error) {
 			return
 		}
 		err = fmt.Errorf("%s: %w", errKey, err)
-		log.WithError(err).Warn("wallpaper shader")
+		log.WithError(err).Warn("shader")
 		if notify != nil {
 			notify(err)
 		}

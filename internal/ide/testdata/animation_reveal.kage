@@ -1,0 +1,19 @@
+//kage:unit pixels
+
+package main
+
+var Progress float
+var Softness float
+var Edge vec4
+
+// Dissolves the screen taken over, imageSrc1, into the workspace,
+// imageSrc0, block by block, lighting each block's edge with Edge, and
+// lays imageSrc2 over both as the dissolve passes.
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	n := fract(sin(dot(floor(dstPos.xy/4), vec2(12.9898, 78.233))) * 43758.5453)
+	reveal := smoothstep(n-Softness, n, Progress)
+	glow := Edge * (reveal * (1 - reveal) * 4)
+	under := mix(imageSrc1At(srcPos), imageSrc0At(srcPos), reveal)
+	over := imageSrc2At(dstPos.xy) * (1 - abs(2*Progress-1))
+	return over + (under+glow)*(1-over.a)
+}

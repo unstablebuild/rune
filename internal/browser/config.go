@@ -30,6 +30,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/sounds"
@@ -393,6 +394,14 @@ type Config struct {
 	ActiveTabShaderFPS    int
 	ActiveTabShaderLoop   time.Duration
 	ActiveTabShaderParams shaderloop.Params
+	// ActiveTabKage, when set, runs over those tabs in place of
+	// ActiveTabShader, which plays instead where it cannot run, as
+	// thandler.ShadedTabsConfig.Kage does, reaching ActiveTabKageOutset
+	// cells past them as its Outset does. ActiveTabKageOnError reports
+	// its errors as it runs.
+	ActiveTabKage        gshader.Shader
+	ActiveTabKageOutset  int
+	ActiveTabKageOnError func(error)
 	// OnTabStatus is called whenever a tab's status changes, with the
 	// status it had before and the one it has now. A tab removed with a
 	// status reports a change to idle.

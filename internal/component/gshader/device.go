@@ -73,6 +73,22 @@ type Snapshot struct {
 	Images []term.Image
 }
 
+// crop returns the part of s inside r, which is inside s's cells, as
+// seen from r's corner.
+func (s *Snapshot) crop(r image.Rectangle) *Snapshot {
+	cells := make([][]term.Cell, 0, r.Dy())
+	for _, row := range s.Cells[r.Min.Y:r.Max.Y] {
+		cells = append(cells, row[r.Min.X:r.Max.X])
+	}
+	var images []term.Image
+	for _, img := range s.Images {
+		if img, ok := img.Clipped(r); ok {
+			images = append(images, img.Translated(term.Coordinates{X: -r.Min.X, Y: -r.Min.Y}))
+		}
+	}
+	return &Snapshot{Cells: cells, Images: images}
+}
+
 // Frame is the result of a Render, to be drawn as a term.Image with the
 // same Src, ID and Version.
 type Frame struct {

@@ -184,6 +184,9 @@ func (c *Component) Init(config Config) {
 	c.styleTabs()
 	c.shadedTabs = thandler.NewShadedTabs(&c.tabs, thandler.ShadedTabsConfig{
 		Shader:      config.ActiveTabShader,
+		Kage:        config.ActiveTabKage,
+		Outset:      config.ActiveTabKageOutset,
+		OnError:     config.ActiveTabKageOnError,
 		FPS:         config.ActiveTabShaderFPS,
 		Loop:        config.ActiveTabShaderLoop,
 		Params:      config.ActiveTabShaderParams,

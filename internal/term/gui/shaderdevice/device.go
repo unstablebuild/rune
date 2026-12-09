@@ -69,6 +69,8 @@ type Device struct {
 	targets  map[targetKey]*target
 	programs map[*gshader.Program]*program
 	pictures map[term.ImageID]*picture
+	// kept are the renderings of CellsNodes, by ID.
+	kept map[term.ImageID]*keptCells
 	// scratch are the textures nodes are evaluated into, free to acquire,
 	// by size.
 	scratch map[image.Point][]*scratchTexture
@@ -132,6 +134,13 @@ type picture struct {
 	used    bool
 }
 
+// keptCells is the rendering of a CellsNode, in the generation gen.
+type keptCells struct {
+	img  *ebiten.Image
+	gen  uint64
+	used bool
+}
+
 type scratchTexture struct {
 	img *ebiten.Image
 	// busy is set while acquired, and used once acquired since Begin.
@@ -148,6 +157,7 @@ func New(cells CellRenderer) *Device {
 		targets:  make(map[targetKey]*target),
 		programs: make(map[*gshader.Program]*program),
 		pictures: make(map[term.ImageID]*picture),
+		kept:     make(map[term.ImageID]*keptCells),
 		scratch:  make(map[image.Point][]*scratchTexture),
 	}
 }
@@ -195,6 +205,14 @@ func (d *Device) End() {
 		p.img.Deallocate()
 		delete(d.pictures, id)
 	}
+	for id, k := range d.kept {
+		if k.used {
+			k.used = false
+			continue
+		}
+		k.img.Deallocate()
+		delete(d.kept, id)
+	}
 	for size, free := range d.scratch {
 		kept := free[:0]
 		for _, s := range free {
@@ -228,6 +246,10 @@ func (d *Device) Close() {
 	for id, p := range d.pictures {
 		p.img.Deallocate()
 		delete(d.pictures, id)
+	}
+	for id, k := range d.kept {
+		k.img.Deallocate()
+		delete(d.kept, id)
 	}
 	for size, free := range d.scratch {
 		for _, s := range free {
@@ -447,6 +469,10 @@ func (d *Device) markUsed(n gshader.Node) {
 			if p, ok := d.pictures[n.ID]; ok {
 				p.used = true
 			}
+		case gshader.CellsNode:
+			if k, ok := d.kept[n.ID]; ok {
+				k.used = true
+			}
 		}
 	})
 }
@@ -502,6 +528,12 @@ func (d *Device) eval(dst *ebiten.Image, n gshader.Node, area image.Point) error
 		return d.drawPicture(dst, n)
 	case gshader.ResourceNode:
 		return errors.New("shaderdevice: a resource is only an input of a run")
+	case gshader.CellsNode:
+		tex, err := d.keptCells(n)
+		if err != nil {
+			return err
+		}
+		copyScaled(dst, dst.Bounds(), tex, tex.Bounds())
 	case gshader.RunNode:
 		return d.run(dst, n, area)
 	case gshader.CropNode:
@@ -676,6 +708,42 @@ func (d *Device) resource(r gshader.ResourceNode) (*ebiten.Image, error) {
 		d.blank = newTexture(image.Pt(1, 1))
 	}
 	return d.blank, nil
+}
+
+// keptCells returns the rendering of n's Snapshot at the size of its
+// cells, rendering it once per ID and generation.
+func (d *Device) keptCells(n gshader.CellsNode) (*ebiten.Image, error) {
+	if d.cells == nil {
+		return nil, gshader.ErrUnsupported
+	}
+	cells := n.Snapshot.Cells
+	cols := 0
+	if len(cells) > 0 {
+		cols = len(cells[0])
+	}
+	size := d.pixels(image.Pt(cols, len(cells)))
+	if err := checkSize(size); err != nil {
+		return nil, err
+	}
+	k := d.kept[n.ID]
+	if k != nil && k.gen == d.gen && k.img.Bounds().Size() == size {
+		k.used = true
+		return k.img, nil
+	}
+	if k == nil {
+		k = new(keptCells)
+		d.kept[n.ID] = k
+	} else if k.img.Bounds().Size() != size {
+		k.img.Deallocate()
+		k.img = nil
+	}
+	if k.img == nil {
+		k.img = newTexture(size)
+	}
+	d.cells(k.img, cells, n.Snapshot.Images)
+	k.gen, k.used = d.gen, true
+	d.stats.sources++
+	return k.img, nil
 }
 
 // picture returns the texture of the pixels of src, which id and version

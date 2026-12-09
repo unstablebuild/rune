@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"context"
 	"image"
 	"testing"
 	"time"
@@ -27,6 +28,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"go.uber.org/goleak"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
@@ -49,6 +52,18 @@ func drawShadedTabs(s *ShadedTabs) []term.Cell {
 	s.Draw(w)
 	return w.Cells()
 }
+
+// tabKage is a Kage that draws the tabs as they are.
+var tabKage = gshader.MustProgram("tab.kage", []byte(`//kage:unit pixels
+
+package main
+
+var Total float
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	return imageSrc0At(srcPos)
+}
+`))
 
 func TestShadedTabsRunsOnlyWhileActive(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
@@ -250,12 +265,82 @@ func TestShadedTabsHonoursConfiguredFPS(t *testing.T) {
 				Active:      func() []int { return nil },
 			})
 			require.True(t, s.SetRunning(true))
+			require.IsType(t, &shader.Component{}, s.shader)
 			assert.Equal(t,
 				int(shaderloop.Duration/(time.Second/time.Duration(tc.want))),
-				s.shader.Total())
+				s.shader.(*shader.Component).Total())
 			require.True(t, s.SetRunning(false))
 		})
 	}
+}
+
+func TestShadedTabsKage(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	newKage := func(effect string) *ShadedTabs {
+		return newTestShadedTabs(ShadedTabsConfig{
+			Shader: effect,
+			Kage:   gshader.FromProgram(tabKage, nil),
+			FPS:    10,
+			Loop:   2 * time.Second,
+			Params: shaderloop.Params{
+				Pulse: shaderloop.PulseParams{Color: term.NewRGBColor(0, 255, 0), Intensity: 1},
+			},
+			DefAttr:     term.Attributes{Fg: term.NewRGBColor(0, 0, 0)},
+			Interrupter: term.NopInterrupter(),
+			Active:      func() []int { return []int{1} },
+		})
+	}
+
+	t.Run("runs over each active tab a loop at a time", func(t *testing.T) {
+		s := newKage("pulse")
+		require.True(t, s.SetRunning(true))
+		defer s.SetRunning(false)
+		dev := &gshadertest.Device{}
+		w := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+		s.Draw(w)
+
+		require.Len(t, dev.Calls, 1)
+		var crops []image.Rectangle
+		var run gshader.RunNode
+		gshader.Walk(dev.Calls[0].Node, func(n gshader.Node) {
+			switch n := n.(type) {
+			case gshader.CropNode:
+				crops = append(crops, n.Rect)
+			case gshader.RunNode:
+				run = n
+			}
+		})
+		// beta sits at [9, 15), its icon included.
+		assert.Equal(t, []image.Rectangle{image.Rect(9, 0, 15, 1)}, crops)
+		assert.Equal(t, gshader.CellRect(image.Rect(0, 0, 6, 1)), run.Uniforms[gshader.UniformTab])
+		assert.Equal(t, float32(20), run.Uniforms[gshader.UniformTotal], "a run lasts the loop")
+		require.Len(t, w.Images, 1)
+		assert.Equal(t, 'b', w.Cells[term.Coordinates{X: 11}].Ch, "the labels draw under the picture")
+	})
+
+	t.Run("plays the effect where it cannot run", func(t *testing.T) {
+		s := newKage("pulse")
+		plain := drawShadedTabs(s)
+		require.True(t, s.SetRunning(true))
+		defer s.SetRunning(false)
+		painted := false
+		for deadline := time.Now().Add(5 * time.Second); !painted && time.Now().Before(deadline); {
+			cells := drawShadedTabs(s)
+			for x := 11; x < 15; x++ {
+				painted = painted || cells[x].Fg != plain[x].Fg
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		require.True(t, painted, "the effect never painted the active tab's name")
+	})
+
+	t.Run("without an effect leaves the labels as they are where it cannot run", func(t *testing.T) {
+		s := newKage("")
+		plain := drawShadedTabs(s)
+		require.True(t, s.SetRunning(true))
+		defer s.SetRunning(false)
+		assert.Equal(t, plain, drawShadedTabs(s))
+	})
 }
 
 func TestShadedTabsActiveRects(t *testing.T) {
@@ -281,6 +366,53 @@ func TestShadedTabsActiveRects(t *testing.T) {
 	assert.Equal(t, []shader.Rect{
 		{Offset: term.Coordinates{X: 2}, Width: 4, Height: 1},
 	}, s.activeRects(), "geometry follows the layout")
+}
+
+func TestShadedTabsActiveRegions(t *testing.T) {
+	// alpha sits at [0, 7) and beta at [9, 15), past two cells between,
+	// in a bar that keeps no room at its ends.
+	alpha, beta := image.Rect(0, 0, 7, 1), image.Rect(9, 0, 15, 1)
+	// at moves a tab as the room the bar keeps at its ends does.
+	at := func(r image.Rectangle, x int) image.Rectangle { return r.Add(image.Pt(x, 0)) }
+	tests := []struct {
+		name   string
+		active []int
+		outset int
+		want   []gshader.Region
+	}{
+		{name: "the tab alone", active: []int{1}, want: []gshader.Region{{Rect: beta, Tab: beta}}},
+		{
+			name: "and the cells around it, which the bar keeps room for", active: []int{0, 1}, outset: 1,
+			want: []gshader.Region{
+				{Rect: image.Rect(0, 0, 9, 1), Tab: at(alpha, 1)},
+				{Rect: image.Rect(9, 0, 17, 1), Tab: at(beta, 1)},
+			},
+		},
+		{
+			name: "up to half way to the next active tab", active: []int{1, 0}, outset: 2,
+			want: []gshader.Region{
+				{Rect: image.Rect(0, 0, 10, 1), Tab: at(alpha, 2)},
+				{Rect: image.Rect(10, 0, 19, 1), Tab: at(beta, 2)},
+			},
+		},
+		{
+			// beta shrinks to fit the room kept at both ends.
+			name: "at the right end of the bar", active: []int{1}, outset: 3,
+			want: []gshader.Region{{Rect: image.Rect(9, 0, 20, 1), Tab: image.Rect(12, 0, 17, 1)}},
+		},
+		{name: "indices outside the layout are skipped", active: []int{7, 1}, want: []gshader.Region{{Rect: beta, Tab: beta}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestShadedTabs(ShadedTabsConfig{
+				Kage:   gshader.FromProgram(tabKage, nil),
+				Active: func() []int { return tt.active },
+				Outset: tt.outset,
+			})
+			_ = drawShadedTabs(s)
+			assert.Equal(t, tt.want, s.activeRegions())
+		})
+	}
 }
 
 func TestShadedTabsActiveRectsSkipProgress(t *testing.T) {

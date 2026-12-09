@@ -490,6 +490,51 @@ func TestComponentDoesNotTickWithoutADraw(t *testing.T) {
 	assert.Empty(t, clk.timers, "nor when the device fails")
 }
 
+// playingFallback is a fallback that plays until done.
+type playingFallback struct {
+	*closer
+	done bool
+}
+
+func (f *playingFallback) Done() bool { return f.done }
+
+func TestComponentDoneFollowsTheFallbackItShows(t *testing.T) {
+	tests := []struct {
+		name     string
+		fallback tui.Component
+		device   *gshadertest.Device
+		want     bool
+	}{
+		{name: "a picture has frames left", fallback: &playingFallback{closer: newCloser("fall")}, device: &gshadertest.Device{}},
+		{name: "a fallback still playing has frames left", fallback: &playingFallback{closer: newCloser("fall")}},
+		{
+			name:     "a fallback drawn as the device fails has frames left",
+			fallback: &playingFallback{closer: newCloser("fall")}, device: &gshadertest.Device{Err: errors.New("boom")},
+		},
+		{name: "a fallback that played out leaves none", fallback: &playingFallback{closer: newCloser("fall"), done: true}, want: true},
+		{name: "a fallback that does not play keeps the run's own time", fallback: newCloser("fall")},
+		{name: "the root alone keeps the run's own time"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := gshader.New(newCloser("root"), gshader.Nop(), gshader.Config{
+				Duration: time.Second, Interrupter: new(interrupter), Fallback: tt.fallback,
+			})
+			(&clock{now: time.Unix(100, 0)}).install(c)
+			c.Resize(4, 1)
+			ctx := context.Background()
+			if tt.device != nil {
+				ctx = tt.device.Context(ctx)
+			}
+			c.Draw(&gshadertest.Writer{Ctx: ctx})
+			assert.Equal(t, tt.want, c.Done())
+
+			c.Draw(&gshadertest.Writer{Ctx: gshader.ContextWithReplay(ctx)})
+			assert.Equal(t, tt.want, c.Done(), "a replay changes nothing")
+		})
+	}
+}
+
 // animator is a device that plays animations, and records those it is
 // given to play.
 type animator struct {
@@ -634,3 +679,98 @@ func TestComponentShadesTheRoot(t *testing.T) {
 		})
 	}
 }
+
+func TestComponentArea(t *testing.T) {
+	mark := term.Image{Pos: term.Coordinates{X: 3, Y: 1}, Width: 1, Height: 1, ID: term.NewImageID()}
+	root := rootFunc(func(w term.Writer) {
+		for y, row := range []string{"abcd", "efgh"} {
+			for x, ch := range row {
+				w.SetCell(term.Coordinates{X: x, Y: y}, term.NewCell(ch, 0, term.Attributes{}))
+			}
+		}
+		w.DrawImage(mark)
+	})
+	tests := []struct {
+		name      string
+		area      image.Rectangle
+		wantSize  image.Point
+		wantCells []string
+		// wantSrcImages are the positions of the images the device sees.
+		wantSrcImages []term.Coordinates
+		wantPicture   *term.Coordinates
+	}{
+		{
+			name:        "shades the area alone",
+			area:        image.Rect(1, 0, 3, 2),
+			wantSize:    image.Pt(2, 2),
+			wantCells:   []string{"bc", "fg"},
+			wantPicture: &term.Coordinates{X: 1},
+		},
+		{
+			name:          "sees the images in the area from its corner",
+			area:          image.Rect(2, 1, 4, 2),
+			wantSize:      image.Pt(2, 1),
+			wantCells:     []string{"gh"},
+			wantSrcImages: []term.Coordinates{{X: 1}},
+			wantPicture:   &term.Coordinates{X: 2, Y: 1},
+		},
+		{
+			name:          "keeps to the component",
+			area:          image.Rect(-2, 1, 9, 5),
+			wantSize:      image.Pt(4, 1),
+			wantCells:     []string{"efgh"},
+			wantSrcImages: []term.Coordinates{{X: 3}},
+			wantPicture:   &term.Coordinates{Y: 1},
+		},
+		{name: "an empty area draws the root alone", area: image.Rect(5, 0, 6, 1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := &gshadertest.Device{}
+			c := gshader.New(root, gshader.Nop(), gshader.Config{
+				Area: func() image.Rectangle { return tt.area },
+			})
+			c.Resize(4, 2)
+			w := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+			c.Draw(w)
+
+			assert.Len(t, w.Cells, 8, "the root's cells are drawn under the picture")
+			require.NotEmpty(t, w.Images)
+			assert.Equal(t, mark.ID, w.Images[0].ID, "the root's images are drawn around the picture")
+			replayed := &gshadertest.Writer{Ctx: gshader.ContextWithReplay(context.Background())}
+			c.Draw(replayed)
+			assert.Equal(t, w.Images, replayed.Images, "a replay draws as the last draw did")
+			if tt.wantPicture == nil {
+				assert.Empty(t, dev.Calls)
+				assert.Len(t, w.Images, 1)
+				return
+			}
+			require.Len(t, dev.Calls, 1)
+			assert.Equal(t, tt.wantSize, dev.Calls[0].Size)
+			src := dev.Calls[0].Src
+			var cells []string
+			for _, row := range src.Cells {
+				var b []rune
+				for _, cl := range row {
+					b = append(b, cl.Ch)
+				}
+				cells = append(cells, string(b))
+			}
+			assert.Equal(t, tt.wantCells, cells)
+			var srcImages []term.Coordinates
+			for _, img := range src.Images {
+				srcImages = append(srcImages, img.Pos)
+			}
+			assert.Equal(t, tt.wantSrcImages, srcImages)
+			require.Len(t, w.Images, 2)
+			picture := w.Images[1]
+			assert.Equal(t, *tt.wantPicture, picture.Pos)
+			assert.Equal(t, tt.wantSize, image.Pt(picture.Width, picture.Height))
+		})
+	}
+}
+
+type rootFunc func(term.Writer)
+
+func (f rootFunc) Draw(w term.Writer) { f(w) }
+func (rootFunc) Resize(int, int)      {}

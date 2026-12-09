@@ -408,7 +408,7 @@ func TestRuneStarFixture(t *testing.T) {
 			} {
 				assert.Zero(t, icon, "workspace tab icons keep the bar's own attributes")
 			}
-			assert.Equal(t, "shine", ide.animationsActiveTabShader(animActiveWorkspaceTab))
+			assert.Equal(t, "shine", ide.animationsActiveTabShader(animActiveWorkspaceTab).name)
 			defaults := shaderloop.DefaultParams()
 			assert.Equal(t, defaults, ide.animationsActiveTabParams(animActiveContentTab),
 				"rune.star spells out the defaults for content tabs")

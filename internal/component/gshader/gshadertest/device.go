@@ -48,8 +48,9 @@ type Call struct {
 type Device struct {
 	// Err, when set, is returned by every Render.
 	Err error
-	// Unsupported makes every Render with a Snapshot return
-	// gshader.ErrUnsupported, as a device that cannot render cells does.
+	// Unsupported makes every Render with a Snapshot, or of a tree with a
+	// CellsNode, return gshader.ErrUnsupported, as a device that cannot
+	// render cells does.
 	Unsupported bool
 	// Color is the colour of the pictures.
 	Color color.RGBA
@@ -103,7 +104,7 @@ func (d *Device) Render(
 	if d.Err != nil {
 		return gshader.Frame{}, d.Err
 	}
-	if d.Unsupported && src != nil {
+	if d.Unsupported && (src != nil || hasCells(n)) {
 		return gshader.Frame{}, gshader.ErrUnsupported
 	}
 	if d.targets == nil {
@@ -128,6 +129,15 @@ func (d *Device) Render(
 	t.frame.Src = Picture{img}
 	t.frame.Version++
 	return t.frame, nil
+}
+
+func hasCells(n gshader.Node) bool {
+	found := false
+	gshader.Walk(n, func(n gshader.Node) {
+		_, ok := n.(gshader.CellsNode)
+		found = found || ok
+	})
+	return found
 }
 
 // Context returns ctx carrying d and a cell of d.CellSize pixels.
@@ -203,6 +213,8 @@ func format(b *strings.Builder, n gshader.Node, depth int) {
 		fmt.Fprintf(b, "Picture(id=%d version=%d fit=%d)\n", n.ID, n.Version, n.Fit)
 	case gshader.ResourceNode:
 		fmt.Fprintf(b, "Resource(id=%d version=%d)\n", n.ID, n.Version)
+	case gshader.CellsNode:
+		fmt.Fprintf(b, "Cells(id=%d)\n", n.ID)
 	case gshader.RunNode:
 		name := "<nil>"
 		if n.Program != nil {

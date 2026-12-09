@@ -124,7 +124,10 @@ type Tabs struct {
 	bottomHighlight  bool
 	frameBorders     component.FrameCharSet
 	separator        string
-	dirty            bool
+	// padding is the room kept at both ends of the bar past the images'
+	// side outset, as SetPadding tells.
+	padding int
+	dirty   bool
 
 	graphics *FrameGraphics
 	images   *TabImages
@@ -229,6 +232,14 @@ func (t *Tabs) SetNameSeparator(separator string) {
 	t.fileListFrame = newListFrame(
 		t.backgroundAttr, t.frameAttr, t.fileListBuf, t.border, t.frameBorders)
 	t.fileListFrame.Resize(t.width, t.height)
+	t.dirty = true
+}
+
+// SetPadding keeps n more blank cells before the first tab and after the
+// last than the images' side outset does, so that effects drawn past the
+// sides of a tab have room at the ends of the bar too. A negative n is 0.
+func (t *Tabs) SetPadding(n int) {
+	t.padding = max(0, n)
 	t.dirty = true
 }
 
@@ -351,6 +362,12 @@ func (t *Tabs) outset() int {
 		return 0
 	}
 	return max(0, t.images.Outset.Sides)
+}
+
+// margin is the room the bar keeps before its first tab and at least
+// after its last.
+func (t *Tabs) margin() int {
+	return t.outset() + t.padding
 }
 
 // Resize : tui.Component
@@ -854,7 +871,7 @@ func (t *Tabs) TabAt(pos term.Coordinates) (int, bool) {
 			}
 			posX--
 		}
-		if posX -= t.outset(); posX < 0 {
+		if posX -= t.margin(); posX < 0 {
 			return t.layout.cells[0].idx, true
 		}
 		sepLen := len(t.separator)
@@ -879,7 +896,7 @@ func (t *Tabs) TabAt(pos term.Coordinates) (int, bool) {
 	// resized). Hit-test against a natural-width layout so callers can
 	// resolve clicks before a draw cycle has happened.
 	sepLen := len(t.separator)
-	x := t.outset()
+	x := t.margin()
 	for i, tab := range t.tabs {
 		w := tabFullWidth(tab)
 		end := x + w
@@ -963,7 +980,7 @@ func (t *Tabs) tabBounds(idx int) (start, width int, ok bool) {
 	if t.border {
 		start = 1
 	}
-	start += t.outset()
+	start += t.margin()
 	sepLen := len(t.separator)
 	if len(t.layout.cells) > 0 {
 		for i, cell := range t.layout.cells {
@@ -1053,6 +1070,19 @@ func (t *Tabs) TabShadeRect(idx int) (offset term.Coordinates, width int, ok boo
 	return offset, width - painted, true
 }
 
+// TabBox returns the cells of the tab at idx as last drawn: its columns,
+// widened by as far as its images reach past it, across every row of the
+// bar, which hold its label wherever the renderer moves its text. It
+// reports false when idx is not part of the last drawn layout.
+func (t *Tabs) TabBox(idx int) (image.Rectangle, bool) {
+	start, width, ok := t.drawnTabBounds(idx)
+	if !ok {
+		return image.Rectangle{}, false
+	}
+	sides := t.outset()
+	return image.Rect(start-sides, 0, start+width+sides, t.height), true
+}
+
 // labelWidths splits the cells of a tab drawn cellW wide, past its icon
 // and action glyph, between the name and the badge. The badge is
 // dropped when it does not fit on its own.
@@ -1136,7 +1166,7 @@ func (t *Tabs) prepareFileList() {
 	t.hoverIdx, _ = t.TabUnder(t.pointer)
 
 	next := term.Coordinates{}
-	for range t.outset() {
+	for range t.margin() {
 		next = t.fileListBuf.Insert(next, ' ')
 	}
 	for i, cell := range t.layout.cells {
@@ -1243,16 +1273,16 @@ func (t *Tabs) insertTabCell(pos term.Coordinates, cell tabCellLayout) term.Coor
 // calculateLayout decides the visible window of tabs and the width
 // allocated to each. See the algorithm description in tabs_test.go.
 func (t *Tabs) calculateLayout() tabLayout {
-	innerW := t.innerWidth() - t.outset()
+	innerW := t.innerWidth() - t.margin()
 	if len(t.tabs) == 0 || innerW <= 0 {
 		return tabLayout{}
 	}
 	// Reserve tabBarRightPad trailing cells so the rightmost tab is
 	// never flush against the viewport edge, or more for the right
-	// outset of its images. All width-budget decisions run against
-	// budgetW; padAfter naturally fills the reservation plus any extra
-	// slack when the row is drawn.
-	budgetW := innerW - max(tabBarRightPad, t.outset())
+	// outset of its images and the padding. All width-budget decisions
+	// run against budgetW; padAfter naturally fills the reservation plus
+	// any extra slack when the row is drawn.
+	budgetW := innerW - max(tabBarRightPad, t.margin())
 	if budgetW < 0 {
 		budgetW = 0
 	}

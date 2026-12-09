@@ -17,7 +17,6 @@
 package ide
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -48,7 +47,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
-	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/ide/idenag"
@@ -862,27 +860,25 @@ func (i *IDE) init(
 	// rune.star config explicitly disables them. Defaults are
 	// enabled. The open shader has no effect without a loading
 	// shader, so disabling loading effectively disables both.
+	fc := i.ideConfig.windowFrameCharset()
 	if !i.ideConfig.animationsLoadingWorkspace() {
 		loadingShaderCfg.shader = nil
+	} else if spec, ok := i.ideConfig.animationsLoadingWorkspaceShader(); ok {
+		run, ok := i.ideConfig.animationsDuration("loading_workspace")
+		if !ok || run <= 0 {
+			run = defaultLoadingShaderRun
+		}
+		loadingShaderCfg = loadingShaderCfg.withShader(spec, run, fc)
 	}
 	if !i.ideConfig.animationsOpenWorkspace() {
 		openShaderCfg.shader = nil
-	}
-	// Apply rune.star overrides for the open-workspace shader, if
-	// any. The shader override uses the showroom defaults exposed by
-	// :shaderrun, revealing the screen the workspace takes over;
-	// duration replaces the runtime-provided lifetime.
-	if name, ok := i.ideConfig.animationsOpenWorkspaceShader(); ok {
-		fc := i.ideConfig.windowFrameCharset()
-		// shader.New plays it at the default fps when none is set.
-		fps := cmp.Or(openShaderCfg.fps, defaultShaderFPS)
-		openShaderCfg.shader = func(defAttr term.Attributes, from shader.Snapshot) shader.Shader {
-			s, _ := buildNamedShader(name, defAttr, fc, from, fps)
-			return s
+	} else {
+		if spec, ok := i.ideConfig.animationsOpenWorkspaceShader(); ok {
+			openShaderCfg = openShaderCfg.withShader(spec, fc)
 		}
-	}
-	if dur, ok := i.ideConfig.animationsOpenWorkspaceDuration(); ok {
-		openShaderCfg.duration = dur
+		if dur, ok := i.ideConfig.animationsDuration("open_workspace"); ok {
+			openShaderCfg.duration = dur
+		}
 	}
 	i.tutorial.init(i.workspaceHandler, tutorials, newTutorialTileStyle(i),
 		i.workspaceHandler.rightInset, i.workspaceHandler.setRightInset,
@@ -902,7 +898,8 @@ func (i *IDE) init(
 		tutorialEventObserver(i.options.scheduleFn, i.tutorial.observeEvent),
 	)
 	i.root.init(&i.tutorial, i, i.ideConfig.defaultAttr(), shutdownShaderCfg,
-		loadingShaderCfg, openShaderCfg, i.ideConfig.windowFrameCharset())
+		loadingShaderCfg, openShaderCfg, fc)
+	i.root.notifyError = i.notifyError
 	// loadingShaderCfg has no shader when animations.loading_workspace is
 	// off, which plays no cover.
 	if op.startupCover {

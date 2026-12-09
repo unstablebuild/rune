@@ -2045,6 +2045,8 @@ func (h *workspaceManagerHandler) textOpts(
 	promptConfig.Parser = parser
 	promptConfig.ScheduleNextTick = cfg.scheduleNextTick
 	tabs := cfg.browserTabStyle()
+	contentTabShader := cfg.animationsActiveTabShader(animActiveContentTab)
+	contentKage, onContentKageError := contentTabShader.kageShader()
 	ret := []text.Option{
 		text.WithTabspaces(cfg.editorTabspaces()),
 		text.WithComments(cfg.editorComments()),
@@ -2074,10 +2076,12 @@ func (h *workspaceManagerHandler) textOpts(
 			}),
 		text.WithDirtyTabAttr(cfg.dirtyTabAttr()),
 		text.WithActiveTabShader(
-			cfg.animationsActiveTabShader(animActiveContentTab),
+			contentTabShader.name,
 			cfg.animationsActiveTabFPS(animActiveContentTab),
-			cfg.animationsActiveTabLoop(animActiveContentTab),
+			cfg.animationsLoop(animActiveContentTab),
 			cfg.animationsActiveTabParams(animActiveContentTab)),
+		text.WithActiveTabKage(contentKage, cfg.animationsActiveTabOutset(animActiveContentTab),
+			onContentKageError),
 		text.WithOnTabStatus(func(
 			tab workspaceapi.URI, _, status programstatus.Summary,
 		) {
@@ -4702,10 +4706,15 @@ func (h *workspaceManagerHandler) initTabs(
 	h.workspacesBarHeight = workspacesBarHeight
 	h.bar.SetBorder(workspacesBarFrame)
 	h.bar.SetNameSeparator(cfg.tabNameSeparator())
+	barShader := cfg.animationsActiveTabShader(animActiveWorkspaceTab)
+	barKage, onBarKageError := barShader.kageShader()
 	h.shadedBar = handler.NewShadedTabs(&h.bar, handler.ShadedTabsConfig{
-		Shader:      cfg.animationsActiveTabShader(animActiveWorkspaceTab),
+		Shader:      barShader.name,
+		Kage:        barKage,
+		Outset:      cfg.animationsActiveTabOutset(animActiveWorkspaceTab),
+		OnError:     onBarKageError,
 		FPS:         cfg.animationsActiveTabFPS(animActiveWorkspaceTab),
-		Loop:        cfg.animationsActiveTabLoop(animActiveWorkspaceTab),
+		Loop:        cfg.animationsLoop(animActiveWorkspaceTab),
 		Params:      cfg.animationsActiveTabParams(animActiveWorkspaceTab),
 		DefAttr:     cfg.nonFocusTabAttr(),
 		Interrupter: h.events.globalInterrupter(),

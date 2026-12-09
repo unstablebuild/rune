@@ -58,6 +58,11 @@ type Config struct {
 	// so that the picture reaches the frame's lines. The shader then sees
 	// the window as its picture, one cell wider on every side.
 	Backdrop bool
+	// Area, when set for a component with a root, limits the picture to
+	// the part of the component it returns on each Draw, in cells, which
+	// the shader sees as all there is: the root shows as it is around it,
+	// and alone where the area is empty.
+	Area func() image.Rectangle
 	// Key identifies the rendering to the device: components sharing a
 	// key and a size render once per draw. Zero gives the component its
 	// own.
@@ -115,6 +120,9 @@ type Component struct {
 
 	closed   atomic.Bool
 	finished atomic.Bool
+	// fellBack is set while the last Draw showed the Fallback, or the
+	// root alone, in place of the picture.
+	fellBack atomic.Bool
 }
 
 var _ tui.Component = (*Component)(nil)
@@ -187,6 +195,7 @@ func (c *Component) Draw(w term.Writer) {
 		c.replay(w)
 		return
 	}
+	c.fellBack.Store(true)
 	device, ok := DeviceFromContext(w.Context())
 	if !ok {
 		c.drawFallback(w, nil)
@@ -214,11 +223,23 @@ func (c *Component) Draw(w term.Writer) {
 		return
 	}
 	src := c.drawRoot(w)
+	area, rest := image.Rect(0, 0, c.width, c.height), src
+	if c.cfg.Area != nil && src != nil {
+		rest = c.drawAround(w, src)
+		if area = c.cfg.Area().Intersect(area); area.Empty() {
+			c.fellBack.Store(false)
+			if c.cfg.Duration > 0 && !over {
+				c.arm(next)
+			}
+			return
+		}
+		src = src.crop(area)
+	}
 	out := 0
 	if c.cfg.Backdrop && c.root == nil && cell.FrameBackdropFromContext(w.Context()) {
 		out = 1
 	}
-	size := image.Pt(c.width+2*out, c.height+2*out)
+	size := image.Pt(area.Dx()+2*out, area.Dy()+2*out)
 	animator, plays := device.(Animator)
 	plays = plays && c.root == nil && c.cfg.Duration > 0 && !over
 	var (
@@ -232,22 +253,23 @@ func (c *Component) Draw(w term.Writer) {
 	}
 	if err != nil {
 		c.report(err)
-		c.drawFallback(w, src)
+		c.drawFallback(w, rest)
 		return
 	}
 	img := term.Image{
 		Src: f.Src, ID: f.ID, Version: f.Version,
-		Pos:   term.Coordinates{X: -out, Y: -out},
-		Width: c.width + 2*out, Height: c.height + 2*out,
+		Pos:   term.Coordinates{X: area.Min.X - out, Y: area.Min.Y - out},
+		Width: size.X, Height: size.Y,
 		Layer: c.cfg.Layer, Fit: term.ImageFitFill,
 	}
 	if out > 0 {
 		img.Clip = image.Rect(0, 0, c.width, c.height)
 	}
 	if !w.DrawImage(img) {
-		c.drawFallback(w, src)
+		c.drawFallback(w, rest)
 		return
 	}
+	c.fellBack.Store(false)
 	c.last, c.lastOut = img, out
 	if out > 0 {
 		c.drawBackdrop(w, img)
@@ -264,6 +286,12 @@ func (c *Component) replay(w term.Writer) {
 		return
 	}
 	src := c.drawRoot(w)
+	if c.cfg.Area != nil && src != nil {
+		src = c.drawAround(w, src)
+		if c.cfg.Area().Intersect(image.Rect(0, 0, c.width, c.height)).Empty() {
+			return
+		}
+	}
 	if c.last.Src == nil || !w.DrawImage(c.last) {
 		c.drawFallback(w, src)
 		return
@@ -321,6 +349,16 @@ func (c *Component) drawRoot(w term.Writer) *Snapshot {
 		}
 	}
 	return &Snapshot{Cells: cells, Images: c.buf.Images()}
+}
+
+// drawAround draws the images of src, the root's rendering, which show
+// around a picture limited to the Area, and returns src without them, as
+// drawFallback takes it once they are drawn.
+func (c *Component) drawAround(w term.Writer, src *Snapshot) *Snapshot {
+	for _, img := range src.Images {
+		w.DrawImage(img)
+	}
+	return &Snapshot{Cells: src.Cells}
 }
 
 // drawFallback draws the Fallback, or else the root, whose rendering src
@@ -398,7 +436,16 @@ func (c *Component) Close() error {
 }
 
 // Done reports whether c has no frames left to show: it is a still, its
-// run is over or it is closed.
+// run is over or it is closed. While it shows in place of its picture a
+// Fallback that has a Done method, such as another animation, it is done
+// once the Fallback is.
 func (c *Component) Done() bool {
-	return c.cfg.Duration <= 0 || c.finished.Load() || c.closed.Load()
+	if c.cfg.Duration <= 0 || c.finished.Load() || c.closed.Load() {
+		return true
+	}
+	if !c.fellBack.Load() {
+		return false
+	}
+	fallback, ok := c.cfg.Fallback.(interface{ Done() bool })
+	return ok && fallback.Done()
 }

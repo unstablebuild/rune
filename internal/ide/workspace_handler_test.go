@@ -3299,6 +3299,8 @@ func (p *statusTestProgram) Close() error {
 }
 
 func TestWorkspaceBarActiveTabAnimationConfig(t *testing.T) {
+	reveal, err := filepath.Abs("testdata/animation_reveal.kage")
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name       string
 		animations map[string]any
@@ -3313,6 +3315,12 @@ func TestWorkspaceBarActiveTabAnimationConfig(t *testing.T) {
 		name: "content disabled",
 		animations: map[string]any{
 			"active_content_tab": false,
+		},
+		running: true,
+	}, {
+		name: "workspace program without a cell effect",
+		animations: map[string]any{
+			"active_workspace_tab": map[string]any{"shader": reveal, "fallback": false},
 		},
 		running: true,
 	}} {
@@ -9883,7 +9891,7 @@ func TestOpeningWorkspacesFocusesTheLastOpened(t *testing.T) {
 			t.Cleanup(gate.open)
 
 			var bootSlot int
-			var loading *shader.Component
+			var loading animation
 			m.locked(func() {
 				m.Resize(80, 24)
 				bootSlot = m.focus
@@ -9907,7 +9915,7 @@ func TestOpeningWorkspacesFocusesTheLastOpened(t *testing.T) {
 				return ok
 			}, 10*time.Second, 10*time.Millisecond)
 
-			var transition *shader.Component
+			var transition animation
 			m.locked(func() {
 				transition = m.shaderRunner.shader
 				if tc.holdFirst {
