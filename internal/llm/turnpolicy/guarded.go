@@ -36,8 +36,9 @@ const (
 	// MinOutputTokens is the smallest output budget I5 allows.
 	MinOutputTokens = 500
 	// DefaultOutputTokens is the output budget when a policy trims or
-	// previews without defining output_tokens.
-	DefaultOutputTokens = 2000
+	// previews without defining output_tokens, and the size above which
+	// Default trims an output.
+	DefaultOutputTokens = 1000
 	// MaxGuidanceBytes bounds the text start, summary_focus and stop_note
 	// return.
 	MaxGuidanceBytes = 4000

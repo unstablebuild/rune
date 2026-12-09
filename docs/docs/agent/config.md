@@ -90,7 +90,7 @@ which tool calls survive a compaction verbatim, how large tool outputs are
 shortened before the agent reads them, which reasoning effort each request
 uses, and whether the agent may stop. Rune Agent does the work; the policy
 only decides. Without one, chats compact once at `auto_compact_ratio` and
-keep every output whole.
+shorten tool outputs over about 1000 tokens.
 
 Policies are small [Starlark](https://github.com/bazelbuild/starlark)
 functions, without loops, that read the state of the turn. The agent can

@@ -6433,7 +6433,7 @@ def output_tokens(o, s):
 		wantTrim  bool
 		wantSaved bool
 	}{
-		{"trimmed with a recall footer", true, true, true},
+		{"trimmed with a read_output footer", true, true, true},
 		{"kept without an output store", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -6459,7 +6459,7 @@ def output_tokens(o, s):
 			if tc.wantTrim {
 				assert.LessOrEqual(t, len(sent.Content), 600*4+60)
 				assert.True(t, strings.HasSuffix(sent.Content,
-					fmt.Sprintf("[full output: %d tokens; read_output id=c1]", len(big)/4)))
+					fmt.Sprintf("[shortened from %d tokens, 2000 lines; call read_output with id=c1 to read the rest]", len(big)/4)))
 			} else {
 				assert.Equal(t, TruncateMiddle(big, DefaultMaxToolOutputBytes), sent.Content)
 			}
@@ -6480,22 +6480,34 @@ func TestOutputsSavedOnlyWhenShapeable(t *testing.T) {
 		toolCallsResponse(
 			llmapi.ToolCall{ID: "small", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "small"}},
 			llmapi.ToolCall{ID: "large", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "large"}},
+			llmapi.ToolCall{ID: "page", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: readOutputToolName}},
 		),
 		stopResponse("done"),
 	}}
 	outputs := dialoguemanager.NewOutputStore(t.TempDir())
 	small := &mockTool{name: "small", result: ToolResult{Content: strings.Repeat("s", minShapeBytes)}}
 	large := &mockTool{name: "large", result: ToolResult{Content: strings.Repeat("l", minShapeBytes+1)}}
-	ag := NewAgent(svc, NewRegistry(small, large), noSkills(), newMockStore(), NoMemory(), Config{
+	page := &mockTool{name: readOutputToolName, result: ToolResult{Content: strings.Repeat("p", 16_000)}}
+	ag := NewAgent(svc, NewRegistry(small, large, page), noSkills(), newMockStore(), NoMemory(), Config{
 		SystemPrompt: "sys", Outputs: outputs,
 	})
-	collectEvents(t, ag.Run(t.Context(), "d", "go"))
+	events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
 
 	_, _, err := outputs.Read("d", "small", 0, 0)
 	assert.Error(t, err)
 	got, _, err := outputs.Read("d", "large", 0, 0)
 	require.NoError(t, err)
 	assert.Equal(t, large.result.Content, got)
+	_, _, err = outputs.Read("d", "page", 0, 0)
+	assert.Error(t, err, "a read_output page is not saved again")
+	var pageOutputs int
+	for _, ev := range eventsByType(events, EventToolResult) {
+		if ev.ToolName == readOutputToolName {
+			pageOutputs++
+			assert.Equal(t, page.result.Content, ev.ToolOutput, "the default policy does not trim a page")
+		}
+	}
+	assert.Equal(t, 1, pageOutputs)
 }
 
 func call(id, name string) llmapi.ToolCall {
@@ -6540,7 +6552,7 @@ func TestCompactDialogueStepActions(t *testing.T) {
 			wantSummarize: []string{"c3"},
 			wantCarried: []llmapi.Message{
 				{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{call("c1", "read_file"), call("c2", "bash")}},
-				{Role: llmapi.RoleTool, ToolCallID: "c1", Name: "read_file", Content: "[output masked: 1000 tokens; read_output id=c1]"},
+				{Role: llmapi.RoleTool, ToolCallID: "c1", Name: "read_file", Content: "[output masked: 1000 tokens; call read_output with id=c1 to read it]"},
 				{Role: llmapi.RoleTool, ToolCallID: "c2", Name: "bash", Content: "PASS"},
 				{Role: llmapi.RoleUser, Content: CompactStepsNote},
 			},
@@ -6648,8 +6660,10 @@ def output_action(o, s):
 	assert.Equal(t, llmapi.ReasoningEffortLow, svc.requests[1].ReasoningEffort, "the staged policy applies after the batch")
 	last := svc.requests[1].Messages[len(svc.requests[1].Messages)-1]
 	require.Equal(t, "c2", last.ToolCallID)
-	assert.Equal(t, TruncateMiddle(big, DefaultMaxToolOutputBytes), last.Content,
-		"the batch that staged the policy is shaped by the policy it ran under")
+	shaped := ToolResult{Content: big}
+	shapeToolResult(&shaped, "c2", turnpolicy.OutputTrim, turnpolicy.DefaultOutputTokens, DefaultMaxToolOutputBytes)
+	assert.Equal(t, shaped.Content, last.Content,
+		"the batch that staged the policy is shaped by the policy it ran under, not PREVIEW")
 	assert.True(t, slices.ContainsFunc(svc.requests[1].Messages, func(m llmapi.Message) bool {
 		return m.Role == llmapi.RoleSystem && strings.HasPrefix(m.Content, "Active turn policy v1")
 	}))

@@ -1317,9 +1317,11 @@ func (a *Agent) run(
 						capToolImages(&result)
 						// I5: an output is saved before the policy may shape
 						// it at fan-in. One the smallest budget cannot
-						// shorten is not worth saving.
+						// shorten is not worth saving, and a read_output page
+						// is already saved; shaping it would trim every page.
 						saved := false
-						if a.config.Outputs != nil && len(result.Content) > minShapeBytes {
+						if a.config.Outputs != nil && len(result.Content) > minShapeBytes &&
+							info.call.Function.Name != readOutputToolName {
 							if err := a.config.Outputs.Put(dialogueID, info.call.ID, result.Content); err != nil {
 								log.Warn("save tool output", "tool", info.call.Function.Name, "error", err)
 							} else {
@@ -2776,7 +2778,7 @@ func splitSteps(
 			case turnpolicy.Keep:
 				carried = append(carried, m)
 			case turnpolicy.Mask:
-				m.Content = fmt.Sprintf("[output masked: %d tokens; read_output id=%s]",
+				m.Content = fmt.Sprintf("[output masked: %d tokens; call read_output with id=%s to read it]",
 					turnpolicy.EstimateTokens(m.Content), m.ToolCallID)
 				carried = append(carried, m)
 			}

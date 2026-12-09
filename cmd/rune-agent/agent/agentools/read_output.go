@@ -50,16 +50,16 @@ func (readOutputTool) Definition() llmapi.Tool {
 		Type: llmapi.ToolTypeFunction,
 		Function: llmapi.FunctionDefinition{
 			Name: "read_output",
-			Description: "Read the full output of an earlier tool call that was shortened before " +
-				"it reached you. A shortened output ends with `[full output: N tokens; read_output " +
-				"id=<id>]` or reads `[output masked: N tokens; read_output id=<id>]`. Read it in " +
-				"pages: pass the next offset the result reports to continue.",
+			Description: "Read the full output of an earlier tool call that was shortened or " +
+				"masked before it reached you; its note names the id. A shortened output marks " +
+				"the bytes it omits with the offset that reads them. Read in pages: pass the " +
+				"next offset the result reports to continue.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"id": map[string]any{
 						"type":        "string",
-						"description": "The tool call id named after read_output id=.",
+						"description": "The id the shortened or masked output names.",
 					},
 					"offset": map[string]any{
 						"type":        []string{"integer", "null"},

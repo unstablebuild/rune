@@ -52,9 +52,12 @@ func TestDefaultDecisions(t *testing.T) {
 	assert.Equal(t, llmapi.ReasoningEffortHigh, d.ChooseEffort(s))
 	assert.True(t, d.AllowStop(s))
 	assert.False(t, d.Revise(s))
-	action, tokens := d.OutputAction(Output{Tokens: 1 << 20}, s)
+	action, tokens := d.OutputAction(Output{Tokens: DefaultOutputTokens}, s)
 	assert.Equal(t, OutputKeep, action)
 	assert.Zero(t, tokens)
+	action, tokens = d.OutputAction(Output{Tokens: DefaultOutputTokens + 1}, s)
+	assert.Equal(t, OutputTrim, action)
+	assert.Equal(t, DefaultOutputTokens, tokens)
 	assert.Equal(t, Summarize, d.CompactAction(Step{Age: 0}, s))
 	assert.Equal(t, Keep, d.CompactAction(Step{Age: 9, Pinned: true}, s))
 }

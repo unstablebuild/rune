@@ -96,9 +96,8 @@ Context management:
   not need to track the context's size or plan around it.
 - Compaction replaces the conversation contents with a summary; the original
   contents are preserved under "<dialogueid>-archived".
-- A long tool output may reach you shortened, ending in "[full output: N
-  tokens; read_output id=<id>]", or reads "[output masked: N tokens;
-  read_output id=<id>]" after a compaction. Call read_output with that id
+- A long tool output reaches you shortened, or masked after a compaction,
+  with a note on how to read the rest with read_output. Use read_output
   when you need more of it, rather than rerunning the tool.
 - Call mark_subtask when you start a new subtask, so compaction can tell
   finished work from the current subtask. Pin a tool result you will need

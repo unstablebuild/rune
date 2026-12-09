@@ -29,8 +29,8 @@ default.
 | `compact_action(b, s)` | `KEEP`, `MASK`, `SUMMARIZE`, `DROP` | per tool step, during a compaction | `KEEP` if pinned, else `SUMMARIZE` |
 | `summary_focus(s)` | str | during a compaction; added to the summarizer's instructions | `""` |
 | `choose_effort(s)` | an effort, see below | before each request | the chat's effort |
-| `output_action(o, s)` | `KEEP`, `TRIM`, `PREVIEW` | per tool result, before you see it | `KEEP` |
-| `output_tokens(o, s)` | int | with `TRIM` and `PREVIEW` | 2000 |
+| `output_action(o, s)` | `KEEP`, `TRIM`, `PREVIEW` | per tool result, before you see it | `TRIM` over 1000 tokens, else `KEEP` |
+| `output_tokens(o, s)` | int | with `TRIM` and `PREVIEW` | 1000 |
 | `allow_stop(s)` | bool | when you end your turn | `True` |
 | `stop_note(s)` | str | when `allow_stop` refused; sent to you | `"Continue"` |
 | `revise(s)` | bool | after each tool batch | `False` |
@@ -39,17 +39,18 @@ Compaction actions:
 
 - `SUMMARIZE` folds the step into the summary.
 - `KEEP` carries the call and its output after the summary, verbatim.
-- `MASK` carries the call after the summary with its output replaced by
-  `[output masked: N tokens; read_output id=<id>]`.
+- `MASK` carries the call after the summary with its output replaced by a
+  placeholder that tells the agent how to read it back with `read_output`.
 - `DROP` removes the step from the summary and the transcript.
 
 Efforts, from lowest to highest: `NONE`, `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`,
 `XHIGH`, `MAX`, `ULTRA`.
 
 Output actions: `TRIM` keeps the head and tail of the output within
-`output_tokens`, `PREVIEW` keeps only the head. Both end with
-`[full output: N tokens; read_output id=<id>]`. Read a masked or shortened
-output with `read_output {id, offset, limit}`.
+`output_tokens`, `PREVIEW` keeps only the head. The omitted bytes are
+replaced by a marker naming their range and the `read_output` offset that
+reads them, and the output ends with a note on how to read the rest. Read a
+masked or shortened output with `read_output {id, offset, limit}`.
 
 ## State
 

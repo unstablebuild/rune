@@ -18,6 +18,8 @@ package agent
 
 import (
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -268,22 +270,44 @@ func TestCapToolResult(t *testing.T) {
 	}
 }
 
-func TestTruncateHead(t *testing.T) {
+var omittedMarker = regexp.MustCompile(`\n…\[bytes (\d+)-(\d+) omitted; read_output id=c1 offset=(\d+) reads them\]…`)
+
+func TestShortenOutput(t *testing.T) {
+	lines := strings.Repeat("0123456789\n", 1000)
 	for _, tc := range []struct {
-		name, in string
-		max      int
-		want     string
+		name      string
+		in        string
+		headOnly  bool
+		budget    int
+		wantLines int
 	}{
-		{"short", "abc", 10, "abc"},
-		{"no line break", "abcdefghij", 4, "abcd\n…[6 bytes omitted]…"},
-		{"cut at a late line break", "abc\ndefghij", 5, "abc\n…[8 bytes omitted]…"},
-		{"ignore an early line break", "a\nbcdefghij", 8, "a\nbcdefg\n…[3 bytes omitted]…"},
-		{"utf-8 boundary", "ééé", 3, "é\n…[4 bytes omitted]…"},
+		{"head and tail", lines, false, 2000, 1000},
+		{"head only", lines, true, 2000, 1000},
+		{"no line breaks", strings.Repeat("x", 5000), false, 1000, 1},
+		{"utf-8", strings.Repeat("é", 3000), false, 1000, 1},
+		{"budget below the markers", lines, false, 10, 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := TruncateHead(tc.in, tc.max)
-			assert.Equal(t, tc.want, got)
+			got := shortenOutput(tc.in, "c1", tc.headOnly, tc.budget)
 			assert.True(t, utf8.ValidString(got))
+			assert.LessOrEqual(t, len(got), max(tc.budget, 200))
+
+			body, footer, ok := strings.Cut(got, "\n[shortened from ")
+			require.True(t, ok, got)
+			assert.Equal(t, fmt.Sprintf("%d tokens, %d lines; call read_output with id=c1 to read the rest]",
+				turnpolicy.EstimateTokens(tc.in), tc.wantLines), footer)
+
+			loc := omittedMarker.FindStringSubmatchIndex(body)
+			require.NotNil(t, loc, body)
+			from, _ := strconv.Atoi(body[loc[2]:loc[3]])
+			to, _ := strconv.Atoi(body[loc[4]:loc[5]])
+			offset, _ := strconv.Atoi(body[loc[6]:loc[7]])
+			assert.Equal(t, from, offset)
+			head, tail := body[:loc[0]], strings.TrimPrefix(body[loc[1]:], "\n")
+			assert.Equal(t, tc.in, head+tc.in[from:to]+tail, "the marker names exactly the omitted bytes")
+			if tc.headOnly {
+				assert.Empty(t, tail)
+			}
 		})
 	}
 }
@@ -291,6 +315,7 @@ func TestTruncateHead(t *testing.T) {
 func TestShapeToolResult(t *testing.T) {
 	big := strings.Repeat("0123456789\n", 1000) // 11000 bytes, 2750 tokens
 	obs := &ReadObservation{Path: "f", EndLine: 1000}
+	const shortenedFooter = "\n[shortened from 2750 tokens, 1000 lines; call read_output with id=c1 to read the rest]"
 	for _, tc := range []struct {
 		name      string
 		in        string
@@ -317,9 +342,9 @@ func TestShapeToolResult(t *testing.T) {
 		{
 			name: "trim keeps head and tail", in: big, action: turnpolicy.OutputTrim, tokens: 500, maxOutput: 40_000,
 			check: func(t *testing.T, r ToolResult) {
-				assert.LessOrEqual(t, len(r.Content), 2000+60)
-				assert.Contains(t, r.Content, "bytes truncated")
-				assert.True(t, strings.HasSuffix(r.Content, "\n[full output: 2750 tokens; read_output id=c1]"))
+				assert.LessOrEqual(t, len(r.Content), 2000)
+				assert.True(t, strings.HasPrefix(r.Content, "0123456789\n"))
+				assert.True(t, strings.HasSuffix(r.Content, "0123456789\n"+shortenedFooter))
 				assert.Nil(t, r.ReadObservation)
 			},
 		},
@@ -327,8 +352,7 @@ func TestShapeToolResult(t *testing.T) {
 			name: "preview keeps the head", in: big, action: turnpolicy.OutputPreview, tokens: 500, maxOutput: 40_000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.True(t, strings.HasPrefix(r.Content, "0123456789\n"))
-				assert.Contains(t, r.Content, "bytes omitted")
-				assert.True(t, strings.HasSuffix(r.Content, "\n[full output: 2750 tokens; read_output id=c1]"))
+				assert.True(t, strings.HasSuffix(r.Content, " reads them]…"+shortenedFooter))
 			},
 		},
 		{
@@ -342,7 +366,7 @@ func TestShapeToolResult(t *testing.T) {
 			name: "the hard cap keeps the footer", in: big, action: turnpolicy.OutputTrim, tokens: 2000, maxOutput: 1000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.LessOrEqual(t, len(r.Content), 1000)
-				assert.True(t, strings.HasSuffix(r.Content, "read_output id=c1]"))
+				assert.True(t, strings.HasSuffix(r.Content, shortenedFooter))
 			},
 		},
 	} {

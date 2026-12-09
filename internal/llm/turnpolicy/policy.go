@@ -71,8 +71,9 @@ const DefaultCompactRatio = 0.85
 
 // Default is the built-in policy: it compacts once per Run when context
 // usage reaches Ratio, summarizes every step except pinned ones, uses the
-// chat's effort, keeps every output, always allows a stop and never asks
-// for revision.
+// chat's effort, trims outputs over DefaultOutputTokens to that budget,
+// always allows a stop and never asks for revision. Trimming is cheap to
+// undo: the full output is saved, and the agent reads the rest on demand.
 type Default struct {
 	Ratio  float64                // context usage that triggers compaction; <= 0 uses DefaultCompactRatio
 	Effort llmapi.ReasoningEffort // the chat's effort
@@ -109,7 +110,12 @@ func (Default) SummaryFocus(State) string { return "" }
 func (d Default) ChooseEffort(State) llmapi.ReasoningEffort { return d.Effort }
 
 // OutputAction implements Policy.
-func (Default) OutputAction(Output, State) (OutputAction, int) { return OutputKeep, 0 }
+func (Default) OutputAction(o Output, _ State) (OutputAction, int) {
+	if o.Tokens > DefaultOutputTokens {
+		return OutputTrim, DefaultOutputTokens
+	}
+	return OutputKeep, 0
+}
 
 // AllowStop implements Policy.
 func (Default) AllowStop(State) bool { return true }
