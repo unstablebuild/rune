@@ -209,7 +209,12 @@ exec and keys answer ok or the error Rune reported. Run exec
 workspaceready before other commands: it waits until the workspace has
 opened. When --workspace names a project with a .rune config, Rune
 first asks whether to trust it and workspaceready waits for the
-answer, so take a screenshot and answer with keys first.`,
+answer, so take a screenshot and answer with keys first.
+
+To debug the instance, attach the debugger tool to the pid start
+reports. While the debugger holds Rune stopped, exec, keys and
+screenshot get no reply, and a command that gets none stops Rune:
+continue the program before sending them.`,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

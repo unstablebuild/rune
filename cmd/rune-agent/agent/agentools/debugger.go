@@ -338,11 +338,11 @@ func (t *Debugger) frameLocation(f dap.StackFrame) string {
 func (t *Debugger) parseLocation(arg string) (string, int, error) {
 	i := strings.LastIndex(arg, ":")
 	if i <= 0 {
-		return "", 0, fmt.Errorf("%q is not file:line, e.g. internal/sum/sum.go:40", arg)
+		return "", 0, fmt.Errorf("%q is not file:line, e.g. path/to/file:40", arg)
 	}
 	line, err := strconv.Atoi(arg[i+1:])
 	if err != nil || line < 1 {
-		return "", 0, fmt.Errorf("%q is not file:line with a line from 1, e.g. internal/sum/sum.go:40", arg)
+		return "", 0, fmt.Errorf("%q is not file:line with a line from 1, e.g. path/to/file:40", arg)
 	}
 	return resolvePath(t.cwd, arg[:i]), line, nil
 }
@@ -990,6 +990,7 @@ func (t *Debugger) cmdDisconnect(ctx context.Context, call *debuggerCall) (strin
 	if s == nil || s.isClosed() {
 		return "", errNoSession
 	}
+	s.ending("disconnected")
 	err := t.dbg.Disconnect(ctx, s.id, &dap.DisconnectArguments{TerminateDebuggee: call.p.has("terminate")})
 	if err != nil {
 		return "", err
@@ -2556,7 +2557,7 @@ logpoint (set-breakpoint <file:line> --log "n={n}") to adding print statements.
 
 const debuggerUsage = `
 Pass one command per call as an array of arguments:
-["set-breakpoint", "internal/sum/sum.go:40"], ["launch", "go", "./cmd/app"].
+["set-breakpoint", "path/to/file:40"], ["continue"].
 
 Each chat has one debug session at a time. Breakpoints persist across sessions
 and are sent when the program starts, so set them before launch. Paths are
@@ -2614,23 +2615,52 @@ Inspection (default frame: the one selected with frame; the top after a stop):
 
 --set passes adapter-specific launch/attach arguments: values are JSON when
 they parse as JSON and strings otherwise; dotted keys nest.
+
+To get readable answers, build the program with debug info and without
+optimizations, as the recipes below show: optimized code has unreadable
+locals and skips lines. attach debugs a program that is already running,
+such as a server; adapters usually leave a program they attached to running
+when the session disconnects.
+
+Adapters usually stop where the program crashes, as stopped (exception: ...).
+exception-breakpoints with no arguments lists the adapter's filters for the
+exceptions it can also stop at, such as caught ones; the filters you pass
+replace its defaults. Where no filter covers a panic, set a
+function-breakpoint on the function that starts it.
+
 `
 
 const goRecipes = `Go (Delve):
-  a test:          ["launch","go","--set","mode=test","--","./internal/sum","-test.run","^TestSum$"]
-  a built binary:  ["launch","go","--set","mode=exec","--","./bin/app"]
-  build tags:      ["launch","go","--set","buildFlags=-tags=integration","--","./cmd/app"]
+  a test:            ["launch","go","--set","mode=test","--","./internal/sum","-test.run","^TestSum$"]
+  a built binary:    ["launch","go","--set","mode=exec","--","./bin/app"]
+  build tags:        ["launch","go","--set","buildFlags=-tags=integration","--","./cmd/app"]
+  a running process: ["attach","go","<pid>"]
   Delve builds the program first. If launch stays "starting", the build may
-  have failed: run go build or go vet to see why, then terminate.
+  have failed: run go build or go vet to see why, then terminate. Build what
+  you launch with mode=exec or attach to with go build -gcflags='all=-N -l'.
+  Delve has no exception filters and stops at unrecovered panics; to stop at
+  every panic, recovered or not: function-breakpoint runtime.gopanic.
 `
 
 const pythonRecipes = `Python (debugpy):
-  a script:        ["launch","python","--","app.py","--flag"]
+  a script:          ["launch","python","--","app.py","--flag"]
   a process started with python -m debugpy --listen 127.0.0.1:5678 app.py:
-                   ["attach","python","--connect","127.0.0.1:5678"]
+                     ["attach","python","--connect","127.0.0.1:5678"]
+  debugpy stops at uncaught exceptions by default; to also stop where caught
+  ones are raised: exception-breakpoints raised uncaught.
 `
 
-const lldbRecipes = "Rust/Zig/C/C++ (lldb-dap): build with debug info first, then launch the binary.\n"
+const lldbRecipes = `Rust, Zig, C and C++ (lldb-dap), each under its own language name:
+  a built binary:    ["launch","rust","--","./target/debug/app","--flag"]
+                     ["launch","c","--","./app"]
+  a running process: ["attach","cpp","<pid>"]
+  lldb-dap does not build the program: build it with cargo build (not
+  --release), cc -g -O0 (c++ for C++), or zig build-exe in its default Debug
+  mode. Crashes such as SIGSEGV or SIGABRT stop on their own. To stop where a
+  C++ exception is thrown: exception-breakpoints cpp_throw. A Rust panic
+  unwinds and exits instead: function-breakpoint rust_panic stops where it
+  starts.
+`
 
 func debuggerDescription(languages []string) string {
 	var b strings.Builder

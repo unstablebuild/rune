@@ -606,6 +606,11 @@ func (h *debuggerHarness) launchStopped() string {
 }
 
 func TestDebuggerDefinition(t *testing.T) {
+	general := []string{
+		"build the program with debug info and without",
+		"attach debugs a program that is already running",
+		"exception-breakpoints with no arguments lists",
+	}
 	cases := []struct {
 		name      string
 		languages []string
@@ -615,14 +620,18 @@ func TestDebuggerDefinition(t *testing.T) {
 		{
 			name:      "go and python",
 			languages: []string{"python", "go", "go"},
-			want:      []string{"Configured languages: go, python.", "Go (Delve):", "Python (debugpy):"},
-			wantNot:   []string{"lldb-dap"},
+			want: append([]string{"Configured languages: go, python.", "Go (Delve):", "Python (debugpy):",
+				`["attach","go","<pid>"]`, "function-breakpoint runtime.gopanic", "-gcflags='all=-N -l'",
+				"exception-breakpoints raised uncaught"}, general...),
+			wantNot: []string{"lldb-dap", "rust_panic", "cpp_throw"},
 		},
 		{
 			name:      "lldb languages",
 			languages: []string{"rust", "c"},
-			want:      []string{"Configured languages: c, rust.", "lldb-dap"},
-			wantNot:   []string{"Delve", "debugpy):"},
+			want: append([]string{"Configured languages: c, rust.", "lldb-dap",
+				`["launch","rust","--","./target/debug/app","--flag"]`, `["attach","cpp","<pid>"]`,
+				"cc -g -O0", "exception-breakpoints cpp_throw", "function-breakpoint rust_panic"}, general...),
+			wantNot: []string{"Delve", "debugpy):", ".go", "gopanic", "gcflags"},
 		},
 	}
 	for _, tc := range cases {
@@ -904,11 +913,17 @@ func TestDebuggerLaunchStates(t *testing.T) {
 			want:  []string{"state: running for ", "call wait to keep waiting, or pause"},
 		},
 		{
-			name: "telemetry is not output",
+			name: "telemetry and adapter banners are not output",
 			setup: func(f *fakeDebugger) {
-				f.on("ConfigurationDone", events(outputEvent("telemetry", "secret"), outputEvent("console", "hi\n"), exitedEvent(0)))
+				f.on("ConfigurationDone", events(outputEvent("telemetry", "secret"),
+					outputEvent("console", "Type 'dlv help' for list of commands.\n"),
+					outputEvent("console", "To get started with the debug console try \"<variable>\", "+
+						"\"<lldb-cmd>\" or \"help [<lldb-cmd>]\"\r\n"+
+						"For more information visit https://lldb.llvm.org/use/lldbdap.html#debug-console.\r\n"+
+						"Attached to process 42.\r\n"),
+					outputEvent("console", "hi\n"), exitedEvent(0)))
 			},
-			want: []string{"state: exited (code 0)", "Output (new):\n  hi\n"},
+			want: []string{"state: exited (code 0)", "Output (new):\n  Attached to process 42.\n  hi\n"},
 		},
 	}
 	for _, tc := range cases {
@@ -923,6 +938,8 @@ func TestDebuggerLaunchStates(t *testing.T) {
 				assert.Contains(t, got, w)
 			}
 			assert.NotContains(t, got, "secret")
+			assert.NotContains(t, got, "dlv help")
+			assert.NotContains(t, got, "debug console")
 		})
 	}
 }
@@ -1467,6 +1484,23 @@ func TestDebuggerTerminatedEventDisconnects(t *testing.T) {
 		assert.Contains(c, h.f.callList(), "Disconnect terminate=true")
 	}, 5*time.Second, 10*time.Millisecond)
 	assert.Contains(t, h.ok("status"), "state: ended (terminated)")
+}
+
+func TestDebuggerDisconnectThatTheAdapterReportsAsTerminated(t *testing.T) {
+	h := newDebuggerHarness(t)
+	h.f.on("ConfigurationDone", events(stoppedEvent("pause", 1)))
+	h.ok("attach", "go", "1234")
+	// Delve detaches from a process it attached to, then reports the
+	// session terminated.
+	h.f.on("Disconnect", events(
+		outputEvent("console", "Detaching without terminating target process\n"), terminatedEvent()))
+	got := h.ok("disconnect")
+	assert.True(t, strings.HasPrefix(got, "state: ended (disconnected) · go pid 1234"), got)
+	assert.Contains(t, got, "Detaching without terminating target process")
+	assert.Never(t, func() bool {
+		return slices.Contains(h.f.callList(), "Disconnect terminate=true")
+	}, 200*time.Millisecond, 10*time.Millisecond,
+		"a disconnect that leaves the program running is not followed by one that terminates it")
 }
 
 func TestDebuggerRestart(t *testing.T) {

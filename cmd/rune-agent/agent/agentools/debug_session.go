@@ -249,10 +249,14 @@ func (s *debugSession) apply(ev dap.EventMessage) {
 		s.mu.Unlock()
 	case *dap.TerminatedEvent:
 		s.mu.Lock()
+		// A command that ends the session sets its reason first and
+		// disconnects on its own: disconnecting again here would
+		// terminate a program a disconnect asked to leave running.
+		ending := s.reason != ""
 		if s.phase < phaseExited {
 			s.phase = phaseEnded
 			s.stop = nil
-			if s.reason == "" {
+			if !ending {
 				s.reason = "terminated"
 			}
 		}
@@ -260,14 +264,20 @@ func (s *debugSession) apply(ev dap.EventMessage) {
 		s.mu.Unlock()
 		// Adapters such as Delve keep running after the debuggee does
 		// until they are disconnected.
-		s.disconnectAsync()
+		if !ending {
+			s.disconnectAsync()
+		}
 	case *dap.OutputEvent:
 		if e.Body.Category == "telemetry" {
 			return
 		}
+		out := withoutAdapterBanners(e.Body)
+		if out == "" {
+			return
+		}
 		s.mu.Lock()
-		_, _ = s.all.Write([]byte(e.Body.Output))
-		_, _ = s.fresh.Write([]byte(e.Body.Output))
+		_, _ = s.all.Write([]byte(out))
+		_, _ = s.fresh.Write([]byte(out))
 		s.mu.Unlock()
 	case *dap.BreakpointEvent:
 		if note := s.chat.updateBreakpoint(e.Body.Reason, e.Body.Breakpoint, s.t.displayPath); note != "" {
@@ -426,11 +436,7 @@ func (s *debugSession) disconnectAsync() {
 // a chance to terminate it gracefully first. It is bounded by its own
 // timeouts, so it also works once a caller's context is gone.
 func (s *debugSession) teardown() {
-	s.mu.Lock()
-	if s.reason == "" {
-		s.reason = "terminated"
-	}
-	s.mu.Unlock()
+	s.ending("terminated")
 	if !s.isClosed() {
 		s.mu.Lock()
 		alive := s.phase < phaseExited
@@ -453,6 +459,16 @@ func (s *debugSession) teardown() {
 		}
 	}
 	s.abandon("terminated")
+}
+
+// ending records why a command is ending the session, unless it already
+// ended for another reason, before the command asks the adapter to.
+func (s *debugSession) ending(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reason == "" {
+		s.reason = reason
+	}
 }
 
 // abandon ends the session locally and stops its worker.
@@ -1060,4 +1076,31 @@ func adapterMessage(err error) string {
 		return st.Message()
 	}
 	return err.Error()
+}
+
+// adapterBanners start the lines adapters print to their debug console
+// on every session. They say nothing about the program and point to a
+// console of the adapter's own, which this tool is not.
+var adapterBanners = []string{
+	"Type 'dlv help' for list of commands.",
+	"To get started with the debug console try ",
+	"For more information visit https://lldb.llvm.org/use/lldbdap.html",
+}
+
+// withoutAdapterBanners returns the output without the lines of adapter
+// banners. Only debugger messages can be banners: the program's own
+// output is kept whole.
+func withoutAdapterBanners(out dap.OutputEventBody) string {
+	// DAP assumes console when an adapter names no category.
+	if out.Category != "console" && out.Category != "" {
+		return out.Output
+	}
+	var b strings.Builder
+	for _, line := range strings.SplitAfter(out.Output, "\n") {
+		text := strings.TrimSpace(line)
+		if !slices.ContainsFunc(adapterBanners, func(p string) bool { return strings.HasPrefix(text, p) }) {
+			b.WriteString(line)
+		}
+	}
+	return b.String()
 }
