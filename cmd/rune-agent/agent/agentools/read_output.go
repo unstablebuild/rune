@@ -29,37 +29,37 @@ import (
 )
 
 const (
-	recallDefaultLimit = 16_000
-	recallMaxLimit     = 32_000
+	readOutputDefaultLimit = 16_000
+	readOutputMaxLimit     = 32_000
 )
 
-type recallTool struct{}
+type readOutputTool struct{}
 
-type recallArgs struct {
+type readOutputArgs struct {
 	ID     string `json:"id"`
 	Offset *int   `json:"offset"`
 	Limit  *int   `json:"limit"`
 }
 
-func newRecall() agent.Tool { return recallTool{} }
+func newReadOutput() agent.Tool { return readOutputTool{} }
 
-func (recallTool) NeedsDeterministicOrder() bool { return false }
+func (readOutputTool) NeedsDeterministicOrder() bool { return false }
 
-func (recallTool) Definition() llmapi.Tool {
+func (readOutputTool) Definition() llmapi.Tool {
 	return llmapi.Tool{
 		Type: llmapi.ToolTypeFunction,
 		Function: llmapi.FunctionDefinition{
-			Name: "recall",
+			Name: "read_output",
 			Description: "Read the full output of an earlier tool call that was shortened before " +
-				"it reached you. A shortened output ends with `[full output: N tokens; recall " +
-				"id=<id>]` or reads `[output masked: N tokens; recall id=<id>]`. Read it in " +
+				"it reached you. A shortened output ends with `[full output: N tokens; read_output " +
+				"id=<id>]` or reads `[output masked: N tokens; read_output id=<id>]`. Read it in " +
 				"pages: pass the next offset the result reports to continue.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"id": map[string]any{
 						"type":        "string",
-						"description": "The tool call id named after recall id=.",
+						"description": "The tool call id named after read_output id=.",
 					},
 					"offset": map[string]any{
 						"type":        []string{"integer", "null"},
@@ -68,7 +68,7 @@ func (recallTool) Definition() llmapi.Tool {
 					"limit": map[string]any{
 						"type": []string{"integer", "null"},
 						"description": fmt.Sprintf("Maximum bytes to read. Defaults to %d, at most %d.",
-							recallDefaultLimit, recallMaxLimit),
+							readOutputDefaultLimit, readOutputMaxLimit),
 					},
 				},
 				"required":             []string{"id", "offset", "limit"},
@@ -78,8 +78,8 @@ func (recallTool) Definition() llmapi.Tool {
 	}
 }
 
-func (recallTool) Execute(ctx context.Context, arguments string) agent.ToolResult {
-	var args recallArgs
+func (readOutputTool) Execute(ctx context.Context, arguments string) agent.ToolResult {
+	var args readOutputArgs
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
 	}
@@ -91,12 +91,12 @@ func (recallTool) Execute(ctx context.Context, arguments string) agent.ToolResul
 	if outputs == nil {
 		return agent.ToolResult{Content: "error: saved outputs are not available in this session", IsError: true}
 	}
-	offset, limit := 0, recallDefaultLimit
+	offset, limit := 0, readOutputDefaultLimit
 	if args.Offset != nil {
 		offset = max(*args.Offset, 0)
 	}
 	if args.Limit != nil && *args.Limit > 0 {
-		limit = min(*args.Limit, recallMaxLimit)
+		limit = min(*args.Limit, readOutputMaxLimit)
 	}
 	content, total, err := outputs.Read(agent.DialogueIDFromContext(ctx), id, offset, limit)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -114,8 +114,8 @@ func (recallTool) Execute(ctx context.Context, arguments string) agent.ToolResul
 	return agent.ToolResult{Content: content + "\n" + footer}
 }
 
-func (recallTool) Summary(arguments string) string {
-	var args recallArgs
+func (readOutputTool) Summary(arguments string) string {
+	var args readOutputArgs
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return ""
 	}

@@ -80,7 +80,7 @@ type AgentConfig struct {
 	// Progress receives the task tools' updates. Nil leaves the task tools
 	// out.
 	Progress agent.ProgressUpdater
-	// Outputs saves full tool outputs for the recall tool. Nil leaves the
+	// Outputs saves full tool outputs for the read_output tool. Nil leaves the
 	// turn tools out.
 	Outputs agent.Outputs
 }

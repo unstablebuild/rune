@@ -97,7 +97,7 @@ type Config struct {
 	Audit *audit.Store
 
 	// Outputs, when non-nil, saves the full output of tool calls before
-	// the turn policy shortens them, so that the recall tool can read them
+	// the turn policy shortens them, so that the read_output tool can read them
 	// back. Without it, outputs are only bounded by MaxToolOutputBytes.
 	Outputs Outputs
 
@@ -2728,7 +2728,7 @@ func compactedTurnState(ts dialoguemanager.TurnState, actions map[string]turnpol
 // Being a user turn, it also closes their tool loop, so the model answers
 // in a turn of its own.
 const CompactStepsNote = "The tool calls above were kept from before the compaction; " +
-	"a masked output can be read back with the recall tool. Continue the task."
+	"a masked output can be read back with the read_output tool. Continue the task."
 
 // splitSteps divides messages by the compaction action of each tool step,
 // keyed by tool call ID. It returns the messages to summarize, which lack
@@ -2776,7 +2776,7 @@ func splitSteps(
 			case turnpolicy.Keep:
 				carried = append(carried, m)
 			case turnpolicy.Mask:
-				m.Content = fmt.Sprintf("[output masked: %d tokens; recall id=%s]",
+				m.Content = fmt.Sprintf("[output masked: %d tokens; read_output id=%s]",
 					turnpolicy.EstimateTokens(m.Content), m.ToolCallID)
 				carried = append(carried, m)
 			}

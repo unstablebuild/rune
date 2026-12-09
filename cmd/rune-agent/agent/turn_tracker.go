@@ -30,8 +30,8 @@ import (
 
 // The turn tools, as agentools names them.
 const (
-	recallToolName = "recall"
-	pinToolName    = "pin"
+	readOutputToolName = "read_output"
+	pinToolName        = "pin"
 	// markSubtaskTool is the tool whose calls delimit subtasks.
 	markSubtaskTool = "mark_subtask"
 )

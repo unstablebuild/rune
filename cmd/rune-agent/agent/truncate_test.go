@@ -310,7 +310,7 @@ func TestShapeToolResult(t *testing.T) {
 			name: "keep is still capped", in: big, action: turnpolicy.OutputKeep, maxOutput: 1000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.Contains(t, r.Content, "bytes truncated")
-				assert.NotContains(t, r.Content, "recall id=")
+				assert.NotContains(t, r.Content, "read_output id=")
 				assert.Nil(t, r.ReadObservation)
 			},
 		},
@@ -319,7 +319,7 @@ func TestShapeToolResult(t *testing.T) {
 			check: func(t *testing.T, r ToolResult) {
 				assert.LessOrEqual(t, len(r.Content), 2000+60)
 				assert.Contains(t, r.Content, "bytes truncated")
-				assert.True(t, strings.HasSuffix(r.Content, "\n[full output: 2750 tokens; recall id=c1]"))
+				assert.True(t, strings.HasSuffix(r.Content, "\n[full output: 2750 tokens; read_output id=c1]"))
 				assert.Nil(t, r.ReadObservation)
 			},
 		},
@@ -328,7 +328,7 @@ func TestShapeToolResult(t *testing.T) {
 			check: func(t *testing.T, r ToolResult) {
 				assert.True(t, strings.HasPrefix(r.Content, "0123456789\n"))
 				assert.Contains(t, r.Content, "bytes omitted")
-				assert.True(t, strings.HasSuffix(r.Content, "\n[full output: 2750 tokens; recall id=c1]"))
+				assert.True(t, strings.HasSuffix(r.Content, "\n[full output: 2750 tokens; read_output id=c1]"))
 			},
 		},
 		{
@@ -342,7 +342,7 @@ func TestShapeToolResult(t *testing.T) {
 			name: "the hard cap keeps the footer", in: big, action: turnpolicy.OutputTrim, tokens: 2000, maxOutput: 1000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.LessOrEqual(t, len(r.Content), 1000)
-				assert.True(t, strings.HasSuffix(r.Content, "recall id=c1]"))
+				assert.True(t, strings.HasSuffix(r.Content, "read_output id=c1]"))
 			},
 		},
 	} {

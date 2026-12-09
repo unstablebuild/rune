@@ -70,13 +70,13 @@ const minShapeBytes = turnpolicy.MinOutputTokens * 4
 
 // shapeToolResult applies a turn policy's output decision to the textual
 // content of a tool result, then caps it to maxOutput. A trimmed or
-// previewed output ends with a footer that names the call to recall. The
+// previewed output ends with a footer that names the call to read back. The
 // read observation is dropped when the content changes, since it no longer
 // covers what the model sees.
 func shapeToolResult(r *ToolResult, callID string, action turnpolicy.OutputAction, tokens, maxOutput int) {
 	full := r.Content
 	if budget := tokens * 4; action != turnpolicy.OutputKeep && len(r.Content) > budget {
-		footer := fmt.Sprintf("\n[full output: %d tokens; recall id=%s]",
+		footer := fmt.Sprintf("\n[full output: %d tokens; read_output id=%s]",
 			turnpolicy.EstimateTokens(r.Content), callID)
 		if action == turnpolicy.OutputPreview {
 			r.Content = TruncateHead(r.Content, budget) + footer

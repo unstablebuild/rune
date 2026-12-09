@@ -106,12 +106,12 @@ func MemoryTools(exec workspaceapi.Executor, memoryPath string) []agent.Tool {
 }
 
 // TurnTools returns the tools that work with the agent loop's turn
-// mechanisms: recall reads the outputs agent.Config.Outputs saved, pin and
+// mechanisms: read_output reads the outputs agent.Config.Outputs saved, pin and
 // mark_subtask feed the turn policy, and policy lets the acting model write
 // it. The policy tool is left out for agent.PolicyAuthorSide and
 // agent.PolicyAuthorOff.
 func TurnTools(author agent.PolicyAuthor) []agent.Tool {
-	tools := []agent.Tool{newRecall(), newPin(), newMarkSubtask()}
+	tools := []agent.Tool{newReadOutput(), newPin(), newMarkSubtask()}
 	if author != agent.PolicyAuthorSide && author != agent.PolicyAuthorOff {
 		tools = append(tools, newPolicy())
 	}

@@ -43,13 +43,13 @@ func TestRecall(t *testing.T) {
 		{"missing id", `{"id":" ","offset":null,"limit":null}`, "error: id is required", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newRecall().Execute(ctx, tc.args)
+			r := newReadOutput().Execute(ctx, tc.args)
 			assert.Equal(t, tc.isError, r.IsError)
 			assert.Equal(t, tc.want, r.Content)
 		})
 	}
 
-	r := newRecall().Execute(agent.WithDialogueID(t.Context(), "d"), `{"id":"c1","offset":null,"limit":null}`)
+	r := newReadOutput().Execute(agent.WithDialogueID(t.Context(), "d"), `{"id":"c1","offset":null,"limit":null}`)
 	assert.True(t, r.IsError)
 	assert.Contains(t, r.Content, "not available")
 }

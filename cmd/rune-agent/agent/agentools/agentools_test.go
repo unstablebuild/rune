@@ -2250,8 +2250,8 @@ func TestTurnTools(t *testing.T) {
 		}
 		return got
 	}
-	assert.Equal(t, []string{"recall", "pin", "mark_subtask", "policy"}, names(agent.PolicyAuthorTool))
-	assert.Equal(t, []string{"recall", "pin", "mark_subtask", "policy"}, names(""))
-	assert.Equal(t, []string{"recall", "pin", "mark_subtask"}, names(agent.PolicyAuthorSide))
-	assert.Equal(t, []string{"recall", "pin", "mark_subtask"}, names(agent.PolicyAuthorOff))
+	assert.Equal(t, []string{"read_output", "pin", "mark_subtask", "policy"}, names(agent.PolicyAuthorTool))
+	assert.Equal(t, []string{"read_output", "pin", "mark_subtask", "policy"}, names(""))
+	assert.Equal(t, []string{"read_output", "pin", "mark_subtask"}, names(agent.PolicyAuthorSide))
+	assert.Equal(t, []string{"read_output", "pin", "mark_subtask"}, names(agent.PolicyAuthorOff))
 }

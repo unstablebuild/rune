@@ -3349,7 +3349,7 @@ func TestDefaultSystemPrompt(t *testing.T) {
 	// watching its size.
 	assert.Contains(t, prompt, "You do\n  not need to track the context's size")
 	assert.NotContains(t, prompt, "Consider compaction")
-	for _, tool := range []string{recallToolName, pinToolName, markSubtaskTool, policyToolName} {
+	for _, tool := range []string{readOutputToolName, pinToolName, markSubtaskTool, policyToolName} {
 		assert.Contains(t, strings.ToLower(prompt), tool)
 	}
 }
@@ -6459,7 +6459,7 @@ def output_tokens(o, s):
 			if tc.wantTrim {
 				assert.LessOrEqual(t, len(sent.Content), 600*4+60)
 				assert.True(t, strings.HasSuffix(sent.Content,
-					fmt.Sprintf("[full output: %d tokens; recall id=c1]", len(big)/4)))
+					fmt.Sprintf("[full output: %d tokens; read_output id=c1]", len(big)/4)))
 			} else {
 				assert.Equal(t, TruncateMiddle(big, DefaultMaxToolOutputBytes), sent.Content)
 			}
@@ -6540,7 +6540,7 @@ func TestCompactDialogueStepActions(t *testing.T) {
 			wantSummarize: []string{"c3"},
 			wantCarried: []llmapi.Message{
 				{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{call("c1", "read_file"), call("c2", "bash")}},
-				{Role: llmapi.RoleTool, ToolCallID: "c1", Name: "read_file", Content: "[output masked: 1000 tokens; recall id=c1]"},
+				{Role: llmapi.RoleTool, ToolCallID: "c1", Name: "read_file", Content: "[output masked: 1000 tokens; read_output id=c1]"},
 				{Role: llmapi.RoleTool, ToolCallID: "c2", Name: "bash", Content: "PASS"},
 				{Role: llmapi.RoleUser, Content: CompactStepsNote},
 			},
