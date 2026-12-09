@@ -266,6 +266,56 @@ func TestHarnessDrawsARoundedFrame(t *testing.T) {
 	}
 }
 
+func TestHarnessDrawsTheInsideOfALineUnderIt(t *testing.T) {
+	frame := gshader.MustProgram("frame.kage", []byte(roundedFrameSrc))
+	tests := []struct {
+		name   string
+		inside color.RGBA
+	}{
+		{name: "an opaque window", inside: color.RGBA{B: 0x80, A: 0xff}},
+		{name: "a translucent window", inside: color.RGBA{B: 0x40, A: 0x80}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const sides = 1 | 8
+			full := gshader.Generator(frame, gshader.Uniforms{
+				gshader.UniformOutsideSides: sides, gshader.UniformInsideColor: gshader.CellBackground(term.ColorNavy),
+			})
+			line := gshader.Generator(frame, gshader.Uniforms{gshader.UniformOutsideSides: sides})
+			render := func(sh gshader.Shader) *image.RGBA {
+				t.Helper()
+				h := shaderdevicetest.New(t)
+				h.PixelSize = cell.PixelSize{Width: 14, Height: 34}
+				h.Theme.ResolveCellBackground = func(term.Color) color.RGBA { return tt.inside }
+				pixels, err := h.Render(sh, 0, 1, image.Pt(2, 1))
+				require.NoError(t, err)
+				return pixels
+			}
+			want, over, under := render(full), render(line), render(gshader.Under(full, line))
+			shaderdevicetest.RequireGPU(t)
+			assertNear(t, tt.inside, under.RGBAAt(20, 20), "the inside")
+			assertNear(t, color.RGBA{}, under.RGBAAt(20, 1), "under the line")
+			assertNear(t, color.RGBA{}, under.RGBAAt(1, 1), "outside the line")
+			b := want.Rect
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					o, u := over.RGBAAt(x, y), under.RGBAAt(x, y)
+					composite := func(o, u uint8) uint8 {
+						return uint8(int(o) + (int(u)*(0xff-int(over.RGBAAt(x, y).A))+0x7f)/0xff)
+					}
+					got := color.RGBA{
+						R: composite(o.R, u.R), G: composite(o.G, u.G),
+						B: composite(o.B, u.B), A: composite(o.A, u.A),
+					}
+					if assertNear(t, want.RGBAAt(x, y), got, "the line over the inside at %d,%d", x, y); t.Failed() {
+						return
+					}
+				}
+			}
+		})
+	}
+}
+
 func assertNear(t *testing.T, want, got color.RGBA, msgAndArgs ...any) {
 	t.Helper()
 	for _, d := range []int{

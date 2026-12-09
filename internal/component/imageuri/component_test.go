@@ -955,15 +955,15 @@ func TestComponentDrawsShader(t *testing.T) {
 			}},
 		},
 		{
-			name: "takes the answers it declares as uniforms", decls: "var InsideColor vec4\nvar OutsideSides int",
+			name: "takes the answers it declares as uniforms", decls: "var Tint vec4\nvar OutsideSides int",
 			width: 1, height: 1,
 			draws: []draw{{
 				answers: &imageuri.Answers{Uniforms: gshader.Uniforms{
-					gshader.UniformInsideColor: navy, gshader.UniformOutsideSides: 6, "Other": 1,
+					"Tint": navy, gshader.UniformOutsideSides: 6, "Other": 1,
 				}},
 				wantSize: image.Pt(1, 1),
 				wantUniforms: gshader.Uniforms{
-					gshader.UniformInsideColor: navy, gshader.UniformOutsideSides: 6, "Other": nil,
+					"Tint": navy, gshader.UniformOutsideSides: 6, "Other": nil,
 				},
 				wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
 			}},
@@ -1088,6 +1088,95 @@ func TestComponentDrawsShader(t *testing.T) {
 				assert.Equal(t, term.ImageLayerAboveText, img.Layer, "draw %d", i)
 				assert.Equal(t, term.Coordinates{}, img.Pos, "draw %d", i)
 				assert.Empty(t, w.Cells, "draw %d writes no cells", i)
+			}
+		})
+	}
+}
+
+func TestComponentDrawsTheInsideOfALineUnderTheText(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	navy := gshader.CellBackground(term.ColorNavy)
+	const decls = "var InsideColor vec4\nvar OutsideSides int"
+	tests := []struct {
+		name  string
+		decls string
+		layer term.ImageLayer
+		// inside is the InsideColor answered, none when nil.
+		inside any
+		// want are the uniforms of the rendering over the text, or of the
+		// only one, and wantUnder those of the full picture whose inside
+		// goes under the text, nil when none does.
+		want, wantUnder gshader.Uniforms
+	}{
+		{
+			name: "a colour goes under the text and the line over it", decls: decls, inside: navy,
+			want:      gshader.Uniforms{gshader.UniformOutsideSides: 1},
+			wantUnder: gshader.Uniforms{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: navy},
+		},
+		{
+			name: "where Rune paints nothing all of it goes over the text", decls: decls, inside: [4]float32{},
+			want: gshader.Uniforms{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: [4]float32{}},
+		},
+		{
+			name: "without an answer", decls: decls,
+			want: gshader.Uniforms{gshader.UniformOutsideSides: 1},
+		},
+		{
+			name: "a shader that does not declare it", decls: "var OutsideSides int", inside: navy,
+			want: gshader.Uniforms{gshader.UniformOutsideSides: 1},
+		},
+		{
+			name: "an image under the text already", decls: decls, layer: term.ImageLayerBelowText, inside: navy,
+			want: gshader.Uniforms{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: navy},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const uri = "file:///t.kage"
+			program := gshader.MustProgram("t.kage", []byte(kage(tt.decls)))
+			c, err := imageuritest.NewAssetCache(map[string]imageuri.Asset{uri: {Program: program}}).
+				New(uri, time.Hour, term.NopInterrupter(), imageuri.Style{Fit: term.ImageFitFill, Layer: tt.layer})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Close()) })
+			c.Resize(2, 1)
+			answers := gshader.Uniforms{gshader.UniformOutsideSides: 1}
+			if tt.inside != nil {
+				answers[gshader.UniformInsideColor] = tt.inside
+			}
+			dev := &gshadertest.Device{}
+			w := &gshadertest.Writer{Ctx: imageuri.ContextWithAnswers(
+				dev.Context(context.Background()), imageuri.Answers{Uniforms: answers})}
+			c.Draw(w)
+
+			shade := func(u gshader.Uniforms) gshader.Shader { return gshader.Generator(program, u) }
+			wantNodes := []gshader.Node{shade(tt.want).Shade(0, 1, gshader.Source())}
+			wantLayers := []term.ImageLayer{tt.layer}
+			if tt.wantUnder != nil {
+				under := gshader.Under(shade(tt.wantUnder), shade(tt.want)).Shade(0, 1, gshader.Source())
+				wantNodes = append([]gshader.Node{under}, wantNodes...)
+				wantLayers = append([]term.ImageLayer{term.ImageLayerBelowText}, wantLayers...)
+			}
+			require.Len(t, dev.Calls, len(wantNodes))
+			require.Len(t, w.Images, len(wantNodes))
+			for i, want := range wantNodes {
+				gshadertest.AssertEqual(t, want, dev.Calls[i].Node, "rendering %d", i)
+				img := w.Images[i]
+				assert.True(t, gshader.IsRendering(img.Src), "image %d places a rendering", i)
+				assert.Equal(t, wantLayers[i], img.Layer, "image %d", i)
+				assert.Equal(t, image.Pt(2, 1), image.Pt(img.Width, img.Height), "image %d", i)
+			}
+			if len(wantNodes) == 2 {
+				assert.NotEqual(t, dev.Calls[0].Key, dev.Calls[1].Key, "each part renders apart")
+			}
+
+			first := w.Images
+			w.Reset()
+			c.Draw(w)
+			require.Len(t, w.Images, len(first))
+			for i, img := range w.Images {
+				assert.Equal(t, [2]any{first[i].ID, first[i].Version}, [2]any{img.ID, img.Version},
+					"image %d is rendered once", i)
 			}
 		})
 	}

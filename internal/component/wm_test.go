@@ -6814,8 +6814,8 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 		name       string
 		background WindowBackground
 		floating   bool
-		// wantInsides are the InsideColors the shaders are told, nil for
-		// none.
+		// wantInsides are the InsideColors whose paint goes under the
+		// text, while the shaders over the text are told none.
 		wantInsides []any
 		// bg is the map of the screen's backgrounds, unchecked when
 		// empty.
@@ -6831,7 +6831,7 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 .nnnnnn.
 ........`,
 		},
-		{name: "a tile without a background tells nothing", wantInsides: []any{nil}, bg: none},
+		{name: "a tile without a background tells nothing", bg: none},
 		{
 			name: "a floating window tells its colour", background: navy, floating: true,
 			wantInsides: []any{gshader.CellBackground(term.ColorNavy)},
@@ -6839,7 +6839,7 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 		{
 			name: "a floating window without a background tells the default", floating: true,
 			// The tile under it tells nothing.
-			wantInsides: []any{nil, gshader.CellBackground(term.ColorDefault)},
+			wantInsides: []any{gshader.CellBackground(term.ColorDefault)},
 		},
 	}
 	for _, tt := range tests {
@@ -6872,23 +6872,55 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 			wm.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())})
 			require.NoError(t, s.Flush())
 
-			var insides []any
+			var insides, overs []any
 			for _, call := range dev.Calls {
-				if inside := gshadertest.Uniform(t, call.Node, gshader.UniformInsideColor); !slices.Contains(insides, inside) {
+				run, ok := call.Node.(gshader.RunNode)
+				require.True(t, ok, gshadertest.Format(call.Node))
+				if run.Program == program {
+					if inside := gshadertest.Uniform(t, run, gshader.UniformInsideColor); !slices.Contains(overs, inside) {
+						overs = append(overs, inside)
+					}
+					continue
+				}
+				// What a window paints inside the line, from the full
+				// picture and the line alone.
+				require.Len(t, run.Inputs, 2)
+				assert.Nil(t, gshadertest.Uniform(t, run.Inputs[1], gshader.UniformInsideColor))
+				if inside := gshadertest.Uniform(t, run.Inputs[0], gshader.UniformInsideColor); !slices.Contains(insides, inside) {
 					insides = append(insides, inside)
 				}
 			}
 			assert.ElementsMatch(t, tt.wantInsides, insides)
+			assert.Equal(t, []any{nil}, overs, "the shaders over the text are told no colour")
 			assert.False(t, content.backdrop, "no picture goes under a shader's frame")
 			assert.Equal(t, none, fillMap(t, s), "no mask is made of a shader's picture")
-			shaders := 0
-			for _, img := range s.images {
-				if gshader.IsRendering(img.Src) {
-					shaders++
-					assert.Equal(t, term.ImageLayerAboveText, img.Layer)
+			var under, over []term.Coordinates
+			for i, img := range s.images {
+				if !gshader.IsRendering(img.Src) {
+					continue
+				}
+				switch img.Layer {
+				case term.ImageLayerBelowText:
+					under = append(under, img.Pos)
+					// A floating window's cells keep the pictures under
+					// them, which this screen does not tell.
+					if !tt.floating {
+						assert.Less(t, s.writtenAt[img.Pos.Y*8+img.Pos.X], s.drawnAt[i],
+							"no cell covers the inside at %v", img.Pos)
+					}
+				case term.ImageLayerAboveText:
+					over = append(over, img.Pos)
+				default:
+					t.Errorf("a shader's picture at %v in layer %v", img.Pos, img.Layer)
 				}
 			}
-			assert.NotZero(t, shaders)
+			assert.NotEmpty(t, over)
+			if len(tt.wantInsides) == 0 {
+				assert.Empty(t, under, "nothing goes under the text")
+			} else {
+				assert.NotEmpty(t, under)
+				assert.Subset(t, over, under, "the line of every slot goes over the text")
+			}
 			if tt.bg != "" {
 				assert.Equal(t, tt.bg, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
 			}

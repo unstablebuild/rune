@@ -989,7 +989,11 @@ A frame drawn with a shader differs from one drawn with pictures in two ways:
 - Rune works out the inside of a picture's line from its pixels, and paints
   the window's background there. It doesn't read a shader's pixels, so the
   shader paints the inside of its line itself, in `InsideColor`. Its
-  transparent pixels show the cell's own background.
+  transparent pixels show the cell's own background. Rune still puts that
+  inside under the text and the line over it, as it does with a picture: it
+  renders the shader a second time with `InsideColor` transparent, for the
+  line, so text that reaches into the frame, such as a status bar on the
+  window's last row, shows over the inside.
 - The [wallpaper shader](./wallpaper.md#run-a-shader) of a tiled window whose
   frame uses shaders stops inside the frame, as it does with
   `under_frame: false`.

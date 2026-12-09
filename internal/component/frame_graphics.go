@@ -761,6 +761,10 @@ func (g *FrameGraphics) drawArea(
 // or over the cell as it is when keep is set, and fallback back when
 // Writer cannot draw the image. The image is drawn in layer on at's row
 // and above the text of any other row it reaches, whose text is not at's.
+// An image under the text, such as what a shader paints inside a frame's
+// line, stays under the text of every row. Of the images drawn in place
+// of one cell, only the first writes the cell, which would cover those
+// before it.
 // When deferred is set, the part on at's row under the text goes to it
 // instead, counted as drawn, for the caller to draw later. Only the part
 // at cell of the image's picture cut into size cells is drawn, or all of
@@ -814,42 +818,47 @@ func (w *cellImageWriter) Context() context.Context {
 // because writers treat a cell written after an image as covering it.
 func (w *cellImageWriter) DrawImage(img term.Image) bool {
 	img = croppedToCell(img, w.cell, w.size)
-	if !w.keep {
+	if !w.keep && !w.drawn {
 		w.Writer.SetCell(w.at, w.under)
 	}
 	if w.drawImage(img) {
 		w.drawn = true
 		return true
 	}
-	if !w.keep {
+	if !w.keep && !w.drawn {
 		w.Writer.SetCell(w.at, w.fallback)
 	}
 	return false
 }
 
 // drawImage draws img in layer on at's row and above the text elsewhere,
-// reporting whether Writer drew it.
+// or under the text everywhere when img is, reporting whether Writer drew
+// it.
 func (w *cellImageWriter) drawImage(img term.Image) bool {
+	around := term.ImageLayerAboveText
+	if img.Layer == term.ImageLayerBelowText {
+		around = img.Layer
+	}
 	if w.layer == term.ImageLayerAboveText {
-		img.Layer = w.layer
+		img.Layer = around
 		return w.Writer.DrawImage(img)
 	}
 	b := img.Bounds()
 	drawn := false
-	for _, part := range []struct {
+	for i, part := range []struct {
 		rows  image.Rectangle
 		layer term.ImageLayer
 	}{
-		{image.Rect(b.Min.X, b.Min.Y, b.Max.X, w.at.Y), term.ImageLayerAboveText},
+		{image.Rect(b.Min.X, b.Min.Y, b.Max.X, w.at.Y), around},
 		{image.Rect(b.Min.X, w.at.Y, b.Max.X, w.at.Y+1), w.layer},
-		{image.Rect(b.Min.X, w.at.Y+1, b.Max.X, b.Max.Y), term.ImageLayerAboveText},
+		{image.Rect(b.Min.X, w.at.Y+1, b.Max.X, b.Max.Y), around},
 	} {
 		p, ok := img.Clipped(part.rows)
 		if !ok {
 			continue
 		}
 		p.Layer = part.layer
-		if w.deferred != nil && part.layer != term.ImageLayerAboveText {
+		if w.deferred != nil && i == 1 {
 			*w.deferred = append(*w.deferred, deferredImage{img: p, at: w.at, fallback: w.fallback})
 			drawn = true
 			continue

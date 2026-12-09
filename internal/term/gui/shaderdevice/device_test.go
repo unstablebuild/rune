@@ -707,15 +707,16 @@ func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
 		ctx:    cell.ContextWithPixelSize(gshader.ContextWithDevice(context.Background(), d), px),
 	}
 	frame(t, d, px, black, func() { wm.Draw(w) })
-	require.Len(t, w.images, width-2, "the edge covers every cell between the corners")
-	assert.Len(t, d.targets, 1, "one rendering for every cell of the edge")
+	// The window's colour goes under the text, and the line over it.
+	require.Len(t, w.images, 2*(width-2), "the edge covers every cell between the corners")
+	assert.Len(t, d.targets, 2, "one rendering of each for every cell of the edge")
 	// Past every frame the draw went through, which follows the clock.
 	ticks := time.Now().Add(time.Second)
 	renders := d.stats.renders
 	for i := 1; i <= 5; i++ {
 		changed, _, _ := advance(t, d, ticks.Add(time.Duration(i)*time.Second/gshader.DefaultFPS))
 		assert.True(t, changed, "tick %d", i)
-		assert.Equal(t, renders+i, d.stats.renders, "tick %d renders the edge once", i)
+		assert.Equal(t, renders+2*i, d.stats.renders, "tick %d renders each once", i)
 	}
 	for _, img := range w.images {
 		require.IsType(t, &Image{}, img.Src)

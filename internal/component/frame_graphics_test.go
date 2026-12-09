@@ -1426,6 +1426,84 @@ func (p framePictures) loadsWindowBar(g WindowBarGraphics) int {
 	})
 }
 
+func TestCellImageWriterLayers(t *testing.T) {
+	const above, below = term.ImageLayerAboveText, term.ImageLayerBelowText
+	// part is the rows of an image drawn in a layer.
+	type part struct {
+		rows  [2]int
+		layer term.ImageLayer
+	}
+	tests := []struct {
+		name string
+		// layer is the writer's, and img the image's.
+		layer, img   term.ImageLayer
+		deferred     bool
+		want         []part
+		wantDeferred []part
+	}{
+		{name: "over the text", img: above, want: []part{{[2]int{0, 3}, above}}},
+		{name: "under the text", img: below, want: []part{{[2]int{0, 3}, below}}},
+		{
+			name: "under the text of its row only", layer: below, img: above,
+			want: []part{{[2]int{0, 1}, above}, {[2]int{1, 2}, below}, {[2]int{2, 3}, above}},
+		},
+		{
+			name: "an image under the text stays under the text of every row", layer: below, img: below,
+			want: []part{{[2]int{0, 1}, below}, {[2]int{1, 2}, below}, {[2]int{2, 3}, below}},
+		},
+		{
+			name: "its row's part left for later", layer: below, img: below, deferred: true,
+			want:         []part{{[2]int{0, 1}, below}, {[2]int{2, 3}, below}},
+			wantDeferred: []part{{[2]int{1, 2}, below}},
+		},
+		{name: "nothing left for later over the text", img: below, deferred: true, want: []part{{[2]int{0, 3}, below}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newImageScreen(3, 3)
+			var deferred []deferredImage
+			cw := cellImageWriter{Writer: s, layer: tt.layer, at: term.Coordinates{X: 1, Y: 1}}
+			if tt.deferred {
+				cw.deferred = &deferred
+			}
+			src := image.NewRGBA(image.Rect(0, 0, 1, 3))
+			require.True(t, cw.DrawImage(term.Image{
+				Src: src, Pos: term.Coordinates{X: 1}, Width: 1, Height: 3, Layer: tt.img,
+			}))
+			parts := func(images []term.Image) []part {
+				var got []part
+				for _, img := range images {
+					v := img.Visible()
+					got = append(got, part{[2]int{v.Min.Y, v.Max.Y}, img.Layer})
+				}
+				return got
+			}
+			assert.Equal(t, tt.want, parts(s.images))
+			var later []term.Image
+			for _, d := range deferred {
+				later = append(later, d.img)
+			}
+			assert.Equal(t, tt.wantDeferred, parts(later))
+		})
+	}
+}
+
+func TestCellImageWriterWritesItsCellBeforeTheFirstImage(t *testing.T) {
+	s := newImageScreen(1, 1)
+	cw := cellImageWriter{Writer: s, under: term.NewCell(' ', 1, term.Attributes{Bg: term.ColorNavy})}
+	img := term.Image{Src: image.NewRGBA(image.Rect(0, 0, 1, 1)), Width: 1, Height: 1}
+	inside := img
+	inside.Layer = term.ImageLayerBelowText
+	require.True(t, cw.DrawImage(inside))
+	require.True(t, cw.DrawImage(img))
+
+	require.Len(t, s.images, 2)
+	assert.NotZero(t, s.writtenAt[0], "the cell is written")
+	for i := range s.images {
+		assert.Less(t, s.writtenAt[0], s.drawnAt[i], "image %d is drawn over the cell", i)
+	}
+}
+
 // imageScreen is a string writer that records the images drawn into
 // it, or reports that it cannot draw them when noImages is set.
 type imageScreen struct {

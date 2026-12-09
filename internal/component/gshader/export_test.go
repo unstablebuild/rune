@@ -21,6 +21,9 @@ import "time"
 // BlendProgram is the program CrossFade fades with.
 var BlendProgram = blendProgram
 
+// UnderProgram is the program Under runs.
+var UnderProgram = underProgram
+
 // SetClock replaces the clock c reads the time from and schedules its
 // frames with.
 func SetClock(c *Component, now func() time.Time, afterFunc func(time.Duration, func()) func() bool) {
