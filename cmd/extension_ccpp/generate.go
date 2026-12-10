@@ -19,10 +19,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -402,14 +400,6 @@ func tail(out string, n int) string {
 // countEntries returns the number of compile commands in the database
 // at path.
 func countEntries(fs workspaceapi.FileSystem, path string) (int, error) {
-	f, err := fs.OpenFile(path, os.O_RDONLY, 0)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-	var entries []json.RawMessage
-	if err := json.NewDecoder(f).Decode(&entries); err != nil {
-		return 0, err
-	}
-	return len(entries), nil
+	entries, err := readCompdb(fs, path)
+	return len(entries), err
 }

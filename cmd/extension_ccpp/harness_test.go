@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -93,12 +94,13 @@ func (c stubConfig) GetSlice(k string) ([]any, error) {
 type fakeFileInfo struct {
 	name string
 	dir  bool
+	mod  time.Time
 }
 
 func (f fakeFileInfo) Name() string       { return f.name }
 func (f fakeFileInfo) Size() int64        { return 0 }
 func (f fakeFileInfo) Mode() os.FileMode  { return 0o755 }
-func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) ModTime() time.Time { return f.mod }
 func (f fakeFileInfo) IsDir() bool        { return f.dir }
 func (f fakeFileInfo) Sys() any           { return nil }
 
@@ -129,13 +131,15 @@ func (f *memFile) Write([]byte) (int, error)  { return 0, errors.New("not suppor
 // fakeFS implements workspaceapi.FileSystem for resolver and detection
 // tests. ReadDir returns the scripted entries for any path, except for
 // directory keys registered via addReadDir. Files registered with
-// addContent are readable through OpenFile. A scripted command may add
-// files while the extension reads, so access is locked.
+// addContent are readable through OpenFile. Stat reports the times set
+// with setModTime. A scripted command may add files while the extension
+// reads, so access is locked.
 type fakeFS struct {
 	mu       sync.Mutex
 	files    map[string]bool
 	dirs     map[string]bool
 	contents map[string][]byte
+	mtimes   map[string]time.Time
 	entries  []os.DirEntry
 	readDirs map[string][]os.DirEntry
 }
@@ -145,6 +149,7 @@ func newFakeFS() *fakeFS {
 		files:    map[string]bool{},
 		dirs:     map[string]bool{},
 		contents: map[string][]byte{},
+		mtimes:   map[string]time.Time{},
 		readDirs: map[string][]os.DirEntry{},
 	}
 }
@@ -168,6 +173,13 @@ func (f *fakeFS) addContent(p string, content []byte) *fakeFS {
 	defer f.mu.Unlock()
 	f.files[p] = true
 	f.contents[p] = content
+	return f
+}
+
+func (f *fakeFS) setModTime(p string, mod time.Time) *fakeFS {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mtimes[p] = mod
 	return f
 }
 
@@ -206,7 +218,7 @@ func (f *fakeFS) Stat(name string) (os.FileInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.files[name] {
-		return fakeFileInfo{name: name, dir: false}, nil
+		return fakeFileInfo{name: name, dir: false, mod: f.mtimes[name]}, nil
 	}
 	if f.dirs[name] {
 		return fakeFileInfo{name: name, dir: true}, nil
@@ -450,55 +462,69 @@ func (l *captureLSP) waitForInit(t *testing.T, timeout time.Duration) {
 	}
 }
 
-// fakeEditor is a textapi.Editor that records the open-event
-// subscription so tests can deliver synthetic open events to the
-// extension's langext.Initializer, and records the edits applied to any
-// resource registered with it.
+// fakeEditor is a textapi.Editor that records the event subscriptions
+// so tests can deliver synthetic editor events, each only to the
+// handlers subscribed to its type as the editor does, and records the
+// edits applied to any resource registered with it.
 type fakeEditor struct {
 	mu        sync.Mutex
-	handlers  []textapi.EventHandler
+	subs      []subscription
 	resources map[string]textapi.Handler
 	cells     map[textapi.Handler]*fakeCellEditor
 	cursors   map[textapi.Handler]term.Coordinates
 }
 
+type subscription struct {
+	types   []textapi.EventType
+	handler textapi.EventHandler
+}
+
 var _ textapi.Editor = (*fakeEditor)(nil)
 
-func (e *fakeEditor) SubscribeEvents(_ []textapi.EventType, h textapi.EventHandler) error {
+func (e *fakeEditor) SubscribeEvents(types []textapi.EventType, h textapi.EventHandler) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.handlers = append(e.handlers, h)
+	e.subs = append(e.subs, subscription{types: slices.Clone(types), handler: h})
 	return nil
 }
 
-// open delivers an EventTypeOpen for the file at path to the subscribed
-// handlers, failing if no handler has subscribed yet.
-func (e *fakeEditor) open(t *testing.T, path string) {
+// dispatch delivers ev to the handlers subscribed to its type, in
+// subscription order, failing if none is.
+func (e *fakeEditor) dispatch(t *testing.T, ev textapi.Event) {
+	t.Helper()
+	e.mu.Lock()
+	var handlers []textapi.EventHandler
+	for _, s := range e.subs {
+		if slices.Contains(s.types, ev.Type) {
+			handlers = append(handlers, s.handler)
+		}
+	}
+	e.mu.Unlock()
+	require.NotEmpty(t, handlers, "no handler subscribed to event %v", ev.Type)
+	for _, h := range handlers {
+		h.Handle(context.Background(), ev)
+	}
+}
+
+func fileEventURI(t *testing.T, path string) workspaceapi.URI {
 	t.Helper()
 	uri, err := workspaceapi.ParseURI("file://" + path)
 	require.NoError(t, err)
-	e.mu.Lock()
-	handlers := append([]textapi.EventHandler(nil), e.handlers...)
-	e.mu.Unlock()
-	require.NotEmpty(t, handlers, "no event handler subscribed")
-	for _, h := range handlers {
-		h.Handle(context.Background(), textapi.Event{Type: textapi.EventTypeOpen, URI: uri})
-	}
+	return uri
+}
+
+// open delivers an EventTypeOpen for the file at path to the subscribed
+// handlers.
+func (e *fakeEditor) open(t *testing.T, path string) {
+	t.Helper()
+	e.dispatch(t, textapi.Event{Type: textapi.EventTypeOpen, URI: fileEventURI(t, path)})
 }
 
 // focus delivers an EventTypeFocus for the file at path to the
 // subscribed handlers.
 func (e *fakeEditor) focus(t *testing.T, path string) {
 	t.Helper()
-	uri, err := workspaceapi.ParseURI("file://" + path)
-	require.NoError(t, err)
-	e.mu.Lock()
-	handlers := append([]textapi.EventHandler(nil), e.handlers...)
-	e.mu.Unlock()
-	require.NotEmpty(t, handlers, "no event handler subscribed")
-	for _, h := range handlers {
-		h.Handle(context.Background(), textapi.Event{Type: textapi.EventTypeFocus, URI: uri})
-	}
+	e.dispatch(t, textapi.Event{Type: textapi.EventTypeFocus, URI: fileEventURI(t, path)})
 }
 
 // register makes h resolvable through Editor, so edits addressed to its

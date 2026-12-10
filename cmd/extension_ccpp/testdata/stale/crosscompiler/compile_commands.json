@@ -1,0 +1,7 @@
+[
+  {
+    "directory": "@ROOT@",
+    "file": "main.c",
+    "arguments": ["arm-none-eabi-gcc", "-o", "firmware.elf", "main.c"]
+  }
+]

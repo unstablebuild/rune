@@ -90,6 +90,46 @@ extractor and run `bazel run @hedron_compile_commands//:refresh_all`.
 A folder with no build system needs a hand-written
 `compile_flags.txt`, with one compiler flag per line.
 
+#### When the database goes stale
+
+A compilation database falls behind when the build changes: a new
+include directory or define, a new source file, a directory of generated
+headers. Each time you open or save a C or C++ file, Rune reads clangd's
+errors for it and offers to regenerate the database when they point at
+out-of-date compile flags:
+
+- a header clangd cannot find, although the project has it;
+- unknown symbols in a file the database does not list, whose flags
+  clangd borrows from another file;
+- unknown symbols in a file whose project build file (`CMakeLists.txt`,
+  `Makefile`, `meson.build` and so on) changed after the database was
+  written.
+
+The question names the header or file and the reason. It offers the same
+**Yes**, **Always** and **No** answers. With `ccpp compdb auto` on, Rune
+regenerates without asking. Rune asks once for each version of a
+project's database, and once you answer **No**, not again for that
+project until Rune restarts. If a header is still missing after Rune
+regenerated the database, its compile flags are not the cause: Rune says
+so once and stops offering for it.
+
+Some errors cannot be fixed by regenerating, so Rune explains them instead:
+
+- **A header that is nowhere in the project.** The build generates it,
+  or a dependency that provides it is not installed. Build the project,
+  or install the dependency.
+- **A system header in angle brackets that clangd cannot find.** The
+  project builds with a cross or custom compiler whose include paths
+  clangd does not know. Rune suggests the
+  [`--query-driver`](#extra-clangd-flags) flag for that compiler.
+- **A database you pinned elsewhere.** When clangd reads a database set
+  with `ccpp compdb use` or `compile_commands_dir` that regenerating would
+  not overwrite, Rune leaves it alone. `ccpp status` shows the database
+  in effect.
+
+Rune does not check files while you type, so a half-written `#include`
+never prompts.
+
 ### Where clangd looks
 
 For each file, clangd walks up from the file's folder and uses the first

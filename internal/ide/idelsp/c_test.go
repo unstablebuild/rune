@@ -31,7 +31,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
+	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/agent/agentools"
+	"unstable.build/rune/internal/workspace"
 )
 
 // pinnedClangdMajor is the LLVM major the ccpp package distributes, kept
@@ -631,4 +635,81 @@ func TestE2ECcpp(t *testing.T) {
 			tc.fn(t)
 		})
 	}
+}
+
+// TestE2ECcppCheckFileErrors runs the agent's check_file_errors against
+// a real clangd behind a Manager wired as the IDE wires it, whose
+// callback handler tracks what clangd published and which edit it
+// caught up with. clangd only pushes diagnostics, so every answer comes
+// from what it published.
+func TestE2ECcppCheckFileErrors(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	clangdBin := findClangd(t)
+	dir := setupTestWorkspace(t, filepath.Join("testdata", "ccpp"))
+	writeCompileCommands(t, dir)
+	rootURI := makeURI(t, "file://"+dir)
+	handler := NewCallbackHandler(nil, nil, nil, nil, caseFS{}, rootURI.String(),
+		CallbackHandlerConfig{ScheduleNextTick: func(func()) bool { return true }})
+	scheme := newTestScheme()
+	mgr := New(rootURI, scheme, scheme, &stubPkgManager{bin: clangdBin}, nil, nil, Config{
+		Callback:           handler,
+		MaxRetries:         1,
+		NoInitializeServer: true,
+		InitializeTimeout:  30 * time.Second,
+	})
+	t.Cleanup(func() { _ = mgr.Close() })
+	_, err := mgr.Initialize(ctx, ccppInitParams(t, rootURI.String(), clangdBin))
+	require.NoError(t, err)
+
+	fs, err := workspace.NewFileScheme(ctx, config.NopConfig(), rootURI)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fs.Close() })
+	var check agent.Tool
+	for _, tool := range agentools.LSPTools(mgr, fs, nil, rootURI, agentools.NewFileTracker()) {
+		if tool.Definition().Function.Name == "check_file_errors" {
+			check = tool
+		}
+	}
+	require.NotNil(t, check)
+	checkFile := func(t *testing.T, path string) string {
+		t.Helper()
+		res := check.Execute(ctx, fmt.Sprintf(`{"path":%q}`, path))
+		require.False(t, res.IsError, res.Content)
+		return res.Content
+	}
+
+	t.Run("an open file is checked as of its latest edit", func(t *testing.T) {
+		path := filepath.Join(dir, "mathutil.c")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		orig := string(data)
+		uri := "file://" + path
+		require.NoError(t, mgr.DidOpen(ctx, semanticapi.DidOpenTextDocumentParams{
+			TextDocument: semanticapi.TextDocumentItem{URI: uri, LanguageID: "c", Version: 1, Text: orig},
+		}))
+		change := func(version int32, text string) {
+			require.NoError(t, mgr.DidChange(ctx, semanticapi.DidChangeTextDocumentParams{
+				TextDocument:   semanticapi.VersionedTextDocumentIdentifier{URI: uri, Version: version},
+				ContentChanges: []semanticapi.TextDocumentContentChangeEvent{{Text: text}},
+			}))
+		}
+
+		// Checked right after each edit: the check waits for clangd to
+		// publish for that version rather than answer from the last.
+		change(2, orig+"\nint broken = ;\n")
+		brokenLine := strings.Count(orig, "\n") + 2
+		assert.Contains(t, checkFile(t, "mathutil.c"),
+			fmt.Sprintf("mathutil.c:%d:error:Expected expression [clang]", brokenLine))
+		change(3, orig)
+		assert.Equal(t, "no errors or warnings", checkFile(t, "mathutil.c"))
+	})
+
+	t.Run("an unopened file is analyzed for the check", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "unopened_broken.c"), []byte("int unopened = ;\n"), 0o644))
+		assert.Contains(t, checkFile(t, "unopened_broken.c"), "unopened_broken.c:1:error:Expected expression [clang]")
+		assert.Equal(t, "no errors or warnings", checkFile(t, "compat.c"))
+	})
 }

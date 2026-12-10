@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,11 +46,15 @@ const (
 )
 
 // e2eEnv runs the whole extension against a live clangd behind a real
-// idelsp.Manager, with fakes where the IDE would be.
+// idelsp.Manager wired as the IDE wires it: subscribed to the editor's
+// events ahead of the extension, starting no server of its own and
+// tracking diagnostics with the IDE's callback handler. Fakes stand in
+// for the editor's UI, notifications and prompts.
 type e2eEnv struct {
 	dir       string
 	clangd    string
 	mgr       *idelsp.Manager
+	lsp       *diagnosticSpy
 	cb        *ccppCallback
 	scheme    *localScheme
 	editor    *fakeEditor
@@ -60,6 +65,34 @@ type e2eEnv struct {
 	actions   map[string]textapi.CommandHandler
 	resources map[string]*stubResource
 	uris      map[string]string
+	// texts holds each open file's editor buffer.
+	texts map[string]string
+}
+
+// diagnosticSpy forwards every request to the real manager, counting the
+// diagnostics reads the extension makes of each file.
+type diagnosticSpy struct {
+	semanticapi.LSP
+	mu    sync.Mutex
+	reads map[string]int
+}
+
+func (s *diagnosticSpy) Diagnostic(
+	ctx context.Context, params semanticapi.DocumentDiagnosticParams,
+) (semanticapi.DocumentDiagnosticReport, error) {
+	s.mu.Lock()
+	if s.reads == nil {
+		s.reads = map[string]int{}
+	}
+	s.reads[params.TextDocument.URI]++
+	s.mu.Unlock()
+	return s.LSP.Diagnostic(ctx, params)
+}
+
+func (s *diagnosticSpy) readsOf(uri string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reads[uri]
 }
 
 // newE2EEnv brings the extension up on a copy of the fixture with the
@@ -81,9 +114,9 @@ func newE2EEnvOn(
 	require.NoError(t, err)
 
 	scheme := newLocalScheme(dir)
-	cb := &ccppCallback{}
+	cb := newCcppCallback(scheme, rootURI.String())
 	mgr := idelsp.New(rootURI, scheme, scheme, &stubPkgManager{bin: clangdBin}, nil, nil,
-		idelsp.Config{MaxRetries: 1, Callback: cb, WorkDoneProgress: true})
+		idelsp.Config{MaxRetries: 1, Callback: cb, WorkDoneProgress: true, NoInitializeServer: true})
 	t.Cleanup(func() { require.NoError(t, mgr.Close()) })
 
 	settings := map[string]any{"lsp_path": clangdBin}
@@ -91,15 +124,17 @@ func newE2EEnvOn(
 		settings[k] = v
 	}
 	env := &e2eEnv{
-		dir: dir, clangd: clangdBin, mgr: mgr, cb: cb, scheme: scheme,
+		dir: dir, clangd: clangdBin, mgr: mgr, lsp: &diagnosticSpy{LSP: mgr}, cb: cb, scheme: scheme,
 		editor: &fakeEditor{}, wm: &fakeWM{}, notify: newFakeNotifications(), opener: &fakeOpener{},
 		actions:   map[string]textapi.CommandHandler{},
 		resources: map[string]*stubResource{},
 		uris:      map[string]string{},
+		texts:     map[string]string{},
 	}
+	require.NoError(t, env.editor.SubscribeEvents(idelsp.EditorEvents(), mgr))
 	ext := &ccppExtension{}
 	err = ext.extendWorkspaceWith(context.Background(),
-		scheme, scheme, env.notify, mgr, env.editor, env.wm, prompter, env.opener,
+		scheme, scheme, env.notify, env.lsp, env.editor, env.wm, prompter, env.opener,
 		storagestub.NewInMemoryService(), inst, config.JSONFromMap(settings),
 		func(_ textapi.CommandManual, h textapi.REPLHandler) error {
 			env.repl = h.(*ccppHandler)
@@ -113,15 +148,16 @@ func newE2EEnvOn(
 	return env
 }
 
-// open opens the fixture files the way the IDE does: the first open
-// starts clangd at the workspace root, then every file is sent to the
-// manager with the language id the IDE derives from its extension.
+// open opens the fixture files the way the IDE does: the editor's open
+// event reaches the manager, which hands the file to clangd once the
+// extension has started it, and the extension, whose first open starts
+// clangd at the workspace root. It returns once clangd has analyzed
+// every file.
 func (e *e2eEnv) open(t *testing.T, files ...string) {
 	t.Helper()
 	for _, name := range files {
 		path := filepath.Join(e.dir, name)
-		uri, err := workspaceapi.ParseURI("file://" + path)
-		require.NoError(t, err)
+		uri := fileEventURI(t, path)
 		res := &stubResource{uri: uri}
 		e.editor.register(res)
 		content, err := os.ReadFile(path)
@@ -129,20 +165,62 @@ func (e *e2eEnv) open(t *testing.T, files ...string) {
 		e.editor.seed(res, string(content))
 		e.resources[name] = res
 		e.uris[name] = uri.String()
+		e.texts[name] = string(content)
 
-		e.editor.open(t, path)
-		e.editor.focus(t, path)
+		e.editor.dispatch(t, textapi.Event{
+			Type: textapi.EventTypeOpen, URI: uri, Resource: res, Content: string(content),
+		})
+		e.editor.dispatch(t, textapi.Event{Type: textapi.EventTypeFocus, URI: uri, Resource: res})
 		e.waitRunning(t)
-		langID := "cpp"
-		if strings.HasSuffix(name, ".c") {
-			langID = "c"
-		}
-		require.NoError(t, e.mgr.DidOpen(context.Background(), semanticapi.DidOpenTextDocumentParams{
-			TextDocument: semanticapi.TextDocumentItem{
-				URI: uri.String(), LanguageID: langID, Version: 0, Text: string(content),
-			},
-		}))
+		e.waitAnalyzed(t, name)
 	}
+}
+
+// readsOf returns a counter of the times the extension read the
+// diagnostics of file. Conditions polled by Eventually and Never call it
+// rather than read the env, since their goroutines may outlive the poll
+// into the test's next open.
+func (e *e2eEnv) readsOf(file string) func() int {
+	uri := e.uris[file]
+	return func() int { return e.lsp.readsOf(uri) }
+}
+
+// waitAnalyzed blocks until clangd has published diagnostics for file,
+// which it does for every file it opens.
+func (e *e2eEnv) waitAnalyzed(t *testing.T, file string) {
+	t.Helper()
+	uri := e.uris[file]
+	require.Eventually(t, func() bool {
+		_, ok := e.cb.diagnosticsFor(uri)
+		return ok
+	}, e2eWait, e2eTick, "clangd never analyzed %s", file)
+}
+
+// edit replaces the buffer of the open file with text, as typing does:
+// the manager sends clangd the change, and the extension sees an edit.
+func (e *e2eEnv) edit(t *testing.T, file, text string) {
+	t.Helper()
+	old, ok := e.texts[file]
+	require.True(t, ok, "%s is not open", file)
+	lines := strings.Split(old, "\n")
+	res := e.resources[file]
+	e.texts[file] = text
+	e.editor.dispatch(t, textapi.Event{
+		Type: textapi.EventTypeEdit, URI: res.uri, Resource: res,
+		End:     term.Coordinates{X: len(lines[len(lines)-1]), Y: len(lines) - 1},
+		Content: text,
+	})
+}
+
+// save writes the buffer of the open file to disk and tells the manager
+// and the extension, as saving in the editor does.
+func (e *e2eEnv) save(t *testing.T, file string) {
+	t.Helper()
+	text, ok := e.texts[file]
+	require.True(t, ok, "%s is not open", file)
+	require.NoError(t, os.WriteFile(filepath.Join(e.dir, file), []byte(text), 0o644))
+	res := e.resources[file]
+	e.editor.dispatch(t, textapi.Event{Type: textapi.EventTypeFlush, URI: res.uri, Resource: res, Content: text})
 }
 
 // waitRunning blocks until the extension reports clangd up.
@@ -160,9 +238,10 @@ func (e *e2eEnv) waitRunning(t *testing.T) {
 func (e *e2eEnv) waitReady(t *testing.T) {
 	t.Helper()
 	pos := locateInFile(t, filepath.Join(e.dir, "src", "main.cpp"), "shape.area()", "area")
+	uri := e.uris["src/main.cpp"]
 	require.Eventually(t, func() bool {
 		hover, err := e.mgr.Hover(context.Background(), semanticapi.HoverParams{
-			TextDocument: semanticapi.TextDocumentIdentifier{URI: e.uris["src/main.cpp"]},
+			TextDocument: semanticapi.TextDocumentIdentifier{URI: uri},
 			Position:     pos,
 		})
 		return err == nil && hover != nil && strings.Contains(hover.Contents.Value, "area")
@@ -176,8 +255,9 @@ func (e *e2eEnv) waitDiagnostic(
 ) semanticapi.Diagnostic {
 	t.Helper()
 	var found semanticapi.Diagnostic
+	uri := e.uris[file]
 	require.Eventually(t, func() bool {
-		diags, ok := e.cb.diagnosticsFor(e.uris[file])
+		diags, ok := e.cb.diagnosticsFor(uri)
 		if !ok {
 			return false
 		}
@@ -206,15 +286,10 @@ func (e *e2eEnv) command(name, sub, file string, pos semanticapi.Position) texta
 func (e *e2eEnv) selectRange(t *testing.T, file string, start, end semanticapi.Position) {
 	t.Helper()
 	res := e.resources[file]
-	e.editor.mu.Lock()
-	handlers := append([]textapi.EventHandler(nil), e.editor.handlers...)
-	e.editor.mu.Unlock()
-	for _, h := range handlers {
-		h.Handle(context.Background(), textapi.Event{
-			Type: textapi.EventTypeSelection, URI: res.uri, Resource: res,
-			Start: lspcmd.PosToCoord(start), End: lspcmd.PosToCoord(end),
-		})
-	}
+	e.editor.dispatch(t, textapi.Event{
+		Type: textapi.EventTypeSelection, URI: res.uri, Resource: res,
+		Start: lspcmd.PosToCoord(start), End: lspcmd.PosToCoord(end),
+	})
 }
 
 // run dispatches a subcommand that applies a lone action itself and pins

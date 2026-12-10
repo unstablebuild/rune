@@ -1,0 +1,7 @@
+[
+  {
+    "directory": "@ROOT@",
+    "file": "src/main.c",
+    "arguments": ["cc", "-c", "src/main.c"]
+  }
+]

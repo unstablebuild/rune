@@ -18,10 +18,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
@@ -382,4 +385,73 @@ func compdbHowTo(ms []marker) string {
 func isFile(fs workspaceapi.FileSystem, path string) bool {
 	info, err := fs.Stat(path)
 	return err == nil && info != nil && !info.IsDir()
+}
+
+// compdbEntry is one compile command of a compilation database.
+type compdbEntry struct {
+	Directory string   `json:"directory"`
+	File      string   `json:"file"`
+	Command   string   `json:"command"`
+	Arguments []string `json:"arguments"`
+}
+
+// covers reports whether the entry compiles file, an absolute path. A
+// relative File is relative to Directory.
+func (e compdbEntry) covers(file string) bool {
+	f := e.File
+	if !filepath.IsAbs(f) {
+		f = filepath.Join(e.Directory, f)
+	}
+	return filepath.Clean(f) == filepath.Clean(file)
+}
+
+// compiler returns the program the entry runs, "" when it names none.
+func (e compdbEntry) compiler() string {
+	if len(e.Arguments) > 0 {
+		return e.Arguments[0]
+	}
+	if fields := strings.Fields(e.Command); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// readCompdb returns the compile commands of the database at path.
+func readCompdb(fs workspaceapi.FileSystem, path string) ([]compdbEntry, error) {
+	f, err := fs.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var entries []compdbEntry
+	if err := json.NewDecoder(f).Decode(&entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// newestBuildFile returns the build file changed last among those in
+// the directories from file's up to project, which a nested build such
+// as a Makefile per source directory keeps next to the sources, and its
+// modification time. path is "" when there is none.
+func newestBuildFile(fs workspaceapi.FileSystem, project, file string) (path string, mod time.Time) {
+	for dir := filepath.Dir(file); insideDir(project, dir); dir = filepath.Dir(dir) {
+		for _, m := range ccppMarkers {
+			if m.system == "" {
+				continue
+			}
+			p := filepath.Join(dir, m.name)
+			info, err := fs.Stat(p)
+			if err != nil || info == nil || info.IsDir() {
+				continue
+			}
+			if info.ModTime().After(mod) {
+				path, mod = p, info.ModTime()
+			}
+		}
+		if dir == project || dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	return path, mod
 }

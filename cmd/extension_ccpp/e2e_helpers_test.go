@@ -33,6 +33,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/internal/ide/idelsp"
 )
 
 // findClangdBin locates the clangd binary the e2e tests run, in the
@@ -94,11 +95,24 @@ func setupWorkspace(t *testing.T, src string) string {
 
 // ccppCallback implements idelsp.Callback for the e2e tests, recording
 // published diagnostics and the workspace edits clangd asks the client to
-// apply, which is how its tweaks land.
+// apply, which is how its tweaks land. The diagnostics bookkeeping
+// requests depend on, the cache Diagnostic serves and the version
+// tracking that makes it wait for clangd to catch up with an edit, is
+// the IDE's own CallbackHandler.
 type ccppCallback struct {
+	state       *idelsp.CallbackHandler
 	mu          sync.Mutex
 	diagnostics []semanticapi.PublishDiagnosticsParams
 	applied     []semanticapi.ApplyWorkspaceEditParams
+}
+
+func newCcppCallback(fs idelsp.FileSystem, rootURI string) *ccppCallback {
+	return &ccppCallback{state: idelsp.NewCallbackHandler(nil, nil, nil, nil, fs, rootURI,
+		idelsp.CallbackHandlerConfig{
+			// The handler's UI work, decorating editor buffers and
+			// notifying, needs an event loop the tests do not run.
+			ScheduleNextTick: func(func()) bool { return true },
+		})}
 }
 
 func (c *ccppCallback) ShowMessage(_ context.Context, _ semanticapi.ShowMessageParams) error {
@@ -110,12 +124,12 @@ func (c *ccppCallback) LogMessage(_ context.Context, _ semanticapi.LogMessagePar
 }
 
 func (c *ccppCallback) PublishDiagnostics(
-	_ context.Context, params semanticapi.PublishDiagnosticsParams,
+	ctx context.Context, params semanticapi.PublishDiagnosticsParams,
 ) error {
 	c.mu.Lock()
 	c.diagnostics = append(c.diagnostics, params)
 	c.mu.Unlock()
-	return nil
+	return c.state.PublishDiagnostics(ctx, params)
 }
 
 func (c *ccppCallback) Progress(_ context.Context, _ semanticapi.ProgressParams) error {
@@ -179,17 +193,19 @@ func (c *ccppCallback) CodeLensRefresh(_ context.Context) error       { return n
 func (c *ccppCallback) SemanticTokensRefresh(_ context.Context) error { return nil }
 func (c *ccppCallback) InlayHintRefresh(_ context.Context) error      { return nil }
 func (c *ccppCallback) DiagnosticRefresh(_ context.Context) error     { return nil }
-func (c *ccppCallback) FileDidChange(_ string, _ int32, _, _ bool)    {}
-func (c *ccppCallback) InvalidateAllPending()                         {}
-func (c *ccppCallback) WaitFileProcessed(_ context.Context, _ string) error {
-	return nil
+
+func (c *ccppCallback) FileDidChange(uri string, version int32, open, oob bool) {
+	c.state.FileDidChange(uri, version, open, oob)
 }
 
-// PublishedDiagnostics hands the manager the latest publish for uri, the
-// way the IDE's callback does, so clangd's quick fixes can be requested.
+func (c *ccppCallback) InvalidateAllPending() { c.state.InvalidateAllPending() }
+
+func (c *ccppCallback) WaitFileProcessed(ctx context.Context, uri string) error {
+	return c.state.WaitFileProcessed(ctx, uri)
+}
+
 func (c *ccppCallback) PublishedDiagnostics(uri string) []semanticapi.Diagnostic {
-	diags, _ := c.diagnosticsFor(uri)
-	return diags
+	return c.state.PublishedDiagnostics(uri)
 }
 
 func (c *ccppCallback) HandleNotification(
@@ -208,6 +224,23 @@ func (c *ccppCallback) diagnosticsFor(uri string) ([]semanticapi.Diagnostic, boo
 		}
 	}
 	return nil, false
+}
+
+// codesFor returns the codes of every diagnostic published for uri so
+// far, oldest first.
+func (c *ccppCallback) codesFor(uri string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var codes []string
+	for _, p := range c.diagnostics {
+		if p.URI != uri {
+			continue
+		}
+		for _, d := range p.Diagnostics {
+			codes = append(codes, d.Code)
+		}
+	}
+	return codes
 }
 
 // appliedEdits returns every workspace edit clangd asked the client to
@@ -306,6 +339,10 @@ func (s *localScheme) ReadDir(path string) ([]os.DirEntry, error) {
 func (s *localScheme) MkdirAll(name string, perm os.FileMode) error {
 	return os.MkdirAll(s.resolve(name), perm)
 }
+
+// PathCaseSensitive keeps every URI as given: the tests name each file
+// with the case it has on disk.
+func (s *localScheme) PathCaseSensitive() bool { return true }
 
 func (s *localScheme) Start(ctx context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
 	return s.StartCommand(ctx, cmd)
