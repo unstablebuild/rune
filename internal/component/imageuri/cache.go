@@ -299,7 +299,7 @@ func (c *Cache) New(
 	res, fragment := withoutFragment(u)
 	if asset, next := c.held(res, ttl); !asset.IsZero() {
 		comp := newComponent(u.Redacted(), nil, interrupter, style)
-		comp.fragment, comp.started = fragment, true
+		comp.fragment, comp.hostShader, comp.started = fragment, hostShader(uri), true
 		if err := comp.setAsset(asset); err != nil {
 			comp.err = err
 			slog.Warn("imageuri: load image", "name", comp.name, "error", err)
@@ -319,7 +319,7 @@ func (c *Cache) New(
 		}
 	}
 	comp := newComponent(u.Redacted(), fetch, interrupter, style)
-	comp.fragment = fragment
+	comp.fragment, comp.hostShader = fragment, hostShader(uri)
 	return comp, nil
 }
 

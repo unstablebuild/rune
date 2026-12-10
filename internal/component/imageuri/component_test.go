@@ -1182,6 +1182,91 @@ func TestComponentDrawsTheInsideOfALineUnderTheText(t *testing.T) {
 	}
 }
 
+func TestComponentDrawsShaderImagesForAHost(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const missing = "file://$RUNE_DATADIR/missing.kage#Glow=1"
+	navy := term.ColorNavy
+	frame := imageuri.Answers{
+		Canvas:   image.Pt(2, 2),
+		Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: navy},
+	}
+	tests := []struct {
+		name    string
+		uri     string
+		answers *imageuri.Answers
+		device  bool
+		reject  bool
+		// want is the image placed, without its Src, and wantSrc the
+		// shader it names, nil for a picture or a rendering.
+		want    term.Image
+		wantSrc *term.ShaderImage
+		// wantArt is set when it draws its alt text instead.
+		wantArt bool
+	}{
+		{
+			name: "over its own cells, a file it need not read", uri: missing,
+			want:    term.Image{Width: 2, Height: 1, Fit: term.ImageFitFill, Layer: term.ImageLayerAboveText},
+			wantSrc: &term.ShaderImage{URI: missing, Canvas: image.Pt(2, 1), Size: image.Pt(16, 16)},
+		},
+		{
+			name: "over the canvas and with the uniforms it is answered", uri: missing, answers: &frame,
+			want: term.Image{Width: 2, Height: 1, Fit: term.ImageFitContain, Layer: term.ImageLayerAboveText},
+			wantSrc: &term.ShaderImage{
+				URI: missing, Canvas: image.Pt(2, 2), Size: image.Pt(16, 32), Uniforms: frame.Uniforms,
+			},
+		},
+		{name: "the alt text where the writer draws none", uri: missing, reject: true, wantArt: true},
+		{
+			name: "with a device in place of a host", uri: "file:///t.kage", device: true,
+			want: term.Image{Width: 2, Height: 1, Fit: term.ImageFitFill, Layer: term.ImageLayerAboveText},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var c *imageuri.Component
+			if tt.device {
+				c = newShaderAt(t, tt.uri, "", term.NopInterrupter(), 2, 1)
+			} else {
+				var err error
+				c, err = imageuri.New(tt.uri, time.Hour, storagestub.NewInMemoryService(), term.NopInterrupter(), shaderStyle)
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, c.Close()) })
+				c.Resize(2, 1)
+			}
+			ctx := term.ContextWithShaderImages(term.ContextWithCellPixelSize(context.Background(), 8, 16))
+			dev := &gshadertest.Device{CellSize: image.Pt(8, 16)}
+			if tt.device {
+				ctx = dev.Context(ctx)
+			}
+			if tt.answers != nil {
+				ctx = imageuri.ContextWithAnswers(ctx, *tt.answers)
+			}
+			w := &gshadertest.Writer{Ctx: ctx, RejectImages: tt.reject}
+			c.Draw(w)
+
+			if tt.wantArt {
+				assert.Empty(t, w.Images)
+				assert.NotEmpty(t, w.Cells, "the alt text")
+				return
+			}
+			assert.Empty(t, w.Cells)
+			require.Len(t, w.Images, 1)
+			img := w.Images[0]
+			if tt.wantSrc == nil {
+				assert.True(t, gshader.IsRendering(img.Src), "a rendering")
+				assert.Len(t, dev.Calls, 1)
+				img.Src, img.ID, img.Version = nil, 0, 0
+				assert.Equal(t, tt.want, img)
+				return
+			}
+			assert.Equal(t, tt.wantSrc, img.Src)
+			img.Src = nil
+			assert.Equal(t, tt.want, img)
+		})
+	}
+}
+
 func TestComponentDrawsShaderOnceAtATime(t *testing.T) {
 	defer goleak.VerifyNone(t)
 

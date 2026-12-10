@@ -29,6 +29,9 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/rune-go-sdk/handler/handlerrpc"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 // DefaultMaxImageBytes is used when Graphics.MaxBytes is zero.
@@ -46,6 +49,13 @@ type GraphicsConfig struct {
 	// MaxBytes bounds the pixel bytes each stream keeps; zero means
 	// DefaultMaxImageBytes.
 	MaxBytes uint64
+	// Shaders returns the component that draws the shader at uri as Rune
+	// draws its own shader images, or nil when it cannot, for the
+	// term.ShaderImage placements of extensions. It is called during Draw
+	// alone. Shaders are advertised only with it, and only the shaders of
+	// file URIs are drawn: the host reads what the URI names, so an
+	// extension cannot make it fetch a URL.
+	Shaders func(uri string) tui.Component
 }
 
 type imageStore struct {
@@ -62,6 +72,7 @@ type imageStore struct {
 	// drawn are the buffers of the last Draw, which its writers may read until
 	// their next Clear.
 	drawn  []*image.RGBA
+	sw     shaderPlacementWriter
 	warned bool
 	log    func(level log.Level, msg string, args ...any)
 }
@@ -160,6 +171,7 @@ func (st *imageStore) graphics(cell pixelSize) *handlerrpc.Graphics {
 		CellHeight: cell.height,
 		ArenaDir:   st.dir,
 		MaxBytes:   st.maxBytes(),
+		Shaders:    st.cfg.Shaders != nil,
 	}
 }
 
@@ -408,6 +420,10 @@ func (st *imageStore) drop(id uint64) {
 
 func (st *imageStore) draw(w term.Writer, placements []*handlerrpc.ImagePlacement) {
 	for _, p := range placements {
+		if p.GetShader() != nil {
+			st.drawShader(w, p)
+			continue
+		}
 		if p.GetFill() && p.GetId() == 0 {
 			if !w.DrawImage(p.ToModel()) {
 				return
@@ -426,6 +442,87 @@ func (st *imageStore) draw(w term.Writer, placements []*handlerrpc.ImagePlacemen
 			return
 		}
 	}
+}
+
+// drawShader draws the shader image p as Rune draws its own, where the
+// extension placed it.
+func (st *imageStore) drawShader(w term.Writer, p *handlerrpc.ImagePlacement) {
+	placed := p.ToModel()
+	src := placed.Src.(*term.ShaderImage)
+	if st.cfg.Shaders == nil || !hostShaderURI(src.URI) {
+		return
+	}
+	canvas := src.Canvas
+	if canvas.X <= 0 || canvas.Y <= 0 {
+		canvas = image.Pt(placed.Width, placed.Height)
+	}
+	comp := st.cfg.Shaders(src.URI)
+	if comp == nil || canvas.X <= 0 || canvas.Y <= 0 {
+		return
+	}
+	st.sw = shaderPlacementWriter{
+		Writer: w, placed: placed, size: src.Size,
+		ctx: imageuri.ContextWithOnlyAnswers(w.Context(), imageuri.Answers{
+			Canvas: canvas, Uniforms: gshader.Uniforms(src.Uniforms),
+		}),
+	}
+	comp.Resize(canvas.X, canvas.Y)
+	comp.Draw(&st.sw)
+	st.sw = shaderPlacementWriter{}
+}
+
+// hostShaderURI reports whether the host draws the shader of uri for an
+// extension: whether uri is a file URI of a .kage file.
+func hostShaderURI(uri string) bool {
+	const scheme = "file:"
+	return len(uri) > len(scheme) && strings.EqualFold(uri[:len(scheme)], scheme) &&
+		imageuri.IsShaderURI(uri)
+}
+
+// shaderPlacementWriter forwards the pictures that a shader image renders
+// over its canvas to Writer as the extension placed the image: over its
+// cells, in its layer, with its crop scaled from size, the pixels the
+// extension cut it from, to the picture's. A part the shader paints under
+// the text stays there. The cells it would write are the extension's to
+// write, so it drops them.
+type shaderPlacementWriter struct {
+	term.Writer
+	ctx    context.Context
+	placed term.Image
+	size   image.Point
+}
+
+// Context satisfies term.Writer.
+func (w *shaderPlacementWriter) Context() context.Context { return w.ctx }
+
+// SetCell satisfies term.Writer.
+func (w *shaderPlacementWriter) SetCell(term.Coordinates, term.Cell) {}
+
+// UnionAttributes satisfies term.Writer.
+func (w *shaderPlacementWriter) UnionAttributes(term.Coordinates, term.Attributes) {}
+
+// DrawImage satisfies term.Writer.
+func (w *shaderPlacementWriter) DrawImage(img term.Image) bool {
+	out := w.placed
+	out.Src, out.ID, out.Version = img.Src, img.ID, img.Version
+	out.Crop = scaledCrop(w.placed.Crop, w.size, img.Src.Bounds().Size())
+	if img.Layer == term.ImageLayerBelowText && out.Layer == term.ImageLayerAboveText {
+		out.Layer = img.Layer
+	}
+	return w.Writer.DrawImage(out)
+}
+
+// scaledCrop returns crop, in a picture from pixels, in a picture to
+// pixels.
+func scaledCrop(crop image.Rectangle, from, to image.Point) image.Rectangle {
+	if crop.Empty() || from.X <= 0 || from.Y <= 0 || from == to {
+		return crop
+	}
+	scale := func(v, to, from int) int { return (v*to + from/2) / from }
+	return image.Rect(
+		scale(crop.Min.X, to.X, from.X), scale(crop.Min.Y, to.Y, from.Y),
+		scale(crop.Max.X, to.X, from.X), scale(crop.Max.Y, to.Y, from.Y),
+	)
 }
 
 func validUploadName(name string) bool {

@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"slices"
@@ -68,6 +69,9 @@ type Component struct {
 	// fragment is the escaped fragment of the URI, which sets uniforms
 	// of a shader.
 	fragment string
+	// hostShader is the URI as written when it names a shader, which a
+	// host renders for a writer that has no device to (see drawForHost).
+	hostShader string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -175,6 +179,12 @@ type Style struct {
 // which is a background: what that colour paints goes under the text,
 // and the rest of the picture, rendered with InsideColor unset, over it,
 // so that together they show the picture (see gshader.Under).
+//
+// On a writer without a gshader.Device whose host renders shader images,
+// as term.ShaderImagesFromContext reports, such as an extension's, a
+// shader is drawn as a term.ShaderImage of uri as written, with the
+// answers of the writer's context, for the host to render. The host reads
+// the file, so the component never does.
 func New(
 	uri string, ttl time.Duration, storage storageapi.Service,
 	interrupter term.Interrupter, style Style,
@@ -205,8 +215,16 @@ func New(
 		return p.asset(ctx, res)
 	}
 	c := newComponent(u.Redacted(), fetch, interrupter, style)
-	c.fragment = fragment
+	c.fragment, c.hostShader = fragment, hostShader(uri)
 	return c, nil
+}
+
+// hostShader returns uri when it names a shader, and "" otherwise.
+func hostShader(uri string) string {
+	if !IsShaderURI(uri) {
+		return ""
+	}
+	return uri
 }
 
 // withoutFragment returns a copy of u without its fragment, and the
@@ -340,6 +358,9 @@ func (c *Component) Draw(w term.Writer) {
 	if c.width <= 0 || c.height <= 0 {
 		return
 	}
+	if c.drawForHost(w) {
+		return
+	}
 	c.Start()
 
 	c.mu.Lock()
@@ -374,6 +395,38 @@ func (c *Component) Draw(w term.Writer) {
 	}):
 		c.drawProblem(w)
 	}
+}
+
+// drawForHost draws the shader of c's URI as a term.ShaderImage, for the
+// host of a writer that renders those and has no gshader.Device to render
+// it itself, and reports whether it did. It draws the problem art where
+// the writer draws no image.
+func (c *Component) drawForHost(w term.Writer) bool {
+	ctx := w.Context()
+	if c.hostShader == "" || !term.ShaderImagesFromContext(ctx) {
+		return false
+	}
+	if _, ok := gshader.DeviceFromContext(ctx); ok {
+		return false
+	}
+	answers := AnswersFromContext(ctx)
+	size := image.Pt(c.width, c.height)
+	canvas, fit := answers.Canvas, term.ImageFitFill
+	if !validCanvas(canvas) {
+		canvas = size
+	}
+	if canvas != size {
+		fit = c.style.Fit
+	}
+	cw, ch, _ := term.CellPixelSizeFromContext(ctx)
+	src := &term.ShaderImage{
+		URI: c.hostShader, Uniforms: answers.Uniforms, Canvas: canvas,
+		Size: image.Pt(int(math.Round(float64(canvas.X)*cw)), int(math.Round(float64(canvas.Y)*ch))),
+	}
+	if !w.DrawImage(term.Image{Src: src, Width: c.width, Height: c.height, Fit: fit, Layer: c.style.Layer}) {
+		c.drawProblem(w)
+	}
+	return true
 }
 
 // drawShader draws the picture p renders with preset, as the answers of

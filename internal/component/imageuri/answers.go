@@ -62,6 +62,14 @@ func ContextWithAnswers(ctx context.Context, a Answers) context.Context {
 	return context.WithValue(ctx, answersKey{}, merged)
 }
 
+// ContextWithOnlyAnswers returns ctx carrying a in place of the answers ctx
+// carries already, for a shader whose answers come from elsewhere, such
+// as one an extension draws, which must not take those of where the host
+// draws it. a.Uniforms must not be modified once it returns.
+func ContextWithOnlyAnswers(ctx context.Context, a Answers) context.Context {
+	return context.WithValue(ctx, answersKey{}, &Answers{Canvas: a.Canvas, Uniforms: a.Uniforms})
+}
+
 // AnswersFromContext returns the answers ctx carries, which are zero
 // when it carries none. Their Uniforms must not be modified.
 func AnswersFromContext(ctx context.Context) Answers {

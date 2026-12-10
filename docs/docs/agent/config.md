@@ -572,7 +572,7 @@ pictures, the `alt` text is drawn instead.
 
 | Directive | Default | What it does |
 | --- | --- | --- |
-| `src` | required | The `file://`, `http://` or `https://` URI of the picture. |
+| `src` | required | The `file://`, `http://` or `https://` URI of the picture, or the `file://` URI of a [shader](../appearance/styling.md#shader-images), whose path ends in `.kage`. |
 | `width` | `2` | Cells wide, or a percentage of the bar such as `"100%"`. |
 | `height` | `1` | Rows tall. |
 | `reserve` | the width | Cells the element takes up in the row: the width in cells, or `0` for a percentage. |

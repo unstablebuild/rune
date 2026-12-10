@@ -84,3 +84,22 @@ func TestContextWithAnswersCopiesUniforms(t *testing.T) {
 	u[gshader.UniformOutsideSides] = 2
 	assert.Equal(t, 1, imageuri.AnswersFromContext(ctx).Uniforms[gshader.UniformOutsideSides])
 }
+
+func TestContextWithOnlyAnswers(t *testing.T) {
+	navy := term.ColorNavy
+	outer := imageuri.ContextWithAnswers(context.Background(), imageuri.Answers{
+		Canvas: image.Pt(2, 2), Uniforms: gshader.Uniforms{gshader.UniformInsideColor: navy},
+	})
+	tests := []struct {
+		name string
+		a    imageuri.Answers
+	}{
+		{name: "in place of the outer", a: imageuri.Answers{Canvas: image.Pt(3, 1), Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 4}}},
+		{name: "none in place of the outer"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.a, imageuri.AnswersFromContext(imageuri.ContextWithOnlyAnswers(outer, tt.a)))
+		})
+	}
+}

@@ -46,12 +46,17 @@ type Rendering interface {
 	ShaderRendering()
 }
 
-// IsRendering reports whether img is a Rendering. Reading the pixels of
-// one may copy them back from the GPU, and a frame need not read them to
-// paint inside the line of a shader image, which paints it itself.
+// IsRendering reports whether img is a Rendering, or a term.ShaderImage
+// that a host renders. Reading the pixels of one may copy them back from
+// the GPU, those of the other are not there to read, and a frame need not
+// read them to paint inside the line of a shader image, which paints it
+// itself.
 func IsRendering(img image.Image) bool {
-	_, ok := img.(Rendering)
-	return ok
+	switch img.(type) {
+	case Rendering, *term.ShaderImage:
+		return true
+	}
+	return false
 }
 
 // Animator is a Device that plays the animations of generators by itself,

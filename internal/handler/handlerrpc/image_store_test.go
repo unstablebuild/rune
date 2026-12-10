@@ -17,6 +17,7 @@
 package handlerrpc
 
 import (
+	"context"
 	"image"
 	"os"
 	"path/filepath"
@@ -27,6 +28,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/handler/handlerrpc"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/handler/handlerrpc/handlerrpctest"
 )
 
@@ -350,4 +356,119 @@ func TestImageStoreDrawsFills(t *testing.T) {
 	assert.True(t, masked.Fill)
 	assert.Equal(t, term.ColorTeal, masked.FillColor)
 	assert.Equal(t, handlerrpctest.Gradient(2, 2, 1).Pix, w.Images[1].Pix)
+}
+
+func TestImageStoreDrawsShaderImages(t *testing.T) {
+	const uri = "file:///frame.kage#Glow=1"
+	program := gshader.MustProgram("frame.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+
+		"var InsideColor vec4\nvar OutsideSides int\nvar Glow float\n\n"+
+		"func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn InsideColor\n}\n"))
+	navy, teal := term.ColorNavy, term.ColorTeal
+	// placed is where the extension placed the shader image: one cell of
+	// a corner two cells wide, laid out in cells of 8x16 pixels.
+	placed := term.Image{
+		Crop: image.Rect(8, 0, 16, 16), Pos: term.Coordinates{X: 3, Y: 1}, Width: 1, Height: 1,
+		Clip: image.Rect(0, 0, 6, 4), VerticalRenderOffset: true,
+	}
+	shader := func(uri string, layer term.ImageLayer, uniforms map[string]any) *handlerrpc.ImagePlacement {
+		img := placed
+		img.Layer = layer
+		img.Src = &term.ShaderImage{URI: uri, Uniforms: uniforms, Canvas: image.Pt(2, 1), Size: image.Pt(16, 16)}
+		return handlerrpc.NewImagePlacement(img)
+	}
+	sides := map[string]any{gshader.UniformOutsideSides: 1}
+	inside := map[string]any{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: navy}
+	tests := []struct {
+		name      string
+		noShaders bool
+		placement *handlerrpc.ImagePlacement
+		// cell is the host's cell size in pixels, 8x16 when zero.
+		cell image.Point
+		// answers are those of the host's writer.
+		answers gshader.Uniforms
+		// wantLayers are the layers of the pictures placed, in order.
+		wantLayers []term.ImageLayer
+		wantCrop   image.Rectangle
+		// wantInside is the InsideColor the full picture renders with.
+		wantInside any
+	}{
+		{
+			name: "where the extension placed it", placement: shader(uri, term.ImageLayerAboveText, sides),
+			wantLayers: []term.ImageLayer{term.ImageLayerAboveText}, wantCrop: placed.Crop,
+		},
+		{
+			name: "cut from the host's pixels", placement: shader(uri, term.ImageLayerAboveText, sides),
+			cell:       image.Pt(16, 32),
+			wantLayers: []term.ImageLayer{term.ImageLayerAboveText}, wantCrop: image.Rect(16, 0, 32, 32),
+		},
+		{
+			name: "the inside of its line under the text", placement: shader(uri, term.ImageLayerAboveText, inside),
+			wantLayers: []term.ImageLayer{term.ImageLayerBelowText, term.ImageLayerAboveText},
+			wantCrop:   placed.Crop, wantInside: navy,
+		},
+		{
+			name: "all of it under the text", placement: shader(uri, term.ImageLayerBelowText, inside),
+			wantLayers: []term.ImageLayer{term.ImageLayerBelowText, term.ImageLayerBelowText},
+			wantCrop:   placed.Crop, wantInside: navy,
+		},
+		{
+			name: "with none of the answers of the host's own window", placement: shader(uri, term.ImageLayerAboveText, sides),
+			answers:    gshader.Uniforms{gshader.UniformInsideColor: teal},
+			wantLayers: []term.ImageLayer{term.ImageLayerAboveText}, wantCrop: placed.Crop,
+		},
+		{name: "not a URL", placement: shader("https://example.com/frame.kage", term.ImageLayerAboveText, sides)},
+		{name: "not a shader", placement: shader("file:///frame.png", term.ImageLayerAboveText, sides)},
+		{name: "by a host that draws none", noShaders: true, placement: shader(uri, term.ImageLayerAboveText, sides)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := tcomponent.NewFrameGraphics(imageuritest.NewAssetCache(map[string]imageuri.Asset{
+				uri: {Program: program}, "https://example.com/frame.kage": {Program: program},
+			}), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
+			st := &imageStore{enabled: true, log: func(log.Level, string, ...any) {}}
+			if !tt.noShaders {
+				st.cfg.Shaders = g.Image
+			}
+			assert.Equal(t, !tt.noShaders, st.graphics(pixelSize{width: 8, height: 16}).GetShaders(),
+				"advertises the shaders it draws")
+			cell := tt.cell
+			if cell == (image.Point{}) {
+				cell = image.Pt(8, 16)
+			}
+			dev := &gshadertest.Device{CellSize: cell}
+			ctx := dev.Context(context.Background())
+			if tt.answers != nil {
+				ctx = imageuri.ContextWithAnswers(ctx, imageuri.Answers{Uniforms: tt.answers})
+			}
+			w := &handlerrpctest.ImageRecorder{Ctx: ctx}
+			st.beginDraw()
+			st.draw(w, []*handlerrpc.ImagePlacement{tt.placement, {Fill: true, Width: 1, Height: 1}})
+
+			require.Len(t, w.Images, len(tt.wantLayers)+1, "the placements after it are drawn")
+			assert.Zero(t, w.Cells)
+			if len(tt.wantLayers) == 0 {
+				assert.Empty(t, dev.Calls)
+				return
+			}
+			for i, layer := range tt.wantLayers {
+				img := w.Images[i].Image
+				assert.True(t, gshader.IsRendering(img.Src), "picture %d is a rendering", i)
+				want := placed
+				want.Src, want.ID, want.Version = img.Src, img.ID, img.Version
+				want.Crop, want.Layer = tt.wantCrop, layer
+				assert.Equal(t, want, img, "picture %d", i)
+			}
+			full := dev.Calls[0].Node
+			if len(tt.wantLayers) > 1 {
+				run, ok := full.(gshader.RunNode)
+				require.True(t, ok)
+				full = run.Inputs[0]
+			}
+			assert.Equal(t, image.Pt(2, 1), dev.Calls[0].Size, "over its canvas")
+			assert.Equal(t, 1, gshadertest.Uniform(t, full, gshader.UniformOutsideSides))
+			assert.Equal(t, []float32{1}, gshadertest.Uniform(t, full, "Glow"), "with its URI's uniforms")
+			assert.Equal(t, tt.wantInside, gshadertest.Uniform(t, full, gshader.UniformInsideColor))
+		})
+	}
 }

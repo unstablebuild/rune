@@ -3229,7 +3229,10 @@ func (h *workspaceManagerHandler) buildExtensions(
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("new command authorizer: %w", err)
 	}
-	var graphics thandlerrpc.GraphicsConfig
+	graphics := thandlerrpc.GraphicsConfig{
+		// The HUD's, so that a HUD reload reloads them too.
+		Shaders: h.frameGraphics().Image,
+	}
 	res := extension.BrowserResources(newExtensionBrowser(ex), h.events.newPublisher(uri), graphics)
 	res = extension.MergeResourceMap(res,
 		extension.EditorResources(ex.Browser(), ed, h.events.newPublisher(uri), graphics))

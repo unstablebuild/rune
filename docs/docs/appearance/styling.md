@@ -998,12 +998,17 @@ A frame drawn with a shader differs from one drawn with pictures in two ways:
   frame uses shaders stops inside the frame, as it does with
   `under_frame: false`.
 
-In the terminal UI, and in Rune Agent's composer and status bar, which can't
-draw shader images yet, each slot shows what it shows when an image fails to
-load, such as the slot's character. The same goes for a shader Rune can't
-load: one that isn't valid Kage, lacks `//kage:unit pixels` or `Fragment`,
-or declares one of the uniforms above with another type. Rune writes the
-errors the GPU reports while compiling a shader to its log.
+In the terminal UI, which can't draw shader images, each slot shows what it
+shows when an image fails to load, such as the slot's character. The same
+goes for a shader Rune can't load: one that isn't valid Kage, lacks
+`//kage:unit pixels` or `Fragment`, or declares one of the uniforms above with
+another type. Rune writes the errors the GPU reports while compiling a shader
+to its log.
+
+Rune Agent's composer and status bar, and any other extension, draw shader
+images too, named by a `file://` URI: Rune reads the file and renders the
+shader where the extension places it, as it renders its own. A shader there
+that Rune can't load draws nothing.
 
 #### One shader for every state
 
