@@ -913,7 +913,7 @@ func newShaderAt(t *testing.T, uri, decls string, irq term.Interrupter, width, h
 func TestComponentDrawsShader(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	navy, teal := gshader.CellBackground(term.ColorNavy), gshader.CellBackground(term.ColorTeal)
+	navy, teal := term.ColorNavy, term.ColorTeal
 	type draw struct {
 		answers *imageuri.Answers
 		// wantSize is the size in cells the shader renders over, and
@@ -1096,7 +1096,7 @@ func TestComponentDrawsShader(t *testing.T) {
 func TestComponentDrawsTheInsideOfALineUnderTheText(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	navy := gshader.CellBackground(term.ColorNavy)
+	navy := term.ColorNavy
 	const decls = "var InsideColor vec4\nvar OutsideSides int"
 	tests := []struct {
 		name  string

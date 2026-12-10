@@ -489,12 +489,12 @@ func TestFrameInsideWriterAnswersShaders(t *testing.T) {
 	}
 
 	navy := w.Context()
-	assert.Equal(t, gshader.CellBackground(term.ColorNavy), inside(navy))
+	assert.Equal(t, term.ColorNavy, inside(navy))
 	assert.Equal(t, "parent", navy.Value(struct{}{}), "derived from the writer's context")
 	assert.Same(t, navy, w.Context(), "derived once")
 
 	w.Inside = term.ColorTeal
-	assert.Equal(t, gshader.CellBackground(term.ColorTeal), inside(w.Context()))
+	assert.Equal(t, term.ColorTeal, inside(w.Context()))
 	rec.ctx = context.Background()
 	assert.Nil(t, w.Context().Value(struct{}{}), "derived again from a new context")
 }

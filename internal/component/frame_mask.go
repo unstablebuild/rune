@@ -207,7 +207,7 @@ func (w *FrameInsideWriter) Context() context.Context {
 	if w.ctx == nil || parent != w.parent || w.Inside != w.inside {
 		w.parent, w.inside = parent, w.Inside
 		w.ctx = imageuri.ContextWithAnswers(parent, imageuri.Answers{Uniforms: gshader.Uniforms{
-			gshader.UniformInsideColor: gshader.CellBackground(w.Inside),
+			gshader.UniformInsideColor: w.Inside,
 		}})
 	}
 	return w.ctx

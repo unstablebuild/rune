@@ -28,7 +28,7 @@ import (
 )
 
 func TestContextWithAnswers(t *testing.T) {
-	navy := gshader.CellBackground(term.ColorNavy)
+	navy := term.ColorNavy
 	tests := []struct {
 		name    string
 		answers []imageuri.Answers

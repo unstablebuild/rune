@@ -704,7 +704,7 @@ func (w *backgroundWriter) context(
 	}
 	var color any = [4]float32{}
 	if insides {
-		color = gshader.CellBackground(inside)
+		color = inside
 	}
 	ctx = imageuri.ContextWithAnswers(ctx, imageuri.Answers{
 		Uniforms: gshader.Uniforms{gshader.UniformInsideColor: color},

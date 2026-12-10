@@ -6823,7 +6823,7 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 	}{
 		{
 			name: "a tile with a background tells its colour and paints none over the shader's cells", background: navy,
-			wantInsides: []any{gshader.CellBackground(term.ColorNavy)},
+			wantInsides: []any{term.ColorNavy},
 			bg: `
 ........
 .nnnnnn.
@@ -6834,12 +6834,12 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 		{name: "a tile without a background tells nothing", bg: none},
 		{
 			name: "a floating window tells its colour", background: navy, floating: true,
-			wantInsides: []any{gshader.CellBackground(term.ColorNavy)},
+			wantInsides: []any{term.ColorNavy},
 		},
 		{
 			name: "a floating window without a background tells the default", floating: true,
 			// The tile under it tells nothing.
-			wantInsides: []any{gshader.CellBackground(term.ColorDefault)},
+			wantInsides: []any{term.ColorDefault},
 		},
 	}
 	for _, tt := range tests {

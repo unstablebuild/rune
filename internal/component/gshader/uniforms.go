@@ -30,15 +30,10 @@ import (
 
 // Uniforms are the values of a program's uniforms by name. A value is a
 // float32, float64, int, [2]float32, [3]float32, [4]float32, []float32,
-// term.Color or CellBackground, which the device resolves to a
-// premultiplied vec4 so that palette colours follow the theme, or
-// CellRect. Values for names the program does not declare are ignored.
+// term.Color, which the device resolves to a premultiplied vec4 so that
+// palette colours follow the theme, or CellRect. Values for names the
+// program does not declare are ignored.
 type Uniforms map[string]any
-
-// CellBackground is the colour of a uniform that the device resolves as
-// the window paints the background of a cell in it: translucent with the
-// window, where a term.Color other than term.ColorDefault is opaque.
-type CellBackground term.Color
 
 // CellRect is a rectangle in cells of a vec4 uniform, which the device
 // resolves to its corners in pixels, at its own cell size: min x, min y,
@@ -52,12 +47,14 @@ type CellRect image.Rectangle
 // colours, premultiplied. Seed is a convention for generators, which the
 // configuration sets. InsideColor and OutsideSides are what the parent of
 // a shader image tells it about where it is drawn: the colour Rune fills
-// inside a frame's line, and the sides of the window a frame's slot faces,
-// combined as the bits 1 for top, 2 for right, 4 for bottom and 8 for
-// left. Focused, Selected, Hovered and Pressed are the state of what a
-// shader image is drawn for, 1 in that state and 0 otherwise, which the
-// configuration sets on the image of each state. Tab is where the tab
-// that a run of Regions is for lies in the node being run, as a CellRect.
+// inside a frame's line, a term.Color the device resolves as it paints the
+// background of a cell (see Palette), and the sides of the window a
+// frame's slot faces, combined as the bits 1 for top, 2 for right, 4 for
+// bottom and 8 for left. Focused, Selected, Hovered and Pressed are the
+// state of what a shader image is drawn for, 1 in that state and 0
+// otherwise, which the configuration sets on the image of each state. Tab
+// is where the tab that a run of Regions is for lies in the node being
+// run, as a CellRect.
 const (
 	UniformFrame        = "Frame"
 	UniformTotal        = "Total"
@@ -168,8 +165,10 @@ type Defaults struct {
 type Palette struct {
 	// Color resolves a term.Color.
 	Color func(term.Color) color.RGBA
-	// CellBackground resolves a CellBackground. Nil resolves it as Color
-	// does.
+	// CellBackground resolves the term.Color of UniformInsideColor as the
+	// window paints the background of a cell in it: translucent with the
+	// window, where Color resolves a colour other than term.ColorDefault
+	// opaque. Nil resolves it as Color does.
 	CellBackground func(term.Color) color.RGBA
 }
 
@@ -183,7 +182,7 @@ func uniformValueEqual(a, b any) bool {
 	case []float32:
 		b, ok := b.([]float32)
 		return ok && slices.Equal(a, b)
-	case float32, float64, int, [2]float32, [3]float32, [4]float32, term.Color, CellBackground, CellRect:
+	case float32, float64, int, [2]float32, [3]float32, [4]float32, term.Color, CellRect:
 		return a == b
 	default:
 		return false
@@ -204,7 +203,11 @@ func (u Uniforms) Values(p *Program, d Defaults, palette Palette) (map[string]an
 				continue
 			}
 		}
-		value, err := uniformValue(typ, v, d.CellSize, palette)
+		resolve := palette.Color
+		if name == UniformInsideColor && palette.CellBackground != nil {
+			resolve = palette.CellBackground
+		}
+		value, err := uniformValue(typ, v, d.CellSize, resolve)
 		if err != nil {
 			return nil, fmt.Errorf("%s: uniform %s: %w", p.Name(), name, err)
 		}
@@ -235,8 +238,8 @@ func premultiplied(c color.RGBA) [4]float32 {
 }
 
 // uniformValue converts v for a uniform of Kage type typ, on cells of
-// cell pixels.
-func uniformValue(typ string, v any, cell [2]float32, palette Palette) (any, error) {
+// cell pixels, with its colours resolved by resolve.
+func uniformValue(typ string, v any, cell [2]float32, resolve func(term.Color) color.RGBA) (any, error) {
 	n, isInt, ok := kageComponents(typ)
 	if !ok {
 		return nil, fmt.Errorf("unsupported type %s", typ)
@@ -268,17 +271,7 @@ func uniformValue(typ string, v any, cell [2]float32, palette Palette) (any, err
 		if typ != "vec4" {
 			return nil, fmt.Errorf("a %s cannot be set to a colour, only a vec4 can", typ)
 		}
-		c := premultiplied(palette.Color(v))
-		floats = c[:]
-	case CellBackground:
-		if typ != "vec4" {
-			return nil, fmt.Errorf("a %s cannot be set to a colour, only a vec4 can", typ)
-		}
-		resolve := palette.CellBackground
-		if resolve == nil {
-			resolve = palette.Color
-		}
-		c := premultiplied(resolve(term.Color(v)))
+		c := premultiplied(resolve(v))
 		floats = c[:]
 	case CellRect:
 		if typ != "vec4" {

@@ -47,9 +47,9 @@ type Theme struct {
 	// Resolve returns the colour of c. Nil resolves ColorDefault to
 	// Background and other colours to their opaque RGB.
 	Resolve func(term.Color) color.RGBA
-	// ResolveCellBackground returns the colour of a
-	// gshader.CellBackground c, as the window paints the background of a
-	// cell. Nil resolves it as Resolve does.
+	// ResolveCellBackground returns the colour of c as the window paints
+	// the background of a cell, which gshader.UniformInsideColor is. Nil
+	// resolves it as Resolve does.
 	ResolveCellBackground func(term.Color) color.RGBA
 }
 

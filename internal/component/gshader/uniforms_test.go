@@ -44,8 +44,6 @@ func TestUniformsEqual(t *testing.T) {
 		{name: "arrays", a: gshader.Uniforms{"A": [2]float32{1, 2}}, b: gshader.Uniforms{"A": [2]float32{1, 2}}, want: true},
 		{name: "colours", a: gshader.Uniforms{"A": red}, b: gshader.Uniforms{"A": red}, want: true},
 		{name: "different colours", a: gshader.Uniforms{"A": red}, b: gshader.Uniforms{"A": term.ColorBlue}},
-		{name: "cell backgrounds", a: gshader.Uniforms{"A": gshader.CellBackground(red)}, b: gshader.Uniforms{"A": gshader.CellBackground(red)}, want: true},
-		{name: "cell background and colour", a: gshader.Uniforms{"A": gshader.CellBackground(red)}, b: gshader.Uniforms{"A": red}},
 		{name: "cell rects", a: gshader.Uniforms{"A": gshader.CellRect(image.Rect(0, 0, 2, 1))}, b: gshader.Uniforms{"A": gshader.CellRect(image.Rect(0, 0, 2, 1))}, want: true},
 		{name: "different cell rects", a: gshader.Uniforms{"A": gshader.CellRect(image.Rect(0, 0, 2, 1))}, b: gshader.Uniforms{"A": gshader.CellRect(image.Rect(1, 0, 2, 1))}},
 	}
@@ -85,7 +83,7 @@ func TestUniformsValues(t *testing.T) {
 			"Progress": float64(0.5), "Tint": term.ColorRed, "Count": 3,
 			"Stops": []float32{1, 2, 3, 4}, "Mat": [4]float32{1, 0, 0, 1},
 			"Undeclared": "ignored", "CellSize": [2]float32{1, 2},
-			"InsideColor": gshader.CellBackground(term.ColorRed), "OutsideSides": 6,
+			"InsideColor": term.ColorRed, "OutsideSides": 6,
 			"Tab": gshader.CellRect(image.Rect(1, 0, 3, 2)),
 		}.Values(p, defaults, resolve)
 		require.NoError(t, err)
@@ -105,8 +103,8 @@ func TestUniformsValues(t *testing.T) {
 			"Tab": []float32{10, 0, 30, 40},
 		}, got)
 	})
-	t.Run("a palette without cell backgrounds resolves them as colours", func(t *testing.T) {
-		got, err := gshader.Uniforms{"InsideColor": gshader.CellBackground(term.ColorRed)}.
+	t.Run("a palette without cell backgrounds resolves InsideColor as a colour", func(t *testing.T) {
+		got, err := gshader.Uniforms{"InsideColor": term.ColorRed}.
 			Values(p, defaults, gshader.Palette{Color: resolve.Color})
 		require.NoError(t, err)
 		assert.Equal(t, []float32{1, 0, 0, 1}, got["InsideColor"])
@@ -119,7 +117,6 @@ func TestUniformsValues(t *testing.T) {
 		{name: "too few values", u: gshader.Uniforms{"Tint": [3]float32{}}, wantErr: "t.kage: uniform Tint: a vec4 takes 4 values, got 3"},
 		{name: "too many values", u: gshader.Uniforms{"Progress": [2]float32{}}, wantErr: "a float takes 1 values, got 2"},
 		{name: "colour for a vec2", u: gshader.Uniforms{"Resolution": term.ColorRed}, wantErr: "a vec2 cannot be set to a colour"},
-		{name: "cell background for a vec2", u: gshader.Uniforms{"Resolution": gshader.CellBackground(term.ColorRed)}, wantErr: "a vec2 cannot be set to a colour"},
 		{name: "cell rect for a vec2", u: gshader.Uniforms{"Resolution": gshader.CellRect(image.Rect(0, 0, 1, 1))}, wantErr: "a vec2 cannot be set to a rectangle, only a vec4 can"},
 		{name: "float for an int", u: gshader.Uniforms{"Count": float32(1)}, wantErr: "a int cannot be set to a float32"},
 		{name: "unsupported value", u: gshader.Uniforms{"Tint": "red"}, wantErr: "a vec4 cannot be set to a string"},

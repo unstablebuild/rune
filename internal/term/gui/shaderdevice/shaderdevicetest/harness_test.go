@@ -244,12 +244,12 @@ func TestHarnessDrawsARoundedFrame(t *testing.T) {
 		at     image.Point
 		want   color.RGBA
 	}{
-		{name: "outside the curve of a corner", sides: 1 | 8, inside: gshader.CellBackground(term.ColorNavy), at: image.Pt(1, 1)},
-		{name: "on the line of a corner", sides: 1 | 8, inside: gshader.CellBackground(term.ColorNavy), at: image.Pt(20, 1), want: line},
-		{name: "inside a corner, the window's colour", sides: 1 | 8, inside: gshader.CellBackground(term.ColorNavy), at: image.Pt(20, 20), want: navy},
+		{name: "outside the curve of a corner", sides: 1 | 8, inside: term.ColorNavy, at: image.Pt(1, 1)},
+		{name: "on the line of a corner", sides: 1 | 8, inside: term.ColorNavy, at: image.Pt(20, 1), want: line},
+		{name: "inside a corner, the window's colour", sides: 1 | 8, inside: term.ColorNavy, at: image.Pt(20, 20), want: navy},
 		{name: "inside a corner where Rune paints nothing", sides: 1 | 8, inside: [4]float32{}, at: image.Pt(20, 20)},
-		{name: "on the line of the bottom right corner", sides: 2 | 4, inside: gshader.CellBackground(term.ColorNavy), at: image.Pt(26, 20), want: line},
-		{name: "inside a right edge", sides: 2, inside: gshader.CellBackground(term.ColorNavy), at: image.Pt(1, 1), want: navy},
+		{name: "on the line of the bottom right corner", sides: 2 | 4, inside: term.ColorNavy, at: image.Pt(26, 20), want: line},
+		{name: "inside a right edge", sides: 2, inside: term.ColorNavy, at: image.Pt(1, 1), want: navy},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -279,7 +279,7 @@ func TestHarnessDrawsTheInsideOfALineUnderIt(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			const sides = 1 | 8
 			full := gshader.Generator(frame, gshader.Uniforms{
-				gshader.UniformOutsideSides: sides, gshader.UniformInsideColor: gshader.CellBackground(term.ColorNavy),
+				gshader.UniformOutsideSides: sides, gshader.UniformInsideColor: term.ColorNavy,
 			})
 			line := gshader.Generator(frame, gshader.Uniforms{gshader.UniformOutsideSides: sides})
 			render := func(sh gshader.Shader) *image.RGBA {
