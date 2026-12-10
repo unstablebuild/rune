@@ -29,6 +29,7 @@
 package boltdoc
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -58,12 +59,26 @@ const defaultCollectionID = "default"
 func New(dbPath string, marshaler docmarshal.Marshaler) (
 	storageapi.Service, error,
 ) {
-	store, err := bluebolt.NewWithMarshaler(dbPath, defaultCollectionID, marshaler)
+	detached := detachedMarshaler{marshaler}
+	store, err := bluebolt.NewWithMarshaler(dbPath, defaultCollectionID, detached)
 	if err != nil {
 		return nil, fmt.Errorf("open bolt db at %q: %w", dbPath, err)
 	}
-	root := rootStore{Store: store, dbPath: dbPath, marshaler: marshaler}
+	root := rootStore{Store: store, dbPath: dbPath, marshaler: detached}
 	return bluestore.AdaptTo(root), nil
+}
+
+// detachedMarshaler decodes from a copy of what bolt read, because bbolt's
+// values are its memory map, valid only during their transaction, and
+// marshalers may share memory with their input, as mgo's bson does with
+// []byte fields.
+type detachedMarshaler struct {
+	bluemarshal.Marshaler
+}
+
+// Unmarshal satisfies docmarshal.Marshaler.
+func (m detachedMarshaler) Unmarshal(data []byte, to any) error {
+	return m.Marshaler.Unmarshal(bytes.Clone(data), to)
 }
 
 type rootStore struct {

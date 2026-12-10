@@ -17,8 +17,10 @@
 package boltdoc_test
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"testing"
 	"time"
@@ -64,6 +66,25 @@ func TestStoreImplementsDocumentService(t *testing.T) {
 		t.Cleanup(func() { _ = svc.Close() })
 		return bluestore.AdaptFrom(svc)
 	})
+}
+
+func TestReadDocumentsOutliveTheDatabase(t *testing.T) {
+	ctx := context.Background()
+	svc, err := boltdoc.New(filepath.Join(t.TempDir(), "rune.db"), docbson.Marshaler())
+	require.NoError(t, err)
+
+	type rec struct{ Data []byte }
+	// Big enough that bbolt does not inline, and so copy, the bucket.
+	want := bytes.Repeat([]byte("//kage:unit pixels\n"), 4096)
+	require.NoError(t, svc.Create(ctx, "doc", &rec{Data: want}))
+	var got rec
+	require.NoError(t, svc.Get(ctx, "doc", &got))
+	require.NoError(t, svc.Close())
+
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	assert.NotPanics(t, func() {
+		assert.Equal(t, want, bytes.Clone(got.Data))
+	}, "the bytes of a document must not be the database's, which closing unmapped")
 }
 
 func TestPartitionDrop(t *testing.T) {
