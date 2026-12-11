@@ -266,3 +266,9 @@ replace github.com/tree-sitter/go-tree-sitter => github.com/unstablebuild/go-tre
 replace github.com/hajimehoshi/ebiten/v2 => github.com/unstablebuild/ebiten/v2 v2.7.5-ub.39
 
 replace github.com/google/codesearch => github.com/unstablebuild/codesearch v1.4.0-ub.1
+
+// On Windows the package manager links lib/<pkg> to the version in use with a
+// junction, which needs no privilege. Since Go 1.23, filepath.EvalSymlinks no
+// longer follows junctions and fails on paths below one; resolving them like
+// symlinks keeps lib/<pkg> working the same on every OS.
+godebug winsymlink=0

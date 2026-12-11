@@ -457,7 +457,7 @@ Your installed language package must contain:
 
 | File | What Rune uses it for |
 | --- | --- |
-| `lib/tree-sitter.so` | Native parser for the language. |
+| `lib/tree-sitter.so` | Native parser for the language. A Windows package ships it as `lib/tree-sitter.dll`. |
 | `lib/highlights.scm` | Syntax highlighting captures. |
 | `lib/indents.scm` | Structural indentation. |
 | `lib/folds.scm` | Foldable regions. |
@@ -538,9 +538,12 @@ Add the corresponding Rune-core syntax suite at
 `internal/ide/syntax/syntaxtest/<file-id>_test.go`. Commit a package-shaped
 fixture directory containing the real native parser and the real
 `highlights.scm`, `indents.scm`, `folds.scm`, `locals.scm` and, when the
-language embeds others, `injections.scm` files. The suite must load those
-assets through Rune and run them against representative source, including
-incomplete code. Every committed `injections.scm` is also compiled against its
+language embeds others, `injections.scm` files. The darwin parser is a
+universal binary at the root of the fixture directory; each Linux and Windows
+parser goes in a `<GOOS>_<GOARCH>` subdirectory, such as `linux_amd64/` or
+`windows_amd64/`, under the name Rune loads on that platform. The suite must
+load those assets through Rune and run them against representative source,
+including incomplete code. Every committed `injections.scm` is also compiled against its
 fixture grammar by a test in the `treesitter` package, which fails on any
 pattern Rune would disable. Follow the existing
 [Go](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/go_test.go),
@@ -691,7 +694,7 @@ pkg/
 │   ├── <language-server>
 │   └── <formatter-or-debug-adapter>
 ├── lib/
-│   ├── tree-sitter.so
+│   ├── tree-sitter.so          (tree-sitter.dll on Windows)
 │   ├── highlights.scm
 │   ├── indents.scm
 │   ├── folds.scm
