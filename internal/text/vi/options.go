@@ -62,6 +62,7 @@ type viConfig struct {
 	macroRecorder      MacroRecorder
 	macroPlayer        MacroPlayer
 	windowManager      InsertCompletionWindowManager
+	searchHistory      *searchHistory
 }
 
 // InsertCompletionWindowManager provides floating window management for
@@ -104,6 +105,7 @@ func defaultviHandlerImplConfig() viConfig {
 		defaultRegister:   clipboard.DefaultRegisterID,
 		notifications:     nopNotifications{},
 		cursorCorrections: true,
+		searchHistory:     sharedSearchHistory,
 	}
 }
 
