@@ -38,19 +38,29 @@ type Answers struct {
 	// gshader.UniformInsideColor. Those the shader does not declare are
 	// ignored.
 	Uniforms gshader.Uniforms
+	// Backdrop reports that a picture shows under the shader's cells up
+	// to the line of the frame whose slot it draws, as a wallpaper does
+	// under a tile's frame. A shader above the text that declares
+	// gshader.UniformInsideColor then paints nothing inside its line, and
+	// the default background fills the outside of the line under the
+	// text, as it fills the cells around the frame (see gshader.Outside).
+	Backdrop bool
 }
 
 type answersKey struct{}
 
 // ContextWithAnswers returns ctx carrying a merged over the answers ctx
 // carries already: a's Canvas, unless a side of it is not positive, and
-// each of a's Uniforms in place of theirs. a.Uniforms may be modified
-// once it returns.
+// each of a's Uniforms in place of theirs. The Backdrop of either is
+// kept. a.Uniforms may be modified once it returns.
 func ContextWithAnswers(ctx context.Context, a Answers) context.Context {
-	merged := &Answers{Canvas: a.Canvas}
+	merged := &Answers{Canvas: a.Canvas, Backdrop: a.Backdrop}
 	parent := answersFromContext(ctx)
-	if parent != nil && !validCanvas(merged.Canvas) {
-		merged.Canvas = parent.Canvas
+	if parent != nil {
+		if !validCanvas(merged.Canvas) {
+			merged.Canvas = parent.Canvas
+		}
+		merged.Backdrop = merged.Backdrop || parent.Backdrop
 	}
 	if parent != nil && len(parent.Uniforms) > 0 || len(a.Uniforms) > 0 {
 		merged.Uniforms = make(gshader.Uniforms, len(a.Uniforms))
@@ -67,7 +77,7 @@ func ContextWithAnswers(ctx context.Context, a Answers) context.Context {
 // as one an extension draws, which must not take those of where the host
 // draws it. a.Uniforms must not be modified once it returns.
 func ContextWithOnlyAnswers(ctx context.Context, a Answers) context.Context {
-	return context.WithValue(ctx, answersKey{}, &Answers{Canvas: a.Canvas, Uniforms: a.Uniforms})
+	return context.WithValue(ctx, answersKey{}, &a)
 }
 
 // AnswersFromContext returns the answers ctx carries, which are zero

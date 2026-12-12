@@ -174,9 +174,6 @@ type WindowManager struct {
 	// barText are the images under the text of the window bar being
 	// drawn, which drawWindowBar leaves to drawBarText.
 	barText []deferredImage
-	// shaderFrames are what shaderFrame found for the graphics it was
-	// last asked about.
-	shaderFrames []shaderFrameMemo
 }
 
 // Draw satisfies tui.Component
@@ -384,10 +381,8 @@ func (wm *WindowManager) backgroundTarget(win Window) (backgroundTarget, bool) {
 		t.framed = wm.config.Frame
 		if frame, ok := n.Content().(*component.Frame); ok && t.framed && wm.graphics != nil {
 			w, h := frame.ContentSize()
-			// Rune cannot cover the outside of the lines of a shader's
-			// picture, which it never reads, so no picture goes under it.
 			t.backdrop = frame.ContentPosition() == term.Coordinates{X: 1, Y: 1} &&
-				w == n.width-2 && h == n.height-2 && !wm.shaderFrame(frame.Graphics)
+				w == n.width-2 && h == n.height-2
 		}
 	}
 	if t.bg.Empty() && !t.backdrop && (!t.under || wm.graphics == nil) {
@@ -398,35 +393,6 @@ func (wm *WindowManager) backgroundTarget(win Window) (backgroundTarget, bool) {
 	t.area = t.area.Intersect(screen).Add(offset)
 	t.interior = t.interior.Intersect(screen).Add(offset)
 	return t, !t.area.Empty()
-}
-
-// shaderFrame reports whether gr names a shader image. It remembers the
-// last few gr it was asked about, so that a draw parses no URI.
-func (wm *WindowManager) shaderFrame(gr component.FrameCharSetGraphics) bool {
-	for _, m := range wm.shaderFrames {
-		if m.gr == gr {
-			return m.shader
-		}
-	}
-	if len(wm.shaderFrames) >= maxShaderFrames {
-		wm.shaderFrames = wm.shaderFrames[:0]
-	}
-	shader := slices.ContainsFunc([]string{
-		gr.TopLeft, gr.TopRight, gr.BottomLeft, gr.BottomRight,
-		gr.HorizontalTop, gr.HorizontalBottom, gr.VerticalLeft, gr.VerticalRight,
-	}, imageuri.IsShaderURI)
-	wm.shaderFrames = append(wm.shaderFrames, shaderFrameMemo{gr: gr, shader: shader})
-	return shader
-}
-
-// maxShaderFrames bounds how many graphics shaderFrame remembers: one
-// for the frame of each style a window can be drawn in.
-const maxShaderFrames = 4
-
-// shaderFrameMemo is what WindowManager.shaderFrame found for gr.
-type shaderFrameMemo struct {
-	gr     component.FrameCharSetGraphics
-	shader bool
 }
 
 func (wm *WindowManager) drawBackground(t backgroundTarget) {
@@ -485,7 +451,8 @@ func (wm *WindowManager) fillBorderInsides(c term.Color, insides bool, area imag
 			continue
 		}
 		if gshader.IsRendering(s.img.Src) {
-			// The shader paints the inside of its line itself.
+			// The shader paints the inside of its line itself, or the
+			// outside over a picture of the content.
 			w.cells[i] |= cellMasked
 			continue
 		}
@@ -607,7 +574,9 @@ func shiftFlags(prev cellDefaults, attrs term.AttrMask) cellDefaults {
 // because a map would put each of these large values on the heap. Its
 // context tells the content when it may draw a picture under that border,
 // as cell.FrameBackdropFromContext reports, and answers shader images
-// the colour the window paints inside the border's lines.
+// the colour the window paints inside the border's lines, or, once the
+// content drew a picture under the border, as imageuri.Answers.Backdrop
+// tells, that the border's shaders show it inside their lines.
 type backgroundWriter struct {
 	term.Writer
 	area   image.Rectangle
@@ -632,11 +601,11 @@ type backgroundWriter struct {
 
 // derivedContext is the context a backgroundWriter derived for a
 // window that has a backdrop or not, and paints inside inside the lines
-// of its border when insides.
+// of its border when insides, or a picture of its content when drawn.
 type derivedContext struct {
-	backdrop, insides bool
-	inside            term.Color
-	ctx               context.Context
+	backdrop, drawn, insides bool
+	inside                   term.Color
+	ctx                      context.Context
 }
 
 type spriteAt struct {
@@ -647,7 +616,7 @@ type spriteAt struct {
 func (w *backgroundWriter) begin(dst term.Writer, t backgroundTarget, masks *FrameMasks) {
 	w.Writer, w.area, w.framed, w.masks, w.backdrop = dst, t.area, t.framed, masks, t.backdrop
 	w.backdrops = false
-	w.ctx = w.context(dst.Context(), t.backdrop, t.insides(), t.bg.Attr.Bg)
+	w.ctx = w.context(dst.Context(), t.backdrop, false, t.insides(), t.bg.Attr.Bg)
 	n := t.area.Dx() * t.area.Dy()
 	w.cells = slices.Grow(w.cells[:0], n)[:n]
 	w.bg = slices.Grow(w.bg[:0], n)[:n]
@@ -679,12 +648,22 @@ func (w *backgroundWriter) begin(dst term.Writer, t backgroundTarget, masks *Fra
 	}
 }
 
+// beginBorder makes the context answer the shader images of the border,
+// drawn after the content, that the content drew a picture under it,
+// when it did.
+func (w *backgroundWriter) beginBorder() {
+	if w.backdrops {
+		w.ctx = w.context(w.parent, w.backdrop, true, false, term.ColorDefault)
+	}
+}
+
 // context returns parent with a backdrop, or without, and answering
 // shader images the colour inside a border's lines: inside when insides,
-// and transparent otherwise. It derives a context once for each parent
-// and answer, so that windows drawn alike share one.
+// and transparent otherwise, and that a picture shows under the border
+// when drawn. It derives a context once for each parent and answer, so
+// that windows drawn alike share one.
 func (w *backgroundWriter) context(
-	parent context.Context, backdrop, insides bool, inside term.Color,
+	parent context.Context, backdrop, drawn, insides bool, inside term.Color,
 ) context.Context {
 	if !insides {
 		inside = term.ColorDefault
@@ -694,7 +673,7 @@ func (w *backgroundWriter) context(
 		w.parent, w.ctxs = parent, w.ctxs[:0]
 	}
 	for _, d := range w.ctxs {
-		if d.backdrop == backdrop && d.insides == insides && d.inside == inside {
+		if d.backdrop == backdrop && d.drawn == drawn && d.insides == insides && d.inside == inside {
 			return d.ctx
 		}
 	}
@@ -708,8 +687,11 @@ func (w *backgroundWriter) context(
 	}
 	ctx = imageuri.ContextWithAnswers(ctx, imageuri.Answers{
 		Uniforms: gshader.Uniforms{gshader.UniformInsideColor: color},
+		Backdrop: drawn,
 	})
-	w.ctxs = append(w.ctxs, derivedContext{backdrop: backdrop, insides: insides, inside: inside, ctx: ctx})
+	w.ctxs = append(w.ctxs, derivedContext{
+		backdrop: backdrop, drawn: drawn, insides: insides, inside: inside, ctx: ctx,
+	})
 	return ctx
 }
 
@@ -852,6 +834,9 @@ func (wm *WindowManager) drawWindow(win Window, w term.Writer) {
 	f, ok := win.node.(*floatingNode)
 	if !ok {
 		wm.tree.DrawTile(win.node.(*TileNode), &nonMinimizedW)
+		if bw, ok := w.(*backgroundWriter); ok {
+			bw.beginBorder()
+		}
 		wm.drawFrameGraphics(win, &nonMinimizedW)
 		return
 	}

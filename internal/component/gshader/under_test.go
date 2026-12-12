@@ -30,3 +30,11 @@ func TestUnder(t *testing.T) {
 		gshader.Run(gshader.UnderProgram, nil, full.Shade(3, 10, src), over.Shade(3, 10, src)),
 		gshader.Under(full, over).Shade(3, 10, src), "both at the frame it shades")
 }
+
+func TestOutside(t *testing.T) {
+	full, over := timed("full"), timed("over")
+	src := gshader.Source()
+	gshadertest.AssertEqual(t,
+		gshader.Run(gshader.OutsideProgram, nil, full.Shade(3, 10, src), over.Shade(3, 10, src)),
+		gshader.Outside(full, over).Shade(3, 10, src), "both at the frame it shades")
+}

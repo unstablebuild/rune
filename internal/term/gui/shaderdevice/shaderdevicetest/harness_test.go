@@ -316,6 +316,32 @@ func TestHarnessDrawsTheInsideOfALineUnderIt(t *testing.T) {
 	}
 }
 
+func TestHarnessMasksTheOutsideOfALine(t *testing.T) {
+	frame := gshader.MustProgram("frame.kage", []byte(roundedFrameSrc))
+	const sides = 1 | 8
+	full := gshader.Generator(frame, gshader.Uniforms{
+		gshader.UniformOutsideSides: sides, gshader.UniformInsideColor: [4]float32{1, 1, 1, 1},
+	})
+	line := gshader.Generator(frame, gshader.Uniforms{gshader.UniformOutsideSides: sides})
+	h := shaderdevicetest.New(t)
+	h.PixelSize = cell.PixelSize{Width: 14, Height: 34}
+	mask, err := h.Render(gshader.Outside(full, line), 0, 1, image.Pt(2, 1))
+	require.NoError(t, err)
+	shaderdevicetest.RequireGPU(t)
+	white := color.RGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+	assertNear(t, color.RGBA{}, mask.RGBAAt(20, 20), "inside the line")
+	assertNear(t, white, mask.RGBAAt(20, 1), "on the line")
+	assertNear(t, white, mask.RGBAAt(1, 1), "outside the curve of the corner")
+	// The top row is the line, and outside its curve, its outer edge
+	// partly covered: none of it shows what is under the slot.
+	for x := range mask.Rect.Dx() {
+		got := mask.RGBAAt(x, 0)
+		if assertNear(t, white, got, "on the top row at %d,0", x); t.Failed() {
+			return
+		}
+	}
+}
+
 func assertNear(t *testing.T, want, got color.RGBA, msgAndArgs ...any) {
 	t.Helper()
 	for _, d := range []int{

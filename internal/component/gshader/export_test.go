@@ -24,6 +24,9 @@ var BlendProgram = blendProgram
 // UnderProgram is the program Under runs.
 var UnderProgram = underProgram
 
+// OutsideProgram is the program Outside runs.
+var OutsideProgram = outsideProgram
+
 // SetClock replaces the clock c reads the time from and schedules its
 // frames with.
 func SetClock(c *Component, now func() time.Time, afterFunc func(time.Duration, func()) func() bool) {

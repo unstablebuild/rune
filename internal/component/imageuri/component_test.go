@@ -1098,16 +1098,21 @@ func TestComponentDrawsTheInsideOfALineUnderTheText(t *testing.T) {
 
 	navy := term.ColorNavy
 	const decls = "var InsideColor vec4\nvar OutsideSides int"
+	opaque := [4]float32{1, 1, 1, 1}
 	tests := []struct {
 		name  string
 		decls string
 		layer term.ImageLayer
 		// inside is the InsideColor answered, none when nil.
 		inside any
+		// backdrop is set when a picture is answered under the shader.
+		backdrop bool
 		// want are the uniforms of the rendering over the text, or of the
 		// only one, and wantUnder those of the full picture whose inside
-		// goes under the text, nil when none does.
-		want, wantUnder gshader.Uniforms
+		// goes under the text, nil when none does, and wantOutside those
+		// of the full picture the default fills the outside of under the
+		// text, nil when it does not.
+		want, wantUnder, wantOutside gshader.Uniforms
 	}{
 		{
 			name: "a colour goes under the text and the line over it", decls: decls, inside: navy,
@@ -1130,6 +1135,21 @@ func TestComponentDrawsTheInsideOfALineUnderTheText(t *testing.T) {
 			name: "an image under the text already", decls: decls, layer: term.ImageLayerBelowText, inside: navy,
 			want: gshader.Uniforms{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: navy},
 		},
+		{
+			name: "over a picture the default goes outside the line under the text", decls: decls,
+			inside: [4]float32{}, backdrop: true,
+			want:        gshader.Uniforms{gshader.UniformOutsideSides: 1},
+			wantOutside: gshader.Uniforms{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: opaque},
+		},
+		{
+			name: "over a picture no colour goes inside the line", decls: decls, inside: navy, backdrop: true,
+			want:        gshader.Uniforms{gshader.UniformOutsideSides: 1},
+			wantOutside: gshader.Uniforms{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: opaque},
+		},
+		{
+			name: "over a picture a shader that does not declare it", decls: "var OutsideSides int", backdrop: true,
+			want: gshader.Uniforms{gshader.UniformOutsideSides: 1},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1146,16 +1166,24 @@ func TestComponentDrawsTheInsideOfALineUnderTheText(t *testing.T) {
 			}
 			dev := &gshadertest.Device{}
 			w := &gshadertest.Writer{Ctx: imageuri.ContextWithAnswers(
-				dev.Context(context.Background()), imageuri.Answers{Uniforms: answers})}
+				dev.Context(context.Background()), imageuri.Answers{Uniforms: answers, Backdrop: tt.backdrop})}
 			c.Draw(w)
 
 			shade := func(u gshader.Uniforms) gshader.Shader { return gshader.Generator(program, u) }
 			wantNodes := []gshader.Node{shade(tt.want).Shade(0, 1, gshader.Source())}
 			wantLayers := []term.ImageLayer{tt.layer}
+			wantFills := []bool{false}
 			if tt.wantUnder != nil {
 				under := gshader.Under(shade(tt.wantUnder), shade(tt.want)).Shade(0, 1, gshader.Source())
 				wantNodes = append([]gshader.Node{under}, wantNodes...)
 				wantLayers = append([]term.ImageLayer{term.ImageLayerBelowText}, wantLayers...)
+				wantFills = append([]bool{false}, wantFills...)
+			}
+			if tt.wantOutside != nil {
+				outside := gshader.Outside(shade(tt.wantOutside), shade(tt.want)).Shade(0, 1, gshader.Source())
+				wantNodes = append([]gshader.Node{outside}, wantNodes...)
+				wantLayers = append([]term.ImageLayer{term.ImageLayerBelowText}, wantLayers...)
+				wantFills = append([]bool{true}, wantFills...)
 			}
 			require.Len(t, dev.Calls, len(wantNodes))
 			require.Len(t, w.Images, len(wantNodes))
@@ -1165,6 +1193,8 @@ func TestComponentDrawsTheInsideOfALineUnderTheText(t *testing.T) {
 				assert.True(t, gshader.IsRendering(img.Src), "image %d places a rendering", i)
 				assert.Equal(t, wantLayers[i], img.Layer, "image %d", i)
 				assert.Equal(t, image.Pt(2, 1), image.Pt(img.Width, img.Height), "image %d", i)
+				assert.Equal(t, wantFills[i], img.Fill, "image %d is a fill", i)
+				assert.Equal(t, term.ColorDefault, img.FillColor, "image %d", i)
 			}
 			if len(wantNodes) == 2 {
 				assert.NotEqual(t, dev.Calls[0].Key, dev.Calls[1].Key, "each part renders apart")

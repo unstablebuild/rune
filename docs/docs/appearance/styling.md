@@ -984,19 +984,23 @@ Rune sets these uniforms for every shader that declares them:
 | `Focused`, `Selected`, `Hovered`, `Pressed` | `float` | `1` in their state and `0` otherwise (see [One shader for every state](#one-shader-for-every-state)). |
 | `CellSize`, `Background`, `Foreground`, `Progress`, `Frame`, `Total` | | The same as for a [wallpaper shader](./wallpaper.md#run-a-shader). |
 
-A frame drawn with a shader differs from one drawn with pictures in two ways:
+Rune works out the inside of a picture's line from its pixels, and paints the
+window's background there. It doesn't read a shader's pixels, so a frame
+drawn with a shader differs from one drawn with pictures:
 
-- Rune works out the inside of a picture's line from its pixels, and paints
-  the window's background there. It doesn't read a shader's pixels, so the
-  shader paints the inside of its line itself, in `InsideColor`. Its
+- The shader paints the inside of its line itself, in `InsideColor`. Its
   transparent pixels show the cell's own background. Rune still puts that
   inside under the text and the line over it, as it does with a picture: it
   renders the shader a second time with `InsideColor` transparent, for the
   line, so text that reaches into the frame, such as a status bar on the
   window's last row, shows over the inside.
-- The [wallpaper shader](./wallpaper.md#run-a-shader) of a tiled window whose
-  frame uses shaders stops inside the frame, as it does with
-  `under_frame: false`.
+- The [wallpaper shader](./wallpaper.md#run-a-shader) of a tiled window
+  reaches the line, as it does with pictures, only when the shader declares
+  `InsideColor`. Rune then sets `InsideColor` transparent, so the wallpaper
+  shows inside the line, and paints the background around the window
+  outside it, which it works out from a rendering of the shader with an
+  opaque `InsideColor`. Without `InsideColor`, the wallpaper shows past the
+  line.
 
 In the terminal UI, which can't draw shader images, each slot shows what it
 shows when an image fails to load, such as the slot's character. The same

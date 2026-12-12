@@ -109,17 +109,29 @@ type Component struct {
 
 // shaderChild renders the shader of a Component over canvas cells with
 // uniforms: those of the Component's fragment, and over them the answers
-// it declares among those it was drawn with. With under, it renders only
-// what their gshader.UniformInsideColor paints, for under the text.
+// it declares among those it was drawn with, or the part of that picture
+// for under the text that part names.
 type shaderChild struct {
 	program  *gshader.Program
 	canvas   image.Point
 	uniforms gshader.Uniforms
-	under    bool
+	part     shaderPart
 	comp     *gshader.Component
 	// drawn is the Draw of the shader that last drew it.
 	drawn uint64
 }
+
+// shaderPart is the part of a shader's picture a shaderChild renders.
+type shaderPart uint8
+
+const (
+	partWhole shaderPart = iota
+	// partInside is what the uniforms' gshader.UniformInsideColor paints.
+	partInside
+	// partOutside is the mask of what is not inside the line, with the
+	// uniforms' gshader.UniformInsideColor opaque.
+	partOutside
+)
 
 // Style controls how a Component places its image and what it draws
 // when it cannot.
@@ -179,6 +191,11 @@ type Style struct {
 // which is a background: what that colour paints goes under the text,
 // and the rest of the picture, rendered with InsideColor unset, over it,
 // so that together they show the picture (see gshader.Under).
+// Over a picture that Answers.Backdrop tells of, such a shader is
+// rendered with InsideColor unset over the text, and the default
+// background fills under the text what is not inside its line, which
+// Rune works out from its picture with an opaque InsideColor (see
+// gshader.Outside).
 //
 // On a writer without a gshader.Device whose host renders shader images,
 // as term.ShaderImagesFromContext reports, such as an extension's, a
@@ -447,11 +464,22 @@ func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader
 		}
 		uniforms := shaderUniforms(p, preset, a.Uniforms)
 		under = nil
-		if c.style.Layer == term.ImageLayerAboveText && paintsInside(uniforms) {
-			under = c.shaderChild(p, canvas, uniforms, true)
-			uniforms = withoutInside(uniforms)
+		if c.style.Layer == term.ImageLayerAboveText {
+			switch {
+			case a.Backdrop && p.Declares(gshader.UniformInsideColor):
+				uniforms = withoutInside(uniforms)
+				opaque := maps.Clone(uniforms)
+				if opaque == nil {
+					opaque = make(gshader.Uniforms, 1)
+				}
+				opaque[gshader.UniformInsideColor] = [4]float32{1, 1, 1, 1}
+				under = c.shaderChild(p, canvas, opaque, partOutside)
+			case paintsInside(uniforms):
+				under = c.shaderChild(p, canvas, uniforms, partInside)
+				uniforms = withoutInside(uniforms)
+			}
 		}
-		child = c.shaderChild(p, canvas, uniforms, false)
+		child = c.shaderChild(p, canvas, uniforms, partWhole)
 		c.last, c.lastUnder, c.lastAnswers, c.lastSize = child, under, answers, size
 	}
 	c.sw = shaderWriter{Writer: w}
@@ -460,9 +488,10 @@ func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader
 	}
 	if under != nil {
 		under.drawn = c.draws
+		c.sw.mask = under.part == partOutside
 		under.comp.Draw(&c.sw)
 		// The picture shows where its line does.
-		c.sw.placed = false
+		c.sw.placed, c.sw.mask = false, false
 	}
 	child.drawn = c.draws
 	child.comp.Draw(&c.sw)
@@ -505,23 +534,23 @@ func withoutInside(u gshader.Uniforms) gshader.Uniforms {
 }
 
 // shaderChild returns the child that renders p over canvas with uniforms,
-// or what their InsideColor paints with under, made now if there is none.
-// It counts as drawn by the current Draw, so that making another child
-// for it does not drop it.
+// or the part of their picture part names, made now if there is none. It
+// counts as drawn by the current Draw, so that making another child for
+// it does not drop it.
 func (c *Component) shaderChild(
-	p *gshader.Program, canvas image.Point, uniforms gshader.Uniforms, under bool,
+	p *gshader.Program, canvas image.Point, uniforms gshader.Uniforms, part shaderPart,
 ) *shaderChild {
 	c.mu.Lock()
 	for _, child := range c.children {
-		if child.program == p && child.canvas == canvas && child.under == under && child.uniforms.Equal(uniforms) {
+		if child.program == p && child.canvas == canvas && child.part == part && child.uniforms.Equal(uniforms) {
 			child.drawn = c.draws
 			c.mu.Unlock()
 			return child
 		}
 	}
 	child := &shaderChild{
-		program: p, canvas: canvas, uniforms: uniforms, under: under,
-		comp: c.newShader(p, uniforms, under), drawn: c.draws,
+		program: p, canvas: canvas, uniforms: uniforms, part: part,
+		comp: c.newShader(p, uniforms, part), drawn: c.draws,
 	}
 	child.comp.Resize(canvas.X, canvas.Y)
 	var drop *shaderChild
@@ -549,17 +578,21 @@ func (c *Component) shaderChild(
 	return child
 }
 
-func (c *Component) newShader(p *gshader.Program, uniforms gshader.Uniforms, under bool) *gshader.Component {
+func (c *Component) newShader(p *gshader.Program, uniforms gshader.Uniforms, part shaderPart) *gshader.Component {
 	sh := gshader.Generator(p, uniforms)
 	cfg := gshader.Config{
 		Layer:       c.style.Layer,
-		Key:         renderID(p, uniforms, under),
+		Key:         renderID(p, uniforms, part),
 		Start:       shaderStart,
 		Interrupter: c.interrupter,
 		OnError:     c.reportShader,
 	}
-	if under {
+	switch part {
+	case partInside:
 		sh = gshader.Under(sh, gshader.Generator(p, withoutInside(uniforms)))
+		cfg.Layer = term.ImageLayerBelowText
+	case partOutside:
+		sh = gshader.Outside(sh, gshader.Generator(p, withoutInside(uniforms)))
 		cfg.Layer = term.ImageLayerBelowText
 	}
 	if p.Declares(gshader.UniformFrame) || p.Declares(gshader.UniformProgress) {
@@ -580,17 +613,17 @@ var renders = struct {
 type renderKey struct {
 	program  weak.Pointer[gshader.Program]
 	uniforms string
-	under    bool
+	part     shaderPart
 }
 
 // renderID returns the number of the rendering of p with uniforms, or of
-// what their InsideColor paints with under.
-func renderID(p *gshader.Program, uniforms gshader.Uniforms, under bool) term.ImageID {
+// the part of it part names.
+func renderID(p *gshader.Program, uniforms gshader.Uniforms, part shaderPart) term.ImageID {
 	var b strings.Builder
 	for _, name := range slices.Sorted(maps.Keys(uniforms)) {
 		fmt.Fprintf(&b, "%s:%T=%v;", name, uniforms[name], uniforms[name])
 	}
-	k := renderKey{program: weak.Make(p), uniforms: b.String(), under: under}
+	k := renderKey{program: weak.Make(p), uniforms: b.String(), part: part}
 	renders.Lock()
 	defer renders.Unlock()
 	id, ok := renders.m[k]
@@ -636,12 +669,14 @@ func (c *Component) reportShader(err error) {
 // shaderWriter forwards everything to Writer, and records whether Writer
 // placed a picture. With resize, it places each picture over width x
 // height cells with fit instead, as a picture rendered over a canvas of
-// another size goes.
+// another size goes. With mask, it places each picture as a fill of the
+// default background over its coverage.
 type shaderWriter struct {
 	term.Writer
 	resize        bool
 	width, height int
 	fit           term.ImageFit
+	mask          bool
 	placed        bool
 }
 
@@ -649,6 +684,9 @@ type shaderWriter struct {
 func (w *shaderWriter) DrawImage(img term.Image) bool {
 	if w.resize {
 		img.Width, img.Height, img.Fit = w.width, w.height, w.fit
+	}
+	if w.mask {
+		img.Fill, img.FillColor = true, term.ColorDefault
 	}
 	ok := w.Writer.DrawImage(img)
 	w.placed = w.placed || ok

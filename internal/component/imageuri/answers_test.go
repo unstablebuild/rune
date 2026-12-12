@@ -66,6 +66,14 @@ func TestContextWithAnswers(t *testing.T) {
 			},
 			want: imageuri.Answers{Canvas: image.Pt(2, 2)},
 		},
+		{
+			name: "a picture under the shader stays under it",
+			answers: []imageuri.Answers{
+				{Backdrop: true},
+				{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 4}},
+			},
+			want: imageuri.Answers{Backdrop: true, Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 4}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

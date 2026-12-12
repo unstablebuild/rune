@@ -4158,9 +4158,11 @@ func BenchmarkWindowManagerDrawFramed(b *testing.B) {
 }
 
 // backdropContent records whether its window's frame shows a picture
-// under it and, when it does, draws one there, as a wallpaper does.
+// under it and, when it does, draws one there, as a wallpaper does,
+// unless bare.
 type backdropContent struct {
 	width, height int
+	bare          bool
 	backdrop      bool
 }
 
@@ -4170,7 +4172,7 @@ func (c *backdropContent) Dimensions() (int, int) { return 3, 2 }
 
 func (c *backdropContent) Draw(w term.Writer) {
 	c.backdrop = cell.FrameBackdropFromContext(w.Context())
-	if !c.backdrop {
+	if !c.backdrop || c.bare {
 		return
 	}
 	w.DrawImage(term.Image{
@@ -6831,14 +6833,14 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 .nnnnnn.
 ........`,
 		},
-		{name: "a tile without a background tells nothing", bg: none},
+		{name: "a tile without a background tells no colour", bg: none},
 		{
 			name: "a floating window tells its colour", background: navy, floating: true,
 			wantInsides: []any{term.ColorNavy},
 		},
 		{
 			name: "a floating window without a background tells the default", floating: true,
-			// The tile under it tells nothing.
+			// The tile under it tells no colour.
 			wantInsides: []any{term.ColorDefault},
 		},
 	}
@@ -6855,7 +6857,8 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 				corner: {Program: program}, edge: {Program: program},
 			})
 			cfg.Interrupter = term.NopInterrupter()
-			content := &backdropContent{}
+			// A picture would go under a tile's frame, but it draws none.
+			content := &backdropContent{bare: true}
 			var root tui.Component = content
 			if tt.floating {
 				root = &stripedContent{}
@@ -6891,8 +6894,8 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 				}
 			}
 			assert.ElementsMatch(t, tt.wantInsides, insides)
-			assert.Equal(t, []any{nil}, overs, "the shaders over the text are told no colour")
-			assert.False(t, content.backdrop, "no picture goes under a shader's frame")
+			assert.NotEmpty(t, overs)
+			assert.Subset(t, []any{nil, [4]float32{}}, overs, "the shaders over the text are told no colour")
 			assert.Equal(t, none, fillMap(t, s), "no mask is made of a shader's picture")
 			var under, over []term.Coordinates
 			for i, img := range s.images {
@@ -6929,33 +6932,88 @@ func TestWindowManagerShaderFrames(t *testing.T) {
 }
 
 func TestWindowManagerFrameBackdropUnderShaders(t *testing.T) {
+	const corner, edge = "file:///corner.kage", "file:///edge.kage"
+	navy := WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
 	tests := []struct {
-		name string
-		// uri names the image of every slot.
-		uri          string
-		wantBackdrop bool
+		name       string
+		background WindowBackground
+		// bg is the map of the screen's backgrounds.
+		bg string
 	}{
-		{name: "a frame of pictures shows a picture under it", uri: "file:///line.png", wantBackdrop: true},
-		{name: "a frame of shaders does not", uri: "file:///line.kage"},
-		{name: "nor one with a shader in any slot", uri: "file:///line.KAGE?v=1"},
+		{
+			name: "a tile with a background", background: navy,
+			bg: `
+........
+.nnnnnn.
+.nnnnnn.
+.nnnnnn.
+........`,
+		},
+		{
+			name: "a tile without one",
+			bg: `
+........
+........
+........
+........
+........`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testWindowManagerConfig()
+			cfg.Background = tt.background
 			cfg.FrameCharSet.Graphics = component.FrameCharSetGraphics{
-				TopLeft: "file:///line.png", TopRight: "file:///line.png",
-				BottomLeft: "file:///line.png", BottomRight: tt.uri,
-				HorizontalTop: "file:///line.png", HorizontalBottom: "file:///line.png",
-				VerticalLeft: "file:///line.png", VerticalRight: "file:///line.png",
+				TopLeft: corner, TopRight: corner, BottomLeft: corner, BottomRight: corner,
+				HorizontalTop: edge, HorizontalBottom: edge, VerticalLeft: edge, VerticalRight: edge,
 			}
-			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
+			program := shaderProgram("var InsideColor vec4")
+			cfg.FrameGraphicsImages = imageuritest.NewAssetCache(map[string]imageuri.Asset{
+				corner: {Program: program}, edge: {Program: program},
+			})
 			cfg.Interrupter = term.NopInterrupter()
 			content := &backdropContent{}
 			wm, _ := NewWindowManager(content, cfg)
 			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
 			wm.Resize(8, 5)
-			wm.Draw(newImageScreen(8, 5))
-			assert.Equal(t, tt.wantBackdrop, content.backdrop)
+
+			dev := &gshadertest.Device{}
+			s := newImageScreen(8, 5)
+			wm.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())})
+			require.NoError(t, s.Flush())
+
+			assert.True(t, content.backdrop, "the picture goes under the frame")
+			assert.Equal(t, `
+????????
+?......?
+?......?
+?......?
+????????`, fillMap(t, s), "the default fills the outside of every slot's line")
+			assert.Equal(t, tt.bg, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
+			for _, call := range dev.Calls {
+				if run, ok := call.Node.(gshader.RunNode); ok && run.Program == program {
+					assert.Nil(t, gshadertest.Uniform(t, run, gshader.UniformInsideColor),
+						"the shaders paint nothing inside their line")
+				}
+			}
+			over := map[term.Coordinates]int{}
+			for i, img := range s.images {
+				if img.Layer == term.ImageLayerAboveText && gshader.IsRendering(img.Src) {
+					over[img.Pos] = i
+				}
+			}
+			for i, img := range s.images {
+				switch {
+				case img.Layer == term.ImageLayerAboveText || !gshader.IsRendering(img.Src):
+				case !img.Fill:
+					t.Errorf("a picture of the inside of the line at %v", img.Pos)
+				default:
+					j, ok := over[img.Pos]
+					if assert.True(t, ok, "a line over the fill at %v", img.Pos) {
+						assert.Less(t, i, j, "the fill at %v goes before its line", img.Pos)
+					}
+				}
+			}
 		})
 	}
 }
