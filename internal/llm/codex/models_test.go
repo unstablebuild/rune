@@ -26,7 +26,7 @@ import (
 func TestFlagshipModelInCatalog(t *testing.T) {
 	_, ok := AvailableModels()[FlagshipModel()]
 	assert.True(t, ok, "flagship %q must be in the catalog", FlagshipModel())
-	assert.Equal(t, GPT6Dot2Astra, FlagshipModel())
+	assert.Equal(t, GPT6Dot3Astra, FlagshipModel())
 }
 
 func TestMaxOutputTokens(t *testing.T) {
@@ -71,6 +71,7 @@ func TestModelEntries(t *testing.T) {
 	_, hasBareGPT56 := byName["gpt-5.6"]
 	assert.False(t, hasBareGPT56)
 	assert.Equal(t, 872000, byName["gpt-6-astra"])
+	assert.Equal(t, 872000, byName["gpt-6.3-astra"])
 	assert.Equal(t, 872000, byName["gpt-6.2-astra"])
 	assert.Equal(t, 872000, byName["gpt-6.2-sol"])
 	assert.Equal(t, 872000, byName["gpt-6.1-sol"])
@@ -102,11 +103,13 @@ func TestSupportsSpeed(t *testing.T) {
 		speed llmapi.Speed
 		want  bool
 	}{
+		{GPT6Dot3Astra, llmapi.SpeedFast, true},
 		{GPT6Dot2Astra, llmapi.SpeedFast, true},
 		{GPT6Dot1Terra, llmapi.SpeedFast, true},
 		{GPT5Dot5, llmapi.SpeedFast, true},
 		{CodexAutoReview, llmapi.SpeedFast, true},
 		{"gpt-5.4-nano", llmapi.SpeedFast, false},
+		{GPT6Dot3Astra, llmapi.SpeedUltrafast, true},
 		{GPT6Dot2Astra, llmapi.SpeedUltrafast, true},
 		{GPT6Dot2Sol, llmapi.SpeedUltrafast, true},
 		{GPT6Astra, llmapi.SpeedUltrafast, true},

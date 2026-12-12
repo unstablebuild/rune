@@ -60,6 +60,8 @@ const (
 	ClaudeOpus45 = "us.anthropic.claude-opus-4-5-20251101-v1:0"
 	// ClaudeHaiku45 is Anthropic's Claude Haiku 4.5 on Bedrock.
 	ClaudeHaiku45 = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+	// GPT63Astra is OpenAI's GPT-6.3 Astra on Bedrock.
+	GPT63Astra = "us.openai.gpt-6.3-astra"
 	// GPT62Astra is OpenAI's GPT-6.2 Astra on Bedrock.
 	GPT62Astra = "us.openai.gpt-6.2-astra"
 	// GPT62Sol is OpenAI's GPT-6.2 Sol on Bedrock.
@@ -121,6 +123,7 @@ func AvailableModels() map[string]int {
 		ClaudeSonnet46: 1000000,
 		ClaudeOpus45:   200000,
 		ClaudeHaiku45:  200000,
+		GPT63Astra:     1050000,
 		GPT62Astra:     1050000,
 		GPT62Sol:       1050000,
 		GPT6Astra:      1050000,
@@ -161,6 +164,7 @@ var maxOutput = map[string]int{
 	ClaudeSonnet46: 64000,
 	ClaudeOpus45:   64000,
 	ClaudeHaiku45:  64000,
+	GPT63Astra:     128000,
 	GPT62Astra:     128000,
 	GPT62Sol:       128000,
 	GPT6Astra:      128000,

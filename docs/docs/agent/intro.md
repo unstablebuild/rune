@@ -260,7 +260,7 @@ questions, compaction, and memory consolidation to smaller, cheaper
 models:
 
 ```
-models alias set default codex/gpt-6.2-astra
+models alias set default codex/gpt-6.3-astra
 models alias set query codex/gpt-6-luna
 models alias set compact codex/gpt-6-luna
 models alias set dream codex/gpt-6-luna
