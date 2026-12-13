@@ -210,6 +210,7 @@ var defaultCaptureNamesAttributes = map[string]term.Attributes{
 	"string":           {Fg: term.ColorFuchsia},
 	"escape":           {},
 	"number":           {Fg: term.ColorRed},
+	"boolean":          {Fg: term.ColorRed},
 	"constant.builtin": {},
 	"comment":          {Fg: term.ColorBlue},
 

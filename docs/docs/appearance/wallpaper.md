@@ -352,6 +352,7 @@ them:
 | `Frame` | `float` | The frame of the loop, from 0. |
 | `Total` | `float` | The number of frames in a loop. |
 | `Seed` | `float` | The `seed` setting, for shaders that vary with it. |
+| `Focused` | `float` | `1` in the wallpaper of the window in focus, unless `uniforms` sets it, and `0` elsewhere. A shader that declares it draws a [focused wallpaper](./styling.md#wallpaper) without `focus_` keys. |
 
 A shader that declares `Progress` or `Frame` is animated: it loops over
 `duration`, so make it end where it starts to loop seamlessly. Any other

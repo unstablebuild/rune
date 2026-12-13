@@ -91,11 +91,8 @@
 #  # Report anonymous usage and system information. Set to false to opt out.
 #  enabled: true
 
-#extensions:
-#  fuzzy_search:
-#    path: extension_fuzzy_search
-#    config:
-#      file:
-#        case_sensitive: true
-#        algo: fuzzy        # fuzzy | contains | equal
-#        history_key: <m-p>
+#search:
+#  file:
+#    case_sensitive: true
+#    algo: fuzzy        # fuzzy | contains | equal
+#    history_key: <m-p>

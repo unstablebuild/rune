@@ -17,6 +17,7 @@
 package shaderdevice
 
 import (
+	"context"
 	"image"
 	"image/color"
 	"testing"
@@ -26,9 +27,13 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/benchdraw"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/cell"
+	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
 
 const generatorSrc = `//kage:unit pixels
@@ -337,6 +342,50 @@ func TestDeviceKeepsACopyOfTheSnapshot(t *testing.T) {
 	assert.Equal(t, 2, d.stats.sources, "a writer reusing its cells changes them under the device")
 }
 
+func TestDeviceRendersKeptCellsOncePerID(t *testing.T) {
+	type rendering struct {
+		ch     rune
+		bounds image.Rectangle
+	}
+	var rendered []rendering
+	d := New(func(dst *ebiten.Image, cells [][]term.Cell, _ []term.Image) {
+		rendered = append(rendered, rendering{cells[0][0].Ch, dst.Bounds()})
+	})
+	t.Cleanup(d.Close)
+	kept := &gshader.Snapshot{Cells: [][]term.Cell{{{Ch: 'k'}, {Ch: 'k'}, {Ch: 'k'}}}}
+	id := term.NewImageID()
+	tree := func(progress float32) gshader.Node {
+		return gshader.Run(blend, gshader.Uniforms{"Progress": progress}, gshader.Source(), gshader.Cells(kept, id))
+	}
+	live := &gshader.Snapshot{Cells: [][]term.Cell{{{Ch: 'l'}, {Ch: 'l'}}, {{Ch: 'l'}, {Ch: 'l'}}}}
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(0))
+		require.NoError(t, err)
+		_, err = d.Render(1, image.Pt(2, 2), live, tree(0.5))
+		require.NoError(t, err)
+	})
+	source, keptCells := rendering{'l', image.Rect(0, 0, 20, 40)}, rendering{'k', image.Rect(0, 0, 30, 20)}
+	assert.Equal(t, []rendering{source, keptCells, source}, rendered,
+		"the source at the size of the area every render, the kept cells at their own once")
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(1))
+		require.NoError(t, err)
+	})
+	assert.Equal(t, []rendering{source, keptCells, source, source}, rendered, "nor again in later draws")
+	require.Len(t, d.kept, 1)
+
+	d.Invalidate()
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(1))
+		require.NoError(t, err)
+	})
+	assert.Equal(t, []rendering{source, keptCells, source, source, source, keptCells}, rendered,
+		"until the theme changes")
+
+	frame(t, d, px, black, func() {})
+	assert.Empty(t, d.kept, "a draw that does not use them frees them")
+}
+
 func TestDeviceRenderOutsideADraw(t *testing.T) {
 	d := newDevice(t)
 	_, err := d.Render(1, area, nil, gshader.Source())
@@ -625,6 +674,67 @@ func TestDeviceUploadsPicturesOnce(t *testing.T) {
 	})
 	assert.Equal(t, renders, d.stats.renders, "the rendering is reused")
 	assert.Contains(t, d.pictures, id, "a rendering that is reused keeps its resources")
+}
+
+func TestDeviceAnimatesAShaderFrameOncePerTick(t *testing.T) {
+	const edge, width, height = "file:///edge.kage", 202, 6
+	program := gshader.MustProgram("edge.kage", []byte(`//kage:unit pixels
+
+package main
+
+var Progress float
+var InsideColor vec4
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	return InsideColor * Progress
+}
+`))
+	cfg := tcomponent.DefaultWindowManagerConfig()
+	cfg.WindowBar = false
+	// A window Rune paints inside its frame's lines would read the
+	// picture of each line.
+	cfg.Background = tcomponent.WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+	cfg.FrameCharSet.Graphics = component.FrameCharSetGraphics{HorizontalTop: edge}
+	cfg.FrameGraphicsImages = imageuritest.NewAssetCache(map[string]imageuri.Asset{edge: {Program: program}})
+	cfg.Interrupter = term.NopInterrupter()
+	wm, _ := tcomponent.NewWindowManager(&component.TestComponent{Ch: 'x'}, cfg)
+	t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+	wm.Resize(width, height)
+
+	d := newDevice(t)
+	w := &placements{
+		Writer: term.NewStringWriter(width, height),
+		ctx:    cell.ContextWithPixelSize(gshader.ContextWithDevice(context.Background(), d), px),
+	}
+	frame(t, d, px, black, func() { wm.Draw(w) })
+	require.Len(t, w.images, width-2, "the edge covers every cell between the corners")
+	assert.Len(t, d.targets, 1, "one rendering for every cell of the edge")
+	// Past every frame the draw went through, which follows the clock.
+	ticks := time.Now().Add(time.Second)
+	renders := d.stats.renders
+	for i := 1; i <= 5; i++ {
+		changed, _, _ := advance(t, d, ticks.Add(time.Duration(i)*time.Second/gshader.DefaultFPS))
+		assert.True(t, changed, "tick %d", i)
+		assert.Equal(t, renders+i, d.stats.renders, "tick %d renders the edge once", i)
+	}
+	for _, img := range w.images {
+		require.IsType(t, &Image{}, img.Src)
+		assert.Zero(t, img.Src.(*Image).reads, "nothing reads the rendering back from the GPU")
+	}
+}
+
+// placements records the pictures placed on it, in the context ctx.
+type placements struct {
+	term.Writer
+	ctx    context.Context
+	images []term.Image
+}
+
+func (w *placements) Context() context.Context { return w.ctx }
+
+func (w *placements) DrawImage(img term.Image) bool {
+	w.images = append(w.images, img)
+	return true
 }
 
 func TestDeviceDefaults(t *testing.T) {

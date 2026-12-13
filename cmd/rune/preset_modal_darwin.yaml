@@ -107,6 +107,8 @@ command:
 #     conf: config
   key_bindings:
     "<shift-tab>": "fexplorer"
+    "<meta-p>": "searchfile"
+    "<meta-\\\\>": "searchtext"
     "<meta-r>": "history"
     "<meta-,>": "config"
     "<meta-/>": "cheatsheet"

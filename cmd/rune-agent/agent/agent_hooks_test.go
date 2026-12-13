@@ -19,6 +19,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	osexec "os/exec"
 	"strings"
@@ -201,6 +203,28 @@ func (hooksTestExec) Start(ctx context.Context, cmd workspaceapi.Cmd) (workspace
 
 func (hooksTestExec) Signal(workspaceapi.Pid, syscall.Signal) error { return nil }
 func (hooksTestExec) Close() error                                  { return nil }
+
+// blockingHookExec answers every hook command as an exit status 2, which
+// blocks the hook's event, without starting a process.
+type blockingHookExec struct{}
+
+func (blockingHookExec) Start(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+	_, _ = io.WriteString(cmd.Stderr, "blocked by hook")
+	cmd.Watcher.WatchProcess() <- hookExitError(2)
+	return 1, nil
+}
+
+func (blockingHookExec) Signal(workspaceapi.Pid, syscall.Signal) error { return nil }
+func (blockingHookExec) Close() error                                  { return nil }
+
+func (blockingHookExec) LookPath(context.Context, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
+type hookExitError int
+
+func (e hookExitError) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+func (e hookExitError) ExitCode() int { return int(e) }
 
 // hookCfg is a small helper that registers a single command hook for
 // the given event with the matcher provided.

@@ -43,6 +43,7 @@ import (
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/handler/handlertest"
 )
 
@@ -181,7 +182,7 @@ func TestWindowManagerFocusWindowBarGraphics(t *testing.T) {
 	focusBar := cfg.WindowBarCharSet
 	focusBar.Graphics = component.WindowBarGraphics{Left: focused, Horizontal: focused, Right: focused}
 	cfg.FocusWindowBarCharSet = &focusBar
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(chan struct{}, 4)
 	cfg.Interrupter = interruptFunc(func() { irq <- struct{}{} })
 	wm := NewWindowManager(handler.NewTestHandler(), cfg)
@@ -229,7 +230,7 @@ func TestWindowManagerFocusFrameGraphics(t *testing.T) {
 	cfg.WindowBar = false
 	cfg.FrameCharSet.Graphics = every(grayImageURI(t, dir, "frame.png", 128))
 	cfg.FocusFrameCharSet.Graphics = every(grayImageURI(t, dir, "focus.png", 200))
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(chan struct{}, 2)
 	cfg.Interrupter = interruptFunc(func() { irq <- struct{}{} })
 	wm := NewWindowManager(handler.NewTestHandler(), cfg)
@@ -618,7 +619,7 @@ func TestWindowManagerScrollBarHoverGraphics(t *testing.T) {
 			Middle: grayImageURI(t, dir, "hover.png", 200),
 		},
 	}
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(chan struct{}, 4)
 	cfg.Interrupter = interruptFunc(func() { irq <- struct{}{} })
 	buf := cell.NewBuffer()

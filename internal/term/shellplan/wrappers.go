@@ -476,7 +476,7 @@ var zshPrintOptions = optionSpec{short: "abcC:Df:ilmnNoOpPrRsSu:v:x:X:z"}
 
 // dangerousEnvNames change what a program runs or loads beyond its
 // arguments. Setting one makes a command approvable only exactly.
-var dangerousEnvNames = setOf("PATH", "BASH_ENV", "ENV", "ZDOTDIR",
+var dangerousEnvNames = setOf("PATH", "CDPATH", "BASH_ENV", "ENV", "ZDOTDIR",
 	"SHELLOPTS", "BASHOPTS", "PS0", "PS1", "PS2", "PS4", "PROMPT_COMMAND", "FPATH",
 	"PERL5OPT", "PERL5LIB", "PERLLIB", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME",
 	"NODE_OPTIONS", "NODE_PATH", "RUBYOPT", "RUBYLIB", "GIT_SSH", "GIT_SSH_COMMAND",
@@ -503,7 +503,7 @@ func dangerousEnv(name string) bool {
 // are special to zsh only, so they are dangerous in zsh scripts only.
 // ARGV0 names the programs zsh starts, which a shell reads to tell which
 // language it runs.
-var zshDangerousEnvNames = setOf("path", "fpath", "module_path", "MODULE_PATH",
+var zshDangerousEnvNames = setOf("path", "cdpath", "fpath", "module_path", "MODULE_PATH",
 	"NULLCMD", "READNULLCMD", "STTY", "PROMPT", "PROMPT2", "PROMPT3", "PROMPT4",
 	"RPROMPT", "RPROMPT2", "RPS1", "RPS2", "PS3", "SPROMPT", "commands", "functions",
 	"aliases", "galiases", "saliases", "builtins", "reswords", "options", "nameddirs",

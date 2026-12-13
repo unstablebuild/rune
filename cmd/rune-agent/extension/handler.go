@@ -48,6 +48,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
@@ -71,9 +72,11 @@ import (
 
 	runemcp "unstable.build/rune/cmd/rune-agent/mcp"
 	"unstable.build/rune/cmd/rune-agent/memory"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/vctrl"
+	"unstable.build/rune/internal/llm/turnpolicy"
 	"unstable.build/rune/internal/text"
 )
 
@@ -90,6 +93,7 @@ const (
 	commandEffort        = "chateffort"
 	commandSpeed         = "chatspeed"
 	commandMaxTokens     = "chatmaxtokens"
+	commandPolicy        = "chatpolicy"
 	commandSkill         = "chatskill"
 	commandModel         = "chatmodel"
 	commandClear         = "chatclear"
@@ -116,9 +120,8 @@ const (
 // Each is managed through `models alias` and falls back to `default`
 // when unset.
 const (
-	queryModelAlias   = "query"
-	compactModelAlias = "compact"
-	dreamModelAlias   = "dream"
+	queryModelAlias = "query"
+	dreamModelAlias = "dream"
 )
 
 func registerOpenAITools(
@@ -252,7 +255,15 @@ func newCommandEventHandler(
 	db := w.Storage(ctx)
 	sessionsDir := filepath.Join(w.DataDir(ctx), "sessions")
 	dialogueStore := dialoguemanager.NewStore(db, sessionsDir)
+	outputStore := dialoguemanager.NewOutputStore(sessionsDir)
 	tools = append(tools, agentools.ConversationTools(dialogueStore, fs, sessionsDir)...)
+	autoCompactRatio, err := pconfig.GetFloat("auto_compact_ratio")
+	if err != nil && !errors.Is(err, config.ErrNotFound) {
+		slog.Warn("get 'auto_compact_ratio' from config", "error", err)
+	}
+	policyCfg := readPolicyConfig(pconfig, cmp.Or(autoCompactRatio, turnpolicy.DefaultCompactRatio),
+		w.Notifications(ctx))
+	tools = append(tools, agentools.TurnTools(policyCfg.author)...)
 	if webSearch := webSearchTool(pconfig, w.Notifications(ctx), os.Getenv); webSearch != nil {
 		tools = append(tools, webSearch)
 	}
@@ -331,11 +342,7 @@ func newCommandEventHandler(
 	} else if err != nil && !errors.Is(err, config.ErrNotFound) {
 		slog.Warn("get 'max_tool_output_bytes' from config", "error", err)
 	}
-	if v, err := pconfig.GetFloat("auto_compact_ratio"); err == nil {
-		ret.autoCompactRatio = v
-	} else if err != nil && !errors.Is(err, config.ErrNotFound) {
-		slog.Warn("get 'auto_compact_ratio' from config", "error", err)
-	}
+	ret.autoCompactRatio = autoCompactRatio
 	ret.defaultMaxTokens = resolveMaxTokens(pconfig)
 	ret.reviewContextLines = resolveReviewContextLines(pconfig)
 	ret.git = vctrl.NewGitCommand(cwd, executor, fs)
@@ -365,17 +372,20 @@ func newCommandEventHandler(
 	ret.hookRunner = hooks.NewRunner(hooksCfg, executor, noti, cwd.Path())
 
 	hostConfig := w.Config(ctx)
+	ret.hostConfig = w.Config
+	ret.newDebugger = w.Debugger
 	ret.clip = text.NewSystemClipboard()
 	ret.cfg = dialoguetui.ReadConfig(pconfig, hostConfig, ret.clip, noti)
 	ret.cfg.MarkdownConfig.Parser = w.Parser(ctx)
 
 	ret.queryDefaultModel = queryModelAlias
 
-	ret.compactModel = compactModelAlias
-
 	ret.db = db
-	ret.cfg.StatusBar.Storage = storageapi.WithPartition(db, statusBarImagesPartition)
-	ret.cfg.InputBox.GraphicsStorage = storageapi.WithPartition(db, frameImagesPartition)
+	ret.images = imageuri.NewCache(storageapi.WithPartition(db, frameImagesPartition))
+	ret.cfg.StatusBar.Images = ret.images
+	ret.cfg.InputBox.Images = ret.images
+	styleImages := dialoguetui.StyleImages(pconfig, hostConfig)
+	go debug.CapturePanicReport(func() { ret.images.Prefetch(ctx, styleImages) })
 	ret.imageCache = storageapi.WithPartition(db, transcriptImagesPartition)
 	if auditEnabled, _ := pconfig.GetBool("audit_enabled"); auditEnabled {
 		ret.auditStore = audit.NewStore(ret.db)
@@ -392,16 +402,16 @@ func newCommandEventHandler(
 	ret.resources = make(map[string]string)
 
 	ret.dialogueStore = dialogueStore
-
-	if compactSvc, _, cerr := ret.modelService(ctx, ret.compactModel); cerr != nil {
-		_, _ = noti.Notify(browserapi.LevelWarn,
-			"failed to create backend for compact model (%v), compaction will use the chat model",
-			cerr)
-		ret.compactModel = ""
-		ret.compactSvc = nil
-	} else {
-		ret.compactSvc = compactSvc
+	ret.outputStore = outputStore
+	ret.policies = &policies{
+		cfg:   policyCfg,
+		ratio: cmp.Or(autoCompactRatio, turnpolicy.DefaultCompactRatio),
+		trust: newPolicyTrust(db, w.Prompter(ctx)),
+		fs:    fs,
+		cwd:   cwd,
+		noti:  ret.n,
 	}
+	ret.policies.loadStarting(ret.ctx)
 
 	queryService, queryEntry, err := ret.modelService(ctx, ret.queryDefaultModel)
 	if err != nil {
@@ -423,7 +433,6 @@ func newCommandEventHandler(
 		ret.dialogueStore, agent.NoMemory(), agent.Config{
 			MaxToolOutputBytes:  ret.maxToolOutputBytes,
 			AutoCompactRatio:    ret.autoCompactRatio,
-			CompactSvc:          ret.compactSvc,
 			SystemPrompt:        agent.QuerySystemPrompt(ret.cwd) + agent.ProviderToolAddendum(queryEntry.Provider),
 			Attribution:         ret.attribution,
 			ProjectInstructions: ret.projectInstructions,
@@ -432,6 +441,11 @@ func newCommandEventHandler(
 			Model:               queryEntry,
 			Workspace:           ret.cwd,
 			Hooks:               ret.hookRunner,
+			Audit:               ret.auditStore,
+			Outputs:             ret.outputStore,
+			Policy:              ret.policies.starting(),
+			Rules:               policyCfg.rules,
+			PolicyAuthor:        policyCfg.author,
 		},
 	)
 	ret.queryAgent.SetMaxOutputTokens(ret.defaultMaxTokens)
@@ -594,11 +608,9 @@ func isLocationField(f string) bool {
 
 const transcriptImagesPartition = "transcript-images"
 
-// frameImagesPartition caches the images of the compose box frame.
+// frameImagesPartition caches the images of the compose box frame and of
+// the status bar.
 const frameImagesPartition = "frame_images"
-
-// statusBarImagesPartition caches the images status bar layouts download.
-const statusBarImagesPartition = "status_bar_images"
 
 // dialogueConfig returns the config for a dialogue whose handler is given
 // mu, which the dialogue holds while it calls OnLinkClick.
@@ -629,13 +641,15 @@ type aiEditorHandler struct {
 	defaultModel string
 	// statusBarMu guards cfg.StatusBar, cfg.InputBox and
 	// cfg.InputBackgroundColor, which a config reload replaces.
-	statusBarMu         sync.Mutex
-	cfg                 dialoguetui.ComponentConfig
+	statusBarMu sync.Mutex
+	cfg         dialoguetui.ComponentConfig
+	// images holds the images of the chats' compose box frames and status
+	// bars.
+	images              *imageuri.Cache
 	dialogueStore       dialoguemanager.Store
+	outputStore         agent.Outputs
 	queryAgent          *agent.Agent
 	queryDefaultModel   string
-	compactModel        string // empty means use the chat model
-	compactSvc          llmapi.Service
 	toolRegistry        *agent.Registry
 	systemPrompt        string
 	attribution         agent.Attribution
@@ -646,6 +660,7 @@ type aiEditorHandler struct {
 	chatRegistries      map[string][]*agent.Registry
 	mcpManager          *runemcp.Manager
 	mcpTrust            *mcpTrust
+	policies            *policies
 	mcpServers          map[string]runemcp.ServerConfig
 	sessionMgr          *agentools.SessionManager
 
@@ -679,6 +694,10 @@ type aiEditorHandler struct {
 	executor       workspaceapi.Executor
 	git            vctrl.Service
 	gitID          gitIdentity
+	// hostConfig fetches the IDE's configuration, whose debugger block
+	// lists the languages with a debug adapter.
+	hostConfig  func(context.Context) config.Config
+	newDebugger func(context.Context) debugapi.Debugger
 
 	auditStore *audit.Store
 
@@ -1064,12 +1083,14 @@ func (h *aiEditorHandler) reloadStyle(ctx context.Context, host config.Config) e
 	if err != nil {
 		return err
 	}
+	images := h.images.Refresh(ctx, dialoguetui.StyleImages(own, host), nil)
 	h.statusBarMu.Lock()
 	cfg := h.cfg
 	h.statusBarMu.Unlock()
-	cfg, frameImages := dialoguetui.ReadStyle(ctx, cfg, own, host, h.n)
+	cfg = dialoguetui.ReadStyle(cfg, own, host, h.n)
 
 	h.statusBarMu.Lock()
+	h.images.Install(images)
 	h.cfg.StatusBar = cfg.StatusBar
 	h.cfg.InputBox.FrameCharSet = cfg.InputBox.FrameCharSet
 	h.cfg.InputBox.FrameAttr = cfg.InputBox.FrameAttr
@@ -1081,7 +1102,7 @@ func (h *aiEditorHandler) reloadStyle(ctx context.Context, host config.Config) e
 		// Chats still opening hold no component yet; they read the
 		// config they open with afterwards.
 		if s, ok := v.(*chatSession); ok {
-			s.restyle(cfg, frameImages)
+			s.restyle(cfg)
 		}
 		return true
 	})
@@ -1156,7 +1177,7 @@ func (h *aiEditorHandler) HandleCommand(
 		return h.handleChat(cmd)
 	case commandModel, commandEffort, commandSpeed, commandMaxTokens, commandSkill,
 		commandClear, commandCompact, commandFork, commandReviewChanges,
-		commandReviewAll, commandExport, commandLog:
+		commandReviewAll, commandExport, commandLog, commandPolicy:
 		return h.routeChatCommand(cmd)
 	case commandAddSymbol:
 		return h.handleChatAddSymbol(cmd)
@@ -1349,6 +1370,8 @@ func (h *aiEditorHandler) routeChatCommand(cmd textapi.Command) error {
 		name = "effort"
 	case commandSpeed:
 		name = "speed"
+	case commandPolicy:
+		name = "policy"
 	case commandClear:
 		if err := rejectPositionalID("clear", cmd.Args); err != nil {
 			return err
@@ -1448,6 +1471,14 @@ func (h *aiEditorHandler) Complete(ctx context.Context, name string, args []stri
 			speeds[i] = string(s)
 		}
 		return iterator.FromSlice(speeds), nil
+	case commandPolicy:
+		switch {
+		case len(filtered) <= 1:
+			return iterator.FromSlice([]string{"show", "load", "off", "reflect"}), nil
+		case len(filtered) == 2 && filtered[0] == "load":
+			return iterator.FromSlice(h.policies.names()), nil
+		}
+		return iterator.FromSlice[string](nil), nil
 	case commandSkill:
 		skills := h.skillRegistry.List()
 		names := make([]string, len(skills))
@@ -1693,6 +1724,7 @@ func (h *aiEditorHandler) startChat(
 		cwd:           h.cwd,
 		git:           h.git,
 		reviewContext: h.reviewContextLines,
+		policies:      h.policies,
 		session:       s,
 	})
 	s.commands = adapter
@@ -1740,6 +1772,10 @@ func (h *aiEditorHandler) startChat(
 	if s.runeGUI != nil {
 		allTools = append(allTools, s.runeGUI)
 	}
+	s.debugger = h.debuggerTool(d.ID)
+	if s.debugger != nil {
+		allTools = append(allTools, s.debugger)
+	}
 	chatRegistry := agent.NewRegistry(allTools...)
 	chatRegistry.AddOverrides(h.toolRegistry.Overrides())
 	adapter.modelToolsFn = func(svc llmapi.Service, model llmapi.ModelEntry) {
@@ -1763,13 +1799,13 @@ func (h *aiEditorHandler) startChat(
 	spawner.SetRegistry(chatRegistry)
 	spawner.SetHooks(h.hookRunner)
 	spawner.SetAttribution(h.attribution)
+	spawner.SetOutputs(h.outputStore)
 
 	chatAgent = agent.NewAgent(
 		backendService, chatRegistry, h.skillRegistry,
 		h.dialogueStore, memRecaller, agent.Config{
 			MaxToolOutputBytes:  h.maxToolOutputBytes,
 			AutoCompactRatio:    h.autoCompactRatio,
-			CompactSvc:          h.compactSvc,
 			SystemPrompt:        h.systemPrompt + agent.ProviderToolAddendum(chatEntry.Provider),
 			Attribution:         h.attribution,
 			ProjectInstructions: h.projectInstructions,
@@ -1779,6 +1815,11 @@ func (h *aiEditorHandler) startChat(
 			Workspace:           h.cwd,
 			Hooks:               h.hookRunner,
 			Prompter:            prompter,
+			Audit:               h.auditStore,
+			Outputs:             h.outputStore,
+			Policy:              h.policies.starting(),
+			Rules:               h.policies.rules(),
+			PolicyAuthor:        h.policies.author(),
 		},
 	)
 	if effort := h.getDefaultEffort(); effort != "" {
@@ -1863,6 +1904,48 @@ func (h *aiEditorHandler) runeGUI(dialogueID string) *agentools.RuneGUI {
 	}
 	return agentools.NewRuneGUI(workspaceExec, bin, filepath.Join(h.userDataDir, "rune-gui"),
 		h.userDataDir, workspace, dialogueID)
+}
+
+// debuggerTool returns the debugger tool for the chat dialogueID, or nil
+// when the IDE has no debug adapter configured. It reads the IDE's
+// configuration on every call so a newly configured language takes
+// effect in the next chat.
+func (h *aiEditorHandler) debuggerTool(dialogueID string) *agentools.Debugger {
+	if h.newDebugger == nil || h.hostConfig == nil {
+		return nil
+	}
+	langs := debuggerLanguages(h.hostConfig(h.ctx))
+	if len(langs) == 0 {
+		return nil
+	}
+	// The client lives as long as the handler, not the chat: a chat's
+	// context ends before its tools close, and closing the tool ends
+	// the chat's debug sessions through the client.
+	return agentools.NewDebugger(h.newDebugger(h.ctx), h.fs, h.cwd, langs, dialogueID)
+}
+
+// debuggerLanguages returns the languages of cfg's debugger block that
+// have an adapter command, the ones the IDE starts adapters for.
+func debuggerLanguages(cfg config.Config) []string {
+	dbg, err := cfg.GetConfig("debugger")
+	if err != nil {
+		if !errors.Is(err, config.ErrNotFound) {
+			slog.Debug("debugger tool unavailable", "error", err)
+		}
+		return nil
+	}
+	var langs []string
+	dbg.Iterate(func(lang string, _ any) {
+		entry, err := dbg.GetConfig(lang)
+		if err != nil {
+			return
+		}
+		if command, err := entry.GetString("command"); err == nil && command != "" {
+			langs = append(langs, lang)
+		}
+	})
+	slices.Sort(langs)
+	return langs
 }
 
 func (h *aiEditorHandler) registerImageGen(registry *agent.Registry, svc llmapi.Service, model llmapi.ModelEntry) {
@@ -2966,6 +3049,15 @@ func createAgentCompletions(
 					case <-ctx.Done():
 						return
 					}
+				case agent.EventPolicyLoaded, agent.EventPolicyFallback:
+					select {
+					case tx <- dialoguetui.MessageEvent{
+						Type: dialoguetui.MessageEventWarning,
+						Text: policyEventText(ev),
+					}:
+					case <-ctx.Done():
+						return
+					}
 				case agent.EventError:
 					if ev.Error != nil && !errors.Is(ev.Error, context.Canceled) {
 						eventErrorSent = true
@@ -2981,8 +3073,10 @@ func createAgentCompletions(
 				}
 			}
 			if err := it.Err(); err != nil {
-				if !errors.Is(err, context.Canceled) &&
-					!(eventErrorSent && strings.HasPrefix(err.Error(), "stream:")) {
+				// The agent's iterators end with the last error they sent as
+				// an event, which the turn already showed and judged; the turn
+				// may have recovered from it.
+				if !errors.Is(err, context.Canceled) && !eventErrorSent {
 					if outcome == turnOutcomeNone || outcome == turnOutcomeCompleted {
 						outcome = turnOutcomeError
 						outcomeReason = err.Error()

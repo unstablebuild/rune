@@ -94,6 +94,16 @@ terminal:
 #     animation: "⠃⠅⠆⠘⠨⠰⠉⠒⠤⠑⠡⠢⠊⠌⠔⠇⠸⠎⠱⠣⠜⠪⠕⠋⠙⠓⠚⠍⠩⠥⠬⠖⠲⠦⠴⠏⠹⠧⠼⠫⠝⠮⠵⠺⠗⠞⠳⠛⠭⠶⠟⠻⠷⠾⠯⠽⠿"
 
 # ---------------------------------------------------------------------------
+# Search
+#
+# <meta-o> opens searchfile, so the file finder recalls previous searches
+# with it too.
+# ---------------------------------------------------------------------------
+search:
+  file:
+    history_key: "<meta-o>"
+
+# ---------------------------------------------------------------------------
 # Command prompt
 #
 # `key` opens the command prompt; `history_key` toggles between the command
@@ -118,6 +128,7 @@ command:
   key_bindings:
     "<meta-s>": write
     "<meta-o>": searchfile
+    "<meta-p>": searchfile
     "<shift-meta-s>": writeall
     "<meta-q>": quit
     "<meta-w>": tabclose
@@ -127,6 +138,7 @@ command:
     "<alt-f2>": "locationhighlight bookmark"
     "<shift-meta-f2>": "locationdeleteall bookmark"
     "<shift-meta-f>": searchtext
+    "<meta-\\\\>": searchtext
     "<meta-g>": "jumptolocation next search"
     "<shift-meta-g>": "jumptolocation prev search"
     "<alt-c>": "lsp declaration"

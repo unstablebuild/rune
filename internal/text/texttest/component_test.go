@@ -756,7 +756,7 @@ func TestComponentOpen(t *testing.T) {
 
 		// Simulate the finder splitting the original window: create a
 		// non-tab tiled handler in a new bottom split that takes focus,
-		// like cmd/extension_fuzzy_search.splitCommandHandler does.
+		// like fuzzysearch.Handler does.
 		focus, err := c.Focus()
 		require.NoError(t, err)
 		finderHandler := browser.NopHandler(handler.Nop())

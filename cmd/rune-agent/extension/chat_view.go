@@ -18,7 +18,6 @@ package extension
 
 import (
 	"context"
-	stdimage "image"
 	"sync"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
@@ -342,13 +341,12 @@ func (v *chatView) upsertAttachment(a dialoguetui.Attachment) {
 }
 
 // restyle draws the view with the status bar, compose box frame, compose
-// box colours and focus style of style, whose frame images by URI are
-// frameImages.
-func (v *chatView) restyle(style dialoguetui.ComponentConfig, frameImages map[string]stdimage.Image) {
+// box colours and focus style of style.
+func (v *chatView) restyle(style dialoguetui.ComponentConfig) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.comp.SetStatusBarConfig(style.StatusBar)
-	v.comp.SetInputBoxFrameCharSet(style.InputBox.FrameCharSet, frameImages)
+	v.comp.SetInputBoxFrameCharSet(style.InputBox.FrameCharSet)
 	v.comp.SetInputBoxColors(style.InputBox.FrameAttr, style.InputBox.ContentAttr, style.InputBackgroundColor)
 	v.comp.SetFocusStyle(style.Focus)
 }

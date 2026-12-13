@@ -21,6 +21,7 @@ package idelsp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -519,6 +520,26 @@ func TestE2ERust(t *testing.T) {
 					Command: "rune.e2e.unadvertised",
 				})
 				require.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
+			},
+		},
+		{
+			// integration.rs is a module only the integration feature
+			// compiles, so rust-analyzer answers nothing from it.
+			name: "SymbolToolsSkipCfgDisabledSeed",
+			fn: func(t *testing.T, mgr *Manager) {
+				src := filepath.Dir(strings.TrimPrefix(mainURI, "file://"))
+				shapes := filepath.Join(src, "shapes.rs")
+				trait := locateIn(t, shapes, "pub trait Shape", "Shape")
+				impl := locateIn(t, shapes, "impl Shape for Square", "Shape")
+				assertSymbolToolsAnswer(t, ctx, mgr, filepath.Dir(src), []string{"rust"},
+					"shapes.Shape", filepath.Join("src", "integration.rs"), []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("src/shapes.rs:%d", trait.Line+1)}},
+						{tool: "find_implementations", want: []string{fmt.Sprintf("src/shapes.rs:%d", impl.Line+1)}},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("src/shapes.rs:%d:impl Shape for Square {", impl.Line+1),
+						}},
+						{tool: "describe_symbol", want: []string{"pub trait Shape"}},
+					})
 			},
 		},
 	}

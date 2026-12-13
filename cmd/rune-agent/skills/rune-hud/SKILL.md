@@ -1296,9 +1296,11 @@ Status bar rails aren't frames, and Rune paints no inside for them:
   of `start` and `end`) show what is under the notification, so a channel open
   to the edge stays uncoloured. Keep the exterior transparent and the shadow
   translucent rather than painting the canvas colour into them.
-- Quick menu sprites move the bar from the native macOS bar to one Rune draws,
-  on every platform. Set `sprite` on every button or on none; `symbol` isn't
-  needed with one. Keep each button's `title` (its tooltip) and `command`.
+- Rune draws the quick menu on every GUI platform. The 17 default buttons use
+  `builtin://quickmenu/...` sprites. For an art-only restyle, change the
+  `sprite` on the existing entries; preserve their order, `title` (tooltip)
+  and `command`. Leave untouched buttons on their built-in sprites. Don't use
+  `symbol`: every button needs `sprite.idle`.
 - Prompt button images draw under the buttons of the prompts Rune opens through
   its standard prompt, such as the close-dirty-tabs prompt, and under the
   search box's buttons. Prompts built elsewhere keep their colours. Confirm on
@@ -1476,9 +1478,10 @@ Line up rails and seams across slices at these positions.
   `overflow`. `overflow` permits drawing outside that component's bounds.
 
 **Quick menu:**
-- Buttons can be square or any other shape that fits the design aesthetics and
-contain-fitted, stacked half a cell.
-- Draw all three states on the same canvas, so nothing jumps between states.
+- Rune fits each image inside a square without cropping it; the artwork
+  within that square need not be square.
+- If supplying hover or pressed art, use the same canvas dimensions and
+  alignment as idle so the icon doesn't jump when the pointer moves onto it.
 - Put any padding inside the art.
 
 ### Outset keys
@@ -2024,8 +2027,8 @@ field and preserve its other fields rather than replacing the entire layout.
 - **Hooks:**
   - `terminal.bell`;
   - `program_status.sounds` with `blocked`, `error`, `done` and `working`;
-  - `gui.quick_menu_sounds` with `hover` and `click`, which play only with
-    sprites.
+  - `gui.quick_menu_sounds` with `hover` and `click` for both built-in and
+    custom buttons on every GUI platform.
   - `browser.tab_sounds` and `workspace.tab_sounds` with `hover`, when the
     pointer moves onto a tab not in focus, and `click`, when a tab is clicked.
   - Any command: make it a `command.aliases` entry whose steps end with

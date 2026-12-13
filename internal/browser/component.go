@@ -184,6 +184,9 @@ func (c *Component) Init(config Config) {
 	c.styleTabs()
 	c.shadedTabs = thandler.NewShadedTabs(&c.tabs, thandler.ShadedTabsConfig{
 		Shader:      config.ActiveTabShader,
+		Kage:        config.ActiveTabKage,
+		Outset:      config.ActiveTabKageOutset,
+		OnError:     config.ActiveTabKageOnError,
 		FPS:         config.ActiveTabShaderFPS,
 		Loop:        config.ActiveTabShaderLoop,
 		Params:      config.ActiveTabShaderParams,
@@ -1714,7 +1717,7 @@ func (f *maxWidthFloating) Dimensions() (width, height int) {
 // Component opens, as Config.PromptConfig.Images names them, for buttons
 // drawn elsewhere to match. It is nil when no image is named or the
 // window manager draws no images, which is without
-// WindowManagerConfig.FrameGraphicsStorage or Interrupter.
+// WindowManagerConfig.FrameGraphicsImages or Interrupter.
 func (c *Component) ButtonImages() *component.ButtonImages {
 	return c.config.PromptConfig.Images.ButtonImages(c.wm.FrameGraphics())
 }

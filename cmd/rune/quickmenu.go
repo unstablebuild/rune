@@ -20,21 +20,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
-	"slices"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/imageuri"
-	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/handler/quickmenu"
 	"unstable.build/rune/internal/ide"
 	"unstable.build/rune/internal/sounds"
-	"unstable.build/rune/internal/term/gui/glassbar"
 	"unstable.build/rune/internal/text"
 )
 
@@ -47,24 +42,10 @@ const (
 
 	cmdQuickMenu = "quickmenu"
 
-	// quickMenuImagesPartition caches the images of the quick menu's
-	// sprites.
-	quickMenuImagesPartition = "quick_menu_images"
-
 	// quickMenuTooltipDelay matches the hover delay of desktop toolkits'
 	// tooltips.
 	quickMenuTooltipDelay = 500 * time.Millisecond
 )
-
-func quickMenuGlassButtons(buttons []ide.QuickMenuButton) []glassbar.Button {
-	ret := make([]glassbar.Button, 0, len(buttons))
-	for _, button := range buttons {
-		ret = append(ret, glassbar.Button{
-			ID: button.ID(), Symbol: button.Symbol, Tooltip: button.Title,
-		})
-	}
-	return ret
-}
 
 // readQuickMenu reads the quick menu configured at configPath and the
 // sounds its Rune-drawn bar plays. It loads the config standalone
@@ -89,48 +70,16 @@ func quickMenuConfig(cfg config.Config) ([]ide.QuickMenuButton, quickmenu.Sounds
 	return ide.QuickMenuButtons(cfg), quickmenu.Sounds{Hover: hover, Click: click}
 }
 
-// readQuickMenuImages reads the sprites of menu again, dropping their
-// cached copies so that a sprite overwritten in place shows. It returns
-// those it could read, by URI. It must not run on the event loop.
-func readQuickMenuImages(
-	ctx context.Context, menu []ide.QuickMenuButton, storage storageapi.Service,
-) map[string]image.Image {
-	images := make(map[string]image.Image)
-	if storage == nil {
-		return images
-	}
-	storage = storageapi.WithPartition(storage, quickMenuImagesPartition)
-	defer storage.Close() //nolint:errcheck
-	read := make(map[string]struct{})
-	for _, button := range menu {
-		for _, uri := range []string{button.Sprite.Idle, button.Sprite.Hover, button.Sprite.Pressed} {
-			if _, ok := read[uri]; ok || uri == "" {
-				continue
-			}
-			read[uri] = struct{}{}
-			img, err := imageuri.Refresh(ctx, uri, template.DefaultImageTTL, storage)
-			if err != nil {
-				log.Warnf("reload quick menu image: %v", err)
-				continue
-			}
-			images[uri] = img
-		}
-	}
-	return images
-}
-
-// newQuickMenuBar returns the bar Rune draws for menu, or nil when the
-// native bar draws it instead, which is when its buttons have no
-// sprites. The config allows sprites on every button or on none.
-// images are sprites read already, which draw without loading. player
-// plays sounds by name, and activate is called with the ID of the
-// clicked button.
+// newQuickMenuBar returns nil for an empty menu.
+// The sprites images holds draw from the bar's first frame. player plays
+// sounds by name, and activate is called with the ID of the clicked
+// button.
 func newQuickMenuBar(
-	menu []ide.QuickMenuButton, soundNames quickmenu.Sounds, images map[string]image.Image,
-	storage storageapi.Service, publishEvent func(term.Event) bool,
+	menu []ide.QuickMenuButton, soundNames quickmenu.Sounds, images *imageuri.Cache,
+	publishEvent func(term.Event) bool,
 	player sounds.Player, activate func(id string),
 ) *quickmenu.Bar {
-	if len(menu) == 0 || !menu[0].HasSprite() {
+	if len(menu) == 0 {
 		return nil
 	}
 	buttons := make([]quickmenu.Button, len(menu))
@@ -146,49 +95,39 @@ func newQuickMenuBar(
 		Buttons:      buttons,
 		Columns:      quickMenuColumnCells,
 		Top:          quickMenuTopCell,
-		Storage:      storageapi.WithPartition(storage, quickMenuImagesPartition),
+		Images:       images,
 		Interrupter:  redrawInterrupter(publishEvent),
 		TooltipDelay: quickMenuTooltipDelay,
 		Player:       player,
 		Sounds:       soundNames,
-		Images:       images,
 		Activate:     func(i int) { activate(menu[i].ID()) },
 	})
 }
 
 // setQuickMenu replaces the quick menu with menu, whose bar plays
-// soundNames and draws images. A Rune-drawn bar is rebuilt even when
-// the menu is unchanged, to draw sprites overwritten in place. It keeps
-// the bar hidden if the user hid it. It must run on the event loop.
-func (b *bootstrapHandler) setQuickMenu(
-	menu []ide.QuickMenuButton, soundNames quickmenu.Sounds, images map[string]image.Image,
-) {
-	changed := soundNames != b.quickMenuSounds || !slices.EqualFunc(menu, b.quickMenu,
-		func(x, y ide.QuickMenuButton) bool {
-			return x.Symbol == y.Symbol && x.Title == y.Title && x.Sprite == y.Sprite &&
-				slices.Equal(x.Command, y.Command)
-		})
-	if !changed && b.quickMenuBar == nil {
-		return
-	}
+// soundNames. A Rune-drawn bar is rebuilt even when the menu is
+// unchanged, to draw the sprites the HUD reload installed in the image
+// cache. It keeps the bar hidden if the user hid it. It must run on the
+// event loop.
+func (b *bootstrapHandler) setQuickMenu(menu []ide.QuickMenuButton, soundNames quickmenu.Sounds) {
+	wasAvailable := b.quickMenuAvailable()
 	if b.quickMenuBar != nil {
 		if err := b.quickMenuBar.Close(); err != nil {
 			log.Warnf("close the quick menu: %v", err)
 		}
 	}
 	b.quickMenu, b.quickMenuSounds = menu, soundNames
-	b.quickMenuBar = newQuickMenuBar(menu, soundNames, images, b.storage, b.publishEvent,
+	b.quickMenuBar = newQuickMenuBar(menu, soundNames, b.images, b.publishEvent,
 		sounds.PlayerFunc(b.playSound), b.activateQuickMenuButton)
 	if b.quickMenuBar != nil {
 		b.quickMenuBar.Resize(b.lastResizeW, b.lastResizeH)
 	}
-	if !changed {
+	if wasAvailable == b.quickMenuAvailable() {
 		return
 	}
 	if i := b.currentIDE(); i != nil {
 		i.SetRightInset(b.quickMenuCells())
 	}
-	b.publishQuickMenuInstall()
 	b.publishAppMenuInstall()
 }
 
@@ -204,7 +143,7 @@ func (b *bootstrapHandler) playSound(name string) {
 // visibleQuickMenuBar returns the quick menu Rune draws while it is on
 // screen, or nil.
 func (b *bootstrapHandler) visibleQuickMenuBar() *quickmenu.Bar {
-	if b.quickMenuBar == nil || !b.quickMenuVisible() {
+	if !b.quickMenuVisible() {
 		return nil
 	}
 	return b.quickMenuBar
@@ -236,11 +175,8 @@ func (publish redrawInterrupter) Interrupt(context.Context) error {
 	return nil
 }
 
-// quickMenuAvailable reports whether the quick menu can be shown at all:
-// the user configured buttons for it, and either Rune draws them or the
-// platform does.
 func (b *bootstrapHandler) quickMenuAvailable() bool {
-	return len(b.quickMenu) > 0 && (b.quickMenuBar != nil || glassbar.Supported())
+	return b.quickMenuBar != nil
 }
 
 // quickMenuVisible reports whether the bar is currently on screen.
@@ -257,15 +193,6 @@ func (b *bootstrapHandler) quickMenuCells() int {
 	return quickMenuColumnCells
 }
 
-// quickMenuButtons are the buttons to install in the native bar, empty
-// while it is hidden or Rune draws the menu, so installing clears it.
-func (b *bootstrapHandler) quickMenuButtons() []ide.QuickMenuButton {
-	if !b.quickMenuVisible() || b.quickMenuBar != nil {
-		return nil
-	}
-	return b.quickMenu
-}
-
 // setQuickMenuVisible shows or hides the bar and gives the reserved
 // column back to the editor, republishing the app menu so its Quick
 // Menu checkmark follows. It must run on the event loop.
@@ -277,7 +204,6 @@ func (b *bootstrapHandler) setQuickMenuVisible(visible bool) {
 	if i := b.currentIDE(); i != nil {
 		i.SetRightInset(b.quickMenuCells())
 	}
-	b.publishQuickMenuInstall()
 	b.publishAppMenuInstall()
 }
 
@@ -305,10 +231,6 @@ func (b *bootstrapHandler) subscribeQuickMenuCommand(i *ide.IDE) error {
 			}
 		}
 		if !b.quickMenuAvailable() {
-			if len(b.quickMenu) > 0 {
-				return errors.New("this platform has no native quick menu; " +
-					"give the gui.quick_menu buttons sprites")
-			}
 			return errors.New("no quick menu buttons are configured; " +
 				"set gui.quick_menu in your configuration")
 		}

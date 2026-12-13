@@ -858,7 +858,8 @@ func (m *Manager) Diagnostic(
 	// Resolve the owning server first so a language with no server
 	// (e.g. markdown) fails fast with ErrNoServer instead of paying the
 	// settle-wait timeout.
-	if _, err := m.serverForURI(params.TextDocument.URI); err != nil {
+	srv, err := m.serverForURI(params.TextDocument.URI)
+	if err != nil {
 		return semanticapi.DocumentDiagnosticReport{}, err
 	}
 
@@ -881,6 +882,10 @@ func (m *Manager) Diagnostic(
 		}
 	}
 
+	if !srv.supportsPullDiagnostics() {
+		return m.pushedDiagnostics(ctx, params.TextDocument.URI)
+	}
+
 	var result semanticapi.DocumentDiagnosticReport
 	if err := m.withEnsuredOpen(ctx, params.TextDocument.URI, func(srv server) error {
 		var perr error
@@ -890,6 +895,38 @@ func (m *Manager) Diagnostic(
 		return semanticapi.DocumentDiagnosticReport{}, err
 	}
 	return result, nil
+}
+
+// pushedDiagnostics serves a diagnostic request from the
+// publishDiagnostics cache for servers that only push (e.g. clangd,
+// lua-language-server), which reject textDocument/diagnostic. A file
+// not open in the editor is transiently opened so the server analyzes
+// it, and the report waits (bounded) for the publish that follows.
+func (m *Manager) pushedDiagnostics(
+	ctx context.Context, uri string,
+) (semanticapi.DocumentDiagnosticReport, error) {
+	report := semanticapi.DocumentDiagnosticReport{Kind: "full"}
+	if _, open := m.getFile(uri); open {
+		report.Items = m.callback.PublishedDiagnostics(uri)
+		return report, nil
+	}
+	// Arm the wait before didOpen so a publish racing ahead of
+	// WaitFileProcessed still satisfies it. The cache is read before the
+	// transient didClose, after which servers may clear the file.
+	m.callback.FileDidChange(uri, 0, false, true)
+	err := m.withEnsuredOpen(ctx, uri, func(server) error {
+		settleCtx, cancel := context.WithTimeout(ctx, diagnosticSettleTimeout)
+		defer cancel()
+		if err := m.callback.WaitFileProcessed(settleCtx, uri); err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		report.Items = m.callback.PublishedDiagnostics(uri)
+		return nil
+	})
+	if err != nil {
+		return semanticapi.DocumentDiagnosticReport{}, err
+	}
+	return report, nil
 }
 
 // PrepareCallHierarchy routes to the owning server.

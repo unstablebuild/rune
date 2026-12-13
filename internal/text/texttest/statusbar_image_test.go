@@ -38,7 +38,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	sdkcomponent "github.com/unstablebuild/rune-go-sdk/component"
@@ -49,6 +48,9 @@ import (
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/text"
 )
@@ -270,7 +272,7 @@ NORMAL 0123456789abcdef `,
 				src = fileURI(logo)
 			}
 			f := newImageBarFixture(t, fmt.Sprintf(tt.layout, src),
-				storagestub.NewInMemoryService(), tt.images, term.ColorDefault)
+				imageuri.NewCache(storagestub.NewInMemoryService()), tt.images, term.ColorDefault)
 			if tt.hide {
 				f.bar.ShowCommandBar(false)
 			}
@@ -596,7 +598,7 @@ func TestStatusBarImageZIndex(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newImageBarFixture(t, uris.Replace(tt.layout),
-				storagestub.NewInMemoryService(), !tt.noImages, tt.bg)
+				imageuri.NewCache(storagestub.NewInMemoryService()), !tt.noImages, tt.bg)
 			if tt.hide {
 				f.bar.ShowCommandBar(false)
 			}
@@ -736,7 +738,7 @@ func TestStatusBarImageOverflow(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newImageBarFixture(t, uris.Replace(tt.layout),
-				storagestub.NewInMemoryService(), !tt.noImages, term.ColorDefault)
+				imageuri.NewCache(storagestub.NewInMemoryService()), !tt.noImages, term.ColorDefault)
 			f.surround(!tt.noImages)
 			if tt.hide {
 				f.bar.ShowCommandBar(false)
@@ -778,7 +780,7 @@ func TestStatusBarImageMovesWithTheBar(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newImageBarFixture(t, fmt.Sprintf(
 				`{{ .Status }}{{ .Image | src %q | width 4 | reserve 0 | x_offset 8 | fit "fill" %s }}`,
-				uri, tt.directives), storagestub.NewInMemoryService(), true, term.ColorDefault)
+				uri, tt.directives), imageuri.NewCache(storagestub.NewInMemoryService()), true, term.ColorDefault)
 			f.settle(t)
 
 			rec := &placementRecorder{StringerWriter: f.w}
@@ -892,7 +894,7 @@ func TestStatusBarImageOffset(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newImageBarFixture(t, fmt.Sprintf(
 				`{{ .Status }}{{ .Image | src %q | width 4 | reserve 0 | fit "fill" %s }}`,
-				uri, tt.directives), storagestub.NewInMemoryService(), true, term.ColorDefault)
+				uri, tt.directives), imageuri.NewCache(storagestub.NewInMemoryService()), true, term.ColorDefault)
 			f.settle(t)
 
 			rec := &placementRecorder{StringerWriter: f.w}
@@ -979,10 +981,10 @@ func TestStatusBarImageSharesDownloads(t *testing.T) {
 	defer srv.Close()
 
 	layout := fmt.Sprintf(`{{ .Status }}{{ .ShiftRight }}{{ .Image | src "%s/logo.png" | width 4 }}`, srv.URL)
-	storage := storagestub.NewInMemoryService()
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
 	var frames []string
 	for range 2 {
-		f := newImageBarFixture(t, layout, storage, true, term.ColorDefault)
+		f := newImageBarFixture(t, layout, images, true, term.ColorDefault)
 		f.settle(t)
 		frames = append(frames, f.frame())
 	}
@@ -1000,32 +1002,31 @@ func TestStatusBarRestyleImage(t *testing.T) {
 		`{{ .Status }}{{ .Image | src %q | width 4 }}`, uri))
 	require.NoError(t, err)
 	loaded := solid(4, 4, 255)
-	images := map[string]image.Image{uri: loaded}
 
 	tests := []struct {
 		name string
-		bar  func(t *testing.T, styles *text.StatusBarStyles) *text.StatusBar
+		bar  func(t *testing.T, styles *text.StatusBarStyles, images *imageuri.Cache) *text.StatusBar
 	}{
 		{
 			name: "in an open bar",
-			bar: func(t *testing.T, styles *text.StatusBarStyles) *text.StatusBar {
-				bar := newStyledImageBar(t, styles)
-				styles.Restyle(text.StatusBarStyle{Layout: layout}, images)
+			bar: func(t *testing.T, styles *text.StatusBarStyles, images *imageuri.Cache) *text.StatusBar {
+				bar := newStyledImageBar(t, styles, images)
+				styles.Restyle(text.StatusBarStyle{Layout: layout})
 				return bar
 			},
 		},
 		{
 			name: "in a bar created afterwards",
-			bar: func(t *testing.T, styles *text.StatusBarStyles) *text.StatusBar {
-				styles.Restyle(text.StatusBarStyle{Layout: layout}, images)
-				return newStyledImageBar(t, styles)
+			bar: func(t *testing.T, styles *text.StatusBarStyles, images *imageuri.Cache) *text.StatusBar {
+				styles.Restyle(text.StatusBarStyle{Layout: layout})
+				return newStyledImageBar(t, styles, images)
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			styles := text.NewStatusBarStyles(text.StatusBarStyle{})
-			bar := tt.bar(t, styles)
+			bar := tt.bar(t, styles, imageuritest.NewCache(map[string]image.Image{uri: loaded}))
 			rec := &placementRecorder{
 				StringerWriter: imageBarWriter(imageBarWidth, imageBarHeight, true),
 			}
@@ -1034,6 +1035,44 @@ func TestStatusBarRestyleImage(t *testing.T) {
 			assert.Same(t, loaded, rec.images[0].Src)
 		})
 	}
+}
+
+func TestStatusBarShaderImage(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	const uri = "file:///bar.kage"
+	layout, err := text.ParseStatusBarLayout(fmt.Sprintf(
+		`{{ .Status }}{{ .Image | src %q | width 4 }}`, uri))
+	require.NoError(t, err)
+	shader := func(decls string) imageuri.Asset {
+		return imageuri.Asset{Program: gshader.MustProgram("bar.kage", []byte(
+			"//kage:unit pixels\n\npackage main\n\n"+decls+
+				"\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn color\n}\n"))}
+	}
+	styles := text.NewStatusBarStyles(text.StatusBarStyle{})
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
+	bar := newStyledImageBar(t, styles, images)
+	// draw restyles the bar with asset and returns the key of the
+	// rendering the bar draws.
+	draw := func(asset imageuri.Asset) term.ImageID {
+		t.Helper()
+		imageuritest.Install(images, map[string]imageuri.Asset{uri: asset})
+		styles.Restyle(text.StatusBarStyle{Layout: layout})
+		dev := &gshadertest.Device{}
+		rec := &placementRecorder{
+			StringerWriter: imageBarWriter(imageBarWidth, imageBarHeight, true),
+			ctx:            dev.Context(context.Background()),
+		}
+		bar.Draw(rec)
+		require.Len(t, rec.images, 1)
+		assert.True(t, gshader.IsRendering(rec.images[0].Src))
+		require.Len(t, dev.Calls, 1)
+		assert.Equal(t, image.Pt(rec.images[0].Width, rec.images[0].Height), dev.Calls[0].Size,
+			"the shader renders over the cells the bar gives it")
+		return dev.Calls[0].Key
+	}
+	before := draw(shader("var Background vec4"))
+	assert.NotEqual(t, before, draw(shader("var Foreground vec4")), "a restyle renders the new shader")
 }
 
 func TestStatusBarFocusImages(t *testing.T) {
@@ -1051,7 +1090,7 @@ func TestStatusBarFocusImages(t *testing.T) {
 	normal, focus := layout(128), layout(255)
 	bar := newStyledImageBar(t, text.NewStatusBarStyles(text.StatusBarStyle{
 		Layout: normal, Focus: &text.StatusBarStyle{Layout: focus},
-	}))
+	}), imageuri.NewCache(storagestub.NewInMemoryService()))
 	// draw returns the image the bar draws once it has loaded.
 	draw := func(focused bool) image.Image {
 		t.Helper()
@@ -1078,8 +1117,10 @@ func TestStatusBarFocusImages(t *testing.T) {
 }
 
 // newStyledImageBar returns an imageBarWidth x imageBarHeight status bar
-// styled by styles, whose images load through storage nothing caches.
-func newStyledImageBar(t *testing.T, styles *text.StatusBarStyles) *text.StatusBar {
+// styled by styles, whose images come from images.
+func newStyledImageBar(
+	t *testing.T, styles *text.StatusBarStyles, images *imageuri.Cache,
+) *text.StatusBar {
 	t.Helper()
 	uri, err := workspaceapi.ParseURI("memory:///")
 	require.NoError(t, err)
@@ -1095,7 +1136,7 @@ func newStyledImageBar(t *testing.T, styles *text.StatusBarStyles) *text.StatusB
 			Workspace:   uri,
 			Publisher:   &TestEditor{},
 			GitService:  &differ{},
-			Storage:     storagestub.NewInMemoryService(),
+			Images:      images,
 			Interrupter: term.NopInterrupter(),
 			Styles:      styles,
 		})
@@ -1128,7 +1169,7 @@ type imageBarFixture struct {
 // over three lines of text with status NORMAL and background color bg,
 // which redraws on every scheduled tick.
 func newImageBarFixture(
-	t *testing.T, layout string, storage storageapi.Service, images bool,
+	t *testing.T, layout string, cache *imageuri.Cache, images bool,
 	bg term.Color,
 ) *imageBarFixture {
 	t.Helper()
@@ -1147,7 +1188,7 @@ func newImageBarFixture(
 		Publisher:       &TestEditor{},
 		GitService:      &differ{},
 		Layout:          components,
-		Storage:         storage,
+		Images:          cache,
 		Interrupter:     interrupts(f.irq),
 		BackgroundColor: bg,
 	}

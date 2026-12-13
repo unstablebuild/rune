@@ -251,6 +251,50 @@ func TestRustTreeHighlightsIntegration(t *testing.T) {
 	handlertest.TestHandler(t, comp.Browser(), cases, w)
 }
 
+func TestRustTreeLiteralHighlightsIntegration(t *testing.T) {
+	var wg sync.WaitGroup
+	ready := func(context.Context) error { wg.Done(); return nil }
+	const width, height = 30, 15
+	pkgs := newInstalledRustPkgManager(t)
+	mu, comp, cleanup := newTestCase(t, pkgs, width, height, ready)
+	defer cleanup()
+	w := newWriter(width, height)
+
+	wg.Add(1)
+	mu.Lock()
+	newEditFileName(t, mu, comp, rustLiteralContent, "literal.rs")
+	mu.Unlock()
+	wg.Wait()
+
+	cases := []handlertest.SingleTestCase{
+		{Event: term.Event{Ch: 'g', Type: term.EventKey}, Expected: rustLiteralFrame},
+	}
+	handlertest.TestHandler(t, comp.Browser(), cases, w)
+}
+
+const rustLiteralContent = `fn f() {
+    let n = 42;
+    let x = 1.5;
+    let b = true;
+}
+`
+
+const rustLiteralFrame = `┌############────────────────┐
+│# ##########                │
+├────────────────────────────┤
+│## f() {                    │
+│    ### n = ##;             │
+│    ### x = ###;            │
+│    ### b = ####;           │
+│}                           │
+│                            │
+│                            │
+│                            │
+│                            │
+│                            │
+│                      NORMAL│
+└────────────────────────────┘`
+
 const rustHighlightContent = `fn add(a: i32, b: i32) -> i32 {
     let total = a + b;
     total

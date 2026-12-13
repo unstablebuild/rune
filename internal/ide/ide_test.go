@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image/color"
 	"io/fs"
 	"os"
 	"os/user"
@@ -3414,6 +3415,36 @@ func TestIDEOnboardingActiveGate(t *testing.T) {
 				"gate must survive the gap between playlist tutorials")
 		})
 	}
+}
+
+func TestIDEDrawsItsHUDImagesOnTheFirstFrame(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	frame := filepath.Join(dir, "frame.png")
+	gray := color.Gray{Y: 128}
+	writeHUDTestPNG(t, frame, gray)
+	configPath := makeConfigFile(t, "browser:\n  window_manager:\n    frame_charset:\n"+
+		"      graphics:\n        topleft: file://"+frame+"\n")
+	dataDir := t.TempDir()
+	mu := new(sync.Mutex)
+	i, err := New("", configPath, dataDir, pkgtrust.NewStore(), newTestStorage(t, dataDir),
+		WithPublishEvent(nopPublishEvent),
+		WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
+		WithLocker(mu))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = i.Close() })
+	select {
+	case <-i.startupImages:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the startup images did not settle")
+	}
+	root := i.Ready()
+	mu.Lock()
+	defer mu.Unlock()
+	root.Resize(80, 24)
+	w := &imageRecorder{Writer: term.NewStringWriter(80, 24)}
+	root.Draw(w)
+	assert.True(t, w.drew(gray), "the home screen draws its frame image on the first frame")
 }
 
 func TestIDESetRightInsetReachesTheHomeWorkspace(t *testing.T) {

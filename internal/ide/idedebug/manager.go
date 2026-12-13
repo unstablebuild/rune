@@ -312,16 +312,18 @@ func (m *Manager) watchSession(
 			srv.notifyClose("terminated")
 			return
 		}
-		m.log.Warn("server crashed",
-			"session", sessionID, "lang", cfg.langID, "error", err)
 		srv.mu.Lock()
 		stopCalled := srv.stopCalled
 		srv.mu.Unlock()
 		if stopCalled {
+			m.log.Debug("server stopped",
+				"session", sessionID, "lang", cfg.langID, "error", err)
 			m.removeSession(sessionID, srv)
 			srv.notifyClose("disconnected")
 			return
 		}
+		m.log.Warn("server crashed",
+			"session", sessionID, "lang", cfg.langID, "error", err)
 	}
 
 	strategy := retry.CombinedStrategy(

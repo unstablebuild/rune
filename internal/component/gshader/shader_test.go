@@ -62,6 +62,14 @@ func TestEqual(t *testing.T) {
 		{name: "resource ids", a: gshader.Resource(pic, id, 1), b: gshader.Resource(pic, id+1, 1)},
 		{name: "resource and picture", a: gshader.Resource(pic, id, 1), b: gshader.Picture(pic, id, 1, term.ImageFitFill)},
 		{
+			name: "cells by id, not content",
+			a:    gshader.Cells(&gshader.Snapshot{}, id),
+			b:    gshader.Cells(&gshader.Snapshot{Cells: [][]term.Cell{{term.NewCell('a', 1, term.Attributes{})}}}, id),
+			want: true,
+		},
+		{name: "cells ids", a: gshader.Cells(&gshader.Snapshot{}, id), b: gshader.Cells(&gshader.Snapshot{}, id+1)},
+		{name: "cells and source", a: gshader.Cells(&gshader.Snapshot{}, id), b: gshader.Source()},
+		{
 			name: "runs",
 			a:    gshader.Run(p, gshader.Uniforms{"A": float32(1)}, gshader.Source()),
 			b:    gshader.Run(p, gshader.Uniforms{"A": float32(1)}, gshader.Source()),
@@ -122,6 +130,7 @@ func TestSize(t *testing.T) {
 		{name: "source", n: gshader.Source(), want: area},
 		{name: "solid", n: gshader.Solid(term.ColorRed), want: area},
 		{name: "picture", n: gshader.Picture(image.NewRGBA(image.Rect(0, 0, 3, 3)), 1, 1, 0), want: area},
+		{name: "cells", n: gshader.Cells(&gshader.Snapshot{Cells: make([][]term.Cell, 3)}, 1), want: area},
 		{name: "run without inputs", n: gshader.Run(p, nil), want: area},
 		{name: "run takes its first input's", n: gshader.Run(p, nil, gshader.Crop(gshader.Source(), r), gshader.Source()), want: r.Size()},
 		{name: "run over resources alone", n: gshader.Run(p, nil, resource, resource), want: area},
@@ -182,6 +191,22 @@ func TestFromProgram(t *testing.T) {
 	assert.Equal(t, float32(-1), u["Frame"], "the shader's uniforms are left alone")
 	gshadertest.AssertEqual(t, sh.Shade(5, 10, gshader.Source()), sh.Shade(5, 10, gshader.Source()),
 		"equal arguments make equal trees")
+}
+
+func TestFromProgramOver(t *testing.T) {
+	p := gshader.MustProgram("p", []byte(kage("var Progress float")))
+	kept := gshader.Cells(&gshader.Snapshot{}, 1)
+	logo := gshader.Resource(image.NewRGBA(image.Rect(0, 0, 3, 2)), 2, 1)
+	sh := gshader.FromProgramOver(p, gshader.Uniforms{"Seed": float32(7)}, kept, logo)
+	want := gshader.Run(p, gshader.Uniforms{
+		"Seed": float32(7), "Frame": float32(3), "Total": float32(12), "Progress": float32(0.25),
+	}, gshader.Solid(term.ColorRed), kept, logo)
+	gshadertest.AssertEqual(t, want, sh.Shade(3, 12, gshader.Solid(term.ColorRed)),
+		"runs over what it shades, then its inputs")
+	src := gshader.Source()
+	assert.PanicsWithValue(t, "gshader: p runs over 5 inputs, more than 4", func() {
+		gshader.FromProgramOver(p, nil, src, src, src, src)
+	})
 }
 
 func TestGenerator(t *testing.T) {

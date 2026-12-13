@@ -420,18 +420,16 @@ backs [fuzzy search](../learn/search.md): the archive carries the `rg` binary
 under `bin/`, and the overlay wires the two commands fuzzy search reads:
 
 ```yaml title="config.yaml"
-extensions:
-  fuzzy_search:
-    config:
-      file:
-        command: rg -l ""
-      line:
-        command: rg --color never -n --no-heading --max-columns 500 ""
+search:
+  file:
+    command: rg -l ""
+  text:
+    command: rg --color never -n --no-heading --max-columns 500 ""
 ```
 
 It refers to `rg` by name because the binary is already on the `PATH`.
-Everything else in the user's `extensions` and `fuzzy_search` configuration
-is left untouched. A user installs it by name from the
+Everything else in the user's `search` configuration is left untouched. A
+user installs it by name from the
 [console](../learn/console.md):
 
 ```

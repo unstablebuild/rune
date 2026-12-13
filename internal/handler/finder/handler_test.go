@@ -160,16 +160,16 @@ func TestNativeBackend_GitignoreFiltersResults(t *testing.T) {
 	//     drops to "1/2".
 	runner := &resizableHandler{h: h}
 	initial := strings.Join([]string{
-		"▐                                    2/2",
-		".gitignore                              ",
-		"sample.text                             ",
+		" ▐                                  2/2 ",
+		" .gitignore                             ",
+		" sample.text                            ",
 		"                                        ",
 		"                                        ",
 		"                                        ",
 	}, "\n")
 	filtered := strings.Join([]string{
-		"text▐                                1/2",
-		"sample.text                             ",
+		" text▐                              1/2 ",
+		" sample.text                            ",
 		"                                        ",
 		"                                        ",
 		"                                        ",

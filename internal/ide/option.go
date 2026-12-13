@@ -39,6 +39,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	yaml "gopkg.in/yaml.v3"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
@@ -130,6 +131,17 @@ func WithExtensionsRunner(p ExtensionsRunner) Option {
 func WithWatchedFilesChangeHook(hook func(int)) Option {
 	return func(opts *options) {
 		opts.watchedFilesChangeHook = hook
+	}
+}
+
+// WithWindowTitleHook installs a hook invoked with the title for the OS
+// window that shows the IDE, each time the IDE lays its workspaces out: the
+// name of the focused workspace, or "" while none is focused. Most calls
+// repeat the title of the call before. The hook runs with the locker of
+// WithLocker held, on the event loop or off it.
+func WithWindowTitleHook(hook func(title string)) Option {
+	return func(opts *options) {
+		opts.windowTitleHook = hook
 	}
 }
 
@@ -566,6 +578,28 @@ func WithoutSessionReopen() Option {
 	}
 }
 
+// WithImageCache makes the IDE take the images of its HUD from images,
+// which NewImageCache makes, so that images it holds already draw from
+// the IDE's first frame. Without it the IDE makes its own.
+func WithImageCache(images *imageuri.Cache) Option {
+	return func(opts *options) {
+		opts.images = images
+	}
+}
+
+// WithStartupCover plays the loading-workspace animation of
+// WithLoadingShader in place of the screen until the images of the HUD
+// load, for 2s at most, unless they load before the first frame or no
+// loading-workspace animation plays, as without WithLoadingShader or with
+// animations.loading_workspace off. It ends with the intro, if it is due,
+// or else reveals the screen with the open-workspace animation, as a
+// workspace that loaded does.
+func WithStartupCover() Option {
+	return func(opts *options) {
+		opts.startupCover = true
+	}
+}
+
 type options struct {
 	publishEvent         EventPublisher
 	extensionRunner      ExtensionsRunner
@@ -598,6 +632,8 @@ type options struct {
 	debugCommands        bool
 	streamingOpen        bool
 	disableSessionReopen bool
+	images               *imageuri.Cache
+	startupCover         bool
 
 	workspaceOpenCompleters map[string]command.Completer
 	// trustedWorkspaceConfigs holds the workspaceConfigFingerprint of
@@ -623,6 +659,8 @@ type options struct {
 	configChangeHook func(ConfigChange) (ConfigChangeResult, error)
 
 	watchedFilesChangeHook func(int)
+
+	windowTitleHook func(string)
 
 	commandDispatchHook func()
 

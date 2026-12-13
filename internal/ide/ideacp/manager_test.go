@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +37,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/workspace"
 )
 
@@ -110,6 +112,7 @@ type fakeExecutor struct {
 	starts   int
 	cmds     []workspaceapi.Cmd
 	harness  []*fakeHarness
+	archive  *archiveAgent
 	crashes  []chan error
 	startErr error
 	// hang makes agents ignore their stdin closing, so only a kill stops
@@ -139,17 +142,21 @@ func (e *fakeExecutor) StartCommand(ctx context.Context, cmd workspaceapi.Cmd) (
 	e.mu.Unlock()
 
 	sctx, cancel := context.WithCancel(ctx)
-	go func() {
+	go debug.CapturePanicReport(func() {
 		defer cancel()
 		var stdin io.Reader = cmd.Stdin
 		if hang {
 			stdin = &hangReader{r: cmd.Stdin, ctx: sctx}
 		}
 		served := make(chan struct{})
-		go func() {
-			_ = acpstdio.Serve(sctx, h, stdin, cmd.Stdout)
+		go debug.CapturePanicReport(func() {
+			if e.archive != nil {
+				e.archive.serve(sctx, stdin, cmd.Stdout)
+			} else {
+				_ = acpstdio.Serve(sctx, h, stdin, cmd.Stdout)
+			}
 			close(served)
-		}()
+		})
 		var exitErr error
 		select {
 		case <-served:
@@ -162,7 +169,7 @@ func (e *fakeExecutor) StartCommand(ctx context.Context, cmd workspaceapi.Cmd) (
 		}
 		e.exited <- exitErr
 		cmd.Watcher.WatchProcess() <- exitErr
-	}()
+	})
 	return pid, nil
 }
 
@@ -188,6 +195,113 @@ func (e *fakeExecutor) crash(i int, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.crashes[i] <- err
+}
+
+// acpstdio.Serve flattens a list into a single page. Serve the lower-level
+// ACP interface here so each cursor crosses the same wire it would in Rune.
+type archiveAgent struct {
+	acp.Agent
+	mu         sync.Mutex
+	conn       *acp.AgentSideConnection
+	caps       acp.AgentCapabilities
+	pages      map[string]acp.ListSessionsResponse
+	cursors    []string
+	loadCalls  int
+	loadErr    error
+	newCalls   int
+	wantNew    int
+	onNextPage func()
+}
+
+func (a *archiveAgent) serve(ctx context.Context, r io.Reader, w io.Writer) {
+	a.mu.Lock()
+	conn := acp.NewAgentSideConnection(a, w, r)
+	a.conn = conn
+	a.mu.Unlock()
+	select {
+	case <-ctx.Done():
+	case <-conn.Done():
+	}
+}
+
+func (a *archiveAgent) Initialize(context.Context, acp.InitializeRequest) (acp.InitializeResponse, error) {
+	return acp.InitializeResponse{ProtocolVersion: acp.ProtocolVersionNumber, AgentCapabilities: a.caps}, nil
+}
+
+func (a *archiveAgent) ListSessions(_ context.Context, req acp.ListSessionsRequest) (acp.ListSessionsResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if req.Cwd != nil {
+		return acp.ListSessionsResponse{}, fmt.Errorf("unexpected cwd filter %q", *req.Cwd)
+	}
+	var cursor string
+	if req.Cursor != nil {
+		cursor = *req.Cursor
+		if a.onNextPage != nil {
+			a.onNextPage()
+			a.onNextPage = nil
+		}
+	}
+	a.cursors = append(a.cursors, cursor)
+	page, ok := a.pages[cursor]
+	if !ok {
+		return acp.ListSessionsResponse{}, &acp.RequestError{Code: -32602, Message: fmt.Sprintf("invalid archive cursor %q", cursor)}
+	}
+	return page, nil
+}
+
+func (a *archiveAgent) NewSession(_ context.Context, req acp.NewSessionRequest) (acp.NewSessionResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.newCalls++
+	if req.Cwd != "/work" {
+		return acp.NewSessionResponse{}, fmt.Errorf("unexpected session/new cwd %q", req.Cwd)
+	}
+	return acp.NewSessionResponse{SessionId: "from-server"}, nil
+}
+
+func (*archiveAgent) Cancel(context.Context, acp.CancelNotification) error { return nil }
+
+func (a *archiveAgent) LoadSession(ctx context.Context, req acp.LoadSessionRequest) (acp.LoadSessionResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.loadCalls++
+	if a.loadErr != nil {
+		return acp.LoadSessionResponse{}, a.loadErr
+	}
+	for _, page := range a.pages {
+		for _, s := range page.Sessions {
+			if s.SessionId == req.SessionId && s.Cwd == req.Cwd {
+				return acp.LoadSessionResponse{}, a.conn.SessionUpdate(ctx, acp.SessionNotification{
+					SessionId: s.SessionId, Update: acp.UpdateAgentMessageText("archived reply"),
+				})
+			}
+		}
+	}
+	return acp.LoadSessionResponse{}, fmt.Errorf("no archive %q in %q", req.SessionId, req.Cwd)
+}
+
+func archivedManager(t *testing.T) (*Manager, *archiveAgent, *fakeExecutor) {
+	t.Helper()
+	e := newFakeExecutor()
+	a := &archiveAgent{pages: map[string]acp.ListSessionsResponse{
+		"":      {Sessions: []acp.SessionInfo{{SessionId: "first", Cwd: "/work"}}, NextCursor: new("page2")},
+		"page2": {Sessions: []acp.SessionInfo{{SessionId: "saved", Cwd: "/elsewhere", Title: new("Saved chat")}}},
+	}}
+	a.caps = acp.AgentCapabilities{LoadSession: true, SessionCapabilities: acp.SessionCapabilities{List: &acp.SessionListCapabilities{}}}
+	e.archive = a
+	t.Cleanup(func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		assert.Equal(t, a.wantNew, a.newCalls, "session/new count")
+	})
+	return newManager(t, e, fakeConfig), a, e
+}
+
+func (a *archiveAgent) requestedCursors() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.cursors)
 }
 
 // hangReader passes reads through but holds EOF until ctx ends.
@@ -259,6 +373,220 @@ func endErr(t *testing.T, it iterator.Iterator[acpapi.Event]) error {
 			require.NoError(t, ctx.Err(), "events did not end")
 			return it.Err()
 		}
+	}
+}
+
+func TestListSessions(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopEarly=%t", early), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			m, a, e := archivedManager(t)
+			it, err := m.ListSessions(ctx, "fake")
+			require.NoError(t, err)
+			if early {
+				s, ok := it.Next(ctx)
+				require.True(t, ok, "%v", it.Err())
+				assert.Equal(t, acp.SessionId("first"), s.SessionId)
+				require.NoError(t, it.Close())
+				assert.Equal(t, []string{""}, a.requestedCursors())
+			} else {
+				rows, err := iterator.ToSlice(ctx, it)
+				require.NoError(t, err)
+				assert.Equal(t, []acp.SessionInfo{{SessionId: "first", Cwd: "/work"},
+					{SessionId: "saved", Cwd: "/elsewhere", Title: new("Saved chat")}}, rows)
+				assert.Equal(t, []string{"", "page2"}, a.requestedCursors())
+			}
+			assert.Empty(t, sessionNames(t, m))
+			assert.Equal(t, 1, e.startCount())
+		})
+	}
+}
+
+func TestNewSessionNamedAfterSavedID(t *testing.T) {
+	m, a, _ := archivedManager(t)
+	a.wantNew = 1
+	s := newSession(t, m, "saved")
+	assert.Equal(t, acpapi.SessionInfo{Agent: "fake", Name: "saved", ID: "from-server"}, s.Info())
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	assert.Empty(t, a.cursors)
+	assert.Zero(t, a.loadCalls)
+}
+
+func TestLoadSessionRPCError(t *testing.T) {
+	m, a, _ := archivedManager(t)
+	a.loadErr = errors.New("archive inaccessible")
+	_, err := m.LoadSession(t.Context(), "fake", "mine", "saved")
+	require.ErrorContains(t, err, "archive inaccessible")
+	assert.Empty(t, sessionNames(t, m))
+}
+
+func TestLoadSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	m, a, e := archivedManager(t)
+	s, err := m.LoadSession(ctx, "fake", "mine", "saved")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"", "page2"}, a.requestedCursors())
+	assert.Equal(t, acpapi.SessionInfo{Name: "mine", Agent: "fake", ID: "saved"}, s.Info())
+	assertSessionCwd(t, s, "/elsewhere")
+	opened, err := m.OpenSession(ctx, "mine")
+	require.NoError(t, err)
+	it := opened.Events()
+	defer it.Close()
+	for {
+		ev, ok := it.Next(ctx)
+		require.True(t, ok, "missing replay: %v", it.Err())
+		if ev.Update != nil && ev.Update.AgentMessageChunk != nil {
+			assert.Equal(t, "archived reply", ev.Update.AgentMessageChunk.Content.Text.Text)
+			break
+		}
+	}
+	_, err = m.LoadSession(ctx, "fake", "mine", "first")
+	require.ErrorIs(t, err, acpapi.ErrExists)
+	require.NoError(t, s.Close())
+	assert.Empty(t, sessionNames(t, m))
+	s, err = m.LoadSession(ctx, "fake", "mine", "first")
+	require.NoError(t, err)
+	assertSessionCwd(t, s, "/work")
+	assert.Equal(t, 1, e.startCount())
+}
+
+func TestArchivePageErrorReleasesName(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	m, a, _ := archivedManager(t)
+	delete(a.pages, "page2")
+	it, err := m.ListSessions(ctx, "fake")
+	require.NoError(t, err)
+	_, err = iterator.ToSlice(ctx, it)
+	require.ErrorContains(t, err, "invalid archive cursor")
+	_, err = m.LoadSession(ctx, "fake", "retry", "saved")
+	require.ErrorContains(t, err, "invalid archive cursor")
+	assert.Empty(t, sessionNames(t, m))
+	_, err = m.LoadSession(ctx, "fake", "retry", "first")
+	require.NoError(t, err, "a match on the first page needs no further requests")
+}
+
+func TestUnsupportedSessionArchive(t *testing.T) {
+	for _, missing := range []string{"list", "load"} {
+		t.Run(missing, func(t *testing.T) {
+			m, a, _ := archivedManager(t)
+			if missing == "list" {
+				a.caps.SessionCapabilities.List = nil
+			} else {
+				a.caps.LoadSession = false
+			}
+			ctx := t.Context()
+			it, err := m.ListSessions(ctx, "fake")
+			require.NoError(t, err)
+			rows, err := iterator.ToSlice(ctx, it)
+			require.NoError(t, err)
+			assert.Empty(t, rows)
+			assert.Empty(t, a.requestedCursors())
+			_, err = m.LoadSession(ctx, "fake", "mine", "saved")
+			require.ErrorContains(t, err, "does not support")
+			assert.Empty(t, sessionNames(t, m))
+			assert.Empty(t, a.requestedCursors())
+		})
+	}
+}
+
+func TestLoadSessionRechecksArchive(t *testing.T) {
+	m, a, _ := archivedManager(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	it, err := m.ListSessions(ctx, "fake")
+	require.NoError(t, err)
+	rows, err := iterator.ToSlice(ctx, it)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	for _, row := range []acp.SessionInfo{
+		{SessionId: "saved-prefix", Cwd: "/old"},
+		{SessionId: "saved"}, {SessionId: "saved", Cwd: "relative"},
+		{SessionId: "saved", Cwd: "/moved"},
+	} {
+		a.mu.Lock()
+		a.pages["page2"] = acp.ListSessionsResponse{Sessions: []acp.SessionInfo{row}}
+		a.mu.Unlock()
+		s, err := m.LoadSession(ctx, "fake", "mine", "saved")
+		switch {
+		case row.SessionId != "saved":
+			require.ErrorIs(t, err, acpapi.ErrNotFound)
+			assert.Empty(t, sessionNames(t, m))
+		case row.Cwd == "/moved":
+			require.NoError(t, err)
+			assertSessionCwd(t, s, row.Cwd)
+		default:
+			require.ErrorContains(t, err, "cwd")
+		}
+	}
+}
+
+func TestArchiveCancellationKeepsAgent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	m, a, e := archivedManager(t)
+	canceled, stop := context.WithCancel(ctx)
+	defer stop()
+	release := make(chan struct{})
+	a.onNextPage = func() {
+		stop()
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	it, err := m.ListSessions(ctx, "fake")
+	require.NoError(t, err)
+	_, ok := it.Next(ctx)
+	require.True(t, ok)
+	_, ok = it.Next(canceled)
+	close(release)
+	require.NoError(t, ctx.Err(), "Next did not return on cancellation")
+	assert.False(t, ok)
+	assert.Error(t, it.Err())
+	require.NoError(t, it.Close())
+	_, err = m.LoadSession(canceled, "fake", "retry", "saved")
+	require.Error(t, err)
+	assert.Empty(t, sessionNames(t, m))
+	_, err = m.LoadSession(ctx, "fake", "retry", "saved")
+	require.NoError(t, err)
+	assert.Equal(t, 1, e.startCount())
+}
+
+func TestSessionArchiveUnavailable(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed=%t", closed), func(t *testing.T) {
+			m, _, e := archivedManager(t)
+			agent, want := "unknown", acpapi.ErrNotFound
+			if closed {
+				require.NoError(t, m.Close())
+				agent, want = "fake", acpapi.ErrClosed
+			}
+			_, err := m.ListSessions(t.Context(), agent)
+			assert.ErrorIs(t, err, want)
+			_, err = m.LoadSession(t.Context(), agent, "mine", "saved")
+			assert.ErrorIs(t, err, want)
+			assert.Zero(t, e.startCount())
+		})
+	}
+}
+
+func assertSessionCwd(t *testing.T, s acpapi.Session, want string) {
+	t.Helper()
+	c, ok := s.(interface{ Cwd() string })
+	require.True(t, ok, "session does not expose its cwd")
+	assert.Equal(t, want, c.Cwd())
+}
+
+func TestNewSessionCwd(t *testing.T) {
+	m := newManager(t, newFakeExecutor(), fakeConfig)
+	for _, tc := range []struct{ cwd, want string }{{"", "/work"}, {"/custom", "/custom"}} {
+		s, err := m.NewSession(t.Context(), acpapi.NewSessionRequest{Agent: "fake", Session: acp.NewSessionRequest{Cwd: tc.cwd}})
+		require.NoError(t, err)
+		assertSessionCwd(t, s, tc.want)
 	}
 }
 

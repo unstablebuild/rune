@@ -222,6 +222,8 @@ frame_charset:
   Rune expands `$RUNE_DATADIR` and no other variable. The wallpaper and the
   app icon take plain paths instead. A URI Rune cannot parse rejects its whole
   `graphics` table.
+- A URI whose path ends in `.kage` names a [shader](#shader-images), which
+  the GPU draws in place of a picture.
 - Rune caches images by URI. `configreload` and `runectl screenshot` read them
   again, so you can edit an image in place while you iterate.
 - In a terminal, and wherever an image fails to load, Rune draws the
@@ -782,10 +784,29 @@ color:
 
 ### Quick menu
 
-`gui.quick_menu` lists the buttons down the right edge of the window, with
-the command each one runs. Give every button a `sprite`, with `idle`, `hover`
-and `pressed` images, and Rune draws the menu itself with them. Set sprites
-on all buttons or on none. `gui.quick_menu_sounds` plays sounds on them:
+Rune draws the same 17 quick menu buttons down the right edge of the window
+on every GUI platform. The bundled sprites (`builtin://quickmenu/...`) use
+one gray set across all themes. Sprites you supply by file or URL keep their
+original colors.
+
+Each `gui.quick_menu` entry needs a `command` and a `sprite`: one image, or
+a table with an `idle` image. The optional `title` sets the tooltip; it
+defaults to the command line. `hover` defaults to `idle`, and `pressed`
+defaults to `hover`. A [shader](#one-shader-for-every-state), as the
+`sprite` or as its `shader`, draws every state it isn't given. If you're
+migrating a `symbol` entry, replace `symbol` with `sprite`.
+You can keep built-in sprites alongside your own. For example, to change just
+the first button's art while keeping all 17 commands:
+
+```python
+config["gui"]["quick_menu"][0]["sprite"] = {
+    "idle": "file://$RUNE_DATADIR/hud/violet-ledger/quickmenu/idle/command.png",
+}
+```
+
+To replace the whole list instead, specify the buttons in display order.
+This example keeps just Command Prompt and Agent. For hover and click sounds,
+see [Quick menu sounds](./sounds.md#quick-menu).
 
 ```yaml tab
 gui:
@@ -912,21 +933,328 @@ theme's surroundings.
 | Floating-only frames | `browser.window_manager.floating_frame_charset.graphics`, `focus_floating_frame_charset.graphics` | The eight frame slots; tiled frames stay unchanged. | |
 | Scroll bar | `browser.window_manager.scroll_bar_charset.graphics`, `focus_scroll_bar_charset.graphics` | `top_char`, `middle_char`, `bottom_char` and their `hover_` versions. | `left` |
 | Floating window bar | `browser.window_manager.window_bar_charset.graphics`, `focus_window_bar_charset.graphics` | `left`, `horizontal` and `right`, and `corner_width`. | `top`, `bottom`, `sides`, `inward`, `horizontal_top` |
-| Tabs | `browser.tab_images`, `workspace.tab_images` | `left`, `middle` and `right` for `focus`, `focus_window`, `non_focus`, `hover` and `pressed`. | `top`, `bottom`, `sides` |
+| Tabs | `browser.tab_images`, `workspace.tab_images` | `left`, `middle` and `right` for `focus`, `focus_window`, `non_focus`, `hover` and `pressed`, or a `shader` for each tab or all of them. | `top`, `bottom`, `sides` |
 | Tab highlight | `browser.focus_tab_highlight_graphics`, `workspace.focus_tab_highlight_graphics` | `left`, `horizontal` and `right`. | |
 | Command prompt | `command.frame_charset.graphics`, `command.separator_charset.graphics` | The eight frame slots; the separator's `left`, `horizontal` and `right`. | separator: `top`, `bottom`, `inward` |
-| Dialog buttons | `browser.prompt.images` | `left`, `middle` and `right` for `idle`, `selected`, `hover` and `pressed`. | `top`, `bottom`, `sides` |
+| Dialog buttons | `browser.prompt.images` | `left`, `middle` and `right` for `idle`, `selected`, `hover` and `pressed`, or a `shader` for each button or all of them. | `top`, `bottom`, `sides` |
 | Notifications | `notifications.frame_charset.graphics`, `notifications.progress_format.graphics` | The eight frame slots; the progress bar's five. | |
 | Program status inbox | `program_status.images`, `progress_bar_graphics`, `marker_graphics`, and the same under `program_status.focus` | See [Program status inbox](#program-status-inbox). | entries: `top`, `bottom`, `sides` |
 | Status bars | `{{ .Image }}` in `editor.status_bar.layout` and the agent's `status_bar.layout`, and in their `focus` blocks | An image of any size, placed in the layout. | |
 | Agent composer | `extensions.rune-agent.config.input_box_frame_charset.graphics`, and the same under `focus` | The eight frame slots. | |
-| Quick menu | `gui.quick_menu[].sprite` | `idle`, `hover` and `pressed`. | |
+| Quick menu | `gui.quick_menu[].sprite` | One image, or `idle`, `hover`, `pressed` and `shader`. | |
 | Wallpaper, app icon | `workspace.wallpaper_image`, `focus_wallpaper_image`, `gui.app_icon` | One image each. | |
 
 The surfaces that take the eight frame slots, other than window backgrounds,
 also take [`corner_width` and `corner_height`](#corners-larger-than-a-cell),
 and the floating window bar takes
 [`corner_width`](#graphical-floating-window-bar).
+Every image in the table, other than the wallpaper and the app icon, can also
+be a [shader](#shader-images), and every table of images takes a `shader`
+that draws the images it leaves out (see
+[One shader for every state](#one-shader-for-every-state)).
+
+### Shader images
+
+Any image URI in a graphical theme can name a shader instead of a PNG: a
+`.kage` file written in [Kage](https://ebitengine.org/en/documents/shader.html),
+as a [wallpaper shader](./wallpaper.md#run-a-shader) is. The GPU draws it at
+the size of the cells it covers, so it stays sharp at every font size and on
+every display, and it can move. Rune treats a URI as a shader when its path
+ends in `.kage`, in upper or lower case.
+
+- A shader that declares `Progress` or `Frame` plays a 10-second loop at 30
+  frames per second, so make it end where it starts. Every image drawn from
+  the same file plays in step. Any other shader is a still, which costs
+  nothing once drawn.
+- Animation is cheap. An edge repeated along a window renders once a frame,
+  not once a cell, and the frames play without redrawing the rest of the
+  interface.
+- Write its sizes and colors in the file, or declare them as uniforms and
+  set them from your configuration (see [Shader settings](#shader-settings)).
+  Like a picture's, its colors stay the same under every theme; mix in
+  `Background` and `Foreground` to follow it.
+
+Rune sets these uniforms for every shader that declares them:
+
+| Uniform | Type | Value |
+| --- | --- | --- |
+| `Resolution` | `vec2` | The size in pixels of the cells the image covers, its `outset` included. A frame corner larger than a cell covers the whole corner, `corner_width` by `corner_height` cells, and Rune cuts it into its cells as it cuts a picture. |
+| `OutsideSides` | `int` | In a frame's slot, the sides of the window that the slot faces, added up: `1` for the top, `2` for the right, `4` for the bottom and `8` for the left. An edge faces one side and a corner two. It's `0` everywhere else. |
+| `InsideColor` | `vec4` | In a frame's slot, the color Rune paints inside the line: the background of the window, a notification or its progress bar, or the command prompt. It's translucent on a [translucent window](./themes.md), and transparent where Rune paints nothing. |
+| `Focused`, `Selected`, `Hovered`, `Pressed` | `float` | `1` in their state and `0` otherwise (see [One shader for every state](#one-shader-for-every-state)). |
+| `CellSize`, `Background`, `Foreground`, `Progress`, `Frame`, `Total` | | The same as for a [wallpaper shader](./wallpaper.md#run-a-shader). |
+
+A frame drawn with a shader differs from one drawn with pictures in two ways:
+
+- Rune works out the inside of a picture's line from its pixels, and paints
+  the window's background there. It doesn't read a shader's pixels, so the
+  shader paints the inside of its line itself, in `InsideColor`. Its
+  transparent pixels show the cell's own background.
+- The [wallpaper shader](./wallpaper.md#run-a-shader) of a tiled window whose
+  frame uses shaders stops inside the frame, as it does with
+  `under_frame: false`.
+
+In the terminal UI, and in Rune Agent's composer and status bar, which can't
+draw shader images yet, each slot shows what it shows when an image fails to
+load, such as the slot's character. The same goes for a shader Rune can't
+load: one that isn't valid Kage, lacks `//kage:unit pixels` or `Fragment`,
+or declares one of the uniforms above with another type. Rune writes the
+errors the GPU reports while compiling a shader to its log.
+
+#### One shader for every state
+
+A theme of pictures needs a file for each state of a button, and others for
+the focused window. A shader can draw every state from one file, because
+Rune tells it the state through these uniforms:
+
+| Uniform | `1` in |
+| --- | --- |
+| `Focused` | Every image of the window in focus: its frame, background, scroll bar and floating window bar, its status bar, program status inbox and agent chat, and its wallpaper. Also the `focus_window` tab. |
+| `Selected` | The `selected` dialog button and inbox entry, and the `focus` and `focus_window` tabs. |
+| `Hovered` | The `hover` and `pressed` dialog buttons, tabs and quick menu buttons, the `hover` inbox entry, and the scroll bar's `hover_` slots. |
+| `Pressed` | The `pressed` dialog buttons, tabs and quick menu buttons. |
+
+The `shader` key names that file:
+
+- In a table of image slots, such as a frame's `graphics`, it draws every
+  slot that the table leaves out.
+- In `browser.prompt.images`, `browser.tab_images`, `workspace.tab_images`
+  and `program_status.images`, it draws each state of the button as one
+  picture, under any `left`, `middle` and `right` slices. The picture covers
+  the label and the `outset`. A state can name a `shader` of its own. A
+  state that names slices but no `shader` drops the button's shader.
+- A quick menu `sprite` can be a shader's URI on its own.
+
+```yaml tab
+browser:
+  prompt:
+    images:
+      shader: file://$RUNE_DATADIR/hud/shaders/button.kage
+  tab_images:
+    shader: file://$RUNE_DATADIR/hud/shaders/tab.kage
+  window_manager:
+    frame_charset:
+      graphics:
+        shader: file://$RUNE_DATADIR/hud/shaders/frame.kage
+gui:
+  quick_menu:
+    - command: agent
+      sprite: file://$RUNE_DATADIR/hud/shaders/agent.kage
+```
+
+```python tab
+hud = "file://$RUNE_DATADIR/hud/shaders/"
+config["browser"]["prompt"]["images"] = {"shader": hud + "button.kage"}
+config["browser"]["tab_images"] = {"shader": hud + "tab.kage"}
+config["browser"]["window_manager"]["frame_charset"] = {
+    "graphics": {"shader": hud + "frame.kage"},
+}
+config["gui"]["quick_menu"] = [{"command": "agent", "sprite": hud + "agent.kage"}]
+```
+
+The focused window needs no `focus_` keys either:
+
+- Without one, the focused window draws the normal style with `Focused`
+  set, as long as that style names a shader. Likewise, a
+  `focus_frame_charset` that sets no `graphics` takes those of
+  `frame_charset`, and an empty `graphics` table draws the focused frame
+  without images.
+- A `focus_` key or `focus` block that is there sets `Focused` in its own
+  shaders and in those it takes from the normal style.
+
+A shader that doesn't declare `Focused` draws the same picture either way,
+and renders it once for both.
+
+#### Shader settings
+
+A shader can declare uniforms of its own, such as a color or a radius, for
+your configuration to set:
+
+- The `uniforms` table, next to the image slots, sets them in every shader
+  of the table, including those its `shader` fills.
+- In a button, it sets them in every state. A state's own `uniforms` table
+  sets them in that state, over the button's.
+
+```yaml tab
+browser:
+  prompt:
+    images:
+      shader: file://$RUNE_DATADIR/hud/shaders/button.kage
+      uniforms: {Tint: "#a78bfa", Radius: 6}
+      selected:
+        uniforms: {Tint: "#c4b5fd"}
+```
+
+```python tab
+config["browser"]["prompt"]["images"] = {
+    "shader": "file://$RUNE_DATADIR/hud/shaders/button.kage",
+    "uniforms": {"Tint": "#a78bfa", "Radius": 6},
+    "selected": {"uniforms": {"Tint": "#c4b5fd"}},
+}
+```
+
+Values take these forms:
+
+- A number, for a `float` or an `int`.
+- A list of numbers, for a vector, a matrix or an array.
+- A color, such as `"red"`, `"#a78bfa"` or `"default"`, for a `vec4`.
+
+Rune skips the uniforms a shader doesn't declare, so one table can serve
+shaders that declare different ones. Setting a uniform that Rune sets itself,
+such as `Resolution`, is an error. You can set the state uniforms, though:
+`Hovered: 0` keeps a shader from reacting to the pointer.
+
+An image URI can also carry settings in its fragment. Write them as
+`name=value` pairs joined by `&`, such as
+`file:///hud/button.kage#Tint=red&Offset=1,2`:
+
+- A value takes the same forms as in a `uniforms` table, with commas
+  between the numbers of a list.
+- Write `&` and `#` in a value as `%26` and `%23`, so `#a78bfa` becomes
+  `%23a78bfa`.
+- A `uniforms` table replaces the settings of the fragment.
+
+That is how a status bar's `{{ .Image }}` sets them.
+
+Rune reads a file once for all the URIs that differ only in their settings.
+It renders a shader once for all the URIs whose settings of the uniforms it
+declares are the same.
+
+#### A button in every state
+
+A violet button face, lit from above, that brightens under the pointer and
+turns its light over while pressed:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var Hovered float
+var Pressed float
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	t := dstPos.y / Resolution.y
+	t = mix(t, 1-t, Pressed)
+	face := mix(vec4(0.66, 0.55, 1, 1), vec4(0.38, 0.27, 0.75, 1), t)
+	return mix(face, vec4(1), 0.15*Hovered)
+}
+```
+
+`shader` draws every state of a [dialog button](#dialog-buttons) with it,
+each state as one picture:
+
+```yaml tab
+browser:
+  prompt:
+    images:
+      shader: file://$RUNE_DATADIR/hud/shaders/button.kage
+```
+
+```python tab
+config["browser"]["prompt"]["images"] = {
+    "shader": "file://$RUNE_DATADIR/hud/shaders/button.kage",
+}
+```
+
+#### An animated quick menu icon
+
+A ring with a glow that pulses five times a loop. A whole number of pulses
+ends the loop where it starts:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var Progress float
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	p := (dstPos.xy - Resolution/2) / min(Resolution.x, Resolution.y)
+	r := length(p)
+	pulse := 0.5 + 0.5*sin(Progress*6.2831853*5)
+	ring := 1 - smoothstep(0.02, 0.05, abs(r-0.3))
+	glow := (1 - smoothstep(0, 0.45, r)) * 0.4 * pulse
+	return vec4(0.66, 0.55, 1, 1) * clamp(ring+glow, 0, 1)
+}
+```
+
+To draw the first [quick menu](#quick-menu) button with it, in every state:
+
+```python
+config["gui"]["quick_menu"][0]["sprite"] = "file://$RUNE_DATADIR/hud/shaders/pulse.kage"
+```
+
+#### A rounded frame
+
+One file draws all eight slots of a window frame. `OutsideSides` tells each
+slot which sides of the window it faces, and the shader draws the line along
+them, rounding it where two meet. Inside the line it paints `InsideColor`, so
+a window with a background color fills its corners, and outside the line it
+leaves the pixels transparent. It draws the line of the focused window
+brighter, so the theme needs no `focus_frame_charset`:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var OutsideSides int
+var InsideColor vec4
+var Focused float
+
+const Width = 3.0
+const Radius = 14.0
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	// How far the pixel is from the sides of the window the slot faces.
+	away := vec2(1000)
+	if OutsideSides%2 == 1 {
+		away.y = dstPos.y
+	}
+	if OutsideSides/2%2 == 1 {
+		away.x = Resolution.x - dstPos.x
+	}
+	if OutsideSides/4%2 == 1 {
+		away.y = Resolution.y - dstPos.y
+	}
+	if OutsideSides/8%2 == 1 {
+		away.x = dstPos.x
+	}
+	// How far it is inside the window's rounded outline.
+	inside := min(away.x, away.y)
+	if away.x < Radius && away.y < Radius {
+		inside = Radius - length(vec2(Radius)-away)
+	}
+	line := mix(vec4(0.36, 0.32, 0.5, 1), vec4(0.72, 0.64, 1, 1), Focused)
+	onLine := 1 - smoothstep(Width-0.5, Width+0.5, inside)
+	return mix(InsideColor, line, onLine) * smoothstep(-0.5, 0.5, inside)
+}
+```
+
+`Radius`, in pixels, must fit in the corner. Corners two cells wide leave it
+room at any common font size:
+
+```yaml tab
+browser:
+  window_manager:
+    frame_charset:
+      graphics:
+        mode: replace
+        corner_width: 2
+        shader: file://$RUNE_DATADIR/hud/shaders/frame.kage
+```
+
+```python tab
+config["browser"]["window_manager"]["frame_charset"] = {"graphics": {
+    "mode": "replace",
+    "corner_width": 2,
+    "shader": "file://$RUNE_DATADIR/hud/shaders/frame.kage",
+}}
+```
 
 ### Tips from Violet Ledger
 
@@ -1432,9 +1760,10 @@ style. Without a focus background, the prompt draws no window background.
 
 Every `focus_` key follows the same rules:
 
-- Without the key, the focused window draws the normal style.
+- Without the key, the focused window draws the normal style, with the
+  `Focused` uniform set in its [shaders](#one-shader-for-every-state).
 - A key that is there takes what it leaves out from the normal key, slot by
-  slot.
+  slot. Its shaders, and those it takes, have `Focused` set.
 - `""` clears an image slot.
 
 ### Background
@@ -1577,7 +1906,9 @@ wm["focus_background_graphics"] = {
 
 The editor status bar, the program status inbox and Rune Agent's chats take
 a `focus` block, which is laid over their section key by key. It changes any
-style key the section has, without repeating the others:
+style key the section has, without repeating the others. As with a `focus_`
+key, its shaders and those it takes have `Focused` set, and a section whose
+images include a shader draws the focus without a block:
 
 | Block | Keys it changes |
 | --- | --- |
@@ -1613,6 +1944,10 @@ Without any of them, a focused window shows the normal wallpaper. The
 focused wallpaper keeps the normal shader, picture, art or text unless one of
 the first four is set, and takes each attribute, and the density characters, the
 focus keys leave out from the normal ones.
+
+A wallpaper shader that declares `Focused` draws the focused wallpaper with
+it set to `1`, whether or not a focus key is set, unless its `uniforms` set
+it.
 
 ## Tab bar
 
@@ -2394,10 +2729,10 @@ built-in logo. Rune plays the shaders in these places:
 | Key | Plays |
 | --- | --- |
 | `animations.intro` | The intro of the built-in logo, when Rune starts. |
-| `animations.loading_workspace`, `animations.open_workspace` | A gray fade while a workspace loads, then a reveal once it has. `open_workspace` takes a `shader` and a `duration`. |
-| `animations.command_prompt` | A radar sweep round the command prompt's frame. |
-| `animations.active_content_tab`, `animations.active_workspace_tab` | A shader over tabs whose program is [working](../learn/terminal/program-status.md). |
-| `animations.screensaver` | Shaders that take turns once Rune has had no input for a while. |
+| `animations.loading_workspace`, `animations.open_workspace` | A gray fade while a workspace loads, then a reveal once it has. Both take a `shader`, a cell shader or the path of a [Kage shader](./animations.md#kage-shaders), and a `duration`. |
+| `animations.command_prompt` | A radar sweep round the command prompt's frame, or a [Kage shader](./animations.md#kage-shaders) over the prompt. |
+| `animations.active_content_tab`, `animations.active_workspace_tab` | A shader, cell or [Kage](./animations.md#kage-shaders), over tabs whose program is [working](../learn/terminal/program-status.md). |
+| `animations.screensaver` | Shaders, cell or [Kage](./animations.md#kage-shaders), that take turns once Rune has had no input for a while. |
 | `extensions.rune-agent.config.status_bar.shader` | A shader over [Rune Agent's status bar](#status-bar) while a turn runs. |
 
 All but the agent's are on by default. Set one to `false`, or set

@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -39,7 +38,6 @@ import (
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/ide/idepreset"
 	"unstable.build/rune/internal/ide/keymeta"
-	"unstable.build/rune/internal/ide/starlarkconfig"
 	"unstable.build/rune/internal/term/vte"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/emacs"
@@ -63,10 +61,8 @@ var linuxPresets = []struct{ file, mode string }{
 }
 
 // loadLinuxPreset loads a Linux preset the way a first run on Linux does:
-// rendered with meta over the shipped defaults, then with the
-// fuzzy_search package installed, whose settings only fill what the
-// preset leaves unset, key bindings matched by their raw spelling.
-func loadLinuxPreset(t *testing.T, file, mode string, meta keymeta.Meta) ideConfig {
+// rendered with meta over the shipped defaults.
+func loadLinuxPreset(t *testing.T, file string, meta keymeta.Meta) ideConfig {
 	t.Helper()
 	base, err := decodeDefaultConfig(DefaultConfig{
 		src: string(readRuneStar(t)), modal: true, tui: false,
@@ -75,39 +71,8 @@ func loadLinuxPreset(t *testing.T, file, mode string, meta keymeta.Meta) ideConf
 	cfg, err := decodeOverlayConfigFile(bytes.NewReader(
 		readPreset(t, file, idepreset.Data{Meta: meta})), file, base)
 	require.NoError(t, err)
-
-	src, err := os.ReadFile("../../cmd/extension_fuzzy_search/config.star")
-	require.NoError(t, err)
-	pkg, err := starlarkconfig.Decode(starlarkconfig.Source{
-		Src:      src,
-		Filename: "config.star",
-		Params: map[string]any{
-			"RUNE_DATADIR":     "/data",
-			"RUNE_PKG_ID":      "fuzzy_search",
-			"RUNE_PKG_VERSION": "1",
-			"RUNE_EDITOR_MODE": mode,
-		},
-	})
-	require.NoError(t, err)
-	fillMissing(cfg, pkg)
-
 	require.NoError(t, validateConfigOn(cfg, "linux"))
 	return ideConfig{cfg: cfg, errors: map[string]error{}, goos: "linux"}
-}
-
-func fillMissing(dst, src map[string]any) {
-	for k, v := range src {
-		prev, ok := dst[k]
-		if !ok {
-			dst[k] = v
-			continue
-		}
-		prevMap, ok1 := prev.(map[string]any)
-		srcMap, ok2 := v.(map[string]any)
-		if ok1 && ok2 {
-			fillMissing(prevMap, srcMap)
-		}
-	}
 }
 
 // runeChords returns the chords Rune claims for itself, sorted: the first
@@ -395,7 +360,7 @@ func TestPresetConflicts(t *testing.T) {
 	for _, p := range linuxPresets {
 		for _, meta := range keymeta.Options("linux", p.mode) {
 			t.Run(p.file+"/"+meta.String(), func(t *testing.T) {
-				c := loadLinuxPreset(t, p.file, p.mode, meta)
+				c := loadLinuxPreset(t, p.file, meta)
 				chords := runeChords(c)
 				requireNoCollapse(t, c, p.file, p.mode, meta)
 				requireLoadsClean(t, c, p.file, meta)

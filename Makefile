@@ -134,14 +134,6 @@ RELEASE_FILES=$(wildcard release/*)
 	rune-agent-prod-dist-darwin-amd64 rune-agent-staging-dist-darwin-amd64 \
 	rune-agent-prod-dist-darwin-arm64 rune-agent-staging-dist-darwin-arm64 \
 	rune-agent-prod-dist-all rune-agent-staging-dist-all \
-	fuzzy-search fuzzy-search-pkg \
-	fuzzy-search-prod-dist fuzzy-search-staging-dist \
-	fuzzy-search-release-linux-amd64 fuzzy-search-release-linux-arm64 \
-	fuzzy-search-prod-dist-linux-amd64 fuzzy-search-staging-dist-linux-amd64 \
-	fuzzy-search-prod-dist-linux-arm64 fuzzy-search-staging-dist-linux-arm64 \
-	fuzzy-search-prod-dist-darwin-amd64 fuzzy-search-staging-dist-darwin-amd64 \
-	fuzzy-search-prod-dist-darwin-arm64 fuzzy-search-staging-dist-darwin-arm64 \
-	fuzzy-search-prod-dist-all fuzzy-search-staging-dist-all \
 	runectl-pkg runectl-sign runectl-dist-version-test \
 	runectl-prod-dist runectl-staging-dist \
 	runectl-prod-dist-linux-amd64 runectl-staging-dist-linux-amd64 \
@@ -184,7 +176,7 @@ RELEASE_FILES=$(wildcard release/*)
 # selected by the make target rather than by ~/.bluectl/config or
 # whatever bucket the user's local config happens to name.
 #
-# The host targets (rune-agent-{prod,staging}-dist, runectl-*, xsandbox-*, fuzzy-*)
+# The host targets (rune-agent-{prod,staging}-dist, runectl-*, xsandbox-*)
 # derive their os/arch from the host running make.
 BLUECTL_HOST_OS   := $(shell uname | awk '{print tolower($$0)}')
 BLUECTL_HOST_ARCH := $(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
@@ -317,7 +309,6 @@ lint:
 clean:
 	@rm -rf $(BIN) $(TARGET)
 	@$(MAKE) -C cmd/rune-agent clean
-	@$(MAKE) -C cmd/extension_fuzzy_search clean
 	@$(MAKE) -C cmd/runectl clean
 	@$(MAKE) -C cmd/xsandbox clean
 	@$(MAKE) -C cmd/rune clean
@@ -610,54 +601,12 @@ rune-agent-staging-dist-darwin-arm64: clean
 # Each target cleans first, so they run as separate makes one after another: as
 # prerequisites they would share a single clean and run at once under -j.
 rune-agent-prod-dist-all rune-agent-staging-dist-all \
-fuzzy-search-prod-dist-all fuzzy-search-staging-dist-all \
 runectl-prod-dist-all runectl-staging-dist-all \
 xsandbox-prod-dist-all xsandbox-staging-dist-all:
 	@$(MAKE) $(@:%-all=%)-linux-amd64
 	@$(MAKE) $(@:%-all=%)-linux-arm64
 	@$(MAKE) $(@:%-all=%)-darwin-amd64
 	@$(MAKE) $(@:%-all=%)-darwin-arm64
-
-fuzzy-search: $(BIN)/extension_fuzzy_search
-
-fuzzy-search-pkg:
-	@$(MAKE) -C cmd/extension_fuzzy_search pkg
-
-fuzzy-search-prod-dist: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,prod,$(BLUECTL_HOST_OS)-$(BLUECTL_HOST_ARCH)) $(MAKE) -C cmd/extension_fuzzy_search dist
-
-fuzzy-search-staging-dist: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,staging,$(BLUECTL_HOST_OS)-$(BLUECTL_HOST_ARCH)) $(MAKE) -C cmd/extension_fuzzy_search dist
-
-fuzzy-search-release-linux-amd64:
-	@$(MAKE) -C cmd/extension_fuzzy_search release-linux-amd64
-
-fuzzy-search-release-linux-arm64:
-	@$(MAKE) -C cmd/extension_fuzzy_search release-linux-arm64
-
-fuzzy-search-prod-dist-linux-amd64: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,prod,linux-amd64) $(MAKE) -C cmd/extension_fuzzy_search dist-linux-amd64
-
-fuzzy-search-staging-dist-linux-amd64: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,staging,linux-amd64) $(MAKE) -C cmd/extension_fuzzy_search dist-linux-amd64
-
-fuzzy-search-prod-dist-linux-arm64: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,prod,linux-arm64) $(MAKE) -C cmd/extension_fuzzy_search dist-linux-arm64
-
-fuzzy-search-staging-dist-linux-arm64: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,staging,linux-arm64) $(MAKE) -C cmd/extension_fuzzy_search dist-linux-arm64
-
-fuzzy-search-prod-dist-darwin-amd64: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,prod,darwin-amd64) $(MAKE) -C cmd/extension_fuzzy_search dist-darwin-amd64
-
-fuzzy-search-staging-dist-darwin-amd64: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,staging,darwin-amd64) $(MAKE) -C cmd/extension_fuzzy_search dist-darwin-amd64
-
-fuzzy-search-prod-dist-darwin-arm64: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,prod,darwin-arm64) $(MAKE) -C cmd/extension_fuzzy_search dist-darwin-arm64
-
-fuzzy-search-staging-dist-darwin-arm64: clean
-	@BLUECTL_CONFIG_DIR=$(call BLUECTL_CONFIG,staging,darwin-arm64) $(MAKE) -C cmd/extension_fuzzy_search dist-darwin-arm64
 
 runectl-pkg:
 	@$(MAKE) -C cmd/runectl pkg

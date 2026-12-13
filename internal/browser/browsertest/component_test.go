@@ -38,6 +38,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 
 	"unstable.build/rune/internal/browser"
@@ -1023,7 +1024,7 @@ func TestComponentKeepsFrameImagesAtFocusedCorners(t *testing.T) {
 			cfg.TabBarOffset = tcase.tabOffset
 			cfg.WindowManagerConfig.FrameCharSet.Graphics = graphics
 			cfg.WindowManagerConfig.FocusFrameCharSet.Graphics = graphics
-			cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			loaded := make(frameImageInterrupter, 1)
 			cfg.Interrupter = loaded
 			c := browser.NewComponent(cfg)
@@ -1669,7 +1670,7 @@ func TestComponentPromptButtonImages(t *testing.T) {
 			loaded := make(frameImageInterrupter, 1)
 			cfg.Interrupter = loaded
 			if tcase.storage {
-				cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+				cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			}
 			c := browser.NewComponent(cfg)
 			defer func() { assert.NoError(t, c.Close()) }()
@@ -2142,7 +2143,7 @@ func TestComponentRestyle(t *testing.T) {
 
 	cfg := browser.DefaultConfig()
 	cfg.Wallpaper = wallpaper("BART")
-	cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	cfg.Interrupter = make(frameImageInterrupter, 1)
 	c := browser.NewComponent(cfg)
 	defer func() { assert.NoError(t, c.Close()) }()

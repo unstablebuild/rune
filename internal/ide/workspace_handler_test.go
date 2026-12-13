@@ -28,9 +28,11 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -39,6 +41,7 @@ import (
 	"syscall"
 	"time"
 
+	"net/http/httptest"
 	_ "net/http/pprof"
 	"sync"
 	"testing"
@@ -77,9 +80,11 @@ import (
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
 	"unstable.build/rune/internal/component/fileexplorer/fileexplorertest"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/component/shader"
+	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
@@ -1403,6 +1408,123 @@ func TestTabStatusNotifications(t *testing.T) {
 	require.NoError(t, m.Close())
 }
 
+func TestWindowTitle(t *testing.T) {
+	tests := []struct {
+		name    string
+		uri     string
+		tabname string
+		want    string
+	}{
+		{name: "a local workspace is titled after its folder",
+			uri: "file:///home/me/src/api", want: "api"},
+		{name: "a folder keeps its spaces",
+			uri: "file:///home/me/My Projects", want: "My Projects"},
+		{name: "a trailing separator is not part of the folder",
+			uri: "file:///home/me/src/api/", want: "api"},
+		{name: "a remote workspace is titled after its folder",
+			uri: "ssh://me@build.example/srv/api", want: "api"},
+		{name: "the name of the workspace wins over its folder",
+			uri: "file:///home/me/src/api", tabname: "billing", want: "billing"},
+		{name: "a local root has no folder to be titled after",
+			uri: "file:///", want: "/"},
+		{name: "nor has the root of another scheme",
+			uri: "docs:///", want: "docs:///"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			uri, err := workspaceapi.ParseURI(tc.uri)
+			require.NoError(t, err)
+			h := &workspaceManagerHandler{userHome: "/home/me"}
+			h.workspaces[h.focus] = &workspaceHandler{uri: uri, tabname: tc.tabname}
+			assert.Equal(t, tc.want, h.windowTitle())
+		})
+	}
+
+	t.Run("no workspace has no title", func(t *testing.T) {
+		assert.Empty(t, new(workspaceManagerHandler).windowTitle())
+	})
+}
+
+func TestMakeWorkspaceTabName(t *testing.T) {
+	tests := []struct {
+		name    string
+		uri     string
+		tabname string
+		want    string
+	}{
+		{name: "a local workspace shortens the home directory",
+			uri: "file:///home/me/src/api", want: "~/src/api"},
+		{name: "a tailscale workspace elides the directories above its folder",
+			uri: "tailscale://ub-linux/home/me/src/blue", want: "tailscale://ub-linux/.../blue"},
+		{name: "a rune workspace elides the directories above its folder",
+			uri: "rune://laptop/home/me/src/blue", want: "rune://laptop/.../blue"},
+		{name: "an ssh workspace drops its user but keeps its port",
+			uri: "ssh://me@build.example:2222/srv/www/api", want: "ssh://build.example:2222/.../api"},
+		{name: "a trailing separator is not part of the folder",
+			uri: "ssh://build/home/me/api/", want: "ssh://build/.../api"},
+		{name: "a single directory above the folder is not elided",
+			uri: "ssh://build/srv/api", want: "ssh://build/srv/api"},
+		{name: "a folder at the root is named in full",
+			uri: "ssh://build/srv", want: "ssh://build/srv"},
+		{name: "a remote root is named in full",
+			uri: "ssh://me@build/", want: "ssh://build/"},
+		{name: "a remote workspace without a path is named after its host",
+			uri: "rune://laptop", want: "rune://laptop/"},
+		{name: "other schemes are named in full",
+			uri: "memory:///named/workspace/here", want: "memory:///named/workspace/here"},
+		{name: "the name of the workspace wins over its path",
+			uri: "ssh://build/home/me/api", tabname: "billing", want: "billing"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			uri, err := workspaceapi.ParseURI(tc.uri)
+			require.NoError(t, err)
+			h := &workspaceManagerHandler{userHome: "/home/me", workspaceBarKind: workspaceBarKindPaths}
+			w := &workspaceHandler{uri: uri, tabname: tc.tabname}
+			assert.Equal(t, tc.want, h.makeWorkspaceTabName(0, w))
+		})
+	}
+}
+
+func TestWindowTitleHook(t *testing.T) {
+	m, other := newActivityTestManager(t, defaultConfigWithWrap(false))
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var titles []string
+	m.windowTitleHook = func(title string) { titles = append(titles, title) }
+	last := func() string {
+		t.Helper()
+		require.NotEmpty(t, titles)
+		return titles[len(titles)-1]
+	}
+	focused := m.focus
+	folder := func(slot int) string { return path.Base(m.workspaces[slot].uri.Path()) }
+	focusedFolder, otherFolder := folder(focused), folder(other)
+	require.NotEqual(t, focusedFolder, otherFolder)
+
+	m.Resize(30, 9)
+	assert.Equal(t, focusedFolder, last(), "the focused workspace titles the window")
+
+	require.True(t, m.switchToWorkspace(other))
+	assert.Equal(t, otherFolder, last(), "the title follows the focus")
+
+	require.NoError(t, m.commandRenameWorkspace("billing"))
+	assert.Equal(t, "billing", last(), "and the name of the workspace")
+
+	m.workspaceBarKind = workspaceBarKindNumbers
+	m.Resize(30, 9)
+	assert.Equal(t, "billing", last(), "whatever the workspace bar shows")
+
+	_, _, err := m.closeWorkspace()
+	require.NoError(t, err)
+	assert.Empty(t, last(), "the slot a closed workspace leaves empty has no title")
+
+	require.True(t, m.switchToWorkspace(focused))
+	assert.Equal(t, focusedFolder, last())
+}
+
 func TestWorkspaceBarStatusProgress(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
@@ -2658,6 +2780,14 @@ func (a statusTestACP) NewSession(context.Context, acpapi.NewSessionRequest) (ac
 	return nil, acpapi.ErrExists
 }
 
+func (a statusTestACP) ListSessions(context.Context, string) (sdkiterator.Iterator[acp.SessionInfo], error) {
+	return sdkiterator.Empty[acp.SessionInfo](), nil
+}
+
+func (a statusTestACP) LoadSession(context.Context, string, string, acp.SessionId) (acpapi.Session, error) {
+	return nil, acpapi.ErrNotFound
+}
+
 func (a statusTestACP) Sessions(context.Context) sdkiterator.Iterator[acpapi.SessionInfo] {
 	return sdkiterator.FromSlice([]acpapi.SessionInfo{a.s.Info()})
 }
@@ -3169,6 +3299,8 @@ func (p *statusTestProgram) Close() error {
 }
 
 func TestWorkspaceBarActiveTabAnimationConfig(t *testing.T) {
+	reveal, err := filepath.Abs("testdata/animation_reveal.kage")
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name       string
 		animations map[string]any
@@ -3183,6 +3315,12 @@ func TestWorkspaceBarActiveTabAnimationConfig(t *testing.T) {
 		name: "content disabled",
 		animations: map[string]any{
 			"active_content_tab": false,
+		},
+		running: true,
+	}, {
+		name: "workspace program without a cell effect",
+		animations: map[string]any{
+			"active_workspace_tab": map[string]any{"shader": reveal, "fallback": false},
 		},
 		running: true,
 	}} {
@@ -9753,7 +9891,7 @@ func TestOpeningWorkspacesFocusesTheLastOpened(t *testing.T) {
 			t.Cleanup(gate.open)
 
 			var bootSlot int
-			var loading *shader.Component
+			var loading animation
 			m.locked(func() {
 				m.Resize(80, 24)
 				bootSlot = m.focus
@@ -9777,7 +9915,7 @@ func TestOpeningWorkspacesFocusesTheLastOpened(t *testing.T) {
 				return ok
 			}, 10*time.Second, 10*time.Millisecond)
 
-			var transition *shader.Component
+			var transition animation
 			m.locked(func() {
 				transition = m.shaderRunner.shader
 				if tc.holdFirst {
@@ -14019,8 +14157,8 @@ func TestLoadHUD(t *testing.T) {
 		writeHUDTestPNG(t, imgPath, color.White)
 		i, _ := newHUDTestIDE(t, "", configPath)
 		pixel := func(hud *HUD) color.Color {
-			require.Contains(t, hud.images, uri)
-			return color.NRGBAModel.Convert(hud.images[uri].At(0, 0))
+			require.Contains(t, hud.images.Images, uri)
+			return color.NRGBAModel.Convert(hud.images.Images[uri].Image.At(0, 0))
 		}
 
 		first, err := i.LoadHUD(ctx, nil)
@@ -14038,7 +14176,9 @@ func TestLoadHUD(t *testing.T) {
 		require.NoError(t, os.Remove(imgPath))
 		missing, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
-		assert.NotContains(t, missing.images, uri)
+		assert.NotContains(t, missing.images.Images, uri)
+		assert.Contains(t, missing.images.Specs, imageuri.Spec{URI: uri, TTL: template.DefaultImageTTL},
+			"installing it drops the image that did not load")
 	})
 
 	t.Run("status bar images are read again", func(t *testing.T) {
@@ -14053,15 +14193,14 @@ func TestLoadHUD(t *testing.T) {
 		writeHUDTestPNG(t, imgPath, color.White)
 		i, _ := newHUDTestIDE(t, "", configPath)
 		pixel := func(hud *HUD) color.Color {
-			require.Contains(t, hud.statusBarImages, uri)
-			return color.NRGBAModel.Convert(hud.statusBarImages[uri].At(0, 0))
+			require.Contains(t, hud.images.Images, uri)
+			return color.NRGBAModel.Convert(hud.images.Images[uri].Image.At(0, 0))
 		}
 
 		first, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Empty(t, first.configErrs)
 		assert.Equal(t, color.NRGBAModel.Convert(color.White), pixel(first))
-		assert.NotContains(t, first.images, uri, "status bar images are cached apart")
 
 		red := color.NRGBA{R: 255, A: 255}
 		writeHUDTestPNG(t, imgPath, red)
@@ -14072,7 +14211,7 @@ func TestLoadHUD(t *testing.T) {
 		require.NoError(t, os.Remove(imgPath))
 		missing, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
-		assert.NotContains(t, missing.statusBarImages, uri)
+		assert.NotContains(t, missing.images.Images, uri)
 	})
 
 	t.Run("the images read are reported", func(t *testing.T) {
@@ -14698,6 +14837,132 @@ func TestNotificationGraphicsIntegration(t *testing.T) {
 │1 1  2 2                              │
 └─────━━━──────────────────────────────┘`, draw(),
 		"a notification posted afterwards draws the reloaded images")
+}
+
+// frameImageConfig returns the test config whose window frames draw uri
+// at their top left corner.
+func frameImageConfig(uri string) ideConfig {
+	cfg := defaultConfigWithWrap(false)
+	wm := cfg.cfg["browser"].(map[string]any)["window_manager"].(map[string]any)
+	wm["frame_charset"] = map[string]any{"graphics": map[string]any{"topleft": uri}}
+	return cfg
+}
+
+// drawFirstFrame draws m once at width by height and returns what it drew.
+func drawFirstFrame(t *testing.T, m *testWorkspaceManagerHandler, width, height int) *imageRecorder {
+	t.Helper()
+	h := newSafeHandler(m)
+	h.Resize(width, height)
+	w := &imageRecorder{Writer: term.NewStringWriter(width, height)}
+	h.Draw(w)
+	return w
+}
+
+func TestWorkspaceOpenedAfterAReloadDrawsItsHUDImagesOnItsFirstFrame(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	frame := filepath.Join(dir, "frame.png")
+	gray := color.Gray{Y: 128}
+	writeHUDTestPNG(t, frame, gray)
+	m := newTestWorkspaceManagerHandlerWithDir(t, defaultConfigWithWrap(false), dir,
+		nopShutdownShaderConfig())
+	t.Cleanup(func() { _ = m.Close() })
+	reloaded := frameImageConfig("file://" + frame)
+	m.reloadConfig = func() (ideConfig, error) {
+		ret := reloaded
+		ret.errors = map[string]error{}
+		return ret, nil
+	}
+	hud, err := m.loadHUD(context.Background(), nil)
+	require.NoError(t, err)
+	m.locked(func() { m.applyHUD(hud) })
+	// Only the image the reload read can draw from here on.
+	require.NoError(t, os.Remove(frame))
+
+	wsURI, err := workspaceapi.ParseURI("file://" + dir)
+	require.NoError(t, err)
+	require.NoError(t, m.addOrCreateWorkspace(wsURI))
+	m.waitForWorkspace(t, wsURI)
+	assert.True(t, drawFirstFrame(t, m, 40, 8).drew(gray),
+		"the workspace draws the reloaded frame image on its first frame")
+}
+
+func TestWorkspaceBuildWaitsForItsHUDImages(t *testing.T) {
+	gray := color.Gray{Y: 128}
+	spritePath := filepath.Join(t.TempDir(), "frame.png")
+	writeHUDTestPNG(t, spritePath, gray)
+	sprite, err := os.ReadFile(spritePath)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		// arrives reports whether the image is served once the build
+		// waits for it.
+		arrives  bool
+		wantDrew bool
+	}{
+		{name: "installs once the images land", timeout: time.Minute, arrives: true, wantDrew: true},
+		{name: "installs at the timeout without them", timeout: 100 * time.Millisecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gate := make(chan struct{})
+			var release sync.Once
+			open := func() { release.Do(func() { close(gate) }) }
+			requested := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case requested <- struct{}{}:
+				default:
+				}
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "image/png")
+				_, _ = w.Write(sprite)
+			}))
+			t.Cleanup(srv.Close)
+			// Before srv.Close, which waits for the request in flight.
+			t.Cleanup(open)
+
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			m := newTestWorkspaceManagerHandlerWithDir(t, defaultConfigWithWrap(false), dir,
+				nopShutdownShaderConfig())
+			t.Cleanup(func() { _ = m.Close() })
+			m.workspaceImagesTimeout = tt.timeout
+			withImage := frameImageConfig(srv.URL + "/frame.png")
+			m.reloadConfig = func() (ideConfig, error) {
+				ret := withImage
+				ret.errors = map[string]error{}
+				return ret, nil
+			}
+
+			wsURI, err := workspaceapi.ParseURI("file://" + dir)
+			require.NoError(t, err)
+			require.NoError(t, m.addOrCreateWorkspace(wsURI))
+			select {
+			case <-requested:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the build did not fetch its HUD images")
+			}
+			if tt.arrives {
+				time.Sleep(200 * time.Millisecond)
+				m.mu.Lock()
+				_, installed := m.findInstalledSlot(wsURI)
+				pending := m.isPending(wsURI)
+				m.mu.Unlock()
+				assert.False(t, installed, "the workspace waits for its images")
+				assert.True(t, pending, "the loading animation keeps playing")
+				open()
+			}
+			m.waitForWorkspace(t, wsURI)
+			assert.Equal(t, tt.wantDrew, drawFirstFrame(t, m, 40, 8).drew(gray))
+		})
+	}
 }
 
 // hudTestStyle is the HUD style of a config whose window frames start with

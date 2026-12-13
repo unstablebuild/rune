@@ -153,6 +153,7 @@ defaults.
 | `string` | magenta | |
 | `escape` | default | |
 | `number` | red | |
+| `boolean` | red | |
 | `constant.builtin` | default | |
 | `comment` | blue | |
 | `tag` | cyan | |

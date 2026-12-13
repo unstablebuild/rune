@@ -45,6 +45,13 @@ GUI_FRAME_CHARSET = {
     "bottomright":      "🭿",
 }
 
+def quick_menu_button(icon, title, command):
+    return {
+        "title": title, "command": command,
+        "sprite": {state: "builtin://quickmenu/" + state + "/" + icon + ".png"
+                   for state in ["idle", "hover", "pressed"]},
+    }
+
 def merge(base, overrides):
     """Recursive dict merge; `overrides` values win at every level."""
     out = dict(base)
@@ -249,6 +256,34 @@ config = {
         # after the last search, e.g. "2m". Empty uses the built-in
         # default.
         "idle_timeout":        "",
+        # The fuzzy finders of `searchfile`, `searchtext` and `searchast`.
+        # `command` lists the candidates with a program instead of the
+        # built-in scan, e.g. `rg -l ""` for files; `history_key` recalls
+        # the previous searches; `algo` is fuzzy, contains or equal.
+        "file": {
+            "case_sensitive":     True,
+            "algo":               "fuzzy",
+            "history_key":        "<m-p>",
+            "history":            50000,
+            "element_attr":       attr(fg = "default", bg = "default", flags = ["dim"]),
+            "matched_text_attr":  attr(fg = "blue", bg = "default", flags = ["bold"]),
+            "count_attr":         attr(fg = "default", bg = "default"),
+            "focus_element_attr": attr(fg = "purple", bg = "default"),
+        },
+        "text": {
+            "case_sensitive":     True,
+            "algo":               "fuzzy",
+            "history_key":        "<m-\\\\>",
+            "history":            2000,
+            "element_attr":       attr(fg = "default", bg = "default", flags = ["dim"]),
+            "matched_text_attr":  attr(fg = "blue", bg = "default", flags = ["bold"]),
+            "count_attr":         attr(fg = "default", bg = "default"),
+            "focus_element_attr": attr(fg = "purple", bg = "default"),
+        },
+        "ast": {
+            "case_sensitive": True,
+            "algo":           "fuzzy",
+        },
     },
     "console": {
         "max_history": 2000,
@@ -454,46 +489,33 @@ config = {
         # Buttons of the quick menu, the vertical bar of buttons floating
         # over the right edge of the window. Order is top to bottom, and an
         # empty list removes the bar along with the column it reserves.
-        # Without sprites it is a bar of native buttons (macOS only; ignored
-        # elsewhere); with them Rune draws it, on every platform.
-        #   symbol  — SF Symbol name drawn as the native button image. Not
-        #             needed with a sprite.
         #   title   — hover tooltip.
         #   command — any Rune command line, as a space-separated string or
         #             a list of words. It also identifies the button, so it
         #             must be unique across the menu.
-        #   sprite  — the button's images, as file:// or http(s) URIs:
+        #   sprite  — the button's images, as builtin://quickmenu/, file:// or http(s) URIs:
         #             {"idle": uri, "hover": uri, "pressed": uri}. hover
-        #             defaults to idle and pressed to hover. Set it on every
-        #             button or on none.
+        #             defaults to idle and pressed to hover.
         "quick_menu": [
-            {"symbol": "command", "title": "Command Prompt", "command": "echo {prompt}"},
-            {"symbol": "plus", "title": "Open Project", "command": "workspaceopen"},
-            {"symbol": "sidebar.left", "title": "File Explorer", "command": "fexplorer"},
-            {"symbol": "apple.terminal", "title": "New Terminal", "command": "terminalnewtab"},
-            {"symbol": "rectangle.lefthalf.filled", "title": "Split Left",
-             "command": "windownew left"},
-            {"symbol": "rectangle.righthalf.filled", "title": "Split Right",
-             "command": "windownew right"},
-            {"symbol": "rectangle.tophalf.filled", "title": "Split Up",
-             "command": "windownew up"},
-            {"symbol": "rectangle.bottomhalf.filled", "title": "Split Down",
-             "command": "windownew down"},
-            {"symbol": "arrow.up.left.and.arrow.down.right", "title": "Toggle Maximize",
-             "command": "windowtogglemaximize"},
-            {"symbol": "arrow.triangle.branch", "title": "New Worktree",
-             "command": "echo {prompt}worktreenew<space>"},
-            {"symbol": "sparkles", "title": "Agent", "command": "agent"},
-            {"symbol": "document.viewfinder", "title": "Find File", "command": "searchfile"},
-            {"symbol": "text.viewfinder", "title": "Find in Files", "command": "searchtext"},
-            {"symbol": "ellipsis.curlybraces", "title": "Find Definition",
-                "command": "echo {prompt}lsp<space>definition<space>"},
-            {"symbol": "bolt", "title": "Console", "command": "console help"},
-            {"symbol": "gearshape", "title": "Settings", "command": "config"},
-            {"symbol": "questionmark.circle", "title": "Rune Help", "command": "help"},
+            quick_menu_button("command", "Command Prompt", "echo {prompt}"),
+            quick_menu_button("project", "Open Project", "workspaceopen"),
+            quick_menu_button("explorer", "File Explorer", "fexplorer"),
+            quick_menu_button("terminal", "New Terminal", "terminalnewtab"),
+            quick_menu_button("split-left", "Split Left", "windownew left"),
+            quick_menu_button("split-right", "Split Right", "windownew right"),
+            quick_menu_button("split-up", "Split Up", "windownew up"),
+            quick_menu_button("split-down", "Split Down", "windownew down"),
+            quick_menu_button("maximize", "Toggle Maximize", "windowtogglemaximize"),
+            quick_menu_button("worktree", "New Worktree", "echo {prompt}worktreenew<space>"),
+            quick_menu_button("agent", "Agent", "agent"),
+            quick_menu_button("find-file", "Find File", "searchfile"),
+            quick_menu_button("find-text", "Find in Files", "searchtext"),
+            quick_menu_button("definition", "Find Definition", "echo {prompt}lsp<space>definition<space>"),
+            quick_menu_button("console", "Console", "console help"),
+            quick_menu_button("settings", "Settings", "config"),
+            quick_menu_button("help", "Rune Help", "help"),
         ],
-        # The sounds the quick menu plays when Rune draws it, that is with
-        # sprites: "hover" when the pointer moves onto a button and "click"
+        # The sounds the quick menu plays: "hover" when the pointer moves onto a button and "click"
         # when one is clicked. Each is a name from `sounds`, or "" for none.
         "quick_menu_sounds": {
             "hover": "",
@@ -684,6 +706,7 @@ config = {
             "string":               attr(fg = "magenta"),
             "escape":               attr(fg = "default"),
             "number":               attr(fg = "red"),
+            "boolean":              attr(fg = "red"),
             "constant.builtin":     attr(fg = "default"),
             "comment":              attr(fg = "blue"),
             "tag":                  attr(fg = "cyan"),
@@ -1675,25 +1698,20 @@ if tui:
             },
             "status_bar": {"background_attr": attr(bg = "gray")},
         },
-        "extensions": {
-            "fuzzy_search": {
-                "path": "extension_fuzzy_search",
-                "config": {
-                    "file": {
-                        "history_key":         "<c-p>",
-                        "element_attr":        attr(fg = "default", bg = "#1e1e1e"),
-                        "matched_text_attr":   attr(fg = "#D34728", bg = "#1e1e1e", flags = ["bold"]),
-                        "count_attr":          attr(fg = "default", bg = "#1e1e1e"),
-                        "focus_element_attr":  attr(fg = "#c6c6c6", bg = "#1e1e1e", flags = ["bold"]),
-                    },
-                    "line": {
-                        "history_key":         "<c-\\\\>",
-                        "element_attr":        attr(fg = "default", bg = "#1e1e1e"),
-                        "matched_text_attr":   attr(fg = "#D34728", bg = "#1e1e1e", flags = ["bold", "italic"]),
-                        "count_attr":          attr(fg = "default", bg = "#1e1e1e"),
-                        "focus_element_attr":  attr(fg = "#c6c6c6", bg = "#1e1e1e", flags = ["bold"]),
-                    },
-                },
+        "search": {
+            "file": {
+                "history_key":         "<c-p>",
+                "element_attr":        attr(fg = "default", bg = "#1e1e1e"),
+                "matched_text_attr":   attr(fg = "#D34728", bg = "#1e1e1e", flags = ["bold"]),
+                "count_attr":          attr(fg = "default", bg = "#1e1e1e"),
+                "focus_element_attr":  attr(fg = "#c6c6c6", bg = "#1e1e1e", flags = ["bold"]),
+            },
+            "text": {
+                "history_key":         "<c-\\\\>",
+                "element_attr":        attr(fg = "default", bg = "#1e1e1e"),
+                "matched_text_attr":   attr(fg = "#D34728", bg = "#1e1e1e", flags = ["bold", "italic"]),
+                "count_attr":          attr(fg = "default", bg = "#1e1e1e"),
+                "focus_element_attr":  attr(fg = "#c6c6c6", bg = "#1e1e1e", flags = ["bold"]),
             },
         },
         "command": {

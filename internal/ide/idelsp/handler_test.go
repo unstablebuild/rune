@@ -39,6 +39,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/text"
 )
 
@@ -1287,6 +1288,57 @@ func TestCallbackHandler_WaitFileProcessed(t *testing.T) {
 		err := h.WaitFileProcessed(ctx, uri)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Less(t, time.Since(start), 500*time.Millisecond)
+	})
+
+	t.Run("released wait observes the published diagnostics", func(t *testing.T) {
+		t.Parallel()
+		uri := "file:///tmp/test.go"
+		diag := semanticapi.Diagnostic{
+			Severity: semanticapi.DiagnosticSeverityError,
+			Message:  "undefined: x",
+		}
+		modes := []struct {
+			name    string
+			change  func(h *CallbackHandler)
+			version int32
+		}{
+			{
+				name:    "versioned edit",
+				change:  func(h *CallbackHandler) { h.FileDidChange(uri, 2, true, false) },
+				version: 2,
+			},
+			{
+				name:   "unversioned out-of-band change",
+				change: func(h *CallbackHandler) { h.FileDidChange(uri, 0, false, true) },
+			},
+		}
+		for _, mode := range modes {
+			t.Run(mode.name, func(t *testing.T) {
+				t.Parallel()
+				// The race between the release and the cache write is
+				// narrow, so it is attempted many times; the publish
+				// runs on its own goroutine so the wait is usually
+				// armed first.
+				for i := range 200 {
+					h := newHandler()
+					mode.change(h)
+					published := make(chan struct{})
+					go debug.CapturePanicReport(func() {
+						defer close(published)
+						assert.NoError(t, h.PublishDiagnostics(t.Context(), semanticapi.PublishDiagnosticsParams{
+							URI:         uri,
+							Version:     mode.version,
+							Diagnostics: []semanticapi.Diagnostic{diag},
+						}))
+					})
+					require.NoError(t, h.WaitFileProcessed(t.Context(), uri))
+					got := h.PublishedDiagnostics(uri)
+					<-published
+					require.Equal(t, []semanticapi.Diagnostic{diag}, got,
+						"attempt %d: wait released before its diagnostics were cached", i)
+				}
+			})
+		}
 	})
 
 	t.Run("InvalidateAllPending blocks wait for unrelated URI until next publish", func(t *testing.T) {

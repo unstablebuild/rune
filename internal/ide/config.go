@@ -18,6 +18,7 @@ package ide
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"errors"
@@ -35,7 +36,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -141,38 +141,24 @@ const (
 	maxQuickMenuButtons = 24
 )
 
-// quickMenuSymbolRe is the SF Symbol name grammar. It also excludes the
-// control bytes that would truncate the name at the native bridge's
-// C string boundary.
-var quickMenuSymbolRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-
-// QuickMenuButton is one button of the quick menu and the Rune command
-// it runs. Symbol is the SF Symbol name the native bar draws. A Sprite
-// has Rune draw the bar instead; either every button has one or none
-// does, and Symbol is empty when it was left out for one.
+// QuickMenuButton binds a sprite to a command. Title defaults to the command line.
 type QuickMenuButton struct {
-	Symbol  string
 	Title   string
 	Command []string
 	Sprite  QuickMenuSprite
 }
 
 // QuickMenuSprite is the image URIs a quick menu button shows while
-// idle, under the pointer and pressed. Either all are set or none is.
+// idle, under the pointer and pressed. Hover defaults to Idle, and Pressed to Hover.
 type QuickMenuSprite struct {
 	Idle, Hover, Pressed string
 }
 
-// HasSprite reports whether Rune draws the button rather than the
-// native bar.
-func (b QuickMenuButton) HasSprite() bool { return b.Sprite.Idle != "" }
-
-// ID identifies the button to the native bar and keys the key-binding
-// lookup that renders its accelerator.
+// ID is the command line used for duplicate detection and key-binding lookup.
 func (b QuickMenuButton) ID() string { return strings.Join(b.Command, " ") }
 
 // QuickMenuButtons decodes cfg's `gui.quick_menu` list into the buttons
-// of the native quick menu, top to bottom. Malformed entries are
+// of the quick menu, top to bottom. Malformed entries are
 // dropped; validateQuickMenu reports them at load time.
 func QuickMenuButtons(cfg config.Config) []QuickMenuButton {
 	guiCfg, err := cfg.GetConfig(keyGUI)
@@ -217,7 +203,6 @@ func parseQuickMenuButtons(
 		entries = entries[:maxQuickMenuButtons]
 	}
 	ret := make([]QuickMenuButton, 0, len(entries))
-	paths := make([]string, 0, len(entries))
 	seen := make(map[string]bool, len(entries))
 	for i, entry := range entries {
 		path := fmt.Sprintf("%s.%s[%d]", keyGUI, keyQuickMenu, i)
@@ -235,23 +220,8 @@ func parseQuickMenuButtons(
 		}
 		seen[button.ID()] = true
 		ret = append(ret, *button)
-		paths = append(paths, path)
 	}
-	if !slices.ContainsFunc(ret, QuickMenuButton.HasSprite) {
-		return ret
-	}
-	// The Rune-drawn bar has no SF Symbols to fall back on, so a button
-	// without a sprite could not be drawn at all.
-	kept := ret[:0]
-	for i, button := range ret {
-		if button.HasSprite() {
-			kept = append(kept, button)
-			continue
-		}
-		errs[paths[i]+".sprite"] = errors.New("required because other " +
-			"buttons set one: set a sprite on every button or on none")
-	}
-	return kept
+	return ret
 }
 
 // parseQuickMenuButton returns a nil button when a field-level error was
@@ -262,8 +232,7 @@ func parseQuickMenuButton(
 ) (*QuickMenuButton, error) {
 	m, ok := entry.(map[string]any)
 	if !ok {
-		return nil, errors.New("expected a dict with 'symbol', " +
-			"'title', 'command' and 'sprite' keys")
+		return nil, errors.New("expected a dict with 'command' and 'sprite' keys and an optional 'title'")
 	}
 	for key := range m {
 		switch key {
@@ -273,24 +242,13 @@ func parseQuickMenuButton(
 		}
 	}
 
-	var sprite QuickMenuSprite
-	if raw, ok := m["sprite"]; ok {
-		if sprite, ok = parseQuickMenuSprite(raw, path+".sprite", errs); !ok {
-			return nil, nil
-		}
-	}
-
-	raw, hasSymbol := m["symbol"]
-	symbol, ok := raw.(string)
-	switch {
-	case !hasSymbol && sprite.Idle != "":
-	case !ok:
-		errs[path+".symbol"] = errors.New("must be an SF Symbol name, " +
-			"required unless 'sprite' is set")
+	raw, ok := m["sprite"]
+	if !ok {
+		errs[path+".sprite"] = errors.New("set sprite.idle to an image URI; symbol alone is not supported")
 		return nil, nil
-	case !quickMenuSymbolRe.MatchString(symbol):
-		errs[path+".symbol"] = fmt.Errorf(
-			"%q is not a valid SF Symbol name", symbol)
+	}
+	sprite, ok := parseQuickMenuSprite(raw, path+".sprite", errs)
+	if !ok {
 		return nil, nil
 	}
 
@@ -310,22 +268,35 @@ func parseQuickMenuButton(
 	}
 
 	return &QuickMenuButton{
-		Symbol: symbol, Title: title, Command: cmdAndArgs, Sprite: sprite,
+		Title: title, Command: cmdAndArgs, Sprite: sprite,
 	}, nil
 }
 
-// parseQuickMenuSprite records every error under path and reports
-// whether there were none.
+// parseQuickMenuSprite reads the sprite raw: an image URI, which is that
+// of the idle state unless it names a shader, which draws every state,
+// or a table with the URIs of the idle, hover and pressed states, and a
+// shader that draws those it leaves out, and uniforms, as a graphics
+// table has (see tconfig.GetGraphics). Every shader of a state is told
+// that state. It records every error under path and reports whether
+// there were none.
 func parseQuickMenuSprite(
 	raw any, path string, errs map[string]error,
 ) (QuickMenuSprite, bool) {
+	if uri, isString := raw.(string); isString {
+		key := "idle"
+		if imageuri.IsShaderURI(imageuri.Resource(uri)) {
+			key = tconfig.ShaderKey
+		}
+		raw = map[string]any{key: uri}
+	}
 	m, ok := raw.(map[string]any)
 	if !ok {
-		errs[path] = errors.New("expected a dict with 'idle', 'hover' " +
-			"and 'pressed' image URIs")
+		errs[path] = errors.New("expected an image URI, or a dict with 'idle', 'hover', " +
+			"'pressed' and 'shader' image URIs and 'uniforms'")
 		return QuickMenuSprite{}, false
 	}
 	var sprite QuickMenuSprite
+	var shader string
 	ok = true
 	for _, key := range slices.Sorted(maps.Keys(m)) {
 		var slot *string
@@ -336,6 +307,10 @@ func parseQuickMenuSprite(
 			slot = &sprite.Hover
 		case "pressed":
 			slot = &sprite.Pressed
+		case tconfig.ShaderKey:
+			slot = &shader
+		case "uniforms":
+			continue
 		default:
 			errs[path] = fmt.Errorf("unknown key %q", key)
 			ok = false
@@ -352,13 +327,39 @@ func parseQuickMenuSprite(
 			ok = false
 			continue
 		}
+		if slot == &shader && !imageuri.IsShaderURI(imageuri.Resource(uri)) {
+			errs[path+"."+key] = errors.New("expected the URI of a .kage shader")
+			ok = false
+			continue
+		}
 		*slot = uri
+	}
+	uniforms, err := tconfig.GetUniforms(config.MapConfig(m), "")
+	if err != nil {
+		errs[path] = errors.Join(errs[path], err)
+		ok = false
 	}
 	if !ok {
 		return QuickMenuSprite{}, false
 	}
+	for _, s := range []struct {
+		key   string
+		uri   *string
+		state imageuri.State
+	}{
+		{"idle", &sprite.Idle, 0},
+		{"hover", &sprite.Hover, imageuri.StateHovered},
+		{"pressed", &sprite.Pressed, imageuri.StateHovered | imageuri.StatePressed},
+	} {
+		if _, set := m[s.key]; !set {
+			*s.uri = shader
+		}
+		if *s.uri != "" {
+			*s.uri = s.state.Apply(imageuri.WithUniforms(*s.uri, uniforms))
+		}
+	}
 	if sprite.Idle == "" {
-		errs[path+".idle"] = errors.New("required")
+		errs[path+".idle"] = errors.New("required, unless a shader draws it")
 		return QuickMenuSprite{}, false
 	}
 	if sprite.Hover == "" {
@@ -436,6 +437,9 @@ type ideConfig struct {
 	// and shared across workspaces. May be nil during validation paths
 	// or in tests that don't store anything.
 	storage storageapi.Service
+	// images holds the images of the HUD, shared across workspaces. Nil
+	// draws none, as in validation paths and tests that draw none.
+	images *imageuri.Cache
 	// goos overrides runtime.GOOS for the gui.meta_key options; see hostOS.
 	goos string
 }
@@ -1380,6 +1384,8 @@ func (c ideConfig) commandPromptShaderCfg() commandPromptShaderConfig {
 	if n, ok := c.animationsCommandPromptCycles(); ok {
 		out.cycles = n
 	}
+	out.kage, out.noRadar = c.animationsCommandPromptShader()
+	out.loop = c.animationsLoop("command_prompt")
 	return out
 }
 
@@ -1670,41 +1676,160 @@ func (c ideConfig) animationsDict(key string) (map[string]any, bool) {
 	return d, true
 }
 
-// animationsOpenWorkspaceShader returns the configured shader name
-// override for the open-workspace animation, if any. Records a soft
-// error under "animations.open_workspace.shader" when the value is
-// the wrong type or not a known shader name.
-func (c ideConfig) animationsOpenWorkspaceShader() (string, bool) {
+// The inputs that animations fill themselves, from imageSrc0, which their
+// images cannot set.
+const (
+	// loadingWorkspaceInputs is the screen.
+	loadingWorkspaceInputs = 1
+	// openWorkspaceInputs are the workspace and the screen it takes over.
+	openWorkspaceInputs = 2
+	// screensaverInputs is the screen.
+	screensaverInputs = 1
+	// activeTabInputs is the label of a tab.
+	activeTabInputs = 1
+	// commandPromptInputs is the command prompt.
+	commandPromptInputs = 1
+)
+
+// animationsOpenWorkspaceShader returns the shader that
+// animations.open_workspace sets, if any, which reads the workspace as
+// imageSrc0 and the screen it takes over as imageSrc1.
+func (c ideConfig) animationsOpenWorkspaceShader() (animationShaderSpec, bool) {
 	d, ok := c.animationsDict("open_workspace")
 	if !ok {
-		return "", false
+		return animationShaderSpec{}, false
 	}
-	v, ok := d["shader"]
-	if !ok {
-		return "", false
-	}
-	name, ok := v.(string)
-	if !ok {
-		c.errors["animations.open_workspace.shader"] = fmt.Errorf(
-			"expected string, got %T", v)
-		return "", false
-	}
-	if name == "" {
-		return "", false
-	}
-	if !slices.Contains(namedShaderNames(), name) {
-		c.errors["animations.open_workspace.shader"] = fmt.Errorf(
-			"unknown shader %q", name)
-		return "", false
-	}
-	return name, true
+	return c.animationShader(config.MapConfig(d), "animations.open_workspace", openWorkspaceInputs, namedShaderNames())
 }
 
-// animationsOpenWorkspaceDuration returns the configured duration
-// override for the open-workspace animation, if any. Accepts any Go
-// duration string. Records a soft error on type/parse failure.
-func (c ideConfig) animationsOpenWorkspaceDuration() (time.Duration, bool) {
-	d, ok := c.animationsDict("open_workspace")
+// animationsLoadingWorkspaceShader returns the shader that
+// animations.loading_workspace sets, if any, which reads the screen as
+// imageSrc0.
+func (c ideConfig) animationsLoadingWorkspaceShader() (animationShaderSpec, bool) {
+	d, ok := c.animationsDict("loading_workspace")
+	if !ok {
+		return animationShaderSpec{}, false
+	}
+	return c.animationShader(config.MapConfig(d), "animations.loading_workspace", loadingWorkspaceInputs, namedShaderNames())
+}
+
+// animationsCommandPromptShader returns the Kage program that
+// animations.command_prompt sets under shader, if any, which reads the
+// prompt as imageSrc0, and whether its fallback is false, for no radar.
+func (c ideConfig) animationsCommandPromptShader() (*kageAnimation, bool) {
+	d, ok := c.animationsDict("command_prompt")
+	if !ok {
+		return nil, false
+	}
+	spec, ok := c.animationShader(config.MapConfig(d), "animations.command_prompt", commandPromptInputs, nil)
+	if !ok {
+		return nil, false
+	}
+	return spec.kage, spec.noFallback
+}
+
+// animationShader reads the shader that the section of an animation at
+// errKey sets under shader, as animationShaderNamed reads it. It reports
+// false when the section sets none, or one that is invalid, which it
+// records.
+func (c ideConfig) animationShader(
+	section config.Config, errKey string, reserved int, cells []string,
+) (animationShaderSpec, bool) {
+	name, err := section.GetString("shader")
+	if err == config.ErrNotFound || err == nil && name == "" {
+		return animationShaderSpec{}, false
+	}
+	if err == nil {
+		var spec animationShaderSpec
+		if spec, err = c.animationShaderNamed(name, section, errKey, reserved, cells); err == nil {
+			return spec, true
+		}
+	} else if len(cells) == 0 {
+		err = errors.New("expected the path of a .kage file")
+	} else {
+		err = errors.New("expected a cell shader by name or the path of a .kage file")
+	}
+	c.errors[errKey+".shader"] = err
+	return animationShaderSpec{}, false
+}
+
+// animationShaderNamed returns the shader name names: one of cells, the
+// cell shaders the animation takes, or a .kage file, which reads the
+// images that the images of section, at errKey, set from
+// imageSrc<reserved> on, the inputs before being the animation's own,
+// takes the uniforms its uniforms set, and plays in the GUI alone, the
+// cell shader its fallback names, or none for false, playing in its place
+// elsewhere. It records the errors of those keys.
+func (c ideConfig) animationShaderNamed(
+	name string, section config.Config, errKey string, reserved int, cells []string,
+) (animationShaderSpec, error) {
+	path, isFile, err := wallpaperShaderFile(name)
+	if err != nil {
+		return animationShaderSpec{}, err
+	}
+	if !isFile {
+		if len(cells) == 0 {
+			return animationShaderSpec{}, fmt.Errorf("expected the path of a .kage file, got %q", name)
+		}
+		if !slices.Contains(cells, name) {
+			return animationShaderSpec{}, fmt.Errorf(
+				"unknown shader %q, expected one of %s or the path of a .kage file",
+				name, strings.Join(cells, ", "))
+		}
+		section.Iterate(func(key string, _ any) {
+			switch key {
+			case "uniforms", "images", "fallback":
+				c.errors[errKey+"."+key] = fmt.Errorf("only a .kage shader takes %s", key)
+			}
+		})
+		return animationShaderSpec{name: name}, nil
+	}
+	program, err := shaderProgramFile(path)
+	if err != nil {
+		return animationShaderSpec{}, err
+	}
+	uniforms := gshader.Uniforms{}
+	c.shaderUniforms(section, errKey, program, uniforms)
+	srcs, _ := c.shaderImages(section, errKey, program, reserved)
+	spec := animationShaderSpec{kage: &kageAnimation{
+		program:  program,
+		uniforms: uniforms,
+		images:   shaderResources(srcs[:], program, reserved),
+		onError:  c.shaderErrors(errKey),
+	}}
+	spec.fallback, spec.noFallback = c.animationFallback(section, errKey, cells)
+	return spec, nil
+}
+
+// animationFallback returns the cell shader, one of cells, that the
+// fallback of the section at errKey names, empty for the animation's own,
+// and whether it is false, for none. Without cells, the animation falls
+// back to its own or to none alone.
+func (c ideConfig) animationFallback(section config.Config, errKey string, cells []string) (string, bool) {
+	if on, err := section.GetBool("fallback"); err == nil {
+		return "", !on
+	}
+	name, err := section.GetString("fallback")
+	switch {
+	case err == config.ErrNotFound:
+	case len(cells) == 0:
+		c.errors[errKey+".fallback"] = errors.New("expected false, for no fallback")
+	case err != nil:
+		c.errors[errKey+".fallback"] = errors.New("expected a cell shader by name, or false for none")
+	case !slices.Contains(cells, name):
+		c.errors[errKey+".fallback"] = fmt.Errorf(
+			"unknown cell shader %q, expected one of %s", name, strings.Join(cells, ", "))
+	default:
+		return name, false
+	}
+	return "", false
+}
+
+// animationsDuration returns the duration that animations.<key> sets, if
+// any. Accepts any Go duration string. Records a soft error on type/parse
+// failure.
+func (c ideConfig) animationsDuration(key string) (time.Duration, bool) {
+	d, ok := c.animationsDict(key)
 	if !ok {
 		return 0, false
 	}
@@ -1714,13 +1839,13 @@ func (c ideConfig) animationsOpenWorkspaceDuration() (time.Duration, bool) {
 	}
 	s, ok := v.(string)
 	if !ok {
-		c.errors["animations.open_workspace.duration"] = fmt.Errorf(
+		c.errors["animations."+key+".duration"] = fmt.Errorf(
 			"expected duration string, got %T", v)
 		return 0, false
 	}
 	dur, err := time.ParseDuration(s)
 	if err != nil {
-		c.errors["animations.open_workspace.duration"] = err
+		c.errors["animations."+key+".duration"] = err
 		return 0, false
 	}
 	return dur, true
@@ -1728,11 +1853,12 @@ func (c ideConfig) animationsOpenWorkspaceDuration() (time.Duration, bool) {
 
 // screensaver returns the screensaver configured under
 // animations.screensaver, which has no shaders when it is disabled.
-// shaders is a list of names, or a single name standing for a list of
-// one. Shaders that are unknown or not strings are recorded as soft
-// errors and skipped, and an idle_timeout, duration, fps or time_shader
-// that is malformed, not positive or unknown is recorded and falls back
-// to its default.
+// shaders is a list of shaders, each a cell shader by name, the path of a
+// .kage file or a section with its shader as an animation takes it, or a
+// single one standing for a list of one. Shaders that are invalid are
+// recorded as soft errors and skipped, and an idle_timeout, duration, fps
+// or time_shader that is malformed, not positive or unknown is recorded
+// and falls back to its default.
 func (c ideConfig) screensaver() screensaverConfig {
 	ret := screensaverConfig{
 		idleTimeout: defaultScreensaverIdleTimeout,
@@ -1798,28 +1924,38 @@ func (c ideConfig) screensaver() screensaverConfig {
 		return ret
 	}
 	if err != nil {
-		name, serr := cfg.GetString("shaders")
-		if serr != nil {
-			c.errors[prefix+"shaders"] = fmt.Errorf("expected a shader name or a list of them: %w", err)
+		switch one := d["shaders"].(type) {
+		case string, map[string]any:
+			vals = []any{one}
+		default:
+			c.errors[prefix+"shaders"] = fmt.Errorf("expected a shader or a list of them: %w", err)
 			return ret
 		}
-		vals = []any{name}
 	}
-	names := namedShaderNames()
 	var errs error
 	for i, v := range vals {
-		name, ok := v.(string)
-		if !ok {
-			errs = multierr.Append(errs, fmt.Errorf("shaders[%d]: expected string, got %T", i, v))
+		var name string
+		section := config.MapConfig(map[string]any{})
+		switch v := v.(type) {
+		case string:
+			name = v
+		case map[string]any:
+			section = config.MapConfig(v)
+			if name, err = section.GetString("shader"); err != nil {
+				errs = multierr.Append(errs, fmt.Errorf("shaders[%d].shader: expected a shader", i))
+				continue
+			}
+		default:
+			errs = multierr.Append(errs, fmt.Errorf("shaders[%d]: expected a shader or a section, got %T", i, v))
 			continue
 		}
-		if !slices.Contains(names, name) {
-			errs = multierr.Append(errs, fmt.Errorf(
-				"shaders[%d]: unknown shader %q, expected one of %s",
-				i, name, strings.Join(names, ", ")))
+		spec, err := c.animationShaderNamed(
+			name, section, fmt.Sprintf("%sshaders[%d]", prefix, i), screensaverInputs, namedShaderNames())
+		if err != nil {
+			errs = multierr.Append(errs, fmt.Errorf("shaders[%d]: %w", i, err))
 			continue
 		}
-		ret.shaders = append(ret.shaders, name)
+		ret.shaders = append(ret.shaders, spec)
 	}
 	if errs != nil {
 		c.errors[prefix+"shaders"] = errs
@@ -1839,36 +1975,47 @@ const (
 	defaultActiveTabShader = "pulse"
 )
 
-// animationsActiveTabShader returns the continuous effect configured
-// under animations.<key>, one of animActiveContentTab or
-// animActiveWorkspaceTab. It returns "" when the animation is disabled.
-// An unknown name is recorded as a soft error and falls back to the
-// default.
-func (c ideConfig) animationsActiveTabShader(key string) string {
+// activeTabShader is what runs over the labels of active tabs: the cell
+// effect name names from shaderloop.Names, and kage, a Kage program that
+// runs in its place where it can. name is empty for no effect.
+type activeTabShader struct {
+	name string
+	kage *kageAnimation
+}
+
+// kageShader returns the shader of s's Kage program, which reads a label
+// as imageSrc0, and what reports its errors, nil without one.
+func (s activeTabShader) kageShader() (gshader.Shader, func(error)) {
+	if s.kage == nil {
+		return nil, nil
+	}
+	return s.kage.shader(), s.kage.onError
+}
+
+// animationsActiveTabShader returns what runs over active tabs as
+// animations.<key> sets it, where key is animActiveContentTab or
+// animActiveWorkspaceTab: nothing when the animation is disabled. An
+// unknown shader is recorded as a soft error and falls back to the
+// default effect, which also plays in place of a Kage program unless its
+// fallback names another effect or is false.
+func (c ideConfig) animationsActiveTabShader(key string) activeTabShader {
 	if !c.animationsBool(key) {
-		return ""
+		return activeTabShader{}
 	}
 	d, ok := c.animationsDict(key)
 	if !ok {
-		return defaultActiveTabShader
+		return activeTabShader{name: defaultActiveTabShader}
 	}
-	name, err := config.MapConfig(d).GetString("shader")
-	if err != nil {
-		if err != config.ErrNotFound {
-			c.errors["animations."+key+".shader"] = err
-		}
-		return defaultActiveTabShader
+	spec, ok := c.animationShader(config.MapConfig(d), "animations."+key, activeTabInputs, shaderloop.Names())
+	switch {
+	case !ok:
+		return activeTabShader{name: defaultActiveTabShader}
+	case spec.kage == nil:
+		return activeTabShader{name: spec.name}
+	case spec.noFallback:
+		return activeTabShader{kage: spec.kage}
 	}
-	if name == "" {
-		return defaultActiveTabShader
-	}
-	if !slices.Contains(shaderloop.Names(), name) {
-		c.errors["animations."+key+".shader"] = fmt.Errorf(
-			"unknown shader %q, expected one of %s",
-			name, strings.Join(shaderloop.Names(), ", "))
-		return defaultActiveTabShader
-	}
-	return name
+	return activeTabShader{name: cmp.Or(spec.fallback, defaultActiveTabShader), kage: spec.kage}
 }
 
 // animationsActiveTabFPS returns the cadence of the effect configured
@@ -1893,9 +2040,36 @@ func (c ideConfig) animationsActiveTabFPS(key string) int {
 	return fps
 }
 
-// animationsActiveTabLoop returns how long one visual loop of the
-// effect configured under animations.<key> lasts.
-func (c ideConfig) animationsActiveTabLoop(key string) time.Duration {
+// defaultActiveTabOutset is how many cells past a working tab its Kage
+// shader reaches unless animations.<key>.outset sets another.
+const defaultActiveTabOutset = 1
+
+// animationsActiveTabOutset returns how many cells past each working tab
+// the Kage shader configured under animations.<key> reaches.
+func (c ideConfig) animationsActiveTabOutset(key string) int {
+	d, ok := c.animationsDict(key)
+	if !ok {
+		return defaultActiveTabOutset
+	}
+	outset, err := config.MapConfig(d).GetInt("outset")
+	if err != nil {
+		if err != config.ErrNotFound {
+			c.errors["animations."+key+".outset"] = err
+		}
+		return defaultActiveTabOutset
+	}
+	if outset < 0 {
+		c.errors["animations."+key+".outset"] = fmt.Errorf(
+			"expected a non-negative integer, got %d", outset)
+		return defaultActiveTabOutset
+	}
+	return outset
+}
+
+// animationsLoop returns how long one visual loop of the continuous
+// effect configured under animations.<key> lasts, shaderloop.DefaultLoop
+// unless its loop sets another.
+func (c ideConfig) animationsLoop(key string) time.Duration {
 	d, ok := c.animationsDict(key)
 	if !ok {
 		return shaderloop.DefaultLoop
@@ -2418,10 +2592,10 @@ func (c ideConfig) promptImages() browser.PromptImages {
 	}
 	var ret browser.PromptImages
 	if !c.buttonImages(cfg, "images", "prompt", &ret.Outset,
-		buttonImageSlot{&ret.Idle, "idle"},
-		buttonImageSlot{&ret.Selected, "selected"},
-		buttonImageSlot{&ret.Hover, "hover"},
-		buttonImageSlot{&ret.Pressed, "pressed"},
+		buttonImageSlot{&ret.Idle, "idle", 0},
+		buttonImageSlot{&ret.Selected, "selected", imageuri.StateSelected},
+		buttonImageSlot{&ret.Hover, "hover", imageuri.StateHovered},
+		buttonImageSlot{&ret.Pressed, "pressed", imageuri.StateHovered | imageuri.StatePressed},
 	) {
 		return browser.PromptImages{}
 	}
@@ -2433,17 +2607,23 @@ func (c ideConfig) promptImages() browser.PromptImages {
 	return ret
 }
 
-// buttonImageSlot is the key of a button state whose images go to dst.
+// buttonImageSlot is the key of a button state whose images go to dst,
+// and the state its shaders are told.
 type buttonImageSlot struct {
-	dst *browser.PromptButtonImage
-	key string
+	dst   *browser.PromptButtonImage
+	key   string
+	state imageuri.State
 }
 
-// buttonImages reads into each slot the left, middle and right images of
-// its key in cfg's table key, and the top, bottom and sides of that
-// table's outset into outset, reporting errors under errKey.key. It
-// reports false when any slot failed, in which case the caller draws no
-// images at all. Without the table it reports true and reads nothing.
+// buttonImages reads into each slot the shader, which covers the whole
+// button, and the left, middle and right images of its key in cfg's
+// table key, and the top, bottom and sides of that table's outset into
+// outset, reporting errors under errKey.key. The table's own shader is
+// that of every slot but one whose table names images of its own and no
+// shader, and the table's uniforms are those of every shader of a slot
+// that its own table does not set. It reports false when any slot
+// failed, in which case the caller draws no images at all. Without the
+// table it reports true and reads nothing.
 func (c ideConfig) buttonImages(
 	cfg config.Config, key, errKey string, outset *component.ButtonOutset,
 	slots ...buttonImageSlot,
@@ -2457,14 +2637,42 @@ func (c ideConfig) buttonImages(
 		}
 		return true
 	}
+	var shader string
+	if err := tconfig.GetGraphics(cfg, key, nil,
+		tconfig.GraphicsSlot{Key: tconfig.ShaderKey, URI: &shader},
+	); err != nil {
+		c.errors[name] = err
+		return false
+	}
+	// GetGraphics has reported the errors of every uniforms table.
+	uniforms, _ := tconfig.GetUniforms(images, name)
 	var errs []error
 	for _, s := range slots {
+		state, stateErr := images.GetConfig(s.key)
+		ownSlices := stateErr == nil && !hasAnyKey(state, tconfig.ShaderKey) &&
+			hasAnyKey(state, "left", "middle", "right")
+		if shader != "" && !ownSlices {
+			s.dst.Whole = s.state.Apply(shader)
+		}
 		if err := tconfig.GetGraphics(images, s.key, nil,
-			tconfig.GraphicsSlot{Key: "left", URI: &s.dst.Left},
-			tconfig.GraphicsSlot{Key: "middle", URI: &s.dst.Middle},
-			tconfig.GraphicsSlot{Key: "right", URI: &s.dst.Right},
+			tconfig.GraphicsSlot{Key: tconfig.ShaderKey, URI: &s.dst.Whole, State: s.state},
+			tconfig.GraphicsSlot{Key: "left", URI: &s.dst.Left, State: s.state},
+			tconfig.GraphicsSlot{Key: "middle", URI: &s.dst.Middle, State: s.state},
+			tconfig.GraphicsSlot{Key: "right", URI: &s.dst.Right, State: s.state},
 		); err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		inherited := maps.Clone(uniforms)
+		if stateErr == nil {
+			own, _ := tconfig.GetUniforms(state, name)
+			maps.DeleteFunc(inherited, func(k, _ string) bool { _, ok := own[k]; return ok })
+		}
+		if len(inherited) == 0 {
+			continue
+		}
+		for _, uri := range []*string{&s.dst.Whole, &s.dst.Left, &s.dst.Middle, &s.dst.Right} {
+			*uri = imageuri.WithUniforms(*uri, inherited)
 		}
 	}
 	if len(errs) > 0 {
@@ -2477,6 +2685,15 @@ func (c ideConfig) buttonImages(
 		outsetSide{&outset.Sides, "sides"},
 	)
 	return true
+}
+
+// hasAnyKey reports whether cfg sets any of keys.
+func hasAnyKey(cfg config.Config, keys ...string) bool {
+	found := false
+	cfg.Iterate(func(k string, _ any) {
+		found = found || slices.Contains(keys, k)
+	})
+	return found
 }
 
 // lineGraphics reads the graphics table key of cfg, with the start,
@@ -2506,11 +2723,11 @@ func (c ideConfig) lineGraphics(
 func (c ideConfig) tabImages(cfg config.Config, errKey string) browser.TabImages {
 	var ret browser.TabImages
 	if !c.buttonImages(cfg, "tab_images", errKey, &ret.Outset,
-		buttonImageSlot{&ret.Idle, "non_focus"},
-		buttonImageSlot{&ret.Selected, "focus"},
-		buttonImageSlot{&ret.FocusWindow, "focus_window"},
-		buttonImageSlot{&ret.Hover, "hover"},
-		buttonImageSlot{&ret.Pressed, "pressed"},
+		buttonImageSlot{&ret.Idle, "non_focus", 0},
+		buttonImageSlot{&ret.Selected, "focus", imageuri.StateSelected},
+		buttonImageSlot{&ret.FocusWindow, "focus_window", imageuri.StateSelected | imageuri.StateFocused},
+		buttonImageSlot{&ret.Hover, "hover", imageuri.StateHovered},
+		buttonImageSlot{&ret.Pressed, "pressed", imageuri.StateHovered | imageuri.StatePressed},
 	) {
 		return browser.TabImages{}
 	}
@@ -3226,9 +3443,9 @@ func (c ideConfig) scrollBarCharsets(
 		tconfig.GraphicsSlot{Key: "top_char", URI: &g.Top},
 		tconfig.GraphicsSlot{Key: "middle_char", URI: &g.Middle},
 		tconfig.GraphicsSlot{Key: "bottom_char", URI: &g.Bottom},
-		tconfig.GraphicsSlot{Key: "hover_top_char", URI: &hg.Top},
-		tconfig.GraphicsSlot{Key: "hover_middle_char", URI: &hg.Middle},
-		tconfig.GraphicsSlot{Key: "hover_bottom_char", URI: &hg.Bottom},
+		tconfig.GraphicsSlot{Key: "hover_top_char", URI: &hg.Top, State: imageuri.StateHovered},
+		tconfig.GraphicsSlot{Key: "hover_middle_char", URI: &hg.Middle, State: imageuri.StateHovered},
+		tconfig.GraphicsSlot{Key: "hover_bottom_char", URI: &hg.Bottom, State: imageuri.StateHovered},
 	); err != nil {
 		c.errors[name] = err
 		return false
@@ -3467,11 +3684,6 @@ func (c ideConfig) windowCloseIconAttr() term.Attributes {
 	return c.windowAttr("close_icon_attr", defaultWindowManagerConfig.CloseIconAttr)
 }
 
-func (c ideConfig) windowFocusFrameCharset() (cs component.FrameCharSet) {
-	return c.windowCharset("focus_frame_charset",
-		defaultWindowManagerConfig.FocusFrameCharSet)
-}
-
 func (c ideConfig) windowCharset(key string, def component.FrameCharSet) (
 	cs component.FrameCharSet,
 ) {
@@ -3633,7 +3845,6 @@ func (c ideConfig) windowManagerConfig() handler.WindowManagerConfig {
 		Dim:                   dim,
 		BW:                    bw,
 		FocusFrameAttr:        c.windowFocusFrameAttr(),
-		FocusFrameCharSet:     c.windowFocusFrameCharset(),
 		ScrollBarHoverCharSet: scrollBarHover,
 		WindowManagerConfig: tcomponent.WindowManagerConfig{
 			NoMaxSize:        c.windowNoMaxSize(),
@@ -3650,21 +3861,85 @@ func (c ideConfig) windowManagerConfig() handler.WindowManagerConfig {
 		},
 	}
 	ret.FloatingFrameCharSet = c.optionalWindowCharset("floating_frame_charset", ret.FrameCharSet)
-	ret.FocusFloatingFrameCharSet = c.optionalWindowCharset("focus_floating_frame_charset", ret.FocusFrameCharSet)
-	if cs, ok := c.windowBarCharsetWithDefault("focus_window_bar_charset", ret.WindowBarCharSet); ok {
-		ret.FocusWindowBarCharSet = &cs
-	}
 	ret.Background, _ = c.windowBackground("", tcomponent.WindowBackground{})
-	if bg, ok := c.windowBackground("focus_", ret.Background); ok {
+	c.focusWindowManagerConfig(&ret)
+	ret.FrameGraphicsImages = c.images
+	return ret
+}
+
+// focusWindowManagerConfig reads into ret, which holds the styles of
+// windows without the focus, those of focused windows: the focus_ tables
+// of window_manager over what they inherit. Every shader of them, those
+// inherited included, is told imageuri.StateFocused, and so a table left
+// out whose base names a shader is that base, told so, rather than the
+// table's default. focus_frame_charset, which inherits nothing and which
+// the defaults set for its runes, takes the graphics of frame_charset,
+// told so, when it sets none and those name a shader.
+func (c ideConfig) focusWindowManagerConfig(ret *handler.WindowManagerConfig) {
+	fc := c.focusedWindowManager()
+	ret.FocusFrameCharSet = defaultWindowManagerConfig.FocusFrameCharSet
+	if cs := fc.optionalWindowCharset("focus_frame_charset", ret.FocusFrameCharSet); cs != nil {
+		ret.FocusFrameCharSet = *cs
+	}
+	if frame := fc.windowFrameCharset(); frame.Graphics != ret.FrameCharSet.Graphics &&
+		!c.windowManagerTableHas("focus_frame_charset", "graphics") {
+		ret.FocusFrameCharSet.Graphics = frame.Graphics
+	}
+	ret.FocusFloatingFrameCharSet = fc.optionalWindowCharset("focus_floating_frame_charset", ret.FocusFrameCharSet)
+
+	bar := fc.windowBarCharset()
+	if cs, ok := fc.windowBarCharsetWithDefault("focus_window_bar_charset", bar); ok {
+		ret.FocusWindowBarCharSet = &cs
+	} else if bar != ret.WindowBarCharSet {
+		ret.FocusWindowBarCharSet = &bar
+	}
+
+	bg, _ := fc.windowBackground("", tcomponent.WindowBackground{})
+	if focus, ok := fc.windowBackground("focus_", bg); ok {
+		ret.FocusBackground = &focus
+	} else if bg != ret.Background {
 		ret.FocusBackground = &bg
 	}
-	if cs, hover, ok := c.focusScrollBarCharsets(scrollBar, scrollBarHover); ok {
+
+	scrollBar, scrollBarHover, _ := fc.windowScrollBarCharsets()
+	if cs, hover, ok := fc.focusScrollBarCharsets(scrollBar, scrollBarHover); ok {
 		ret.FocusScrollBarCharSet, ret.FocusScrollBarHoverCharSet = &cs, &hover
+	} else if scrollBar != ret.ScrollBarCharSet || scrollBarHover != ret.ScrollBarHoverCharSet {
+		ret.FocusScrollBarCharSet, ret.FocusScrollBarHoverCharSet = &scrollBar, &scrollBarHover
 	}
-	if c.storage != nil {
-		ret.FrameGraphicsStorage = storageapi.WithPartition(c.storage, frameImagesPartition)
+}
+
+// focusedWindowManager returns c with every shader of window_manager
+// told imageuri.StateFocused (see tconfig.WithState), or c itself when
+// it names none.
+func (c ideConfig) focusedWindowManager() ideConfig {
+	b, _ := c.cfg["browser"].(map[string]any)
+	wm, ok := b["window_manager"].(map[string]any)
+	if !ok {
+		return c
 	}
-	return ret
+	focused, named := tconfig.WithState(config.MapConfig(wm), imageuri.StateFocused)
+	if !named {
+		return c
+	}
+	fwm := make(map[string]any, len(wm))
+	focused.Iterate(func(k string, v any) { fwm[k] = v })
+	fb := maps.Clone(b)
+	fb["window_manager"] = fwm
+	c.cfg = maps.Clone(c.cfg)
+	c.cfg["browser"] = fb
+	return c
+}
+
+// windowManagerTableHas reports whether the table window_manager.key sets
+// sub.
+func (c ideConfig) windowManagerTableHas(key, sub string) bool {
+	cfg, ok := c.windowManager()
+	if !ok {
+		return false
+	}
+	table, err := cfg.GetConfig(key)
+	return err == nil && hasAnyKey(table, sub)
 }
 
 func (c ideConfig) browser() (config.Config, bool) {
@@ -4487,15 +4762,16 @@ func (c ideConfig) statusBarConfig(
 		GitService:       svc,
 		Layout:           style.Layout,
 		Focus:            style.Focus,
-	}
-	if c.storage != nil {
-		ret.Storage = storageapi.WithPartition(c.storage, statusBarImagesPartition)
+		Images:           c.images,
 	}
 	return ret
 }
 
 // statusBarStyle reads the keys of editor.status_bar that a HUD reload
-// restyles open status bars with, and its focus block over them.
+// restyles open status bars with, and its focus block over them (see
+// tconfig.FocusOverlay). The shaders of the focus layout's images are
+// told imageuri.StateFocused, so a layout with one has a focus style,
+// block or not.
 func (c ideConfig) statusBarStyle() text.StatusBarStyle {
 	cfg, ok := c.statusBar()
 	if !ok {
@@ -4503,14 +4779,37 @@ func (c ideConfig) statusBarStyle() text.StatusBarStyle {
 	}
 	const path = "editor.status_bar"
 	style := c.statusBarStyleOf(cfg, path)
-	switch focus, err := tconfig.FocusOverlay(cfg, "focus"); {
+	focus := style
+	switch overlay, err := tconfig.FocusOverlay(cfg, "focus"); {
 	case err == nil:
-		focused := c.statusBarStyleOf(focus, path+".focus")
-		style.Focus = &focused
+		focus = c.statusBarStyleOf(overlay, path+".focus")
+		style.Focus = &focus
 	case !errors.Is(err, config.ErrNotFound):
 		c.errors[path+".focus"] = err
 	}
+	// The layout names its images in templates, which FocusOverlay does not
+	// read.
+	if layout, named := focusedStatusBarLayout(focus.Layout); named {
+		focus.Layout = layout
+		style.Focus = &focus
+	}
 	return style
+}
+
+// focusedStatusBarLayout returns a copy of layout whose images that are
+// shaders are told imageuri.StateFocused, and whether there are any.
+func focusedStatusBarLayout(layout []text.StatusBarComponent) ([]text.StatusBarComponent, bool) {
+	var ret []text.StatusBarComponent
+	for i, comp := range layout {
+		if comp.Type != text.StatusBarImage || !imageuri.IsShaderURI(comp.Image.URI) {
+			continue
+		}
+		if ret == nil {
+			ret = slices.Clone(layout)
+		}
+		ret[i].Image.URI = imageuri.StateFocused.Apply(comp.Image.URI)
+	}
+	return ret, ret != nil
 }
 
 // statusBarStyleOf reads the style of the status bar section cfg at path.
@@ -4522,15 +4821,20 @@ func (c ideConfig) statusBarStyleOf(cfg config.Config, path string) text.StatusB
 	}
 }
 
-// statusBarImagesPartition caches the images status bar layouts download.
-const statusBarImagesPartition = "status_bar_images"
-
 // markdownImagesPartition caches the images markdown view tabs download.
 const markdownImagesPartition = "markdown_images"
 
 // frameImagesPartition caches the images that frame charsets name in
 // their graphics.
 const frameImagesPartition = "frame_images"
+
+// NewImageCache returns the cache of the images of the HUD over storage,
+// the storage an IDE is made with, for WithImageCache. It keeps what it
+// downloads where the IDE does.
+func NewImageCache(storage storageapi.Service) *imageuri.Cache {
+	return imageuri.NewCache(storageapi.WithPartition(
+		storageapi.WithPartition(storage, "ide"), frameImagesPartition))
+}
 
 func (c ideConfig) auxiliaryBarFolds() bool {
 	cfg, ok := c.auxiliaryBar()
@@ -5149,12 +5453,14 @@ func (c ideConfig) intro() initShaderConfig {
 // as imageSrc0. An empty value turns its wallpaper
 // off, as the defaults do, so the logo shows when all four are empty. Its
 // Focus is the wallpaper the focus_ keys resolve to the same way, or nil
-// when none is set. The focus wallpaper takes its shader, picture, art or
-// text from the normal keys unless a focus_ one of them is set, and each
-// attribute and the density characters a focus_ key leaves out from the
-// normal key. A focus_ shader reads the image of the focus_ picture alone.
+// when none is set and the shader does not declare the Focused uniform.
+// The focus wallpaper takes its shader, picture, art or text from the
+// normal keys unless a focus_ one of them is set, and each attribute and
+// the density characters a focus_ key leaves out from the normal key. A
+// focus_ shader reads the image of the focus_ picture alone. The shader
+// of the focus wallpaper has Focused set to 1 unless its uniforms set it.
 func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
-	wallpaper, logo := c.resolveWallpaperKeys("", "")
+	wallpaper, logo := c.resolveWallpaperKeys("", "", false)
 	if c.cfg == nil {
 		return wallpaper, logo
 	}
@@ -5168,13 +5474,17 @@ func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
 	content := []string{"wallpaper_shader", "wallpaper_image", "wallpaper_image_ascii", "wallpaper_ascii"}
 	style := []string{"wallpaper_attr", "wallpaper_background_attr", "wallpaper_density_characters"}
 	if !has(content...) && !has(style...) {
+		if wallpaperShaderDeclares(cfg, "wallpaper_shader", gshader.UniformFocused) {
+			focus, _ := c.resolveWallpaperKeys("", "", true)
+			wallpaper.Focus = &focus
+		}
 		return wallpaper, logo
 	}
 	contentPrefix := ""
 	if has(content...) {
 		contentPrefix = "focus_"
 	}
-	focus, _ := c.resolveWallpaperKeys(contentPrefix, "focus_")
+	focus, _ := c.resolveWallpaperKeys(contentPrefix, "focus_", true)
 	wallpaper.Focus = &focus
 	return wallpaper, logo
 }
@@ -5182,8 +5492,8 @@ func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
 // resolveWallpaperKeys resolves a wallpaper as resolveWallpaper does, from
 // the picture, art and text keys named with content before them, and the
 // attribute and density keys named with style before them, or without it
-// when those are not set.
-func (c ideConfig) resolveWallpaperKeys(content, style string) (browser.Wallpaper, Logo) {
+// when those are not set, for focused windows if focused.
+func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (browser.Wallpaper, Logo) {
 	wallpaper := browser.NopWallpaper()
 	var logo Logo
 	var ownBackground bool
@@ -5201,7 +5511,7 @@ func (c ideConfig) resolveWallpaperKeys(content, style string) (browser.Wallpape
 		}
 		// The rest of the chain is what windows show where shaders cannot
 		// run, such as in the terminal.
-		if w, ok := c.wallpaperShader(cfg, content, wallpaper, picture); ok {
+		if w, ok := c.wallpaperShader(cfg, content, wallpaper, picture, focused); ok {
 			wallpaper, logo, ownBackground = w, Logo{}, false
 		}
 	}
@@ -5475,9 +5785,10 @@ const (
 // shows fallback. It animates, looping, when the shader reads the time and
 // animate is not false; otherwise it is a still. The shader reads picture,
 // which may be nil, and the images of the section (see
-// [ideConfig.wallpaperShaderInputs]).
+// [ideConfig.wallpaperShaderInputs]). If focused, it sets the Focused
+// uniform to 1 when the shader declares it and the section leaves it out.
 func (c ideConfig) wallpaperShader(
-	cfg config.Config, prefix string, fallback browser.Wallpaper, picture image.Image,
+	cfg config.Config, prefix string, fallback browser.Wallpaper, picture image.Image, focused bool,
 ) (browser.Wallpaper, bool) {
 	key := prefix + "wallpaper_shader"
 	errKey := "workspace." + key
@@ -5497,10 +5808,13 @@ func (c ideConfig) wallpaperShader(
 		return browser.Wallpaper{}, false
 	}
 	gcfg := c.wallpaperShaderConfig(section, errKey, program, uniforms)
+	if _, set := uniforms[gshader.UniformFocused]; focused && !set && program.Declares(gshader.UniformFocused) {
+		uniforms[gshader.UniformFocused] = float32(1)
+	}
 	gcfg.Key = term.NewImageID()
 	gcfg.Start = time.Now()
 	gcfg.Interrupter = tickInterrupter(c.scheduleNextTick)
-	gcfg.OnError = c.wallpaperShaderErrors(errKey)
+	gcfg.OnError = c.shaderErrors(errKey)
 	sh := gshader.Generator(program, uniforms, c.wallpaperShaderInputs(section, errKey, program, picture)...)
 	return browser.Wallpaper{
 		NewComponent: func() browser.ComponentCloser {
@@ -5519,24 +5833,37 @@ func (c ideConfig) wallpaperShader(
 func (c ideConfig) wallpaperShaderInputs(
 	section config.Config, errKey string, program *gshader.Program, picture image.Image,
 ) []gshader.Node {
-	srcs := [gshader.MaxInputs]image.Image{picture}
+	srcs, set := c.shaderImages(section, errKey, program, 0)
+	if !set[0] {
+		srcs[0] = picture
+	}
+	return shaderResources(srcs[:], program, 0)
+}
+
+// shaderImages returns the images that the images map of the section at
+// errKey sets by input, for the inputs program reads from imageSrc<from>
+// on, and which of them it sets. An input set to "" or to an image that
+// does not open has no pixels.
+func (c ideConfig) shaderImages(
+	section config.Config, errKey string, program *gshader.Program, from int,
+) (srcs [gshader.MaxInputs]image.Image, set [gshader.MaxInputs]bool) {
 	paths, err := section.GetMap("images")
 	if err != nil && err != config.ErrNotFound {
-		c.errors[errKey+".images"] = fmt.Errorf("must map imageSrc0 to imageSrc%d to the paths of images",
-			gshader.MaxInputs-1)
+		c.errors[errKey+".images"] = fmt.Errorf("must map imageSrc%d to imageSrc%d to the paths of images",
+			from, gshader.MaxInputs-1)
 	}
 	for name, raw := range paths {
 		key := errKey + ".images." + name
 		i, ok := wallpaperShaderInput(name)
-		if !ok {
-			c.errors[key] = fmt.Errorf("is not one of imageSrc0 to imageSrc%d", gshader.MaxInputs-1)
+		if !ok || i < from {
+			c.errors[key] = fmt.Errorf("is not one of imageSrc%d to imageSrc%d", from, gshader.MaxInputs-1)
 			continue
 		}
 		if !program.Reads(i) {
 			c.errors[key] = fmt.Errorf("%s does not read %s", program.Name(), name)
 			continue
 		}
-		srcs[i] = nil
+		set[i] = true
 		path, ok := raw.(string)
 		if !ok {
 			c.errors[key] = errors.New("must be the path of an image")
@@ -5550,16 +5877,25 @@ func (c ideConfig) wallpaperShaderInputs(
 			c.errors[key] = err
 		}
 	}
+	return srcs, set
+}
+
+// shaderResources returns srcs, from the input from up to the last one
+// program reads, as resources. A nil image has no pixels.
+func shaderResources(srcs []image.Image, program *gshader.Program, from int) []gshader.Node {
 	last := -1
 	for i := range srcs {
 		if program.Reads(i) {
 			last = i
 		}
 	}
-	inputs := make([]gshader.Node, last+1)
+	if last < from {
+		return nil
+	}
+	inputs := make([]gshader.Node, last+1-from)
 	for i := range inputs {
 		// Shared by every window, so the GPU keeps one copy of the pixels.
-		inputs[i] = gshader.Resource(srcs[i], term.NewImageID(), 1)
+		inputs[i] = gshader.Resource(srcs[from+i], term.NewImageID(), 1)
 	}
 	return inputs
 }
@@ -5589,6 +5925,18 @@ func wallpaperShaderName(cfg config.Config, key string) (
 	}
 	name, err = section.GetString("shader")
 	return name, section, ".shader", err
+}
+
+// wallpaperShaderDeclares reports whether the shader the workspace key
+// names declares uniform. It leaves the errors of the key to
+// [ideConfig.wallpaperShader] to report.
+func wallpaperShaderDeclares(cfg config.Config, key, uniform string) bool {
+	name, _, _, err := wallpaperShaderName(cfg, key)
+	if err != nil || name == "" {
+		return false
+	}
+	program, _, err := wallpaperShaderProgram(name)
+	return err == nil && program.Declares(uniform)
 }
 
 // shaderFile is a .kage file the config names.
@@ -5685,15 +6033,20 @@ func wallpaperShaderProgram(name string) (*gshader.Program, gshader.Uniforms, er
 		}
 		return b.Program, b.Uniforms, nil
 	}
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read shader: %w", err)
-	}
-	program, err := gshader.NewProgram(filepath.Base(path), src)
+	program, err := shaderProgramFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
 	return program, gshader.Uniforms{}, nil
+}
+
+// shaderProgramFile returns the program of the .kage file at path.
+func shaderProgramFile(path string) (*gshader.Program, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read shader: %w", err)
+	}
+	return gshader.NewProgram(filepath.Base(path), src)
 }
 
 // wallpaperShaderConfig returns how the section of the workspace key errKey
@@ -5738,7 +6091,7 @@ func (c ideConfig) wallpaperShaderConfig(
 	} else if err != config.ErrNotFound {
 		c.errors[errKey+".under_frame"] = err
 	}
-	c.wallpaperShaderUniforms(section, errKey, program, uniforms)
+	c.shaderUniforms(section, errKey, program, uniforms)
 	return gcfg
 }
 
@@ -5758,11 +6111,10 @@ func (c ideConfig) wallpaperShaderSeed(section config.Config, errKey string) (fl
 	return float32(seed), true
 }
 
-// wallpaperShaderUniforms sets in uniforms the values that the uniforms map
-// of the section of the workspace key errKey sets: numbers, lists of
-// numbers, and colours for vec4 uniforms, each checked against the type
-// program declares.
-func (c ideConfig) wallpaperShaderUniforms(
+// shaderUniforms sets in uniforms the values that the uniforms map of the
+// section at errKey sets: numbers, lists of numbers, and colours for vec4
+// uniforms, each checked against the type program declares.
+func (c ideConfig) shaderUniforms(
 	section config.Config, errKey string, program *gshader.Program, uniforms gshader.Uniforms,
 ) {
 	values, err := section.GetMap("uniforms")
@@ -5787,7 +6139,7 @@ func (c ideConfig) wallpaperShaderUniforms(
 		}
 		v, err := configUniform(typ, raw)
 		if err == nil {
-			_, err = gshader.Uniforms{name: v}.Values(program, gshader.Defaults{}, noColors)
+			_, err = gshader.Uniforms{name: v}.Values(program, gshader.Defaults{}, gshader.Palette{Color: noColors})
 		}
 		if err != nil {
 			c.errors[key] = err
@@ -5837,10 +6189,10 @@ func configUniform(typ string, raw any) (any, error) {
 	return float32(f), nil
 }
 
-// wallpaperShaderErrors returns what reports the errors of the shader of
-// the workspace key errKey as it runs: each once, to the log and the user,
-// however many windows show it.
-func (c ideConfig) wallpaperShaderErrors(errKey string) func(error) {
+// shaderErrors returns what reports the errors of the shader of the key
+// errKey as it runs: each once, to the log and the user, however many
+// windows show it.
+func (c ideConfig) shaderErrors(errKey string) func(error) {
 	var mu sync.Mutex
 	reported := map[string]bool{}
 	notify := c.notifyError
@@ -5853,7 +6205,7 @@ func (c ideConfig) wallpaperShaderErrors(errKey string) func(error) {
 			return
 		}
 		err = fmt.Errorf("%s: %w", errKey, err)
-		log.WithError(err).Warn("wallpaper shader")
+		log.WithError(err).Warn("shader")
 		if notify != nil {
 			notify(err)
 		}
@@ -6127,6 +6479,23 @@ func (c ideConfig) workspaceSymbolsSearch() bool {
 		overrideBool(search, "symbols_enabled", &enabled)
 	}
 	return enabled
+}
+
+// fuzzySearchOptions returns the search.<key> options of a fuzzy finder,
+// key being "file", "text" or "ast", empty when there are none.
+func (c ideConfig) fuzzySearchOptions(key string) config.Config {
+	if c.cfg == nil {
+		return config.NopConfig()
+	}
+	search, ok := c.getConfig(config.MapConfig(c.cfg), "search")
+	if !ok {
+		return config.NopConfig()
+	}
+	opts, ok := c.getConfig(search, key)
+	if !ok {
+		return config.NopConfig()
+	}
+	return opts
 }
 
 // wallpaperStyleAttr returns the workspace attributes of key named with
@@ -6634,9 +7003,9 @@ func (c ideConfig) statusInboxStyleOf(cfg config.Config, name string) idestatus.
 	}
 	var images browser.PromptImages
 	if c.buttonImages(cfg, "images", name, &images.Outset,
-		buttonImageSlot{&images.Idle, "idle"},
-		buttonImageSlot{&images.Selected, "selected"},
-		buttonImageSlot{&images.Hover, "hover"},
+		buttonImageSlot{&images.Idle, "idle", 0},
+		buttonImageSlot{&images.Selected, "selected", imageuri.StateSelected},
+		buttonImageSlot{&images.Hover, "hover", imageuri.StateHovered},
 	) {
 		ret.Images = images
 	}

@@ -37,6 +37,9 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
 
@@ -198,7 +201,7 @@ LRRRRL`,
 			f.Resize(tt.width, tt.height)
 
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			loads := pics.loads(tt.graphics)
 			if tt.width < 3 || tt.height < 3 {
@@ -296,12 +299,11 @@ xx -- -- -- 00 10
 		t.Run(tt.name, func(t *testing.T) {
 			// Each part of the corner picture is 2 by 1 pixels.
 			cw, ch := max(1, tt.graphics.CornerWidth), max(1, tt.graphics.CornerHeight)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
-			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(map[string]image.Image{
+			g := NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{
 				corner: image.NewRGBA(image.Rect(0, 0, 2*cw, ch)),
 				edge:   image.NewRGBA(image.Rect(0, 0, 1, 1)),
-			})
+			}), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			f := component.NewFrame(&component.TestComponent{Ch: 'x'})
 			f.Graphics = tt.graphics
 			f.Resize(tt.width, tt.height)
@@ -383,7 +385,7 @@ func TestFrameGraphicsDrawSeparator(t *testing.T) {
 				*uri = pics.uris[*uri]
 			}
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			uris := map[string]bool{}
 			for _, uri := range []string{cs.Graphics.Left, cs.Graphics.Horizontal, cs.Graphics.Right, f.Graphics.VerticalLeft, f.Graphics.VerticalRight} {
@@ -432,7 +434,7 @@ func TestFrameGraphicsSeparatorOutsets(t *testing.T) {
 			f.Resize(tt.width, tt.height)
 			cs := SeparatorCharSet{Graphics: SeparatorGraphics{Left: pics.uris["L"], Horizontal: pics.uris["R"], Right: pics.uris["L"], Outset: tt.outset}}
 			irq := make(interruptCounter, 4)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			for _, uri := range []string{cs.Graphics.Left, cs.Graphics.Horizontal} {
 				img := g.Image(uri)
@@ -463,7 +465,7 @@ func TestFrameGraphicsSeparatorOutsets(t *testing.T) {
 func TestFrameGraphicsSharesOneImagePerURI(t *testing.T) {
 	pics := newFramePictures(t)
 	irq := make(interruptCounter, 16)
-	g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+	g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 	t.Cleanup(func() { assert.NoError(t, g.Close()) })
 
 	frames := make([]*component.Frame, 2)
@@ -569,7 +571,7 @@ func TestFrameGraphicsDrawBackground(t *testing.T) {
 				*slot = pics.uris[*slot]
 			}
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			g.DrawBackground(term.NewStringWriter(6, 5), gr, tt.area, nil)
 			irq.wait(t, tt.loads)
@@ -593,7 +595,8 @@ func TestFrameGraphicsDrawBackground(t *testing.T) {
 func TestFrameGraphicsBackgroundImages(t *testing.T) {
 	pics := newFramePictures(t)
 	irq := make(interruptCounter, 16)
-	g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+	cache := imageuri.NewCache(storagestub.NewInMemoryService())
+	g := NewFrameGraphics(cache, irq)
 	t.Cleanup(func() { assert.NoError(t, g.Close()) })
 	area := image.Rect(0, 0, 1, 1)
 	filled := BackgroundGraphics{Center: pics.uris["s"]}
@@ -613,7 +616,11 @@ func TestFrameGraphicsBackgroundImages(t *testing.T) {
 	assert.Equal(t, before.ID, draw(filled).ID, "a URI and fit share one ImageID")
 	assert.NotEqual(t, before.ID, draw(tiled).ID, "another fit gets its own")
 
-	g.Reload(map[string]image.Image{pics.uris["s"]: pics.imgs['p']})
+	cache.Install(imageuri.Refreshed{
+		Specs:  []imageuri.Spec{{URI: pics.uris["s"], TTL: time.Hour}},
+		Images: map[string]imageuri.Asset{pics.uris["s"]: {Image: pics.imgs['p']}},
+	})
+	g.Reload()
 	after := draw(filled)
 	assert.NotEqual(t, before.ID, after.ID, "a reload replaces the image")
 	assert.Equal(t, 'p', pics.name(after), "the reloaded picture draws at once")
@@ -645,9 +652,10 @@ func TestFrameGraphicsDrawCell(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+			g := NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{
+				pics.uris["L"]: pics.imgs['L'],
+			}), term.NopInterrupter())
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(map[string]image.Image{pics.uris["L"]: pics.imgs['L']})
 
 			s := newImageScreen(3, 1)
 			s.noImages = tt.noImages
@@ -717,9 +725,10 @@ nnnn`,
 			if tt.graphics != nil {
 				gr = *tt.graphics
 			}
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+			g := NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{
+				pics.uris["L"]: pics.imgs['L'],
+			}), term.NopInterrupter())
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(map[string]image.Image{pics.uris["L"]: pics.imgs['L']})
 
 			s := newImageScreen(4, 3)
 			s.noImages = tt.noImages
@@ -856,12 +865,11 @@ func TestFrameGraphicsDrawLine(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
-			t.Cleanup(func() { assert.NoError(t, g.Close()) })
-			g.Reload(map[string]image.Image{
+			g := NewFrameGraphics(imageuritest.NewCache(map[string]image.Image{
 				pics.uris["L"]: pics.imgs['L'], pics.uris["R"]: pics.imgs['R'],
 				pics.uris["s"]: pics.imgs['s'], pics.uris["t"]: pics.imgs['t'],
-			})
+			}), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			lg := tt.graphics
 			for _, uri := range []*string{&lg.Start, &lg.Middle, &lg.End} {
 				*uri = pics.uris[*uri]
@@ -931,11 +939,10 @@ L─┐
 └─┘`,
 		},
 		{
-			name:      "a URI missing from the reload is fetched again",
-			before:    "L",
-			slot:      "L",
-			reload:    map[string]rune{"R": 'R'},
-			wantLoads: 1,
+			name:   "a URI missing from the reload draws at once as the cache holds it",
+			before: "L",
+			slot:   "L",
+			reload: map[string]rune{"R": 'R'},
 			expected: `
 L─┐
 │x│
@@ -943,7 +950,7 @@ L─┐
 			wantNewID: true,
 		},
 		{
-			name:      "an image held before the reload is closed",
+			name:      "an image made before the reload is closed",
 			held:      true,
 			slot:      "L",
 			reload:    map[string]rune{"R": 'R'},
@@ -972,7 +979,8 @@ L─┐
 			f.Graphics = pics.resolve(component.FrameCharSetGraphics{TopLeft: tt.slot})
 			f.Resize(width, height)
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			cache := imageuri.NewCache(storagestub.NewInMemoryService())
+			g := NewFrameGraphics(cache, irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 
 			var old tui.Component
@@ -990,11 +998,13 @@ L─┐
 				old = g.Image(f.Graphics.TopLeft)
 			}
 
-			images := make(map[string]image.Image, len(tt.reload))
+			reload := imageuri.Refreshed{Images: make(map[string]imageuri.Asset, len(tt.reload))}
 			for name, pic := range tt.reload {
-				images[pics.uris[name]] = pics.imgs[pic]
+				reload.Specs = append(reload.Specs, imageuri.Spec{URI: pics.uris[name], TTL: time.Hour})
+				reload.Images[pics.uris[name]] = imageuri.Asset{Image: pics.imgs[pic]}
 			}
-			g.Reload(images)
+			cache.Install(reload)
+			g.Reload()
 			if old != nil {
 				assert.NotSame(t, old, g.Image(f.Graphics.TopLeft), "the old image is replaced")
 			}
@@ -1251,7 +1261,7 @@ RRRRRR
 			f.Resize(width, height)
 
 			irq := make(interruptCounter, 16)
-			g := NewFrameGraphics(storagestub.NewInMemoryService(), irq)
+			g := NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), irq)
 			t.Cleanup(func() { assert.NoError(t, g.Close()) })
 			loads := pics.loadsScrollBar(tt.cs.Graphics)
 			if tt.notScroll {
@@ -1591,3 +1601,215 @@ func (scrollingContent) SeekUp() bool       { return false }
 func (scrollingContent) SeekDown() bool     { return false }
 func (scrollingContent) SeekOffset() int    { return 0 }
 func (scrollingContent) MaxSeekOffset() int { return 4 }
+
+// contextWriter is Writer in the context ctx.
+type contextWriter struct {
+	term.Writer
+	ctx context.Context
+}
+
+func (w contextWriter) Context() context.Context { return w.ctx }
+
+// shaderProgram returns the program of a shader that declares decls.
+func shaderProgram(decls string) *gshader.Program {
+	return gshader.MustProgram("t.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+decls+
+		"\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn vec4(0)\n}\n"))
+}
+
+func TestFrameGraphicsDrawsShaders(t *testing.T) {
+	const corner, edge = "file:///corner.kage", "file:///edge.kage"
+	program := shaderProgram("var OutsideSides int")
+	newFrame := func(t *testing.T) (*FrameGraphics, *component.Frame) {
+		g := NewFrameGraphics(imageuritest.NewAssetCache(map[string]imageuri.Asset{
+			corner: {Program: program}, edge: {Program: program},
+		}), term.NopInterrupter())
+		t.Cleanup(func() { assert.NoError(t, g.Close()) })
+		f := component.NewFrame(&component.TestComponent{Ch: 'x'})
+		f.Graphics = component.FrameCharSetGraphics{
+			TopLeft: corner, TopRight: corner, BottomLeft: corner, BottomRight: corner,
+			HorizontalTop: edge, HorizontalBottom: edge, VerticalLeft: edge, VerticalRight: edge,
+			CornerWidth: 2, CornerHeight: 2,
+		}
+		f.Resize(6, 5)
+		return g, f
+	}
+
+	t.Run("each slot renders once, a corner over all of its cells", func(t *testing.T) {
+		g, f := newFrame(t)
+		dev := &gshadertest.Device{CellSize: image.Pt(2, 2)}
+		s := newImageScreen(6, 5)
+		f.Draw(s)
+		g.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())}, f, 6, 5)
+
+		renders := make(map[term.ImageID]image.Point)
+		sides := make(map[Sides]image.Point)
+		for _, call := range dev.Calls {
+			renders[call.Key] = call.Size
+			sides[Sides(gshadertest.Uniform(t, call.Node, gshader.UniformOutsideSides).(int))] = call.Size
+		}
+		assert.Len(t, renders, 8, "one rendering for each slot")
+		assert.Equal(t, map[Sides]image.Point{
+			SideTop: {1, 1}, SideRight: {1, 1}, SideBottom: {1, 1}, SideLeft: {1, 1},
+			SideTop | SideLeft: {2, 2}, SideTop | SideRight: {2, 2},
+			SideBottom | SideLeft: {2, 2}, SideBottom | SideRight: {2, 2},
+		}, sides, "each slot is told the sides it faces, and a corner renders over all of its cells")
+
+		versions := make(map[term.ImageID]uint64)
+		grid := [][]string{
+			{"xx", "xx", "xx", "xx", "xx", "xx"},
+			{"xx", "..", "..", "..", "..", "xx"},
+			{"xx", "..", "..", "..", "..", "xx"},
+			{"xx", "..", "..", "..", "..", "xx"},
+			{"xx", "xx", "xx", "xx", "xx", "xx"},
+		}
+		for _, img := range s.images {
+			require.True(t, gshader.IsRendering(img.Src), "the image at %v", img.Pos)
+			require.Equal(t, image.Pt(1, 1), image.Pt(img.Width, img.Height), "the image at %v", img.Pos)
+			if v, ok := versions[img.ID]; ok {
+				assert.Equal(t, v, img.Version, "a rendering is placed as it was rendered once")
+			}
+			versions[img.ID] = img.Version
+			part := "--"
+			if !img.Crop.Empty() {
+				assert.Equal(t, image.Pt(2, 2), img.Crop.Size(), "the part at %v", img.Pos)
+				part = fmt.Sprintf("%d%d", img.Crop.Min.X/2, img.Crop.Min.Y/2)
+			}
+			grid[img.Pos.Y][img.Pos.X] = part
+		}
+		var b strings.Builder
+		for _, row := range grid {
+			b.WriteByte('\n')
+			b.WriteString(strings.Join(row, " "))
+		}
+		assert.Equal(t, `
+00 10 -- -- 00 10
+01 .. .. .. .. 11
+-- .. .. .. .. --
+00 .. .. .. .. 10
+01 11 -- -- 01 11`, b.String(), "each cell of a corner shows its part of the corner's picture")
+	})
+
+	t.Run("without a device the runes show", func(t *testing.T) {
+		g, f := newFrame(t)
+		bare := newImageScreen(6, 5)
+		f.Draw(bare)
+		require.NoError(t, bare.Flush())
+		s := newImageScreen(6, 5)
+		f.Draw(s)
+		g.Draw(s, f, 6, 5)
+		require.NoError(t, s.Flush())
+		assert.Empty(t, s.images)
+		assert.Equal(t, bare.String(), s.String())
+	})
+
+	t.Run("every surface renders it over the cells it gives it, and reloads", func(t *testing.T) {
+		const width, height = 6, 7
+		cell := term.NewCell('c', 1, term.Attributes{Fg: term.ColorBlue})
+		for _, tt := range []struct {
+			name string
+			draw func(g *FrameGraphics, w term.Writer)
+			// sizes are the sizes of the distinct renderings.
+			sizes  []image.Point
+			placed int
+		}{
+			{
+				name: "a background slice",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					g.DrawBackground(w, BackgroundGraphics{Center: edge, Fit: term.ImageFitTile}, image.Rect(0, 0, 5, 4), nil)
+				},
+				sizes:  []image.Point{{3, 2}},
+				placed: 1,
+			},
+			{
+				name: "a scroll bar with its outset",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					f := component.NewFrame(scrollingContent{TestComponent: &component.TestComponent{Ch: 'x'}})
+					f.ScrollBarCharSet.Graphics.Middle = edge
+					f.Resize(width, height)
+					f.Draw(w)
+					g.DrawScrollBar(w, f, width, height, 1)
+				},
+				sizes:  []image.Point{{2, 1}},
+				placed: 3,
+			},
+			{
+				name: "a separator with outset junctions",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					f := component.NewFrame(&component.TestComponent{Ch: 'x'})
+					f.Resize(width, height)
+					f.Draw(w)
+					g.DrawSeparator(w, f, SeparatorCharSet{Graphics: SeparatorGraphics{
+						Left: corner, Horizontal: edge, Right: corner,
+						Outset: SeparatorOutset{Top: 1, Bottom: 1, Inward: 1},
+					}}, width, height, 2)
+				},
+				sizes:  []image.Point{{1, 1}, {2, 3}},
+				placed: 6,
+			},
+			{
+				name: "a cell",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					g.DrawCell(w, edge, term.Coordinates{X: 1, Y: 1}, cell)
+				},
+				sizes:  []image.Point{{1, 1}},
+				placed: 1,
+			},
+			{
+				name: "a line",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					g.DrawLine(w, LineGraphics{Middle: edge}, term.Coordinates{Y: 4}, width, false, cell, term.ImageLayerBelowText)
+				},
+				sizes:  []image.Point{{1, 1}},
+				placed: width,
+			},
+			{
+				name: "a button's image",
+				draw: func(g *FrameGraphics, w term.Writer) {
+					img := g.Image(edge)
+					img.Resize(4, 2)
+					img.Draw(w)
+				},
+				sizes:  []image.Point{{4, 2}},
+				placed: 1,
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				cache := imageuri.NewCache(storagestub.NewInMemoryService())
+				g := NewFrameGraphics(cache, term.NopInterrupter())
+				t.Cleanup(func() { assert.NoError(t, g.Close()) })
+				// A rendering is the device's for a key and a size.
+				type rendering struct {
+					key  term.ImageID
+					size image.Point
+				}
+				draw := func(p *gshader.Program) map[rendering]bool {
+					t.Helper()
+					imageuritest.Install(cache, map[string]imageuri.Asset{corner: {Program: p}, edge: {Program: p}})
+					g.Reload()
+					dev := &gshadertest.Device{}
+					s := newImageScreen(width, height)
+					tt.draw(g, contextWriter{Writer: s, ctx: dev.Context(context.Background())})
+					require.Len(t, s.images, tt.placed)
+					for _, img := range s.images {
+						assert.True(t, gshader.IsRendering(img.Src), "the image at %v", img.Pos)
+					}
+					renders := make(map[rendering]bool)
+					var sizes []image.Point
+					for _, call := range dev.Calls {
+						r := rendering{key: call.Key, size: call.Size}
+						if !renders[r] {
+							sizes = append(sizes, call.Size)
+						}
+						renders[r] = true
+					}
+					assert.ElementsMatch(t, tt.sizes, sizes)
+					return renders
+				}
+				before := draw(program)
+				for r := range draw(shaderProgram("var InsideColor vec4")) {
+					assert.NotContains(t, before, r, "a reload renders the new shader")
+				}
+			})
+		}
+	})
+}

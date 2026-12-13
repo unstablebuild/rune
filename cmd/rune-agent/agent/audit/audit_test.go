@@ -334,10 +334,34 @@ func TestAuditStoreNilSafe(t *testing.T) {
 
 	// Should not panic.
 	store.Append(ctx, "d1", Entry{})
+	store.AppendDecision(ctx, "d1", Decision{})
 
 	entries, err := store.Get(ctx, "d1")
 	require.NoError(t, err)
 	assert.Nil(t, entries)
+	decisions, err := store.Decisions(ctx, "d1")
+	require.NoError(t, err)
+	assert.Nil(t, decisions)
+}
+
+func TestAuditStoreDecisions(t *testing.T) {
+	store := NewStore(storagestub.NewInMemoryService())
+	ctx := context.Background()
+
+	store.Append(ctx, "d1", Entry{EstimatedTokens: 10})
+	store.AppendDecision(ctx, "d1", Decision{Hook: "should_compact", Version: 2, Result: "true"})
+	store.AppendDecision(ctx, "d1", Decision{Hook: "allow_stop", Version: 2, Result: "true", Fallback: true, Err: "boom"})
+	store.Append(ctx, "d1", Entry{EstimatedTokens: 20})
+
+	entries, err := store.Get(ctx, "d1")
+	require.NoError(t, err)
+	assert.Len(t, entries, 2, "decisions share the document without displacing entries")
+	decisions, err := store.Decisions(ctx, "d1")
+	require.NoError(t, err)
+	assert.Equal(t, []Decision{
+		{Hook: "should_compact", Version: 2, Result: "true"},
+		{Hook: "allow_stop", Version: 2, Result: "true", Fallback: true, Err: "boom"},
+	}, decisions)
 }
 
 func TestAuditRequestMessagesAreCopied(t *testing.T) {

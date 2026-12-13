@@ -17,7 +17,6 @@
 package ide
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -48,7 +47,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
-	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/ide/idenag"
@@ -80,9 +78,15 @@ type IDE struct {
 	soundRegistry *sounds.Registry
 	// tutorialGraphics holds the images under the tutorials' buttons,
 	// which outlive any workspace's window manager and its images.
-	tutorialGraphics        *tcomponent.FrameGraphics
-	tutorialGraphicsStorage storageapi.Service
+	tutorialGraphics *tcomponent.FrameGraphics
+	// startupImages is closed once the HUD images of the config the IDE
+	// was made with have settled, or startupImagesTimeout passed.
+	startupImages <-chan struct{}
 }
+
+// startupImagesTimeout bounds how long the IDE waits for its HUD images
+// before it shows the screen without those still loading.
+const startupImagesTimeout = 2 * time.Second
 
 // EventPublisher is a function that publishes the given event back
 // into the event loop. It should be safe for concurrent use.
@@ -276,6 +280,13 @@ func (i *IDE) Ready() tui.Handler {
 	i.maybeStartTutorial()
 	i.maybeReopenLastSession()
 	return &i.root
+}
+
+// LoadingImages reports whether the IDE plays the loading-workspace
+// animation of WithStartupCover in place of the screen, for what is drawn
+// over the IDE to hide as well. It must run on the event loop.
+func (i *IDE) LoadingImages() bool {
+	return i.root.cover != nil
 }
 
 // tutorialInitShaderBuffer is an extra delay added on top of the init
@@ -623,10 +634,7 @@ func (i *IDE) closeResources() (ret error) {
 		if err := i.tutorialGraphics.Close(); err != nil {
 			ret = multierr.Append(ret, err)
 		}
-		if err := i.tutorialGraphicsStorage.Close(); err != nil {
-			ret = multierr.Append(ret, err)
-		}
-		i.tutorialGraphics, i.tutorialGraphicsStorage = nil, nil
+		i.tutorialGraphics = nil
 	}
 
 	return
@@ -652,6 +660,21 @@ func (i *IDE) init(
 
 	i.storage = storage
 	i.ideConfig.storage = storageapi.WithPartition(i.storage, "ide")
+	i.ideConfig.images = op.images
+	if i.ideConfig.images == nil {
+		i.ideConfig.images = NewImageCache(i.storage)
+	}
+	// Loaded while the rest of the IDE and its window are made, so the
+	// first frame draws them.
+	startupImages := i.ideConfig.hudImages(i.ideConfig.hudStyle())
+	i.startupImages = prefetchImages(context.Background(), i.ideConfig.images,
+		startupImages, startupImagesTimeout)
+	if len(startupImages) > 0 && op.scheduleFn != nil {
+		go debug.CapturePanicReport(func() {
+			<-i.startupImages
+			op.scheduleFn(func() {})
+		})
+	}
 
 	var logger *slog.Logger
 	if logPath := i.ideConfig.logOutputPath(); logPath != "" {
@@ -769,6 +792,7 @@ func (i *IDE) init(
 	i.workspaceHandler.configChange.lastApplied = i.ideConfig.cfg
 	i.workspaceHandler.configChange.lastShaders = readShaderSources(i.ideConfig.shaderFiles())
 	i.workspaceHandler.watchedFilesChangeHook = op.watchedFilesChangeHook
+	i.workspaceHandler.windowTitleHook = op.windowTitleHook
 	i.workspaceHandler.workspaceOpenCompleters = op.workspaceOpenCompleters
 	i.workspaceHandler.trustedWorkspaceConfigs = op.trustedWorkspaceConfigs
 	i.workspaceHandler.tutorialsInstalled = i.onTutorialsInstalled
@@ -788,6 +812,7 @@ func (i *IDE) init(
 				op.logo, defaultCfg, i.soundRegistry, op.scheduleFn)
 			cfg.applySounds(i.soundRegistry, dataDir)
 			cfg.storage = i.ideConfig.storage
+			cfg.images = i.ideConfig.images
 			cfg.cellPixelSize = op.cellPixelSize
 			cfg.clip = op.clip
 			cfg.systemOpenURL = op.systemOpenURL
@@ -835,27 +860,25 @@ func (i *IDE) init(
 	// rune.star config explicitly disables them. Defaults are
 	// enabled. The open shader has no effect without a loading
 	// shader, so disabling loading effectively disables both.
+	fc := i.ideConfig.windowFrameCharset()
 	if !i.ideConfig.animationsLoadingWorkspace() {
 		loadingShaderCfg.shader = nil
+	} else if spec, ok := i.ideConfig.animationsLoadingWorkspaceShader(); ok {
+		run, ok := i.ideConfig.animationsDuration("loading_workspace")
+		if !ok || run <= 0 {
+			run = defaultLoadingShaderRun
+		}
+		loadingShaderCfg = loadingShaderCfg.withShader(spec, run, fc)
 	}
 	if !i.ideConfig.animationsOpenWorkspace() {
 		openShaderCfg.shader = nil
-	}
-	// Apply rune.star overrides for the open-workspace shader, if
-	// any. The shader override uses the showroom defaults exposed by
-	// :shaderrun, revealing the screen the workspace takes over;
-	// duration replaces the runtime-provided lifetime.
-	if name, ok := i.ideConfig.animationsOpenWorkspaceShader(); ok {
-		fc := i.ideConfig.windowFrameCharset()
-		// shader.New plays it at the default fps when none is set.
-		fps := cmp.Or(openShaderCfg.fps, defaultShaderFPS)
-		openShaderCfg.shader = func(defAttr term.Attributes, from shader.Snapshot) shader.Shader {
-			s, _ := buildNamedShader(name, defAttr, fc, from, fps)
-			return s
+	} else {
+		if spec, ok := i.ideConfig.animationsOpenWorkspaceShader(); ok {
+			openShaderCfg = openShaderCfg.withShader(spec, fc)
 		}
-	}
-	if dur, ok := i.ideConfig.animationsOpenWorkspaceDuration(); ok {
-		openShaderCfg.duration = dur
+		if dur, ok := i.ideConfig.animationsDuration("open_workspace"); ok {
+			openShaderCfg.duration = dur
+		}
 	}
 	i.tutorial.init(i.workspaceHandler, tutorials, newTutorialTileStyle(i),
 		i.workspaceHandler.rightInset, i.workspaceHandler.setRightInset,
@@ -875,7 +898,13 @@ func (i *IDE) init(
 		tutorialEventObserver(i.options.scheduleFn, i.tutorial.observeEvent),
 	)
 	i.root.init(&i.tutorial, i, i.ideConfig.defaultAttr(), shutdownShaderCfg,
-		loadingShaderCfg, openShaderCfg, i.ideConfig.windowFrameCharset())
+		loadingShaderCfg, openShaderCfg, fc)
+	i.root.notifyError = i.notifyError
+	// loadingShaderCfg has no shader when animations.loading_workspace is
+	// off, which plays no cover.
+	if op.startupCover {
+		i.root.waitForImages(i.startupImages)
+	}
 	// The screen Rune starts on is the home workspace's, whose wallpaper
 	// comes from this config.
 	i.root.initShaderCfg = intro
@@ -934,7 +963,7 @@ func (i *IDE) initRunning() {
 	// protect access to root, simulating a std loop iteration
 	i.locker.Lock()
 	defer i.locker.Unlock()
-	i.root.runInitShader()
+	i.root.runIntro()
 }
 
 // notifyError shows err to the user from the next tick, so it is safe to

@@ -46,8 +46,9 @@ type Shader interface {
 //
 // Each node has a size, worked out from the leaves up from the shaded area
 // A (see [Size]):
-//   - SourceNode, SolidNode and PictureNode are A. A PictureNode is drawn
-//     into A with its Fit.
+//   - SourceNode, SolidNode, PictureNode and CellsNode are A. A
+//     PictureNode is drawn into A with its Fit, and a CellsNode scaled to
+//     it.
 //   - RunNode is the size of its first input other than a ResourceNode, or
 //     A when it has none. Inputs of another size are scaled to it, but for
 //     ResourceNodes, which its program reads at their own size.
@@ -86,6 +87,16 @@ type ResourceNode struct {
 	Version uint64
 }
 
+// CellsNode is the rendering of Snapshot, as SourceNode is of what is
+// being shaded, for a screen kept past the Draw that showed it. ID
+// identifies the rendering to the device, which renders it once per ID.
+// The pictures of Snapshot must keep their pixels for as long as the node
+// is rendered, so they cannot be the renderings of a device.
+type CellsNode struct {
+	Snapshot *Snapshot
+	ID       term.ImageID
+}
+
 // RunNode is the output of Program run with Uniforms over Inputs, which it
 // reads as imageSrc0 to imageSrc3.
 type RunNode struct {
@@ -111,6 +122,7 @@ func (SourceNode) isNode()   {}
 func (SolidNode) isNode()    {}
 func (PictureNode) isNode()  {}
 func (ResourceNode) isNode() {}
+func (CellsNode) isNode()    {}
 func (RunNode) isNode()      {}
 func (CropNode) isNode()     {}
 func (PlaceNode) isNode()    {}
@@ -133,6 +145,9 @@ func Picture(src image.Image, id term.ImageID, version uint64, fit term.ImageFit
 func Resource(src image.Image, id term.ImageID, version uint64) Node {
 	return ResourceNode{Src: src, ID: id, Version: version}
 }
+
+// Cells returns a CellsNode of s, which id identifies.
+func Cells(s *Snapshot, id term.ImageID) Node { return CellsNode{Snapshot: s, ID: id} }
 
 // Run returns a RunNode of p with u over inputs. It panics with more than
 // MaxInputs inputs.
@@ -172,8 +187,8 @@ func Size(n Node, area image.Point) image.Point {
 }
 
 // Equal reports whether a and b describe the same texture: Programs are
-// compared by pointer, Pictures by ID, Version and Fit, and Uniforms by
-// value.
+// compared by pointer, Pictures by ID, Version and Fit, Cells by ID, and
+// Uniforms by value.
 func Equal(a, b Node) bool {
 	switch a := a.(type) {
 	case nil:
@@ -190,6 +205,9 @@ func Equal(a, b Node) bool {
 	case ResourceNode:
 		b, ok := b.(ResourceNode)
 		return ok && a.ID == b.ID && a.Version == b.Version
+	case CellsNode:
+		b, ok := b.(CellsNode)
+		return ok && a.ID == b.ID
 	case RunNode:
 		b, ok := b.(RunNode)
 		return ok && a.Program == b.Program && a.Uniforms.Equal(b.Uniforms) &&
@@ -232,8 +250,9 @@ func Nop() Shader { return nopShader{} }
 func (nopShader) Shade(_, _ int, src Node) Node { return src }
 
 type programShader struct {
-	p *Program
-	u Uniforms
+	p      *Program
+	u      Uniforms
+	inputs []Node
 }
 
 // FromProgram returns a Shader that runs p over what it shades, which p
@@ -243,8 +262,19 @@ func FromProgram(p *Program, u Uniforms) Shader {
 	return programShader{p: p, u: u}
 }
 
+// FromProgramOver returns a Shader that runs p as FromProgram does, and
+// over inputs as well, which p reads as imageSrc1 on. It panics with
+// more than MaxInputs-1 inputs.
+func FromProgramOver(p *Program, u Uniforms, inputs ...Node) Shader {
+	Run(p, nil, append([]Node{Source()}, inputs...)...)
+	return programShader{p: p, u: u, inputs: inputs}
+}
+
 func (s programShader) Shade(frame, total int, src Node) Node {
-	return Run(s.p, s.uniforms(frame, total), src)
+	if len(s.inputs) == 0 {
+		return Run(s.p, s.uniforms(frame, total), src)
+	}
+	return Run(s.p, s.uniforms(frame, total), append([]Node{src}, s.inputs...)...)
 }
 
 // uniforms returns s's uniforms with the time of frame of total set over

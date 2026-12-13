@@ -177,7 +177,8 @@ workspace without reopening it, and read again every image they name:
   `command.show_manual`;
 - `editor.status_bar`: `layout`, `background_attr`,
   `foreground_error_attr` and `focus`;
-- `gui`: `quick_menu`, `quick_menu_sounds`, `themes`, `default_theme`,
+- `gui`: [`quick_menu`](./appearance/styling.md#quick-menu),
+  [`quick_menu_sounds`](./appearance/sounds.md#quick-menu), `themes`, `default_theme`,
   `sound_volume` and [`app_icon`](#choose-the-apps-icon);
 - `notifications`: `attr`, `background_attr`, `frame_charset`, `padding`,
   `progress_bar` and `progress_format`;
@@ -368,7 +369,7 @@ config](https://github.com/unstablebuild/rune/tree/main/cmd/rune/rune.star).
         fg: silver
         flags: italic
       # function, function.builtin, function.method, type, property, 
-      # variable, operator, keyword, string, escape, number, 
+      # variable, operator, keyword, string, escape, number, boolean,
       # constant.builtin, comment, markup.heading, markup.raw, 
       # markup.raw.delimiter, markup.link, markup.link.url,
       # markup.link.label, markup.link.text, markup.list,

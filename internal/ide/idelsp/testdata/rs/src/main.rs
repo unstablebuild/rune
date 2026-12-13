@@ -26,6 +26,11 @@
 //! The layout is kept deliberately small and stable so the e2e tests can
 //! assert against fixed 0-based LSP positions.
 
+mod shapes;
+
+#[cfg(feature = "integration")]
+mod integration;
+
 /// Greeter holds a name and renders a greeting.
 pub struct Greeter {
     pub name: String,
@@ -55,4 +60,6 @@ fn main() {
     println!("{}", g.greet());
     let result = add(1, 2);
     println!("{}", result);
+    let square = shapes::Square { side: 2.0 };
+    println!("{}", shapes::describe(&square));
 }

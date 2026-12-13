@@ -21,6 +21,7 @@ package idelsp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -436,6 +437,25 @@ func TestE2ELua(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, "local x = { 1, 2, 3 }\nreturn x",
 					strings.TrimSpace(applyASCIIEdits(string(content), edits)))
+			},
+		},
+		{
+			// .luarc.json ignores _integration, whose files LuaLS still
+			// analyzes once asked about them, so the tools answer from
+			// that seed.
+			name: "SymbolToolsAnswerFromIgnoredSeed",
+			fn: func(t *testing.T) {
+				add := locateIn(t, filepath.Join(root, "util.lua"), "function M.add(a, b)", "add")
+				call := locateIn(t, filepath.Join(root, "main.lua"), "util.add(1, 2)", "add")
+				assertSymbolToolsAnswer(t, ctx, mgr, root, []string{"lua"},
+					"util.add", filepath.Join("_integration", "smoke.lua"), []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("util.lua:%d", add.Line+1)}},
+						{tool: "find_implementations", want: []string{fmt.Sprintf("util.lua:%d", add.Line+1)}},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("main.lua:%d:local total = util.add(1, 2)", call.Line+1),
+						}},
+						{tool: "describe_symbol", want: []string{"function M.add(a: number, b: number)"}},
+					})
 			},
 		},
 		{

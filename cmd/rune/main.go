@@ -762,6 +762,7 @@ func runTUI(
 		ide.WithStreamingOpen(true),
 		ide.WithClipboard(text.NewAsyncSystemClipboard()),
 		ide.WithSystemURLOpener(func(u *url.URL) error { return extbrowser.Browse(u) }),
+		ide.WithStartupCover(),
 	}
 	opts = append(opts, embeddedTutorialOptions()...)
 	if debug.DebugBuild == "true" {
@@ -1050,7 +1051,7 @@ func runGUI(
 			r := newExecRunner(root, *flagExec, os.Stdin, os.Stdout)
 			go debug.CapturePanicReport(func() { r.run(ctx) })
 		}
-		err = g.Run("Rune")
+		err = g.Run(defaultWindowTitle)
 		if !*flagOffscreen {
 			// An offscreen size is fixed by the command line, not the user.
 			saveLastSize(storage, g)

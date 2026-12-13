@@ -21,6 +21,7 @@ package idelsp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +38,7 @@ import (
 // in sync with rune-language-ccpp. The expectations below hold for it; a
 // host clangd of another major must fail loudly rather than validate
 // behavior the package does not ship.
-const pinnedClangdMajor = "21"
+const pinnedClangdMajor = "22"
 
 // findClangd resolves clangd the way extension_ccpp does, LLVM installs
 // before the system toolchain, skipping when none is present and failing
@@ -102,6 +103,35 @@ func locateIn(t *testing.T, path, marker, ident string) semanticapi.Position {
 	return semanticapi.Position{}
 }
 
+// writeCompileCommands writes a compile_commands.json in dir compiling
+// each of its C and C++ sources. clangd requires absolute directories,
+// so the database cannot be checked in with the fixture.
+func writeCompileCommands(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var commands []map[string]any
+	for _, e := range entries {
+		var compiler []string
+		switch filepath.Ext(e.Name()) {
+		case ".c":
+			compiler = []string{"cc"}
+		case ".cpp":
+			compiler = []string{"c++", "-std=c++17"}
+		default:
+			continue
+		}
+		commands = append(commands, map[string]any{
+			"directory": dir,
+			"file":      e.Name(),
+			"arguments": append(compiler, "-c", e.Name()),
+		})
+	}
+	data, err := json.Marshal(commands)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "compile_commands.json"), data, 0o644))
+}
+
 // ccppInitParams mirrors extension_ccpp's bring-up: langID "ccpp" so one
 // clangd serves c and cpp, the bare clangd path as the command (idelsp
 // tokenizes it on spaces) and code-action literal support, without which
@@ -134,13 +164,16 @@ func ccppInitParams(t *testing.T, rootURI, clangdBin string) semanticapi.Initial
 // setupCcppManager drives a real clangd through the Manager against the
 // mixed C/C++ fixture: every file, .c, .cpp and .h alike, is opened with
 // the language id the IDE derives from its extension and must land on
-// the one ccpp server.
+// the one ccpp server. The fixture gets the compilation database `ccpp
+// compdb generate` would write, so clangd's background index covers the
+// files no test opens, as it does in a configured project.
 func setupCcppManager(
 	t *testing.T, ctx context.Context, cb *testCallback,
 ) (*Manager, ccppFixture) {
 	t.Helper()
 	clangdBin := findClangd(t)
 	tmpDir := setupTestWorkspace(t, filepath.Join("testdata", "ccpp"))
+	writeCompileCommands(t, tmpDir)
 	uri := makeURI(t, "file://"+tmpDir)
 	scheme := newTestScheme()
 
@@ -195,11 +228,18 @@ func setupCcppManager(
 }
 
 // waitForClangdReady polls clangd until it resolves the cross-file
-// definition and its dynamic index knows the opened files, so the
-// subtests do not race its asynchronous preamble builds.
+// definition, its dynamic index knows the opened files and its
+// background index knows the files no test opens, so the subtests do
+// not race its asynchronous preamble builds and indexing.
 func waitForClangdReady(t *testing.T, ctx context.Context, mgr *Manager, fx ccppFixture) {
 	t.Helper()
 	mainURI := fx.uris["main.cpp"]
+	indexed := func(query string) func() bool {
+		return func() bool {
+			syms, err := mgr.WorkspaceSymbol(ctx, semanticapi.WorkspaceSymbolParams{Query: query})
+			return err == nil && len(syms) > 0
+		}
+	}
 	probes := []func() bool{
 		func() bool {
 			res, err := mgr.Definition(ctx, semanticapi.DefinitionParams{
@@ -208,10 +248,9 @@ func waitForClangdReady(t *testing.T, ctx context.Context, mgr *Manager, fx ccpp
 			})
 			return err == nil && len(zigLocations(res)) > 0
 		},
-		func() bool {
-			syms, err := mgr.WorkspaceSymbol(ctx, semanticapi.WorkspaceSymbolParams{Query: "Greeter"})
-			return err == nil && len(syms) > 0
-		},
+		indexed("Greeter"),
+		indexed("shapes::Shape"),
+		indexed("compat_add"),
 	}
 	deadline := time.Now().Add(90 * time.Second)
 	next := 0
@@ -549,6 +588,40 @@ func TestE2ECcpp(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, json.Unmarshal(raw, &target))
 				assert.True(t, strings.HasSuffix(target, "/mathutil.c"), target)
+			},
+		},
+		{
+			// integration.cpp uses shapes::Shape only when
+			// RUNE_INTEGRATION is defined, so clangd has no AST for
+			// that seed.
+			name: "SymbolToolsSkipInactiveSeed",
+			fn: func(t *testing.T) {
+				shapes := filepath.Join(fx.dir, "shapes.hpp")
+				shape := locateIn(t, shapes, "struct Shape {", "Shape")
+				square := locateIn(t, shapes, "struct Square : Shape {", "Square")
+				assertSymbolToolsAnswer(t, ctx, mgr, fx.dir, []string{"c", "cpp"},
+					"shapes.Shape", "integration.cpp", []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("shapes.hpp:%d", shape.Line+1)}},
+						{tool: "find_implementations", want: []string{fmt.Sprintf("shapes.hpp:%d", square.Line+1)}},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("shapes.hpp:%d:struct Square : Shape {", square.Line+1),
+						}},
+						{tool: "describe_symbol", want: []string{"struct Shape"}},
+					})
+			},
+		},
+		{
+			// compat.h declares compat_add only when RUNE_INTEGRATION is
+			// defined, so clangd has no AST for that seed.
+			name: "SymbolToolsSkipInactiveCSeed",
+			fn: func(t *testing.T) {
+				def := locateIn(t, filepath.Join(fx.dir, "compat.c"), "int compat_add(", "compat_add")
+				assertSymbolToolsAnswer(t, ctx, mgr, fx.dir, []string{"c", "cpp"},
+					"compat.compat_add", "compat.h", []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("compat.c:%d", def.Line+1)}},
+						{tool: "find_references", want: []string{fmt.Sprintf("compat.c:%d:int compat_add(", def.Line+1)}},
+						{tool: "describe_symbol", want: []string{"int compat_add(int a, int b)"}},
+					})
 			},
 		},
 	}

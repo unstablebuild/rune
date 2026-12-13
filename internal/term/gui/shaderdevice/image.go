@@ -21,6 +21,7 @@ import (
 	"image/color"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
+	"unstable.build/rune/internal/component/gshader"
 )
 
 // Image is the output of a Device, an image.Image whose pixels stay on the
@@ -38,11 +39,14 @@ type Image struct {
 	reads int
 }
 
-var _ image.Image = (*Image)(nil)
+var _ gshader.Rendering = (*Image)(nil)
 
 func newImage(tex *ebiten.Image) *Image {
 	return &Image{tex: tex, bounds: tex.Bounds()}
 }
+
+// ShaderRendering satisfies gshader.Rendering.
+func (*Image) ShaderRendering() {}
 
 // ColorModel satisfies image.Image. The pixels are premultiplied.
 func (i *Image) ColorModel() color.Model { return color.RGBAModel }

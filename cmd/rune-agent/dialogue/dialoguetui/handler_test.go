@@ -39,6 +39,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/handler/handlerrpc/handlerrpctest"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/text/standard"
@@ -2389,7 +2390,7 @@ func newImageDialogue(
 		Enabled: true,
 		Layout:  parsed,
 		Shader:  shader,
-		Storage: storagestub.NewInMemoryService(),
+		Images:  imageuri.NewCache(storagestub.NewInMemoryService()),
 	}})
 	h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp, irq)
 	t.Cleanup(func() {

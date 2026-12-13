@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net/url"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -29,6 +31,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/acpapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
@@ -183,6 +187,65 @@ func newTestChat(
 
 func openSession(s acpapi.Session) func(context.Context) (acpapi.Session, error) {
 	return func(context.Context) (acpapi.Session, error) { return s, nil }
+}
+
+type cwdSession struct {
+	*fakeSession
+	dir string
+}
+
+func (s cwdSession) Cwd() string { return s.dir }
+
+type recordingImageFS struct{ opened sync.Map }
+
+func (fs *recordingImageFS) OpenFile(path string, _ int, _ os.FileMode) (workspaceapi.File, error) {
+	fs.opened.Store(path, true)
+	return nil, os.ErrPermission
+}
+
+func TestChatReplayMarkdownDirectory(t *testing.T) {
+	s := cwdSession{newFakeSession(
+		update(acp.SessionUpdate{AgentThoughtChunk: &acp.SessionUpdateAgentThoughtChunk{
+			Content: acp.TextBlock("![thinking](thought.png)"),
+		}}),
+		update(acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+			Content: acp.TextBlock("![result](result.png)\n\n[Source](src/a%20b.go#L2)"),
+		}}),
+	), "/work/nested"}
+	s.follow = true
+	fs := new(recordingImageFS)
+	md := dialoguetui.DefaultMarkdownConfig()
+	md.Dir, md.FS = "/work", fs
+	md.Storage, md.Interrupter = storagestub.NewInMemoryService(), term.NopInterrupter()
+	var clicked string
+	c := newChat(chatConfig{
+		Root: md.Dir, Open: openSession(s), Interrupter: md.Interrupter,
+		Component: dialoguetui.ComponentConfig{
+			MarkdownConfig: md,
+			OnLinkClick:    func(u *url.URL) bool { clicked = u.String(); return true },
+		},
+	})
+	t.Cleanup(func() { _ = c.content(nil).Close() })
+	c.h.Resize(60, 30)
+	w := term.NewStringWriter(60, 30)
+	w.SetContext = term.ContextWithCellPixelSize(context.Background(), 10, 20)
+	require.Eventually(t, func() bool {
+		c.h.Draw(w)
+		_, thought := fs.opened.Load("/work/nested/thought.png")
+		_, result := fs.opened.Load("/work/nested/result.png")
+		return thought && result
+	}, time.Second, time.Millisecond)
+	for i, cell := range w.Cells() {
+		if cell.Ch == 'S' {
+			ev := term.Event{Type: term.EventMouse, Key: term.MouseLeft, MouseX: i % 60, MouseY: i / 60}
+			c.h.Handle(ev)
+			ev.Key = term.MouseRelease
+			c.h.Handle(ev)
+			break
+		}
+	}
+	assert.Equal(t, "/work/nested/src/a%20b.go#L2", clicked)
+	assert.Equal(t, "/work", md.Dir)
 }
 
 // drain returns what the chat sent until it ended, without prompt result
@@ -1019,6 +1082,14 @@ func TestChatSubmit(t *testing.T) {
 		require.Eventually(t, func() bool { return len(s.snapshot().prompts) == 1 },
 			10*time.Second, 10*time.Millisecond)
 		assert.Equal(t, [][]acp.ContentBlock{want}, s.snapshot().prompts)
+	})
+
+	t.Run("session directory", func(t *testing.T) {
+		s := cwdSession{newFakeSession(), "/work/nested"}
+		_, _, submits := newTestChat(t, openSession(s))
+		submits <- msg
+		require.Eventually(t, func() bool { return len(s.snapshot().prompts) == 1 }, time.Second, time.Millisecond)
+		assert.Equal(t, []acp.ContentBlock{want[0], acp.ResourceLinkBlock("a.go", "file:///work/nested/a.go"), want[2]}, s.snapshot().prompts[0])
 	})
 
 	t.Run("failed prompt restores the draft", func(t *testing.T) {

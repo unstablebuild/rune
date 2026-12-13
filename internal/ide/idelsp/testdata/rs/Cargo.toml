@@ -8,3 +8,6 @@ name = "rune-rs-e2e"
 path = "src/main.rs"
 
 [dependencies]
+
+[features]
+integration = []

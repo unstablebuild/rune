@@ -17,9 +17,7 @@
 package dialoguetui
 
 import (
-	"context"
 	"errors"
-	stdimage "image"
 	"log/slog"
 	"maps"
 	"slices"
@@ -28,36 +26,38 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/extension/extutil"
 )
 
-// refreshStatusBarImages reads the images of layout again, dropping the
-// copies storage caches, and returns them by URI. An image that does not
-// load is left out.
-func refreshStatusBarImages(
-	ctx context.Context, layout []StatusBarComponent, storage storageapi.Service,
-) map[string]stdimage.Image {
-	images := make(map[string]stdimage.Image)
-	tried := make(map[string]struct{})
-	for _, comp := range layout {
-		if comp.Type != StatusBarImage {
-			continue
-		}
-		if _, ok := tried[comp.Image.URI]; ok {
-			continue
-		}
-		tried[comp.Image.URI] = struct{}{}
-		img, err := imageuri.Refresh(ctx, comp.Image.URI, comp.Image.TTL, storage)
-		if err != nil {
-			slog.Warn("reload status bar image", "error", err)
-			continue
-		}
-		images[comp.Image.URI] = img
+// nopNotifications tells the user nothing, for reading a config whose
+// errors are reported elsewhere.
+type nopNotifications struct{}
+
+func (nopNotifications) Notify(browserapi.NotificationLevel, string, ...any) (string, error) {
+	return "", nil
+}
+
+func (nopNotifications) NotifyOnce(browserapi.NotificationLevel, string, ...any) (string, error) {
+	return "", nil
+}
+
+func (nopNotifications) UpdateNotificationProgress(_, _ string, _, _ int64) error { return nil }
+
+// statusBarImages returns the images of the StatusBarImage components of
+// bar, which has none when it is not enabled.
+func statusBarImages(bar StatusBarConfig) []imageuri.Spec {
+	if !bar.Enabled {
+		return nil
 	}
-	return images
+	var specs []imageuri.Spec
+	for _, comp := range bar.Layout {
+		if comp.Type == StatusBarImage {
+			specs = append(specs, imageuri.Spec{URI: comp.Image.URI, TTL: comp.Image.TTL})
+		}
+	}
+	return specs
 }
 
 // statusBarConfig reads the status_bar block from the extension

@@ -50,6 +50,8 @@ type fakeManager struct {
 	mu       sync.Mutex
 	sessions map[string]*fakeSession
 	created  []acpapi.NewSessionRequest
+	list     func(context.Context, string) (iterator.Iterator[acp.SessionInfo], error)
+	load     func(context.Context, string, string, acp.SessionId) (acpapi.Session, error)
 }
 
 func newFakeManager(agents []string, sessions ...string) *fakeManager {
@@ -68,6 +70,20 @@ func newFakeManager(agents []string, sessions ...string) *fakeManager {
 
 func (m *fakeManager) Agents(context.Context) iterator.Iterator[acpapi.AgentInfo] {
 	return iterator.FromSlice(m.agents)
+}
+
+func (m *fakeManager) ListSessions(ctx context.Context, agent string) (iterator.Iterator[acp.SessionInfo], error) {
+	if m.list == nil {
+		return iterator.Empty[acp.SessionInfo](), nil
+	}
+	return m.list(ctx, agent)
+}
+
+func (m *fakeManager) LoadSession(ctx context.Context, agent, name string, id acp.SessionId) (acpapi.Session, error) {
+	if m.load == nil {
+		return nil, acpapi.ErrNotFound
+	}
+	return m.load(ctx, agent, name, id)
 }
 
 func (m *fakeManager) NewSession(_ context.Context, req acpapi.NewSessionRequest) (acpapi.Session, error) {
@@ -260,16 +276,10 @@ func TestHandlerNew(t *testing.T) {
 			wantErr: `unknown agent "claude": configure agents under acp.agents`,
 		},
 		{
-			name:    "taken name",
-			agents:  []string{"claude"},
-			args:    []string{"new", "claude", "taken"},
-			wantErr: `session "taken" already exists`,
-		},
-		{
 			name:    "usage",
 			agents:  []string{"claude"},
 			args:    []string{"new"},
-			wantErr: "usage: acp new <agent> [<session>]",
+			wantErr: "usage: acp new <agent> [<name>]",
 		},
 	}
 	for _, tt := range tests {
@@ -293,6 +303,8 @@ func TestHandlerNew(t *testing.T) {
 				10*time.Second, 10*time.Millisecond)
 			assert.Equal(t, []acpapi.NewSessionRequest{{Agent: "claude", Name: "review"}},
 				m.createdSessions())
+			require.ErrorIs(t, h.HandleCommand(t.Context(), textapi.Command{Args: tt.args, Window: window(2)}), acpapi.ErrExists)
+			assert.Nil(t, wm.shownIn(window(2)), "new does not focus a running session")
 		})
 	}
 }
@@ -356,7 +368,7 @@ func TestHandlerOpen(t *testing.T) {
 		assert.NotSame(t, first.Handler, second.Handler)
 	})
 
-	t.Run("opens another tab with --new", func(t *testing.T) {
+	t.Run("mirrors a running conversation", func(t *testing.T) {
 		t.Parallel()
 		m := newFakeManager([]string{"claude"}, "brave-fox")
 		h, wm := newTestHandler(t, m)
@@ -370,20 +382,94 @@ func TestHandlerOpen(t *testing.T) {
 			return shown
 		}
 		first := open(1, "open", "brave-fox")
-		second := open(2, "open", "--new", "brave-fox")
+		second := open(2, "mirror", "brave-fox")
 		assert.Equal(t, "acp://claude/brave-fox/2", second.uri.String())
 		assert.Equal(t, "brave-fox (2)", second.label)
 		assert.NotSame(t, first.Handler, second.Handler, "each tab has its own chat")
-		assert.Same(t, first, open(3, "open", "brave-fox"), "without --new, the first tab")
-		assert.Equal(t, "acp://claude/brave-fox/3", open(4, "open", "--new", "brave-fox").uri.String())
+		assert.Same(t, first, open(3, "open", "brave-fox"), "open reuses the first tab")
+		assert.Equal(t, "acp://claude/brave-fox/3", open(4, "mirror", "brave-fox").uri.String())
 
 		require.NoError(t, wm.closeTab(first.uri))
 		assert.Same(t, second, open(5, "open", "brave-fox"), "the first tab left")
-		again := open(6, "open", "--new", "brave-fox")
+		again := open(6, "mirror", "brave-fox")
 		assert.Equal(t, "acp://claude/brave-fox", again.uri.String(), "the lowest free number")
 		assert.Equal(t, "brave-fox", again.label)
 		assert.False(t, m.sessions["brave-fox"].snapshot().closed, "the session's other tabs stay")
 	})
+}
+
+func TestHandlerOpenSaved(t *testing.T) {
+	m := newFakeManager([]string{"claude", "codex"})
+	h, wm := newTestHandler(t, m)
+	ctx := t.Context()
+	selectID := func(agent string, win window) *tab {
+		t.Helper()
+		require.NoError(t, h.HandleCommand(ctx, textapi.Command{
+			Args: []string{"open", agent, "sess_42"}, Window: win,
+		}))
+		tab := wm.shownIn(win)
+		require.NotNil(t, tab)
+		return tab
+	}
+	await := func(tab *tab) (acpapi.Session, error) {
+		t.Helper()
+		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		h.mu.Lock()
+		c := h.tabs[view{session: tab.label, n: 1}].chat
+		h.mu.Unlock()
+		return c.waitSession(wait)
+	}
+	// An existing Rune session with the same ID belongs to another agent.
+	s := m.live(t, "other")
+	s.info.Agent, s.info.ID = "codex", "sess_42"
+	sameName := m.live(t, "sess_42")
+	sameName.info.ID = "different-id"
+	calls := make(chan acpapi.SessionInfo, 4)
+	resume := make(chan error, 4)
+	m.load = func(ctx context.Context, agent, name string, id acp.SessionId) (acpapi.Session, error) {
+		info := acpapi.SessionInfo{Agent: agent, Name: name, ID: id}
+		calls <- info
+		select {
+		case err := <-resume:
+			if err != nil {
+				return nil, err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		s := newFakeSession()
+		s.info, s.follow = info, true
+		m.sessions[name] = s
+		return s, nil
+	}
+
+	err := h.HandleCommand(ctx, textapi.Command{Args: []string{"open", "gemini", "sess_42"}, Window: window(4)})
+	require.EqualError(t, err, `unknown agent "gemini", choose one of: claude, codex`)
+	require.Nil(t, wm.shownIn(window(4)), "an unknown agent opens no tab")
+
+	first := selectID("claude", 1)
+	require.NotEqual(t, sameName.info.Name, first.label, "agent-qualified open matches the server ID, not a local name")
+	require.Same(t, first, selectID("claude", 2), "still loading")
+	resume <- acpapi.ErrNotFound
+	_, err = await(first)
+	require.ErrorIs(t, err, acpapi.ErrNotFound)
+	require.Equal(t, acpapi.SessionInfo{Agent: "claude", Name: first.label, ID: "sess_42"}, <-calls)
+
+	retry := selectID("claude", 1)
+	require.NotSame(t, first, retry, "a stale-ID error must not capture the next selection")
+	resume <- nil
+	loaded, err := await(retry)
+	require.NoError(t, err)
+	require.Equal(t, loaded.Info(), <-calls)
+	require.Same(t, retry, selectID("claude", 2), "registered and live")
+	require.NoError(t, h.HandleCommand(ctx, textapi.Command{Args: []string{"open", retry.label}, Window: window(3)}))
+	require.Same(t, retry, wm.shownIn(window(3)))
+	require.Equal(t, "other", selectID("codex", 2).label, "running but without a tab")
+	assert.Empty(t, calls)
+	assert.Empty(t, m.createdSessions())
 }
 
 func TestHandlerViews(t *testing.T) {
@@ -404,7 +490,7 @@ func TestHandlerViews(t *testing.T) {
 		tab   *tab
 	}{
 		{args: []string{"open", "brave-fox"}, width: 40},
-		{args: []string{"open", "--new", "brave-fox"}, width: 70},
+		{args: []string{"mirror", "brave-fox"}, width: 70},
 	}
 	for i := range views {
 		v := &views[i]
@@ -638,7 +724,7 @@ func TestHandlerCloseTab(t *testing.T) {
 		m := newFakeManager([]string{"claude"})
 		s := m.live(t, "brave-fox")
 		h, wm := newTestHandler(t, m)
-		for i, args := range [][]string{{"open", "brave-fox"}, {"open", "--new", "brave-fox"}} {
+		for i, args := range [][]string{{"open", "brave-fox"}, {"mirror", "brave-fox"}} {
 			require.NoError(t, h.HandleCommand(context.Background(), textapi.Command{
 				Name: Name, Args: args, Window: window(i + 1),
 			}))
@@ -820,8 +906,11 @@ func TestHandlerUsage(t *testing.T) {
 		want string
 	}{
 		{want: "usage: acp <subcommand> [<args>]"},
-		{args: []string{"open"}, want: "usage: acp open [--new] <session>"},
-		{args: []string{"open", "--new"}, want: "usage: acp open [--new] <session>"},
+		{args: []string{"open"}, want: "usage: acp open <local-name> | <agent> <id>"},
+		{args: []string{"mirror"}, want: "usage: acp mirror <local-name>"},
+		{args: []string{"mirror", "claude", "id"}, want: "usage: acp mirror <local-name>"},
+		{args: []string{"new", "claude", ""}, want: "usage: acp new <agent> [<name>]"},
+		{args: []string{"new", "claude", "review", "other"}, want: "usage: acp new <agent> [<name>]"},
 		{args: []string{"close", "a", "b"}, want: "usage: acp close <session>"},
 		{args: []string{"restart"}, want: `acp: unknown subcommand "restart"`},
 	}
@@ -841,14 +930,15 @@ func TestHandlerComplete(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{want: []string{"close", "new", "open"}},
+		{want: []string{"close", "mirror", "new", "open"}},
 		{args: []string{"o"}, want: []string{"open"}},
 		{args: []string{"new", ""}, want: []string{"claude", "codex"}},
 		{args: []string{"new", "cl"}, want: []string{"claude"}},
-		{args: []string{"open", ""}, want: []string{"brave-fox", "calm-owl"}},
-		{args: []string{"open", "-"}, want: []string{"--new"}},
-		{args: []string{"open", "--new", "c"}, want: []string{"calm-owl"}},
+		{args: []string{"open", ""}, want: []string{"brave-fox", "calm-owl", "claude", "codex"}},
+		{args: []string{"open", "-"}},
+		{args: []string{"mirror", ""}, want: []string{"brave-fox", "calm-owl"}},
 		{args: []string{"close", "b"}, want: []string{"brave-fox"}},
+		{args: []string{"close", "brave-fox", ""}},
 		{args: []string{"new", "claude", ""}},
 	}
 	for _, tt := range tests {
@@ -860,6 +950,42 @@ func TestHandlerComplete(t *testing.T) {
 			got, err := collect(context.Background(), it)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestHandlerCompleteSaved(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		want  []string
+		lists int
+	}{
+		{[]string{"new", "claude", ""}, nil, 0},
+		{[]string{"new", "claude", "te"}, nil, 0},
+		{[]string{"open", "claude", ""}, []string{"sess_42", "'team $$HOME'"}, 1},
+		{[]string{"open", "claude", "te"}, []string{"'team $$HOME'"}, 1},
+		{[]string{"mirror", "claude", "te"}, nil, 0},
+		{[]string{"open", "claude", "gone"}, nil, 1},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			m := newFakeManager([]string{"claude", "codex"}, "local-chat")
+			h, _ := newTestHandler(t, m)
+			calls := 0
+			m.list = func(_ context.Context, agent string) (iterator.Iterator[acp.SessionInfo], error) {
+				calls++
+				require.Equal(t, "claude", agent)
+				return iterator.FromSlice([]acp.SessionInfo{
+					{SessionId: "sess_42", Cwd: "/work/b"}, {SessionId: "team $HOME", Cwd: "/work/c"},
+				}), nil
+			}
+			it, _, err := h.Complete(t.Context(), textapi.Command{Args: tc.args})
+			require.NoError(t, err)
+			require.Zero(t, calls, "Complete must not wait for agent initialization")
+			got, err := collect(t.Context(), it)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.lists, calls)
+			assert.Empty(t, m.createdSessions())
 		})
 	}
 }

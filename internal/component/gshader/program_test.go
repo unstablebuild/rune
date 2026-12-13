@@ -77,6 +77,11 @@ func TestNewProgram(t *testing.T) {
 			wantErr: "uniform Background must be a vec4",
 		},
 		{
+			name:    "built-in state of another type",
+			src:     kage("var Hovered int"),
+			wantErr: "t.kage: uniform Hovered must be a float",
+		},
+		{
 			name:    "uniform without a type",
 			src:     kage("var Tint = vec4(1)"),
 			wantErr: "uniform Tint must declare its type",

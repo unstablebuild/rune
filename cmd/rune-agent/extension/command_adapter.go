@@ -96,6 +96,9 @@ type commandAdapter struct {
 	reviewContext int
 	attachFn      func(dialoguetui.Attachment)
 	reviewSeq     int
+	// policies backs /policy. It is nil for a chat without turn
+	// policies.
+	policies *policies
 	// statusBarFn mutates the status bar state every view of the chat
 	// shows. It is nil for sessions without a status bar.
 	statusBarFn func(func(*dialoguetui.StatusBarState))
@@ -123,6 +126,7 @@ type commandAdapterDeps struct {
 	cwd           workspaceapi.URI
 	git           vctrl.Service
 	reviewContext int
+	policies      *policies
 
 	// session is the chat the commands act on, whose views the
 	// closures below change.
@@ -151,6 +155,7 @@ func newCommandAdapter(deps commandAdapterDeps) *commandAdapter {
 		cwd:           deps.cwd,
 		git:           deps.git,
 		reviewContext: deps.reviewContext,
+		policies:      deps.policies,
 		resetFn:       func() { deps.session.replace(nil) },
 		attachFn:      deps.session.attachToFocused,
 		statusBarFn:   deps.session.setStatusBarState,
@@ -204,6 +209,8 @@ func (a *commandAdapter) HandleCommand(
 		return a.handleModel(ctx, args)
 	case "effort":
 		return a.handleEffort(args)
+	case "policy":
+		return a.handlePolicy(ctx, args)
 	case "speed":
 		return a.handleSpeed(args)
 	case "max_tokens":
@@ -479,6 +486,95 @@ func (a *commandAdapter) handleEffort(args []string) (dialoguetui.CommandResult,
 	return dialoguetui.CommandResult{
 		Display: iterator.FromSlice([]component.Responsive{md}),
 	}, nil
+}
+
+const policyUsage = "usage: /policy [show | load <name|path> | off | reflect [<name>]]"
+
+// handlePolicy shows the chat's turn policy, loads one from a file,
+// restores the default, or writes a workspace policy from the workspace's
+// latest chats.
+func (a *commandAdapter) handlePolicy(ctx context.Context, args []string) (dialoguetui.CommandResult, error) {
+	if a.agent == nil || a.policies == nil {
+		return dialoguetui.CommandResult{}, errors.New("this chat has no turn policy")
+	}
+	sub := "show"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	var text string
+	switch {
+	case sub == "show" && len(args) <= 1:
+		r, err := a.agent.ShowPolicy(ctx, a.dialogueID)
+		if err != nil {
+			return dialoguetui.CommandResult{}, err
+		}
+		text = describePolicy(r)
+	case sub == "load" && len(args) == 2:
+		f, err := a.policies.find(args[1])
+		if err != nil {
+			return dialoguetui.CommandResult{}, err
+		}
+		version, hooks, err := a.agent.LoadPolicy(ctx, a.dialogueID, f.source)
+		if err != nil {
+			return dialoguetui.CommandResult{}, fmt.Errorf("%s rejected: %w", f.path, err)
+		}
+		text = fmt.Sprintf("Loaded %s as turn policy v%d (hooks: %s). It applies from the next request.",
+			codeSpan(f.path), version, strings.Join(hooks, ", "))
+	case sub == "off" && len(args) == 1:
+		version, _, err := a.agent.LoadPolicy(ctx, a.dialogueID, "")
+		if err != nil {
+			return dialoguetui.CommandResult{}, err
+		}
+		text = fmt.Sprintf("Turn policy v%d: the default policy. It applies from the next request.", version)
+	case sub == "reflect" && len(args) <= 2:
+		name := "reflected"
+		if len(args) == 2 {
+			name = args[1]
+		}
+		if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
+			return dialoguetui.CommandResult{}, fmt.Errorf("invalid policy name %q", name)
+		}
+		var err error
+		if text, err = a.reflectPolicy(ctx, name); err != nil {
+			return dialoguetui.CommandResult{}, err
+		}
+	default:
+		return dialoguetui.CommandResult{}, errors.New(policyUsage)
+	}
+	md, err := markdown.New(text)
+	if err != nil {
+		return dialoguetui.CommandResult{}, err
+	}
+	return dialoguetui.CommandResult{Display: iterator.FromSlice([]component.Responsive{md})}, nil
+}
+
+// reflectPolicy has the policy model write the turn policy name for this
+// workspace from its latest chats, and saves it trusted.
+func (a *commandAdapter) reflectPolicy(ctx context.Context, name string) (string, error) {
+	tasks, digest, err := reflectionBrief(ctx, a.store, a.auditStore, a.cwd, reflectDialogues)
+	if err != nil {
+		return "", err
+	}
+	model, err := llmarg.Resolve(ctx, a.llmSvc, agent.PolicyModelAlias)
+	if err != nil {
+		return "", err
+	}
+	source, err := agent.AuthorPolicy(ctx, a.llmSvc, model, agent.AuthorRequest{
+		Task:     "Write the turn policy this workspace's chats should start with. Their latest tasks:\n" + tasks,
+		Current:  a.policies.starting(),
+		Fallback: a.policies.fallback(),
+		Rules:    a.policies.cfg.rules,
+		Digest:   "Latest chats, newest first:\n" + digest,
+	})
+	if err != nil {
+		return "", err
+	}
+	f, err := a.policies.write(ctx, name, source)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Wrote %s. Load it into this chat with `/policy load %s`, or start every chat "+
+		"with it by setting `policy.file: %s` in the rune-agent config.", codeSpan(f.path), name, name), nil
 }
 
 // validSpeeds lists the allowed inference speed values.
@@ -847,6 +943,15 @@ func (a *commandAdapter) Complete(
 			levels[i] = string(l)
 		}
 		return iterator.FromSlice(levels), nil
+	}
+	if name == "policy" {
+		switch {
+		case len(args) <= 1:
+			return iterator.FromSlice([]string{"show", "load", "off", "reflect"}), nil
+		case len(args) == 2 && args[0] == "load":
+			return iterator.FromSlice(a.policies.names()), nil
+		}
+		return iterator.FromSlice[string](nil), nil
 	}
 	if name == "speed" {
 		speeds := make([]string, len(validSpeeds))

@@ -1123,7 +1123,7 @@ func TestDiagnosticSettleTimeoutDoesNotFail(t *testing.T) {
 	m := New(uri, newTestScheme(), nil, nil, nil, nil,
 		Config{NoInitializeServer: true, Callback: cb})
 	t.Cleanup(func() { _ = m.Close() })
-	srv := &fakeChild{childName: "python"}
+	srv := &fakeChild{childName: "python", clientCaps: pullClientCaps, initRes: pullServerCaps()}
 	m.mu.Lock()
 	m.servers[serverKey{languageID: "python", rootURI: rootURI}] = srv
 	m.mu.Unlock()
@@ -1169,7 +1169,7 @@ func TestDiagnosticUnopenedFileSkipsSettleWait(t *testing.T) {
 	m := New(uri, newTestScheme(), nil, nil, nil, nil,
 		Config{NoInitializeServer: true, Callback: cb})
 	t.Cleanup(func() { _ = m.Close() })
-	srv := &fakeChild{childName: "python"}
+	srv := &fakeChild{childName: "python", clientCaps: pullClientCaps, initRes: pullServerCaps()}
 	m.mu.Lock()
 	m.servers[serverKey{languageID: "python", rootURI: rootURI}] = srv
 	m.mu.Unlock()
@@ -1223,6 +1223,93 @@ func TestDiagnosticPropagatesCancellation(t *testing.T) {
 		TextDocument: semanticapi.TextDocumentIdentifier{URI: fileURI},
 	})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestDiagnosticPushOnlyServerServesPublishedDiagnostics(t *testing.T) {
+	t.Parallel()
+	diag := semanticapi.Diagnostic{
+		Range: semanticapi.Range{
+			Start: semanticapi.Position{Line: 0, Character: 0},
+			End:   semanticapi.Position{Line: 0, Character: 3},
+		},
+		Severity: semanticapi.DiagnosticSeverityWarning,
+		Source:   "Lua Diagnostics.",
+		Message:  "Undefined global `vim`.",
+	}
+
+	tests := []struct {
+		name       string
+		open       bool
+		wantEvents []string
+	}{
+		{
+			name: "unopened file is transiently opened and its publish returned",
+			wantEvents: []string{
+				"notify:textDocument/didOpen",
+				"notify:textDocument/didClose",
+			},
+		},
+		{
+			name: "open file returns the cached publish",
+			open: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			filePath := filepath.Join(tmpDir, "mod.lua")
+			require.NoError(t, os.WriteFile(filePath, []byte("vim.notify()\n"), 0o644))
+			fileURI := "file://" + filePath
+			rootURI := "file://" + tmpDir
+
+			cb := NewCallbackHandler(nil, nil, nil, nil, caseFS{}, rootURI,
+				CallbackHandlerConfig{ScheduleNextTick: func(func()) bool { return true }})
+			m := New(makeURI(t, rootURI), newTestScheme(), nil, nil, nil, nil,
+				Config{NoInitializeServer: true, Callback: cb})
+			t.Cleanup(func() { _ = m.Close() })
+
+			publish := func(diags ...semanticapi.Diagnostic) {
+				assert.NoError(t, cb.PublishDiagnostics(context.Background(),
+					semanticapi.PublishDiagnosticsParams{URI: fileURI, Diagnostics: diags}))
+			}
+			// Like lua-language-server: no diagnosticProvider, so pulls
+			// would be rejected; diagnostics arrive as a push after
+			// didOpen and are cleared again on didClose.
+			srv := &fakeChild{childName: "lua", onNotify: func(method string, _ any) {
+				switch method {
+				case "textDocument/didOpen":
+					go debug.CapturePanicReport(func() { publish(diag) })
+				case "textDocument/didClose":
+					publish()
+				}
+			}}
+			m.mu.Lock()
+			m.servers[serverKey{languageID: "lua", rootURI: rootURI}] = srv
+			if tt.open {
+				m.files[fileURI] = newFile(makeURI(t, fileURI), "vim.notify()\n", "lua",
+					serverKey{languageID: "lua", rootURI: rootURI})
+			}
+			m.mu.Unlock()
+			if tt.open {
+				publish(diag)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			start := time.Now()
+			report, err := m.Diagnostic(ctx, semanticapi.DocumentDiagnosticParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: fileURI},
+			})
+			require.NoError(t, err)
+			assert.Less(t, time.Since(start), diagnosticSettleTimeout,
+				"the publish must end the wait, not the settle timeout")
+			assert.Equal(t, "full", report.Kind)
+			assert.Equal(t, []semanticapi.Diagnostic{diag}, report.Items)
+			assert.Equal(t, tt.wantEvents, srv.eventLog(),
+				"a push-only server must never be sent textDocument/diagnostic")
+		})
+	}
 }
 
 func TestAnyServerRunning(t *testing.T) {

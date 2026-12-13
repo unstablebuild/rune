@@ -21,6 +21,7 @@ package idelsp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -595,6 +596,27 @@ func TestE2ETypeScript(t *testing.T) {
 						{Text: string(orig)},
 					},
 				}))
+			},
+		},
+		{
+			// tsconfig.json excludes integration.ts, which tsgo still
+			// analyzes in an inferred project, so the tools answer from
+			// that seed.
+			name: "SymbolToolsAnswerFromExcludedSeed",
+			fn: func(t *testing.T) {
+				lib := filepath.Join(srcDir, "lib.ts")
+				shape := locateIn(t, lib, "export interface Shape", "Shape")
+				square := locateIn(t, lib, "export class Square implements Shape", "Square")
+				assertSymbolToolsAnswer(t, ctx, mgr, filepath.Dir(srcDir),
+					[]string{"typescript", "tsx", "javascript"},
+					"lib.Shape", filepath.Join("src", "integration.ts"), []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("src/lib.ts:%d", shape.Line+1)}},
+						{tool: "find_implementations", want: []string{fmt.Sprintf("src/lib.ts:%d", square.Line+1)}},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("src/lib.ts:%d:export class Square implements Shape {", square.Line+1),
+						}},
+						{tool: "describe_symbol", want: []string{"interface Shape"}},
+					})
 			},
 		},
 	}

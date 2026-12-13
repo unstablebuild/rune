@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
 	"io"
 	"maps"
 	"math/rand/v2"
@@ -44,6 +43,7 @@ import (
 	"github.com/unstablebuild/blue/release"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/pkgapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
@@ -64,7 +64,6 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/component/notifications"
-	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
@@ -81,6 +80,7 @@ import (
 	"unstable.build/rune/internal/ide/console/pkgconsole"
 	"unstable.build/rune/internal/ide/console/searchconsole"
 	"unstable.build/rune/internal/ide/defsearch"
+	"unstable.build/rune/internal/ide/fuzzysearch"
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
@@ -98,6 +98,7 @@ import (
 	"unstable.build/rune/internal/ide/idescavenger"
 	"unstable.build/rune/internal/ide/idestatus"
 	"unstable.build/rune/internal/ide/idetask"
+	"unstable.build/rune/internal/ide/keymeta"
 	"unstable.build/rune/internal/ide/regexsearch"
 	"unstable.build/rune/internal/ide/semanticsearch"
 	"unstable.build/rune/internal/ide/syntax/multitree"
@@ -213,6 +214,7 @@ type workspaceManagerHandler struct {
 	configChange            configChangeState
 	configWatcher           *configWatcher
 	watchedFilesChangeHook  func(int)
+	windowTitleHook         func(string)
 	tutorialsInstalled      func(names []string) ([]string, error)
 	onboardingActive        func() bool
 	commandObserver         *commandObserverRegistry
@@ -233,10 +235,12 @@ type workspaceManagerHandler struct {
 	barFocusIconAttr    term.Attributes
 	barNonFocusIconAttr term.Attributes
 	barHighlightAttr    term.Attributes
-	// graphics holds the images of the bar, which loadHUD refreshes the
-	// cache of through graphicsStorage. Nil until the bar is styled.
-	graphics        *tcomponent.FrameGraphics
-	graphicsStorage storageapi.Service
+	// graphics holds the images of the bar, which it takes from images.
+	// Nil until the bar is styled.
+	graphics *tcomponent.FrameGraphics
+	// images holds the images of the HUD, which loadHUD reads again and
+	// applyHUD installs.
+	images *imageuri.Cache
 	// hud is the latest HUD applyHUD installed, nil before the first.
 	// hudLoads counts the HUD loads started, which builds compare with
 	// hud.load to tell whether they read the config before it.
@@ -273,6 +277,9 @@ type workspaceManagerHandler struct {
 	extReadyWait   time.Duration
 	extCommandWait time.Duration
 	extHandleWait  time.Duration
+	// workspaceImagesTimeout bounds how long a workspace build waits for
+	// the HUD images of its config, counted from the start of the build.
+	workspaceImagesTimeout time.Duration
 }
 
 type openFileTarget struct {
@@ -773,6 +780,10 @@ func (h *workspaceManagerHandler) init(
 	h.commandHistory = search.NewHistory(
 		h.asyncStorage, commandHistoryDocumentID, cfg.commandMaxHistory())
 	cfg.storage = h.ideStorage
+	if cfg.images == nil {
+		cfg.images = NewImageCache(storage)
+	}
+	h.images = cfg.images
 	h.events = newEventRouter(publishEvent)
 	h.frameCharSet = cfg.windowFrameCharset()
 	notiConfig.Interrupter = h.events.globalInterrupter()
@@ -818,6 +829,7 @@ func (h *workspaceManagerHandler) init(
 	h.extReadyWait = extensionReadyWait
 	h.extCommandWait = extensionCommandWait
 	h.extHandleWait = extensionHandleWait
+	h.workspaceImagesTimeout = workspaceImagesTimeout
 	h.status = idestatus.New(statusWorkspaces{h}, tabStatusConfigFor(cfg),
 		cfg.statusNotifyConfig(), cfg.sounds, cfg.statusInboxStyle(), h.frameGraphics(),
 		h.scheduleNextTick, h.events.globalInterrupter())
@@ -1343,7 +1355,45 @@ func (h *workspaceManagerHandler) makeWorkspaceTabName(
 	if w == nil {
 		return strconv.Itoa(i + 1)
 	}
+	return h.workspaceTabPath(w.uri)
+}
+
+// windowTitle names the focused workspace for the OS window that shows it:
+// the name workspacerename gave it, or else the last element of its path,
+// as the taskbars and window switchers that show the title cut it short.
+// A root has no last element and is named in full. The title is empty
+// while no workspace is focused.
+func (h *workspaceManagerHandler) windowTitle() string {
+	w := h.workspaces[h.focus]
+	if w == nil {
+		return ""
+	}
+	if w.tabname != "" {
+		return w.tabname
+	}
+	if name := path.Base(w.uri.Path()); name != "/" && name != "." {
+		return name
+	}
 	return h.workspaceDisplayPath(w.uri)
+}
+
+// workspaceTabPath renders uri for the workspace bar. A remote workspace
+// keeps its scheme, host and folder, but drops the user and elides the
+// directories above the folder when there are two or more, as remote paths
+// seldom fit the bar: ssh://me@box/home/me/src/api reads ssh://box/.../api.
+func (h *workspaceManagerHandler) workspaceTabPath(
+	uri workspaceapi.URI,
+) string {
+	switch uri.Scheme() {
+	case workspace.SSHScheme, workspace.RuneScheme, workspace.TailscaleScheme:
+	default:
+		return h.workspaceDisplayPath(uri)
+	}
+	dir, folder := path.Split(path.Clean("/" + uri.Path()))
+	if strings.Count(dir, "/") > 2 {
+		dir = "/.../"
+	}
+	return uri.Scheme() + "://" + uri.Host() + dir + folder
 }
 
 // workspaceDisplayPath renders uri for humans, shortening the user's
@@ -1387,6 +1437,11 @@ func (h *workspaceManagerHandler) Resize(width, height int) {
 	h.bar.SetFocus(barFocusIdx)
 	h.bar.SetHighlight(barFocusIdx)
 	h.decorateWorkspaceBar()
+	// Every change of the focused workspace or of its name lays the bar
+	// out again, so the title is reported here rather than at each of them.
+	if h.windowTitleHook != nil {
+		h.windowTitleHook(h.windowTitle())
+	}
 	h.empty.Resize(width, height)
 	// bar needs to be drawn last so frame union characters
 	// are drawn last
@@ -1648,9 +1703,19 @@ func (h *workspaceManagerHandler) extensionReady(
 	return runner.WaitReady(ctx, id) == nil
 }
 
+// retiredExtensions are the extensions whose commands Rune now provides
+// itself. A user may still have their packages installed, so their
+// entries keep a path; started, they would fail to register commands
+// that are already registered.
+var retiredExtensions = map[string]bool{"fuzzy_search": true}
+
 // extensionRunArgs returns an empty path for an entry that only configures
-// an extension, which the package that installs it gives a path.
+// an extension, which the package that installs it gives a path, and for
+// a retired extension.
 func extensionRunArgs(p extensionConfig) (string, config.Config) {
+	if retiredExtensions[p.id] {
+		return "", config.MapConfig(make(map[string]any))
+	}
 	path, _ := p.path()
 	pconfig, ok := p.config()
 	if !ok {
@@ -1980,6 +2045,8 @@ func (h *workspaceManagerHandler) textOpts(
 	promptConfig.Parser = parser
 	promptConfig.ScheduleNextTick = cfg.scheduleNextTick
 	tabs := cfg.browserTabStyle()
+	contentTabShader := cfg.animationsActiveTabShader(animActiveContentTab)
+	contentKage, onContentKageError := contentTabShader.kageShader()
 	ret := []text.Option{
 		text.WithTabspaces(cfg.editorTabspaces()),
 		text.WithComments(cfg.editorComments()),
@@ -2009,10 +2076,12 @@ func (h *workspaceManagerHandler) textOpts(
 			}),
 		text.WithDirtyTabAttr(cfg.dirtyTabAttr()),
 		text.WithActiveTabShader(
-			cfg.animationsActiveTabShader(animActiveContentTab),
+			contentTabShader.name,
 			cfg.animationsActiveTabFPS(animActiveContentTab),
-			cfg.animationsActiveTabLoop(animActiveContentTab),
+			cfg.animationsLoop(animActiveContentTab),
 			cfg.animationsActiveTabParams(animActiveContentTab)),
+		text.WithActiveTabKage(contentKage, cfg.animationsActiveTabOutset(animActiveContentTab),
+			onContentKageError),
 		text.WithOnTabStatus(func(
 			tab workspaceapi.URI, _, status programstatus.Summary,
 		) {
@@ -2209,6 +2278,9 @@ func (h *workspaceManagerHandler) launchBuild(
 				// either of which may be a network away.
 				built.notice.Preload(ctx)
 			}
+			// The loading animation plays until the workspace can draw
+			// its HUD complete.
+			<-built.imagesLoaded
 		}
 		scheduled := h.scheduleNextTick(func() {
 			defer h.pendingWG.Done()
@@ -2378,7 +2450,10 @@ type builtWorkspace struct {
 	stateErr error
 	// hudLoads is the count of HUD loads started when the build read
 	// its config.
-	hudLoads            uint64
+	hudLoads uint64
+	// imagesLoaded is closed once the HUD images of cfg have settled, or
+	// workspaceImagesTimeout passed since the build started.
+	imagesLoaded        <-chan struct{}
 	wh                  *workspaceHandler
 	ex                  *ex
 	runner              extension.Runner
@@ -2404,6 +2479,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 	hudLoads := h.hudLoads.Load()
 	cfg, configErr := h.reloadConfig()
 	cfg.storage = h.ideStorage
+	cfg.images = h.images
 	cfg.scheduleNextTick = h.scheduleNextTick
 	isUserConfig := h.isUserConfig(uri, h.workspaceConfigFilename)
 	configOverlay, _, wConfigErr := loadWorkspaceConfig(
@@ -2424,6 +2500,9 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		// what it held here would undo the edits made to it since.
 		configOverlay = nil
 	}
+	// Loaded alongside the rest of the build, which then waits for them.
+	imagesLoaded := prefetchImages(ctx, h.images, cfg.hudImages(cfg.hudStyle()),
+		h.workspaceImagesTimeout)
 
 	// tracked from the build phase rather than the event loop: this is
 	// storage I/O, and the workspace owns storage from here on
@@ -2572,6 +2651,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		cfg:                 cfg,
 		configErr:           configErr,
 		hudLoads:            hudLoads,
+		imagesLoaded:        imagesLoaded,
 		wh:                  wh,
 		ex:                  ex,
 		runner:              runner,
@@ -2765,6 +2845,44 @@ func (h *workspaceManagerHandler) subscribeSearchDefs(
 	}
 }
 
+// subscribeFuzzySearch registers the searchfile, searchtext and searchast
+// commands of ex. Their finders read their options from cfg as they open,
+// so a config reload applies to the next one.
+func (h *workspaceManagerHandler) subscribeFuzzySearch(
+	ex *ex, apibrowser browserapi.Browser, apieditor textapi.Editor,
+	notifications browserapi.Notifications, pkgs pkgapi.Manager,
+	parser syntaxapi.Parser, cfg *extension.LiveConfig,
+) {
+	ignore, err := vctrl.LoadGitignore(ex.workspace)
+	if err != nil {
+		ex.log(log.WarnLevel, "fuzzy search: load gitignore: %v", err)
+		ignore = vctrl.NopMatcher(false)
+	}
+	live := func() ideConfig { return ideConfig{cfg: cfg.Config(), errors: map[string]error{}} }
+	fcfg := fuzzysearch.Config{
+		Clients: finder.Clients{
+			Storage:        storageapi.WithPartition(h.extensionsStorage, fuzzysearch.PartitionName),
+			ResourceOpener: apibrowser,
+			WindowManager:  apibrowser,
+			Interrupter:    apibrowser,
+			Notifications:  notifications,
+			Editor:         apieditor,
+			FileSystem:     ex.workspace,
+			Executor:       workspaceExecutorAdapter{e: ex.executor},
+			IgnoreMatcher:  ignore,
+		},
+		Packages: pkgs,
+		Parser:   parser,
+		Options:  func(key string) config.Config { return live().fuzzySearchOptions(key) },
+		Meta:     func() keymeta.Meta { return live().metaKey() },
+	}
+	for _, man := range fuzzysearch.Manuals() {
+		if err := ex.editorObserver.SubscribeCommand(man, fuzzysearch.New(man.Name, fcfg)); err != nil {
+			log.Errorf("subscribe %s command: %v", man.Name, err)
+		}
+	}
+}
+
 // isUserConfig reports whether filename in the workspace uri is the user's
 // own config file, as when the workspace is the home directory: it already
 // applied as the user config, so it needs no trust.
@@ -2889,7 +3007,7 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 	ex.setThemeColors(h.theme)
 	if h.hud != nil && h.hud.load > built.hudLoads && wh.configOverlay == nil {
 		// The build read the config before the installed HUD's load did.
-		ex.restyle(h.hud.base, h.hud.images, h.hud.statusBarImages)
+		ex.restyle(h.hud.base)
 		// Its extensions have not started yet, so they need not be told.
 		wh.extensionConfig.Set(h.hud.cfg)
 	}
@@ -3242,9 +3360,8 @@ func (h *workspaceManagerHandler) buildExtensions(
 	res = extension.MergeResourceMap(res, extension.ACPResources(acp))
 	own, host := cfg.agentChatConfig()
 	chat := dialoguetui.ReadConfig(own, host, h.clip, notifications)
-	ex.acpChatImages = storageapi.WithPartition(h.ideStorage, "acp_chat_images")
-	chat.StatusBar.Storage = ex.acpChatImages
-	chat.InputBox.GraphicsStorage = ex.acpChatImages
+	chat.StatusBar.Images = h.images
+	chat.InputBox.Images = h.images
 	ex.acpChats = acpcmd.New(acp, acpcmd.Config{
 		WindowManager: apibrowser,
 		Interrupter:   apibrowser,
@@ -3315,6 +3432,8 @@ func (h *workspaceManagerHandler) buildExtensions(
 		if err := ex.editorObserver.SubscribeCommand(semanticsearch.Manual(), searchHandler); err != nil {
 			log.Errorf("subscribe %s command: %v", semanticsearch.Name, err)
 		}
+		h.subscribeFuzzySearch(ex, apibrowser, apieditor, notifications,
+			extensionPackages{pkgs: pkgs}, parser, extensionConfig)
 	}
 
 	// Register the top-level `pkg` REPL command for package management.
@@ -3724,8 +3843,7 @@ func (h *workspaceManagerHandler) styleWorkspaceBar(
 
 func (h *workspaceManagerHandler) frameGraphics() *tcomponent.FrameGraphics {
 	if h.graphics == nil {
-		h.graphicsStorage = storageapi.WithPartition(h.ideStorage, frameImagesPartition)
-		h.graphics = tcomponent.NewFrameGraphics(h.graphicsStorage, h.events.globalInterrupter())
+		h.graphics = tcomponent.NewFrameGraphics(h.images, h.events.globalInterrupter())
 	}
 	return h.graphics
 }
@@ -3761,21 +3879,18 @@ func (h *workspaceManagerHandler) loadHUD(ctx context.Context, progress Progress
 	h.mu.Unlock()
 
 	hud := &HUD{
-		load:            load,
-		base:            cfg.hudStyle(),
-		workspaces:      make(map[string]hudStyle, len(overlays)),
-		skip:            make(map[string]struct{}),
-		images:          make(map[string]image.Image),
-		statusBarImages: make(map[string]image.Image),
-		configErrs:      cfg.errors,
-		cfg:             cfg.cfg,
-		workspaceCfgs:   make(map[string]map[string]any, len(overlays)),
+		load:          load,
+		base:          cfg.hudStyle(),
+		workspaces:    make(map[string]hudStyle, len(overlays)),
+		skip:          make(map[string]struct{}),
+		configErrs:    cfg.errors,
+		cfg:           cfg.cfg,
+		workspaceCfgs: make(map[string]map[string]any, len(overlays)),
 	}
 	// applyHUD hands the agents to every workspace, so their errors are
 	// reported with the HUD's.
 	_ = cfg.acpConfigs()
-	uris := hud.base.imageURIs()
-	statusBarImages := hud.base.statusBarImages()
+	specs := cfg.hudImages(hud.base)
 	for uri, contents := range overlays {
 		wcfg := cfg
 		// The workspace reported the errors of its own config when it
@@ -3789,50 +3904,15 @@ func (h *workspaceManagerHandler) loadHUD(ctx context.Context, progress Progress
 		style := wcfg.hudStyle()
 		hud.workspaces[uri] = style
 		hud.workspaceCfgs[uri] = wcfg.cfg
-		uris = append(uris, style.imageURIs()...)
-		statusBarImages = append(statusBarImages, style.statusBarImages()...)
+		specs = append(specs, wcfg.hudImages(style)...)
 	}
-	slices.Sort(uris)
-	uris = slices.Compact(uris)
-	statusBarURIs := make([]string, 0, len(statusBarImages))
-	statusBarTTLs := make(map[string]time.Duration, len(statusBarImages))
-	for _, spec := range statusBarImages {
-		if _, ok := statusBarTTLs[spec.URI]; !ok {
-			statusBarURIs = append(statusBarURIs, spec.URI)
-			statusBarTTLs[spec.URI] = spec.TTL
-		}
-	}
-	total := len(uris) + len(statusBarURIs)
-	report := func(read int) {
+	specs = uniqueImages(specs)
+	report := func(read, total int) {
 		if progress != nil {
 			progress.Report(int64(read), int64(total), fmt.Sprintf("%d of %d images read", read, total))
 		}
 	}
-	report(0)
-
-	storage := storageapi.WithPartition(h.ideStorage, frameImagesPartition)
-	defer storage.Close() //nolint:errcheck
-	for read, uri := range uris {
-		img, err := imageuri.Refresh(ctx, uri, template.DefaultImageTTL, storage)
-		report(read + 1)
-		if err != nil {
-			log.Warnf("reload HUD image: %v", err)
-			continue
-		}
-		hud.images[uri] = img
-	}
-
-	statusBarStorage := storageapi.WithPartition(h.ideStorage, statusBarImagesPartition)
-	defer statusBarStorage.Close() //nolint:errcheck
-	for read, uri := range statusBarURIs {
-		img, err := imageuri.Refresh(ctx, uri, statusBarTTLs[uri], statusBarStorage)
-		report(len(uris) + read + 1)
-		if err != nil {
-			log.Warnf("reload status bar image: %v", err)
-			continue
-		}
-		hud.statusBarImages[uri] = img
-	}
+	hud.images = h.images.Refresh(ctx, specs, report)
 	return hud, nil
 }
 
@@ -3846,15 +3926,16 @@ func (h *workspaceManagerHandler) applyHUD(hud *HUD) (applied bool, signalled in
 		return false, 0
 	}
 	h.hud = hud
+	h.images.Install(hud.images)
 	h.logNonFatalErrs(h.focusBrowser(), nil, hud.configErrs)
 	h.status.SetNotifyConfig(hud.base.notifyStatus)
 	wm := hud.base.browser.WindowManager
-	h.frameGraphics().Reload(hud.images)
+	h.frameGraphics().Reload()
 	h.styleWorkspaceBar(hud.base.workspaceBar, wm.FrameAttr, wm.FrameCharSet)
 	h.decorateWorkspaceBar()
 	h.status.SetStyle(hud.base.statusInbox)
 	h.styleWorkspaceUnion(wm.FrameAttr, hud.base.browser.FrameUnionCharSet)
-	h.empty.restyle(hud.base, hud.images, hud.statusBarImages)
+	h.empty.restyle(hud.base)
 	h.empty.restyleChats(hud.cfg)
 	for _, w := range h.workspaces {
 		if w == nil || w.ex == nil {
@@ -3874,7 +3955,7 @@ func (h *workspaceManagerHandler) applyHUD(hud *HUD) (applied bool, signalled in
 			}
 			style, cfg = hud.base, hud.cfg
 		}
-		w.ex.restyle(style, hud.images, hud.statusBarImages)
+		w.ex.restyle(style)
 		w.ex.restyleChats(cfg)
 		signalled += w.reloadExtensionConfig(cfg)
 		w.reloadACPConfig(cfg)
@@ -4187,6 +4268,10 @@ const extensionCommandWait = 10 * time.Second
 // follow-up commands until the workspace is torn down.
 const extensionReadyWait = 30 * time.Second
 
+// workspaceImagesTimeout is the default of
+// workspaceManagerHandler.workspaceImagesTimeout.
+const workspaceImagesTimeout = 2 * time.Second
+
 // extensionHandleWait bounds how long an extensionready follow-up waits
 // for an out-of-process extension command to finish handling, so a wedged
 // extension surfaces an error and the queue keeps draining instead of
@@ -4414,10 +4499,7 @@ func (h *workspaceManagerHandler) Close() (ret error) {
 		if err := h.graphics.Close(); err != nil {
 			ret = multierror.Append(ret, err)
 		}
-		if err := h.graphicsStorage.Close(); err != nil {
-			ret = multierror.Append(ret, err)
-		}
-		h.graphics, h.graphicsStorage = nil, nil
+		h.graphics = nil
 	}
 	if h.homeACPManager != nil {
 		if err := h.homeACPManager.Close(); err != nil {
@@ -4624,10 +4706,15 @@ func (h *workspaceManagerHandler) initTabs(
 	h.workspacesBarHeight = workspacesBarHeight
 	h.bar.SetBorder(workspacesBarFrame)
 	h.bar.SetNameSeparator(cfg.tabNameSeparator())
+	barShader := cfg.animationsActiveTabShader(animActiveWorkspaceTab)
+	barKage, onBarKageError := barShader.kageShader()
 	h.shadedBar = handler.NewShadedTabs(&h.bar, handler.ShadedTabsConfig{
-		Shader:      cfg.animationsActiveTabShader(animActiveWorkspaceTab),
+		Shader:      barShader.name,
+		Kage:        barKage,
+		Outset:      cfg.animationsActiveTabOutset(animActiveWorkspaceTab),
+		OnError:     onBarKageError,
 		FPS:         cfg.animationsActiveTabFPS(animActiveWorkspaceTab),
-		Loop:        cfg.animationsActiveTabLoop(animActiveWorkspaceTab),
+		Loop:        cfg.animationsLoop(animActiveWorkspaceTab),
 		Params:      cfg.animationsActiveTabParams(animActiveWorkspaceTab),
 		DefAttr:     cfg.nonFocusTabAttr(),
 		Interrupter: h.events.globalInterrupter(),

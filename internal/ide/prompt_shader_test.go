@@ -17,8 +17,10 @@
 package ide
 
 import (
+	"context"
 	"image"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +28,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 )
 
 type recordingShader struct {
@@ -213,6 +217,68 @@ func TestPromptShaderShadesFrameRunesUnderImages(t *testing.T) {
 		}
 	}
 	assert.Positive(t, glowing, "the sweep colors the runes under the images")
+}
+
+func TestPromptShaderKage(t *testing.T) {
+	attr := term.Attributes{Fg: term.NewRGBColor(10, 20, 30)}
+	rows := []string{"┌─┐", "│ │", "└─┘"}
+	// The prompt's window manager sits one cell right of the screen's
+	// corner, and the prompt one cell into it.
+	win := &fakeWindow{pos: term.Coordinates{X: 1, Y: 1}, w: 3, h: 3}
+	offset := term.Coordinates{X: 1}
+	at := func(x, y int) term.Coordinates { return term.Coordinates{X: x + 2, Y: y + 1} }
+	root := drawFunc(func(w term.Writer) {
+		for y, row := range rows {
+			for x, ch := range []rune(row) {
+				w.SetCell(at(x, y), term.NewCell(ch, 1, attr))
+			}
+		}
+	})
+	kage := &kageAnimation{program: revealProgram(t), uniforms: gshader.Uniforms{}, onError: func(error) {}}
+	tests := []struct {
+		name    string
+		noRadar bool
+		device  bool
+		// wantSweep is whether the radar colors the prompt's frame.
+		wantSweep bool
+	}{
+		{name: "runs over the prompt alone a loop at a time", device: true},
+		{name: "sweeps the radar where it cannot run", wantSweep: true},
+		{name: "leaves the prompt as it is without the radar", noRadar: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sh := newPromptShader(component.FrameCharSetDefault(), attr,
+				defaultCommandPromptSeparatorCharset(), win, offset, root, term.NopInterrupter(),
+				commandPromptShaderConfig{enabled: true, kage: kage, noRadar: tt.noRadar, loop: 2 * time.Second})
+			t.Cleanup(func() { _ = sh.Close() })
+			sh.Resize(6, 5)
+			if tt.device {
+				dev := &gshadertest.Device{}
+				w := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+				sh.Draw(w)
+				require.Len(t, dev.Calls, 1)
+				assert.Equal(t, image.Pt(3, 3), dev.Calls[0].Size, "the prompt is all the program sees")
+				assert.Equal(t, '┌', dev.Calls[0].Src.Cells[0][0].Ch)
+				run, ok := dev.Calls[0].Node.(gshader.RunNode)
+				require.True(t, ok)
+				assert.Equal(t, float32(60), run.Uniforms[gshader.UniformTotal], "a run lasts the loop")
+				require.Len(t, w.Images, 1)
+				assert.Equal(t, at(0, 0), w.Images[0].Pos)
+				return
+			}
+			w := term.NewStringWriter(6, 5)
+			sh.Draw(w)
+			swept := false
+			for y, row := range rows {
+				for x := range []rune(row) {
+					pos := at(x, y)
+					swept = swept || w.Cells()[pos.Y*6+pos.X].Fg != attr.Fg
+				}
+			}
+			assert.Equal(t, tt.wantSweep, swept)
+		})
+	}
 }
 
 func TestPromptShaderShadesSeparatorRunes(t *testing.T) {

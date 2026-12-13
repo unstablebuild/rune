@@ -33,12 +33,21 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/agent/agentools"
 	"unstable.build/rune/internal/ide/idelsp/goplstest"
+	"unstable.build/rune/internal/ide/syntax/grammarfixture"
+	"unstable.build/rune/internal/ide/syntax/symboldb"
+	"unstable.build/rune/internal/ide/syntax/treesitter"
+	"unstable.build/rune/internal/workspace"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
+	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/unstablebuild/rune-go-sdk/iterator"
 )
 
 const realLSPCloseTimeout = 15 * time.Second
@@ -601,6 +610,29 @@ func TestE2E(t *testing.T) {
 						},
 					},
 				}, result.Signatures)
+			},
+		},
+		{
+			// integration.go builds only under its tag, so gopls has
+			// no package for the file the resolver seeds from.
+			name: "SymbolToolsSkipBuildTaggedSeed",
+			fn: func(t *testing.T, mgr *Manager) {
+				mylibPath := filepath.Join(tmpDir, "mylib", "mylib.go")
+				usagePath := filepath.Join(tmpDir, "mylib_usage.go")
+				myType := locateIn(t, mylibPath, "type MyType struct", "MyType")
+				usage := locateIn(t, usagePath, "&mylib.MyType{", "MyType")
+				skipped := "could not analyze: integration.go:"
+				assertSymbolToolsAnswer(t, t.Context(), mgr, tmpDir, []string{"go"},
+					"mylib.MyType", "integration.go", []symbolToolCase{
+						{tool: "find_definition", want: []string{
+							fmt.Sprintf("mylib/mylib.go:%d", myType.Line+1), skipped,
+						}},
+						{tool: "find_implementations", want: []string{"fmt/print.go:", skipped}},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("mylib_usage.go:%d:", usage.Line+1), skipped,
+						}},
+						{tool: "describe_symbol", want: []string{"type MyType struct", skipped}},
+					})
 			},
 		},
 	}
@@ -2720,6 +2752,76 @@ func copyDir(t *testing.T, src, dst string) {
 		require.NoError(t, os.WriteFile(
 			dstPath, data, 0o644,
 		))
+	}
+}
+
+// symbolToolCase is one agent symbol tool call and the substrings its
+// result must contain.
+type symbolToolCase struct {
+	tool    string
+	want    []string
+	wantErr bool
+}
+
+// grammarFixtures serves each language's checked-in tree-sitter
+// grammar and queries under its language id.
+type grammarFixtures map[string][]string
+
+func (g grammarFixtures) LibDir(_ context.Context, langID string) (iterator.Iterator[string], error) {
+	return iterator.FromSlice(g[langID]), nil
+}
+
+// assertSymbolToolsAnswer calls the agent's symbol tools for symbol
+// the way the agent does: Rune's symbol index over root, built with
+// the grammar fixtures of langs, picks the seed locations and mgr
+// answers from them. It first requires that the index seeds symbol
+// from seedFile, a file outside what the language server builds, so the
+// cases cannot pass without exercising that seed.
+func assertSymbolToolsAnswer(
+	t *testing.T, ctx context.Context, mgr *Manager, root string, langs []string,
+	symbol, seedFile string, cases []symbolToolCase,
+) {
+	t.Helper()
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	grammars := grammarFixtures{}
+	for _, lang := range langs {
+		grammars[lang] = grammarfixture.LibDir(t, filepath.Join(wd, "..", "syntax", "syntaxtest", lang))
+	}
+	uri := makeURI(t, "file://"+root)
+	fs, err := workspace.NewFileScheme(ctx, config.NopConfig(), uri)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fs.Close() })
+	backing := treesitter.NewParser(fs, grammars, uri)
+	parser, err := symboldb.New(symboldb.Config{
+		Root: uri, FS: fs, Backing: backing, Indexer: backing,
+		DB: storagestub.NewInMemoryService(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = parser.Close() })
+	require.NoError(t, parser.Wait(ctx))
+
+	it, err := parser.ResolveSymbol(ctx, symbol, nil)
+	require.NoError(t, err)
+	seeds, err := iterator.ToSlice(ctx, it)
+	require.NoError(t, err)
+	require.NotEmpty(t, seeds, "no seed for %s", symbol)
+	require.Equal(t, "file://"+filepath.Join(root, seedFile), seeds[0].URI,
+		"the resolver must seed %s from %s", symbol, seedFile)
+
+	tools := map[string]agent.Tool{}
+	for _, tool := range agentools.LSPTools(mgr, fs, parser, uri, agentools.NewFileTracker()) {
+		tools[tool.Definition().Function.Name] = tool
+	}
+	args := fmt.Sprintf(`{"symbol":%q}`, symbol)
+	for _, tc := range cases {
+		t.Run(tc.tool, func(t *testing.T) {
+			got := tools[tc.tool].Execute(ctx, args)
+			assert.Equal(t, tc.wantErr, got.IsError, got.Content)
+			for _, want := range tc.want {
+				assert.Contains(t, got.Content, want)
+			}
+		})
 	}
 }
 

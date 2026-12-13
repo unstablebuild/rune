@@ -371,13 +371,21 @@ func (s *debugServer) stop(ctx context.Context) error {
 	// best-effort disconnect
 	_, _ = s.sendRequest(ctx, req)
 
-	s.mu.Lock()
-	s.alive = false
-	s.mu.Unlock()
-
-	s.closeConn()
+	s.shutdown()
 	s.wg.Wait()
 	return nil
+}
+
+// shutdown ends the session without respawning the adapter: it closes
+// the connection and cancels s.ctx, which kills a spawned adapter. It
+// does not wait for readLoop, which may be blocked delivering an event
+// to the subscriber.
+func (s *debugServer) shutdown() {
+	s.mu.Lock()
+	s.stopCalled = true
+	s.mu.Unlock()
+	s.closeConn()
+	s.cancel()
 }
 
 func (s *debugServer) sendRequest(ctx context.Context, req dap.Message) (dap.Message, error) {

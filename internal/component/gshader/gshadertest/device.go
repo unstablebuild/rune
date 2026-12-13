@@ -42,14 +42,15 @@ type Call struct {
 }
 
 // Device is a gshader.Device that records its calls and renders every tree
-// as a solid picture of Color, CellSize pixels to a cell. Like a real
+// as a solid Picture of Color, CellSize pixels to a cell. Like a real
 // device, it returns the same Frame for the same key and size with an
 // Equal tree, and a new Version otherwise.
 type Device struct {
 	// Err, when set, is returned by every Render.
 	Err error
-	// Unsupported makes every Render with a Snapshot return
-	// gshader.ErrUnsupported, as a device that cannot render cells does.
+	// Unsupported makes every Render with a Snapshot, or of a tree with a
+	// CellsNode, return gshader.ErrUnsupported, as a device that cannot
+	// render cells does.
 	Unsupported bool
 	// Color is the colour of the pictures.
 	Color color.RGBA
@@ -73,6 +74,28 @@ type target struct {
 
 var _ gshader.Device = (*Device)(nil)
 
+// Picture is the picture of a Frame a Device returns.
+type Picture struct{ *image.RGBA }
+
+var _ gshader.Rendering = Picture{}
+
+// ShaderRendering satisfies gshader.Rendering.
+func (Picture) ShaderRendering() {}
+
+// Pixels returns the pixels of img, a Picture or an *image.RGBA, failing t
+// when it is neither.
+func Pixels(t testing.TB, img image.Image) *image.RGBA {
+	t.Helper()
+	switch img := img.(type) {
+	case Picture:
+		return img.RGBA
+	case *image.RGBA:
+		return img
+	}
+	t.Fatalf("%T is neither a Picture nor an *image.RGBA", img)
+	return nil
+}
+
 // Render satisfies gshader.Device.
 func (d *Device) Render(
 	key term.ImageID, size image.Point, src *gshader.Snapshot, n gshader.Node,
@@ -81,7 +104,7 @@ func (d *Device) Render(
 	if d.Err != nil {
 		return gshader.Frame{}, d.Err
 	}
-	if d.Unsupported && src != nil {
+	if d.Unsupported && (src != nil || hasCells(n)) {
 		return gshader.Frame{}, gshader.ErrUnsupported
 	}
 	if d.targets == nil {
@@ -103,9 +126,18 @@ func (d *Device) Render(
 	img := image.NewRGBA(image.Rect(0, 0, size.X*cs.X, size.Y*cs.Y))
 	draw.Draw(img, img.Rect, image.NewUniform(d.Color), image.Point{}, draw.Src)
 	t.node = n
-	t.frame.Src = img
+	t.frame.Src = Picture{img}
 	t.frame.Version++
 	return t.frame, nil
+}
+
+func hasCells(n gshader.Node) bool {
+	found := false
+	gshader.Walk(n, func(n gshader.Node) {
+		_, ok := n.(gshader.CellsNode)
+		found = found || ok
+	})
+	return found
 }
 
 // Context returns ctx carrying d and a cell of d.CellSize pixels.
@@ -181,6 +213,8 @@ func format(b *strings.Builder, n gshader.Node, depth int) {
 		fmt.Fprintf(b, "Picture(id=%d version=%d fit=%d)\n", n.ID, n.Version, n.Fit)
 	case gshader.ResourceNode:
 		fmt.Fprintf(b, "Resource(id=%d version=%d)\n", n.ID, n.Version)
+	case gshader.CellsNode:
+		fmt.Fprintf(b, "Cells(id=%d)\n", n.ID)
 	case gshader.RunNode:
 		name := "<nil>"
 		if n.Program != nil {

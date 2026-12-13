@@ -29,7 +29,6 @@ import (
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/ide/idepreset"
 	"unstable.build/rune/internal/ide/keymeta"
-	"unstable.build/rune/internal/ide/starlarkconfig"
 )
 
 var presetFiles = []string{
@@ -166,42 +165,34 @@ func decodeKeyBindings(t *testing.T, name string, raw []byte) map[string]string 
 	return out
 }
 
-func TestPresetsSpellPackageKeysLikeThePackage(t *testing.T) {
-	src, err := os.ReadFile("../extension_fuzzy_search/config.star")
-	if err != nil {
-		t.Fatal(err)
-	}
-	modes := map[string]string{
-		"modal": "vim", "helix": "helix", "standard": "standard", "emacs": "emacs",
-	}
-	for _, name := range presetFiles {
-		mode := modes[strings.Split(name, "_")[1]]
-		pkg, err := starlarkconfig.Decode(starlarkconfig.Source{
-			Src:      src,
-			Filename: "config.star",
-			Params: map[string]any{
-				"RUNE_DATADIR":     "/data",
-				"RUNE_PKG_ID":      "fuzzy_search",
-				"RUNE_PKG_VERSION": "1",
-				"RUNE_EDITOR_MODE": mode,
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		pkgKeys := map[handler.Sequence]string{}
-		pkgBindings := pkg["command"].(map[string]any)["key_bindings"].(map[string]any)
-		for key := range pkgBindings {
-			pkgKeys[parseBinding(t, key)] = key
-		}
-		for key, cmd := range presetKeyBindings(t, name) {
-			pkgKey, ok := pkgKeys[parseBinding(t, key)]
-			if !ok || pkgKey == key || fmt.Sprint(pkgBindings[pkgKey]) == cmd {
-				continue
+func TestPresetsBindTheFuzzyFinders(t *testing.T) {
+	vimLike := map[string]string{`<meta-p>`: "searchfile", `<meta-\\>`: "searchtext"}
+	emacs := map[string]string{"<ctrl-x><ctrl-f>": "searchfile", "<alt-s>o": "searchtext"}
+	for name, want := range map[string]map[string]string{
+		"preset_modal_darwin.yaml": vimLike,
+		"preset_modal_linux.yaml":  vimLike,
+		"preset_helix_darwin.yaml": vimLike,
+		"preset_helix_linux.yaml":  vimLike,
+		"preset_standard_darwin.yaml": {
+			"<meta-o>": "searchfile", "<meta-p>": "searchfile",
+			"<shift-meta-f>": "searchtext", `<meta-\\>`: "searchtext",
+		},
+		// <meta-p> is lsp implementation there.
+		"preset_standard_linux.yaml": {"<meta-o>": "searchfile", `<meta-\\>`: "searchtext"},
+		"preset_emacs_darwin.yaml":   emacs,
+		"preset_emacs_linux.yaml":    emacs,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := map[handler.Sequence]string{}
+			for key, cmd := range presetKeyBindings(t, name) {
+				got[parseBinding(t, key)] = cmd
 			}
-			t.Errorf("%s binds %s to %q; spell it %s like fuzzy_search does",
-				name, key, cmd, pkgKey)
-		}
+			for key, cmd := range want {
+				if got[parseBinding(t, key)] != cmd {
+					t.Errorf("%s binds %s to %q, want %q", name, key, got[parseBinding(t, key)], cmd)
+				}
+			}
+		})
 	}
 }
 

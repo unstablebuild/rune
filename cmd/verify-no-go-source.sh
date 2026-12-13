@@ -1,7 +1,7 @@
 #!/bin/bash
 # Verify a release artifact carries no .go source files before it leaves
 # this machine. Shared by every component's dist.sh (rune, rune-agent,
-# runectl, fuzzy-search) as the final gate before publish.
+# runectl) as the final gate before publish.
 #
 # Usage: verify-no-go-source.sh <artifact>
 #   <artifact> is a .tar.gz or .dmg. tar.gz contents are listed; dmg is

@@ -86,8 +86,10 @@ Rune's output, so look for it in the taskbar, the window title or the Dock.
 
 It also reads again every image these keys name, even a file overwritten
 at the same path, so you can edit an image and see it in the next
-screenshot. Config errors show up as notifications in the capture. If the
-config file does not parse, none of its keys are applied.
+screenshot. An image still being read after three seconds shows as it was
+before in the capture, and changes on screen once it is read, so a later
+screenshot shows it. Config errors show up as notifications in the
+capture. If the config file does not parse, none of its keys are applied.
 This includes all images in the optional floating frame and focused header
 charsets. Remove an optional key and capture again to restore its shared
 fallback on existing floating windows; `{}` instead keeps an explicit
