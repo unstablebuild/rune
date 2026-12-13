@@ -71,10 +71,14 @@ type imageStore struct {
 	images     map[uint64]*hostImage
 	// drawn are the buffers of the last Draw, which its writers may read until
 	// their next Clear.
-	drawn  []*image.RGBA
-	sw     shaderPlacementWriter
-	warned bool
-	log    func(level log.Level, msg string, args ...any)
+	drawn []*image.RGBA
+	sw    shaderPlacementWriter
+	// shaders are the shader images placed so far on the writer whose
+	// context is shaderParent.
+	shaders      []hostShader
+	shaderParent context.Context
+	warned       bool
+	log          func(level log.Level, msg string, args ...any)
 }
 
 type hostImage struct {
@@ -447,28 +451,76 @@ func (st *imageStore) draw(w term.Writer, placements []*handlerrpc.ImagePlacemen
 // drawShader draws the shader image p as Rune draws its own, where the
 // extension placed it.
 func (st *imageStore) drawShader(w term.Writer, p *handlerrpc.ImagePlacement) {
-	placed := p.ToModel()
-	src := placed.Src.(*term.ShaderImage)
-	if st.cfg.Shaders == nil || !hostShaderURI(src.URI) {
+	if st.cfg.Shaders == nil {
 		return
 	}
+	placed := p.ToModel()
+	src := placed.Src.(*term.ShaderImage)
 	canvas := src.Canvas
 	if canvas.X <= 0 || canvas.Y <= 0 {
 		canvas = image.Pt(placed.Width, placed.Height)
 	}
-	comp := st.cfg.Shaders(src.URI)
-	if comp == nil || canvas.X <= 0 || canvas.Y <= 0 {
+	if canvas.X <= 0 || canvas.Y <= 0 {
 		return
 	}
-	st.sw = shaderPlacementWriter{
-		Writer: w, placed: placed, size: src.Size,
-		ctx: imageuri.ContextWithOnlyAnswers(w.Context(), imageuri.Answers{
-			Canvas: canvas, Uniforms: gshader.Uniforms(src.Uniforms),
-		}),
+	ctx, ok := st.shaderContext(w.Context(), src.URI, canvas, gshader.Uniforms(src.Uniforms))
+	if !ok {
+		return
 	}
+	comp := st.cfg.Shaders(src.URI)
+	if comp == nil {
+		return
+	}
+	st.sw = shaderPlacementWriter{Writer: w, placed: placed, size: src.Size, ctx: ctx}
 	comp.Resize(canvas.X, canvas.Y)
 	comp.Draw(&st.sw)
 	st.sw = shaderPlacementWriter{}
+}
+
+// hostShader is a shader image an extension placed: whether the host draws
+// the shader of its URI, and the context that answers the shader its
+// canvas and uniforms.
+type hostShader struct {
+	uri      string
+	canvas   image.Point
+	uniforms gshader.Uniforms
+	drawn    bool
+	ctx      context.Context
+}
+
+// maxHostShaders bounds the shader images the store remembers, which it
+// looks through for every placement.
+const maxHostShaders = 16
+
+// shaderContext returns the context to draw the shader image of uri over
+// canvas with uniforms on a writer whose context is parent, and false
+// when the host does not draw the shader of uri. The placements of an
+// image on one writer share a context, as an extension places an image
+// once for each cell it covers: the component that draws them tells by
+// the answers of the context that it has looked at them already, and the
+// URI is parsed once. uniforms must not be modified once it returns.
+func (st *imageStore) shaderContext(
+	parent context.Context, uri string, canvas image.Point, uniforms gshader.Uniforms,
+) (context.Context, bool) {
+	if parent != st.shaderParent {
+		clear(st.shaders)
+		st.shaderParent, st.shaders = parent, st.shaders[:0]
+	}
+	for i := range st.shaders {
+		if sh := &st.shaders[i]; sh.uri == uri && sh.canvas == canvas && sh.uniforms.Equal(uniforms) {
+			return sh.ctx, sh.drawn
+		}
+	}
+	if len(st.shaders) >= maxHostShaders {
+		clear(st.shaders)
+		st.shaders = st.shaders[:0]
+	}
+	sh := hostShader{uri: uri, canvas: canvas, uniforms: uniforms, drawn: hostShaderURI(uri)}
+	if sh.drawn {
+		sh.ctx = imageuri.ContextWithOnlyAnswers(parent, imageuri.Answers{Canvas: canvas, Uniforms: uniforms})
+	}
+	st.shaders = append(st.shaders, sh)
+	return sh.ctx, sh.drawn
 }
 
 // hostShaderURI reports whether the host draws the shader of uri for an
