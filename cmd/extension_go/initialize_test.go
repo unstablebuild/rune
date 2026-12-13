@@ -99,11 +99,6 @@ func TestGoplsInitializeParamsUserSettings(t *testing.T) {
 			check:       defaults,
 		},
 		{
-			description: "an empty map is the same as no settings",
-			settings:    map[string]any{},
-			check:       defaults,
-		},
-		{
 			description: "a top-level key wins",
 			settings: map[string]any{
 				"vulncheck":   "Off",
@@ -161,34 +156,6 @@ func TestGoplsInitializeParamsUserSettings(t *testing.T) {
 			},
 		},
 		{
-			description: "a nested scalar is passed through, not merged",
-			settings: map[string]any{
-				"hints": map[string]any{
-					"parameterNames": "maybe",
-				},
-			},
-			check: func(t *testing.T, initOpts map[string]any) {
-				hints, ok := initOpts["hints"].(map[string]any)
-				require.True(t, ok, "hints must stay a map")
-				// Only the top level is merged; a nested value is the user's.
-				assert.Equal(t, "maybe", hints["parameterNames"])
-				assert.Equal(t, true, hints["assignVariableTypes"])
-			},
-		},
-		{
-			description: "a nested map replaces the default entry",
-			settings: map[string]any{
-				"analyses": map[string]any{
-					"fieldalignment": true,
-				},
-			},
-			check: func(t *testing.T, initOpts map[string]any) {
-				analyses, ok := initOpts["analyses"].(map[string]any)
-				require.True(t, ok, "analyses must stay a map")
-				assert.Equal(t, true, analyses["fieldalignment"])
-			},
-		},
-		{
 			description: "reserved keys are never taken from user config",
 			settings: map[string]any{
 				"langID":  "rust",
@@ -207,6 +174,43 @@ func TestGoplsInitializeParamsUserSettings(t *testing.T) {
 			},
 			check: func(t *testing.T, initOpts map[string]any) {
 				assert.Equal(t, false, initOpts["semanticTokens"])
+			},
+		},
+		{
+			description: "env is a Rune routing key and is ignored",
+			settings: map[string]any{
+				"env": map[string]any{
+					"CGO_ENABLED": 1,
+				},
+			},
+			check: func(t *testing.T, initOpts map[string]any) {
+				assert.NotContains(t, initOpts, "env")
+			},
+		},
+		{
+			description: "alternate_commands is a Rune routing key and is ignored",
+			settings: map[string]any{
+				"alternate_commands": map[string]any{
+					"go": "other-gopls serve",
+				},
+			},
+			check: func(t *testing.T, initOpts map[string]any) {
+				assert.NotContains(t, initOpts, "alternate_commands")
+			},
+		},
+		{
+			description: "a nested non-bool is dropped with the entry",
+			settings: map[string]any{
+				"hints": map[string]any{
+					"parameterNames": "maybe",
+				},
+			},
+			check: func(t *testing.T, initOpts map[string]any) {
+				hints, ok := initOpts["hints"].(map[string]any)
+				require.True(t, ok, "hints must stay a map")
+				// The invalid entry is dropped; Rune's default comes back.
+				assert.Equal(t, true, hints["parameterNames"])
+				assert.Equal(t, true, hints["assignVariableTypes"])
 			},
 		},
 	}

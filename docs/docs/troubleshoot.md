@@ -194,19 +194,11 @@ require/exclude/replace directives. Answering **Always** or **Never** writes
 your choice to `gopls/vulncheck/settings.json` under your user config
 directory, and gopls stops asking after that.
 
-If you answered **Never** and want the prompt back, delete that file:
-
-- macOS: `~/Library/Application Support/gopls/vulncheck/settings.json`
-- Linux: `$XDG_CONFIG_HOME/gopls/vulncheck/settings.json`, which defaults to
-  `~/.config/gopls/vulncheck/settings.json`
-- Overridable with `GOPLS_CONFIG_DIR`
-
-The file is written on the machine gopls runs on, so over an SSH workspace it
-is on the remote host, not your local machine.
-
-To turn the prompt off from Rune config instead, set `vulncheck` to `"Imports"`
-or `"Off"` as an initialization option (see
-[Vulnerability checks](./languages/go.md#vulnerability-checks)).
+If you answered **Never** and want the prompt back, delete that file. The
+paths and the `GOPLS_CONFIG_DIR` override are listed under
+[Vulnerability checks](./languages/go.md#vulnerability-checks). The file is
+written on the machine gopls runs on, so over an SSH workspace it is on the
+remote host, not your local machine.
 
 ## Inspect any process Rune starts
 

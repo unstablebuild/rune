@@ -121,7 +121,7 @@ stderr, so those logs do not appear in `process stdio`.
 Rune bundles gopls **v0.23.0** through `rune-language-go`. See the
 [gopls release notes](https://github.com/golang/tools/releases/tag/gopls%2Fv0.23.0) for what
 changed. Some behaviors are opt-in settings that Rune forwards to the server.
-You can supply any gopls setting except the two reserved keys below under
+You can supply any gopls setting except the reserved keys below under
 `extensions.go.config.gopls` in your `config.yaml`:
 
 ```yaml tab
@@ -142,8 +142,10 @@ User keys win over Rune's built-in defaults. The `codelenses` and `hints`
 maps are merged key by key, so setting `gc_details: false` disables just that
 lens without clearing every other lens Rune enables by default.
 
-Two keys are reserved and never taken from your config: `langID` and
-`command` are how Rune routes the session to gopls. To point Rune at a
+Four keys are reserved and never taken from your config: `langID` and
+`command` are how Rune routes the session to gopls; `env` sets the server
+process environment, and `alternate_commands` may launch extra servers, so
+neither is forwarded to gopls folder options. To point Rune at a
 different gopls binary, set `extensions.go.config.lsp_path` instead of
 `command`.
 
@@ -155,11 +157,6 @@ every workspace folder in the session shares them. Two settings are in this
 group: `fileWatcher`, and the `vulncheck` prompt (`"Prompt"`, the default).
 Changing either takes effect after `workspacereload`, which restarts the
 server.
-
-Rune's extension config reaches a running extension as a `SIGUSR2` that tells
-it to fetch its config again. The Go extension does not listen for that
-signal, so a change under `extensions.go.config.gopls` is read only when the
-extension next starts. `workspacereload` is what starts it.
 
 Everything else is read per folder: `analyses`, `codelenses`, `hints`,
 `renameMovesSubpackages`, and the `vulncheck` diagnostics modes `"Imports"`
@@ -175,6 +172,7 @@ Settings you are likely to adjust:
 | [`vulncheck`](https://github.com/golang/tools/blob/gopls/v0.23.0/gopls/doc/settings.md#vulncheck) | Vulnerability analysis mode: `"Prompt"` (default), `"Imports"`, or `"Off"`. |
 | `codelenses.<name>` | Per-code-lens toggle (e.g. `gc_details`, `tidy`, `test`, `vendor`). |
 | `hints.<name>` | Per-inlay-hint toggle (e.g. `parameterNames`, `constantValues`, `rangeVariableTypes`). |
+| `renameMovesSubpackages` | Renaming a package also moves its subdirectories. `true`/`false`, off by default. |
 
 See the [gopls settings reference](https://github.com/golang/tools/blob/gopls/v0.23.0/gopls/doc/settings.md)
 for the full list of supported settings and their defaults.
@@ -187,12 +185,12 @@ Rune enables these codelenses by default: `gc_details`, `generate`,
 
 The two routes behave differently. Under `extensions.go.config.gopls`, the
 `codelenses` and `hints` maps merge key by key with Rune's defaults, so
-setting one key leaves the rest alone.
-
-Under `lsp.servers.gopls` the map goes to gopls as it is written. `codelenses`
-merges key by key into the options gopls already holds, so one lens can be set
-there without listing the rest. `hints` replaces the whole map, so that one
-drops every hint Rune enables unless you write them all out:
+setting one key leaves the rest alone. Under `lsp.servers.gopls`, the map
+goes to gopls as it is written: `codelenses` merges key by key into what
+gopls already holds, but `hints` replaces the whole map, so that route drops
+every hint Rune enables unless you write them all out. A nested value that
+is not `true` or `false` is dropped with a warning, and Rune's default for
+that key stays in place.
 
 ```yaml tab
 lsp:
@@ -228,16 +226,9 @@ Renamed analyzers: the `waitgroup` modernizer became `waitgroupgo` in v0.22
 analyzer became `errorsastypeshadow` in v0.23 (`errorsastype` remains the
 modernizer).
 
-Go 1.27 brings editing features that need no config: completion of promoted
-fields in struct literals, `compositeLiteralFields` hints showing the promoted
-path, `go fill-struct` filling promoted fields, a "declare missing methods"
-quick fix for generic interfaces, and `go add-test` using `t.Context()` on
-Go 1.24+ modules. `embedlit` drops the redundant literals that Go 1.27 lets
-you set directly.
-
-Staticcheck is bundled at **2026.2rc1** (module `v0.8.0-rc1`), not a stable
-release. Its checks follow the `staticcheck` analyzer names rather than the
-gopls ones, and they are configured the same way under `analyses`.
+Staticcheck is bundled with Rune, and its checks follow the `staticcheck`
+analyzer names rather than the gopls ones. They are configured the same way
+under `analyses`.
 
 To turn off a noisy analyzer, set it to `false` under `analyses`. To turn
 on one that is off by default, such as `fieldalignment`, set it to `true`.
@@ -254,10 +245,6 @@ extensions:
 ```
 
 #### Experimental settings
-
-| Setting | Values | Notes |
-|---------|--------|-------|
-| `renameMovesSubpackages` | `true`/`false` | Renaming a package also moves its subdirectories. Off by default. |
 
 Rune watches the workspace and sends `workspace/didChangeWatchedFiles` for the
 edits it sees, whether they come from its own tools, such as `apply_patch`, or
