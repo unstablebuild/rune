@@ -577,6 +577,32 @@ func (s *syncBuffer) String() string {
 	return s.buf.String()
 }
 
+func TestTakeTailnetAuthKey(t *testing.T) {
+	unset := func(t *testing.T) {
+		t.Helper()
+		_, ok := os.LookupEnv(runenet.EnvTailnetAuthKey)
+		assert.False(t, ok, "%s is still set", runenet.EnvTailnetAuthKey)
+	}
+
+	t.Run("takes the key out of the environment", func(t *testing.T) {
+		t.Setenv(runenet.EnvTailnetAuthKey, "tskey-auth-secret\n")
+		assert.Equal(t, "tskey-auth-secret", takeTailnetAuthKey(true))
+		unset(t)
+	})
+
+	t.Run("drops the key when Rune does not sign in with it", func(t *testing.T) {
+		t.Setenv(runenet.EnvTailnetAuthKey, "tskey-auth-secret")
+		assert.Empty(t, takeTailnetAuthKey(false))
+		unset(t)
+	})
+
+	t.Run("is empty without the variable", func(t *testing.T) {
+		t.Setenv(runenet.EnvTailnetAuthKey, "")
+		require.NoError(t, os.Unsetenv(runenet.EnvTailnetAuthKey))
+		assert.Empty(t, takeTailnetAuthKey(true))
+	})
+}
+
 func TestJoinHeadlessTailnet(t *testing.T) {
 	// start joins the tailnet in the background as "builder", the way
 	// runHeadlessTailnet does, and returns once it printed a sign-in

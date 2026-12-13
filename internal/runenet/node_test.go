@@ -643,6 +643,30 @@ func TestCustomControlIgnoresEnvCredentials(t *testing.T) {
 	nextAuthURL(t, urls)
 }
 
+func TestCustomControlAuthKey(t *testing.T) {
+	controlURL := startTestControl(t)
+	urls := make(chan string, 16)
+	node := New(Config{
+		Hostname:      "buildbox",
+		Port:          DefaultPort,
+		Dir:           t.TempDir(),
+		ControlURL:    controlURL,
+		CustomControl: true,
+		AuthKey:       testAuthKey,
+		OnAuthURL:     func(url string) { urls <- url },
+	})
+	t.Cleanup(func() { _ = node.Close() })
+
+	// The server only registers machines presenting the key, so the
+	// machine joins with it, and nobody signs it in.
+	require.NoError(t, node.Start(context.Background()))
+	ctx, cancel := context.WithTimeout(context.Background(), joinTimeout)
+	defer cancel()
+	require.NoError(t, node.Up(ctx))
+	requireJoined(t, node, controlURL)
+	assert.Empty(t, urls)
+}
+
 // setKeyExpiry has control expire the key of each of its machines at
 // expiry.
 func setKeyExpiry(control *testcontrol.Server, expiry time.Time) {

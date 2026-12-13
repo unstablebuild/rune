@@ -59,8 +59,10 @@ type headlessClient interface {
 // operator would otherwise read out of the editor — the sign-in code, the
 // account, the node's mesh status — goes to stdout, and the editor log
 // is teed there too so the process is usable under a service manager.
+// tailnetAuthKey is what takeTailnetAuthKey returned.
 func runHeadless(
 	ctx context.Context, host *hostenv.Host, shellRCDir string, shellRCErr error,
+	tailnetAuthKey string,
 ) int {
 	rootCfg, err := rootConfig(*flagConfigPath)
 	if err != nil {
@@ -85,8 +87,8 @@ func runHeadless(
 		return 1
 	}
 	if *flagControlURL != "" {
-		return runHeadlessTailnet(ctx, netCfg, *flagControlURL, host, shellRCDir,
-			ide.HostTerminalConfig(rootCfg), os.Stdout)
+		return runHeadlessTailnet(ctx, netCfg, *flagControlURL, tailnetAuthKey,
+			host, shellRCDir, ide.HostTerminalConfig(rootCfg), os.Stdout)
 	}
 	// A headless node exists to be on the network and has no console to
 	// bring it up later, so auto_join being off leaves nothing to run.
@@ -140,10 +142,11 @@ func runHeadless(
 // runHeadlessTailnet serves this machine's workspaces on the user's own
 // tailnet, which it joins as a machine of its own at the coordination
 // server controlURL. No Rune account is involved: the machine signs in
-// by URL, printed to out each time the coordination server asks for
+// with authKey the first time it joins, when there is one, and by URL
+// otherwise, printed to out each time the coordination server asks for
 // one, including when the machine's key expires long after startup.
 func runHeadlessTailnet(
-	ctx context.Context, netCfg runenet.Config, controlURL string,
+	ctx context.Context, netCfg runenet.Config, controlURL, authKey string,
 	host *hostenv.Host, shellRCDir string, terminal vte.Config, out io.Writer,
 ) int {
 	controlURL, err := runenet.ParseControlURL(controlURL)
@@ -155,6 +158,7 @@ func runHeadlessTailnet(
 		Hostname:      netCfg.Hostname,
 		ControlURL:    controlURL,
 		CustomControl: true,
+		AuthKey:       authKey,
 		// Fixed, unlike on Rune's network: the machines of the tailnet
 		// open workspaces on this port and have no config to say
 		// otherwise.
@@ -235,6 +239,26 @@ func formatTailnetSignIn(controlURL, authURL string) string {
 		"    %s\n\nin any browser and sign in. The machines of whoever signs "+
 		"it in will be able to open workspaces on it.\n\n",
 		controlHost(controlURL), authURL)
+}
+
+// takeTailnetAuthKey returns the auth key in RUNE_TS_AUTHKEY and
+// removes the variable from the process environment, so that no process
+// Rune starts, such as the shells and commands of the workspaces it
+// serves, inherits the key. It must run before Rune starts any. The key
+// is only for `rune --headless --control-url`: with signsIn false it is
+// dropped with a warning.
+func takeTailnetAuthKey(signsIn bool) string {
+	key, ok := os.LookupEnv(runenet.EnvTailnetAuthKey)
+	if !ok {
+		return ""
+	}
+	_ = os.Unsetenv(runenet.EnvTailnetAuthKey)
+	if !signsIn {
+		log.Warnf("ignoring %s: only rune --headless --control-url signs in with it",
+			runenet.EnvTailnetAuthKey)
+		return ""
+	}
+	return strings.TrimSpace(key)
 }
 
 // controlHost is how the coordination server at controlURL is named to

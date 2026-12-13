@@ -14,8 +14,14 @@ run containers. Read [Connecting to a server with no
 display](./network.md#connecting-to-a-server-with-no-display) first if you
 have not.
 
-To serve on your own Tailscale or Headscale tailnet instead of the Rune
-network, see [Tailscale](#tailscale).
+To serve on your own Tailscale tailnet instead of the Rune network, add
+`--control-url`:
+
+```bash
+rune --headless --control-url https://controlplane.tailscale.com
+```
+
+Every recipe below works the same with it; see [Tailscale](#tailscale).
 
 ## Before you install the service
 
@@ -368,18 +374,16 @@ prebuilt binaries linked against glibc both work in it.
 
 `rune --headless` serves on the Rune network unless it is given
 `--control-url`: then it serves on your own [Tailscale](./tailscale.md)
-or [Headscale](https://headscale.net) tailnet instead, and needs no Rune
-account.
+tailnet instead, and needs no Rune account.
 
 ```bash
 rune --headless --control-url https://controlplane.tailscale.com
 ```
 
-`https://controlplane.tailscale.com` is Tailscale's own coordination
-server; for Headscale, pass the URL of yours. Rune joins the tailnet as
-a machine of its own, through a Tailscale node built into Rune, so the
-host needs no Tailscale client and nothing runs as root. The first start
-prints the page that signs the machine in:
+`https://controlplane.tailscale.com` is Tailscale's coordination server.
+Rune joins the tailnet as a machine of its own, through a Tailscale node
+built into Rune, so the host needs no Tailscale client and nothing runs
+as root. The first start prints the page that signs the machine in:
 
 ```
 To add this machine to your tailnet on controlplane.tailscale.com, open
@@ -390,26 +394,28 @@ in any browser and sign in. The machines of whoever signs it in will be able to 
 ```
 
 Open it on any machine and sign in; the node prints its status once it
-has joined. On Headscale the page is a `/register/` URL, which
-`headscale auth register --auth-id <id> --user <user>` completes. From
-your laptop, `workspaceopen tailscale://buildbox/home/rune/projects/app`
-then opens a project on it.
+has joined. From your laptop,
+`workspaceopen tailscale://buildbox/home/rune/projects/app` then opens a
+project on it.
 
 Who may open workspaces on the machine follows [the tailnet's
 rules](./tailscale.md#who-can-open-a-workspace): signed in by you, it is
 yours, and your other machines get in. To let others in, tag it from the
-admin console or with `headscale nodes tag`, and grant them access in
-the policy.
+admin console and [grant them
+access](./tailscale.md#granting-access-to-a-tagged-machine) in the policy.
 
 The machine is named after `network.hostname` in the host's
 [config](../config.md), or the OS hostname, and serves on ports 7473 and
-7474 whatever `network.port` says. It keeps its tailnet identity in the data
+7474 whatever `network.port` says. On a host that already runs
+Tailscale, the node joins as a second machine next to the host itself:
+set `network.hostname`, such as `buildbox-rune`, to tell the two apart.
+It keeps its tailnet identity in the data
 directory, one per coordination server and apart from its Rune network
 identity, so restarts do not sign it in again. When the tailnet expires
 its key, the log prints a new page to sign it in at; turn off [key
 expiry](https://tailscale.com/docs/features/access-control/key-expiry)
-for the machine to avoid that. Rune signs in by URL only, and ignores
-`TS_AUTHKEY` and the other Tailscale credentials in its environment.
+for the machine to avoid that. A machine nobody is there to sign in can
+join with [an auth key](#signing-in-with-an-auth-key) instead.
 
 Every service manager recipe above works the same with `--control-url
 <url>` added after `--headless`. With Docker, pass both flags, since
@@ -425,6 +431,69 @@ docker logs -f rune
 ```
 
 The container needs no capabilities, devices or published ports.
+
+### Signing in with an auth key
+
+A machine that a script or an image sets up, with nobody to open the
+sign-in page, can join with an [auth
+key](https://tailscale.com/docs/features/access-control/auth-keys)
+instead. Generate one with **Generate auth key** on the **Keys** page of
+the admin console, and pass it in `RUNE_TS_AUTHKEY`:
+
+```bash
+RUNE_TS_AUTHKEY=tskey-auth-... \
+  rune --headless --control-url https://controlplane.tailscale.com
+```
+
+With Docker, pass it with `-e`:
+
+```bash
+docker run -d --name rune --restart unless-stopped \
+  --hostname buildbox \
+  -e RUNE_TS_AUTHKEY=tskey-auth-... \
+  -v rune-data:/home/rune/.rune \
+  -v /srv/projects:/home/rune/projects \
+  unstablebuild/rune --headless --control-url https://controlplane.tailscale.com
+```
+
+The key decides who the machine belongs to. A key with tags, such as
+`tag:buildbox`, joins it as a tagged machine, open to whoever the
+policy [grants
+access](./tailscale.md#granting-access-to-a-tagged-machine), and with
+key expiry off by default. A key without tags joins it as the machine
+of whoever generated the key. If the tailnet requires device approval,
+make the key pre-approved too. Leave **Ephemeral** off: the tailnet
+removes an ephemeral machine soon after it goes offline, and it would
+then need signing in again.
+
+The key only adds the machine to the tailnet. Once it has joined, the
+machine keeps its identity in the data directory and later starts do
+not use the key, so a one-off key is enough. Use one: anyone who opens a
+terminal on the machine runs as the same user as Rune, and can read the
+environment Rune was started with, such as `/proc/<pid>/environ` on
+Linux. A one-off key is spent by then, while a reusable one would let
+them add machines of their own to the tailnet. If the tailnet expires
+the machine's key, it prints a page to sign in again at, as above.
+
+#### Why not `TS_AUTHKEY`
+
+Rune reads the key from `RUNE_TS_AUTHKEY` only. It ignores `TS_AUTHKEY`
+and the other variables Tailscale programs take credentials from
+(`TS_AUTH_KEY`, `TS_CLIENT_SECRET`, `TS_CLIENT_ID`, `TS_ID_TOKEN` and
+`TS_AUDIENCE`), and removes them from its environment.
+
+Joining a tailnet is something you ask for. A machine running Rune
+opens files and terminals to whoever it lets in. `TS_AUTHKEY` is often
+in the environment for some other program, such as a CI job or a
+sidecar container, and a Rune that read it would join that tailnet
+unnoticed, as whoever generated the key. A variable named for Rune is
+only there if you put it there.
+
+Rune also removes `RUNE_TS_AUTHKEY` from its environment as it starts,
+so the shells and commands of its workspaces do not inherit it.
+
+Rune only reads the variable with `--headless --control-url`. Any other
+way of starting Rune removes it and logs a warning.
 
 ## Operating the node
 

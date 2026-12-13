@@ -41,6 +41,12 @@ const (
 	EnvAuthKey    = "RUNE_NETWORK_AUTH_KEY"
 )
 
+// EnvTailnetAuthKey holds the auth key `rune --headless --control-url`
+// signs in to the user's own tailnet with. It is the only variable a
+// key is read from: Tailscale's own, such as TS_AUTHKEY, are ignored;
+// see dropEnvCredentials.
+const EnvTailnetAuthKey = "RUNE_TS_AUTHKEY"
+
 // CredentialsFunc returns the coordination server and the pre-auth key
 // this machine joins the mesh with.
 type CredentialsFunc func(ctx context.Context) (controlURL, authKey string, err error)
@@ -67,7 +73,9 @@ type Config struct {
 	CustomControl bool
 	// AuthKey pre-authorizes this node so the first start does not
 	// need an interactive browser login. Empty falls back to the login
-	// URL reported by `network status`.
+	// URL reported by `network status`. With CustomControl it only
+	// creates the node, as in tsnet: a node that already joined, or
+	// must sign in again, does so by URL.
 	AuthKey string
 	// Credentials mints ControlURL and AuthKey when the node joins.
 	// The account server decides which mesh a machine may join, and

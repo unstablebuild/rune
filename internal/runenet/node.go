@@ -189,8 +189,8 @@ func New(cfg Config) *Node {
 	userLogf := logger.Infof
 	if cfg.CustomControl {
 		// tsnet repeats its own sign-in advice every few seconds, and
-		// it names an auth key Rune never reads; Rune reports the URL
-		// itself through Config.OnAuthURL.
+		// it names TS_AUTHKEY, which Rune never reads; Rune reports the
+		// URL itself through Config.OnAuthURL.
 		userLogf = logger.Debugf
 	}
 	return &Node{
@@ -228,8 +228,9 @@ var envCredentials = []string{
 }
 
 // dropEnvCredentials removes envCredentials from the process
-// environment. A node on the user's own server always signs in by URL:
-// a key left in the environment would otherwise join this machine as
+// environment. A node on the user's own server signs in by URL, or with
+// the key named for Rune in EnvTailnetAuthKey: a key left in the
+// environment for another program would otherwise join this machine as
 // whoever minted it, unnoticed.
 func dropEnvCredentials() {
 	for _, name := range envCredentials {
@@ -238,7 +239,8 @@ func dropEnvCredentials() {
 		}
 		_ = os.Unsetenv(name)
 		log.WithField(logging.KeyClass, "runenet").Warnf(
-			"ignoring %s: Rune signs in to your coordination server by URL", name)
+			"ignoring %s: Rune signs in by URL, or with the auth key in %s",
+			name, EnvTailnetAuthKey)
 	}
 }
 
@@ -520,8 +522,9 @@ func (n *Node) reregisters() bool {
 }
 
 // credentials is what the node registers with. A node on the user's
-// own server signs in by URL, so it has no key. ok is false when the
-// node has no source to register again with.
+// own server signs in again by URL: its key, if it had one, only
+// created it. ok is false when the node has no source to register
+// again with.
 func (n *Node) credentials(
 	ctx context.Context,
 ) (controlURL, authKey string, ok bool, err error) {

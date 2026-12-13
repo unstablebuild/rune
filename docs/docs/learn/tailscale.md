@@ -12,11 +12,21 @@ nothing to set up:
 workspaceopen tailscale://<machine>/path/to/project
 ```
 
-Rune goes through the Tailscale client each machine already runs. It
-does not join your tailnet as another device, it needs no Rune account,
-and there is no configuration: every machine running Rune serves its
-workspaces to the tailnet for as long as Tailscale is connected, and
-Tailscale's own ownership and policy decide who may open them.
+On a machine you use, Rune goes through the Tailscale client the machine
+already runs. It does not join your tailnet as another device, it needs
+no Rune account, and there is no configuration: every machine running
+Rune serves its workspaces to the tailnet for as long as Tailscale is
+connected, and Tailscale's own ownership and policy decide who may open
+them.
+
+On a server nobody sits at, such as a build box, a VM or a container,
+Rune runs headless and joins your tailnet as a machine of its own:
+
+```bash
+rune --headless --control-url https://controlplane.tailscale.com
+```
+
+See [Headless servers](#headless-servers).
 
 Everything Rune does on a [workspace](./layout-management.md#workspaces) works the same
 on one opened this way: the [file explorer](./file-explorer.md),
@@ -26,15 +36,18 @@ that holds the code.
 ## What you need
 
 - Tailscale installed and connected on both machines, to the same
-  tailnet. `tailscale status` lists the machines each one can see.
+  tailnet. `tailscale status` lists the machines each one can see. A
+  [headless server](#headless-servers) needs no Tailscale client: Rune
+  brings its own.
 - Rune running on the machine whose workspace you open. It serves only
-  while it runs; a server nobody sits at runs [`rune
-  --headless`](./headless.md).
+  while it runs: on a machine you use, that is Rune's GUI or terminal
+  UI; on a server nobody sits at, it is `rune --headless --control-url
+  https://controlplane.tailscale.com`.
 - A tailnet policy that lets the two machines reach each other on TCP
   ports 7473 and 7474. The policy a new tailnet starts with does.
-- A Tailscale client that routes tailnet traffic through the operating
-  system. The macOS apps, the Windows app and `tailscaled` on Linux all
-  do; a client in [userspace networking
+- On a machine you use, a Tailscale client that routes tailnet traffic
+  through the operating system. The macOS apps, the Windows app and
+  `tailscaled` on Linux all do; a client in [userspace networking
   mode](https://tailscale.com/docs/concepts/userspace-networking) does
   not, and Rune can neither serve nor open workspaces through it. See
   [the macOS variants](https://tailscale.com/docs/concepts/macos-variants)
@@ -171,19 +184,48 @@ rules that name their local users, as you would for Tailscale SSH: Rune
 then admits a machine only when a rule lets it log in as the user that
 particular Rune runs as.
 
-## Servers and containers
+## Headless servers
 
-A machine without Tailscale, such as a container, can still serve its
-workspaces to your tailnet: `rune --headless --control-url` joins it as
-a machine of its own, signed in by URL. See
-[Headless](./headless.md#tailscale).
+A build box, a VM or a container that nobody sits at serves its
+workspaces with Rune headless, pointed at your tailnet's coordination
+server:
+
+```bash
+rune --headless --control-url https://controlplane.tailscale.com
+```
+
+Without `--control-url`, `rune --headless` serves on the [Rune
+network](./network.md) instead, which needs a Rune account.
+
+Headless Rune does not use the host's Tailscale client, whether or not
+the host runs one. It brings its own: a Tailscale node built into Rune
+with [tsnet](https://tailscale.com/docs/features/tsnet), which runs in
+userspace, needs no root, and joins your tailnet as a machine of its
+own. The first start prints a page to sign it in at, or, for a machine
+nobody is there to sign in, joins with the auth key in
+`RUNE_TS_AUTHKEY`, as in [Signing in with an auth
+key](./headless.md#signing-in-with-an-auth-key). Once it has joined,
+`workspaceopen tailscale://<machine>/path` reaches it like any other
+machine.
+
+On a host that already runs Tailscale, the Rune node shows up as a
+second machine next to the host. Give it a name of its own with
+`network.hostname` in the host's [config](../config.md), such as
+`buildbox-rune`, to tell the two apart.
+
+Signed in by you, the node is yours, and your other machines get in.
+To share it with a team, tag it and grant the team access, as in
+[Granting access to a tagged machine](#granting-access-to-a-tagged-machine).
+[Headless](./headless.md#tailscale) covers running it as a service
+under systemd, launchd, OpenRC or runit, and in Docker.
 
 ## How it works
 
 Rune reads the tailnet from the local Tailscale client: the machines on
 it, who owns each one, and the `ssh` rules of the policy that apply to
 this machine. Any local process may read these, and Rune changes
-nothing in the client.
+nothing in the client. Headless Rune reads them from its own built-in
+node instead.
 
 Each machine serves its workspaces on port 7473 of its tailnet addresses
 only, never on its other networks, and the [terminals of those
@@ -202,7 +244,7 @@ proved its identity to Tailscale.
 | Network | your own tailnet, through the Tailscale client | Rune's own network, built into Rune |
 | Account | none | a Rune account on every machine |
 | Who gets in | Tailscale's ownership and your policy | the machines of your Rune account |
-| Machines | any that run Tailscale and Rune | any that run Rune |
+| Machines | any that run Tailscale and Rune, and headless Rune nodes | any that run Rune |
 
 ## Troubleshooting
 
