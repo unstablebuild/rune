@@ -289,6 +289,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithWindowTitleHook(b.setWindowTitle),
 		ide.WithConfigChangeHook(b.configChangeHook),
 		ide.WithDispatchOnPreview(cmdThemeColors, b.previewTheme),
+		ide.WithColorThemePreview(b.previewColorTheme),
 		ide.WithImageCache(b.images),
 		ide.WithStartupCover(),
 	}
@@ -370,6 +371,13 @@ func (b *bootstrapHandler) previewTheme(cmd string, args ...string) (component.R
 			b.realIDE.SetThemeColors(themeColors(theme))
 		}
 	}, true
+}
+
+// previewColorTheme shows the color theme name as a guithemecolors
+// preview does, and returns the func that shows the one shown before.
+func (b *bootstrapHandler) previewColorTheme(name string) (func(), bool) {
+	_, restore, ok := b.previewTheme(cmdThemeColors, name)
+	return restore, ok
 }
 
 // applyInitialThemeColors must run before Ready(): Ready() captures

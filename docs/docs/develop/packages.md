@@ -159,7 +159,10 @@ When a user installs one, Rune:
 
 Rune applies what it can of the new config at once, starting a registered
 extension and registering tutorials and sounds, and tells the user which
-settings need a restart.
+settings need a restart. When the install adds color themes to `gui.themes`,
+Rune asks whether to use one, showing each as the user moves to it, and writes
+the one picked as `gui.default_theme` in the user's config; see
+[Themes](../appearance/themes.md#share-your-theme).
 
 This is the same on a git install and a first-party archive install: the
 difference is only where the files come from. A git-hosted extension usually

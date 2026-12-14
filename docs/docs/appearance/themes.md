@@ -168,13 +168,35 @@ the [Rune console](../learn/console.md):
 
 ```
 pkg install github.com/ernestrc/rune-theme-redmond95
-guithemecolors redmond95
 ```
 
-Installing merges the theme into `gui.themes` and makes it available to
-`guithemecolors` immediately, with no restart. It does not change the active theme
-or `gui.default_theme`. Users can select it with `guithemecolors` or set
-`gui.default_theme: redmond95` in their own config to use it at startup.
+Installing adds the package's color themes to `gui.themes`, with no restart,
+and asks whether to use one:
+
+- Moving between the buttons with ←/→, or hovering over one, shows that color
+  theme right away.
+- **Enter**, or a click, sets the color theme as `gui.default_theme` in your
+  config, so Rune starts with it.
+- **Keep** keeps the color theme you had.
+- **Esc** goes back to the color theme shown before, without changing your
+  config.
+
+When the package sets its own `gui.default_theme`, its button comes first. A
+package with more than 10 color themes offers the first 10, and a button that
+opens your config; try the others with `guithemecolors`.
+
+Rune changes only the `default_theme` line, keeps your comments, and notes
+the value it replaced at the end of the line:
+
+```yaml
+gui:
+  default_theme: redmond95 # before github.com/ernestrc/rune-theme-redmond95: romero
+```
+
+Removing the package with `pkg remove` puts that value back, unless you
+changed it since. If your config is a Starlark file, or sets `gui` in a way
+Rune can't edit in place (flow style `{…}`, anchors or merge keys), Rune keeps
+the color theme for the session and tells you the line to add yourself.
 
 A theme package can also ship the images of a HUD: window frames, tabs,
 prompt buttons, status bar ornaments and the rest. Commit the images to the

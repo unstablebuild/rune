@@ -28,10 +28,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +51,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"gopkg.in/yaml.v3"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/idepkg/gitpkg"
@@ -1167,8 +1170,9 @@ func (m *Manager) removeEtcConfig(pkgID string) error {
 }
 
 // uninstallConfig removes the config of pkgID from the etc directory and
-// its include from the user config, and runs the hook of
-// WithAfterConfigWrite when either was there.
+// its include from the user config, undoes the gui.default_theme
+// SetDefaultColorTheme wrote for it, and runs the hook of
+// WithAfterConfigWrite when any of them was there.
 func (m *Manager) uninstallConfig(pkgID string) error {
 	hadEtc := false
 	for _, ext := range pkgConfigExts {
@@ -1176,22 +1180,70 @@ func (m *Manager) uninstallConfig(pkgID string) error {
 			hadEtc = true
 		}
 	}
+	themes := m.etcColorThemes(pkgID)
 	if err := m.removeEtcConfig(pkgID); err != nil {
 		return err
 	}
-	hadInclude := false
+	edited := false
 	err := m.editUserConfig(func(src []byte) ([]byte, error) {
 		out := src
 		for _, ext := range pkgConfigExts {
 			out = removeInclude(out, m.configPath, includeSpelling(pkgID, ext), m.dataDir)
 		}
-		hadInclude = !bytes.Equal(out, src)
+		if !isStarlarkConfigPath(m.configPath) {
+			out = restoreDefaultThemeLine(out, pkgID, themes)
+		}
+		edited = !bytes.Equal(out, src)
 		return out, nil
 	})
 	if err != nil {
 		return err
 	}
-	if (hadEtc || hadInclude) && m.afterConfigWrite != nil {
+	if (hadEtc || edited) && m.afterConfigWrite != nil {
+		m.afterConfigWrite(pkgID)
+	}
+	return nil
+}
+
+// etcColorThemes returns the names of the color themes the YAML etc
+// config of pkgID declares under gui.themes, or none when it has no
+// such config.
+func (m *Manager) etcColorThemes(pkgID string) []string {
+	data, err := os.ReadFile(makePackageEtcPath(m.dataDir, pkgID, ".yaml"))
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		GUI struct {
+			Themes map[string]any `yaml:"themes"`
+		} `yaml:"gui"`
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(cfg.GUI.Themes))
+}
+
+// SetDefaultColorTheme sets gui.default_theme in the user config to
+// name, the color theme the user picked from those pkgID installed,
+// keeping the rest of the file as it is. Removing pkgID puts back the
+// value it replaced, unless the user changed it since. It runs the hook
+// of WithAfterConfigWrite when the config changed. It fails with
+// ErrConfigNotEditable when the user has to set it by hand.
+func (m *Manager) SetDefaultColorTheme(pkgID, name string) error {
+	if isStarlarkConfigPath(m.configPath) {
+		return fmt.Errorf("%w: %s is a Starlark config", ErrConfigNotEditable, m.configPath)
+	}
+	changed := false
+	err := m.editUserConfig(func(src []byte) ([]byte, error) {
+		out, err := setDefaultThemeLine(src, pkgID, name)
+		changed = err == nil && !bytes.Equal(out, src)
+		return out, err
+	})
+	if err != nil {
+		return err
+	}
+	if changed && m.afterConfigWrite != nil {
 		m.afterConfigWrite(pkgID)
 	}
 	return nil

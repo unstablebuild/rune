@@ -895,8 +895,9 @@ type restartHost struct {
 	dir, dataDir, configPath string
 	rm                       *idepkgtest.ReleaseManager
 
-	mu      sync.Mutex
-	changes []ConfigChange
+	mu       sync.Mutex
+	changes  []ConfigChange
+	previews []string
 }
 
 const startpkgConfig = "gui:\n  env:\n    STARTPKG_HOME: $RUNE_DATADIR/lib/$RUNE_PKG_ID\n" +
@@ -976,6 +977,7 @@ func (h *restartHost) start(t *testing.T, l launch) *startedEditor {
 		WithLocker(mu),
 		WithScheduleNextTick(sched),
 		WithConfigChangeHook(h.afterChange),
+		WithColorThemePreview(h.previewColorTheme),
 		// Its reopen prompt would be a second floating window.
 		WithoutSessionReopen(),
 	)
@@ -1030,6 +1032,27 @@ func (h *restartHost) takeChanges() []ConfigChange {
 	return changes
 }
 
+// previewColorTheme records name, and "restore" when what it returns
+// runs.
+func (h *restartHost) previewColorTheme(name string) (func(), bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.previews = append(h.previews, name)
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.previews = append(h.previews, "restore")
+	}, true
+}
+
+func (h *restartHost) takePreviews() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	previews := h.previews
+	h.previews = nil
+	return previews
+}
+
 func (h *restartHost) expand(s string) string {
 	return strings.ReplaceAll(s, "<DATA>", h.dataDir)
 }
@@ -1064,6 +1087,13 @@ func (e *startedEditor) screen() string {
 func (e *startedEditor) press(key rune) {
 	e.mu.Lock()
 	e.root.Handle(term.Event{Type: term.EventKey, Ch: key})
+	e.mu.Unlock()
+	e.drain()
+}
+
+func (e *startedEditor) pressKey(key term.Key) {
+	e.mu.Lock()
+	e.root.Handle(term.Event{Type: term.EventKey, Key: key})
 	e.mu.Unlock()
 	e.drain()
 }

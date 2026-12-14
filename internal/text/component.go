@@ -1876,6 +1876,14 @@ func (c *Component) OpenPrompt(
 	return c.comp.OpenPrompt(cfg, h)
 }
 
+// OpenPreviewPrompt opens cfg as browser.Component.OpenPreviewPrompt
+// does.
+func (c *Component) OpenPreviewPrompt(
+	cfg browserapi.PromptConfig, onFocus func(idx int), h handler.PromptHandler,
+) (browser.Window, bool, error) {
+	return c.comp.OpenPreviewPrompt(cfg, onFocus, h)
+}
+
 // Prompting reports whether a prompt that Prompt or OpenPrompt opened is
 // still open, waiting for an answer.
 func (c *Component) Prompting() bool {

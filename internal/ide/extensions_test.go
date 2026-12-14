@@ -671,6 +671,7 @@ func TestConfigChangedCoalescesConcurrentCalls(t *testing.T) {
 		during []configChangeRequest
 		// wantHooks lists the source of each run that applied the config.
 		wantHooks []string
+		wantPkgs  []string
 	}{
 		{
 			name:      "saves of an unchanged config apply nothing more",
@@ -683,6 +684,16 @@ func TestConfigChangedCoalescesConcurrentCalls(t *testing.T) {
 				{source: "configreload", force: true}, saved("third"),
 			},
 			wantHooks: []string{"first", "third"},
+		},
+		{
+			name: "the packages of every call made during a run reach the next",
+			during: []configChangeRequest{
+				{source: "package b", pkgs: []string{"b"}, force: true},
+				{source: "package a", pkgs: []string{"a"}},
+				{source: "package b", pkgs: []string{"b"}},
+			},
+			wantHooks: []string{"first", "package b"},
+			wantPkgs:  []string{"a", "b"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -718,11 +729,15 @@ func TestConfigChangedCoalescesConcurrentCalls(t *testing.T) {
 			for _, req := range tt.during {
 				h.configChanged(req)
 			}
+			h.configChange.mu.Lock()
+			rerun := h.configChange.rerun
+			h.configChange.mu.Unlock()
 			close(gate)
 			<-done
 			assert.Equal(t, int32(2), reloads.Load(),
 				"the calls made during a run coalesce into one more run")
 			assert.Equal(t, tt.wantHooks, hooks)
+			assert.Equal(t, tt.wantPkgs, rerun.pkgs)
 			assert.Equal(t, cur.cfg, h.configChange.lastApplied)
 			assert.False(t, h.configChange.running)
 		})

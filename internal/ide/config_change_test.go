@@ -188,6 +188,18 @@ acp:
 		assert.Equal(t, []string{"advanced"}, change.AddedTutorialNames())
 	})
 
+	t.Run("AddedColorThemes", func(t *testing.T) {
+		t.Parallel()
+		themes := ConfigChange{
+			Old: parse(t, "gui:\n  themes:\n    romero: {}\n"),
+			New: parse(t, "gui:\n  themes:\n    romero: {background: '#000000'}\n    sentry: {}\n    linear: {}\n"),
+		}
+		assert.Equal(t, []string{"linear", "sentry"}, themes.AddedColorThemes(),
+			"a color theme redefined is not added")
+		assert.Empty(t, change.AddedColorThemes())
+		assert.Equal(t, []string{"romero"}, ConfigChange{New: themes.Old}.AddedColorThemes())
+	})
+
 	t.Run("ChangedPaths", func(t *testing.T) {
 		t.Parallel()
 		assert.Equal(t, [][]string{

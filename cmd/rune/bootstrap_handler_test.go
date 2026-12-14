@@ -1086,8 +1086,17 @@ func TestPreviewThemeHandsTheThemeColorsOver(t *testing.T) {
 	assert.Equal(t, themeColors(before).Default, b.realIDE.DefaultAttributes(),
 		"the end of the preview hands the colours before back")
 
+	restore, ok = b.previewColorTheme("livea")
+	require.True(t, ok)
+	assert.Equal(t, "livea", b.g.Theme(), "a package's color theme previews as guithemecolors does")
+	restore()
+	restore()
+	assert.Equal(t, "liveb", b.g.Theme(), "restoring again shows the same theme")
+
 	_, _, ok = b.previewTheme(cmdThemeColors, "missing")
 	assert.False(t, ok, "a theme the GUI doesn't have previews nothing")
+	_, ok = b.previewColorTheme("missing")
+	assert.False(t, ok)
 }
 
 func TestReloadHUDAppliesAppIcon(t *testing.T) {

@@ -255,6 +255,12 @@ func (c ConfigChange) AddedTutorialNames() []string {
 	return c.addedKeys("tutorials")
 }
 
+// AddedColorThemes lists the color themes, the gui.themes entries, New
+// declares and Old did not, sorted.
+func (c ConfigChange) AddedColorThemes() []string {
+	return c.addedKeys("gui", "themes")
+}
+
 // UnchangedExtensionPaths lists the extensions both trees give the same
 // path, sorted: the ones a change touched only the config of.
 func (c ConfigChange) UnchangedExtensionPaths() []string {
@@ -276,9 +282,9 @@ func extensionPath(ext any) string {
 	return path
 }
 
-func (c ConfigChange) addedKeys(key string) []string {
-	oldMap, _ := configAt(c.Old, []string{key}).(map[string]any)
-	newMap, _ := configAt(c.New, []string{key}).(map[string]any)
+func (c ConfigChange) addedKeys(path ...string) []string {
+	oldMap, _ := configAt(c.Old, path).(map[string]any)
+	newMap, _ := configAt(c.New, path).(map[string]any)
 	var added []string
 	for k := range newMap {
 		if _, ok := oldMap[k]; !ok {

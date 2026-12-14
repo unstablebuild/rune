@@ -2908,3 +2908,64 @@ func TestDeletePackageRemovesConfig(t *testing.T) {
 		assert.Equal(t, []string{"configpkg", "configpkg"}, h.written())
 	})
 }
+
+func TestSetDefaultColorTheme(t *testing.T) {
+	t.Parallel()
+	const pkgConfig = "gui:\n  default_theme: sentry\n  themes:\n    sentry: {background: '#000000'}\n" +
+		"    sentry_light: {background: '#ffffff'}\n"
+	newHost := func(t *testing.T, configName string) *etcHost {
+		h := newEtcHost(t, configName,
+			[][]release.Bundle{{{Package: "themepkg", Version: "1"}}},
+			map[string][]byte{"themepkg": idepkgtest.MakeTarball(t, map[string]string{
+				"config.yaml": pkgConfig, "lib/readme.txt": "x\n",
+			})})
+		return h
+	}
+	const include = "include:\n  - $RUNE_DATADIR/etc/themepkg.yaml\n"
+
+	t.Run("the pick replaces the user's value until the package is removed", func(t *testing.T) {
+		t.Parallel()
+		h := newHost(t, "config.yaml")
+		h.writeConfig(t, "gui:\n  default_theme: romero # mine\n")
+		h.install(t, "themepkg", "1")
+
+		require.NoError(t, h.m.SetDefaultColorTheme("themepkg", "sentry_light"))
+		assert.Equal(t, include+"gui:\n  default_theme: sentry_light # before themepkg: romero # mine\n",
+			h.readConfig(t))
+		assert.Equal(t, []string{"themepkg", "themepkg"}, h.written())
+
+		require.NoError(t, h.m.SetDefaultColorTheme("themepkg", "sentry_light"))
+		assert.Len(t, h.written(), 2, "a pick that changes nothing reloads nothing")
+
+		require.NoError(t, h.m.DeletePackage(context.Background(), "themepkg"))
+		assert.Equal(t, "include:\ngui:\n  default_theme: romero # mine\n", h.readConfig(t))
+	})
+
+	t.Run("removing the package keeps a value the user changed since", func(t *testing.T) {
+		t.Parallel()
+		h := newHost(t, "config.yaml")
+		h.install(t, "themepkg", "1")
+		require.NoError(t, h.m.SetDefaultColorTheme("themepkg", "sentry"))
+		h.writeConfig(t, include+"gui:\n  default_theme: carmack # set by themepkg\n")
+
+		require.NoError(t, h.m.DeletePackage(context.Background(), "themepkg"))
+		assert.Equal(t, "include:\ngui:\n  default_theme: carmack\n", h.readConfig(t))
+	})
+
+	t.Run("a config only the user can edit", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range []struct{ configName, config string }{
+			{configName: "config.star"},
+			{configName: "config.yaml", config: "gui: {default_theme: romero}\n"},
+		} {
+			h := newHost(t, tt.configName)
+			h.writeConfig(t, tt.config)
+			h.install(t, "themepkg", "1")
+			before := h.readConfig(t)
+
+			require.ErrorIs(t, h.m.SetDefaultColorTheme("themepkg", "sentry"), ErrConfigNotEditable)
+			assert.Equal(t, before, h.readConfig(t), tt.configName)
+			assert.Len(t, h.written(), 1, "%s: a failed pick reloads nothing", tt.configName)
+		}
+	})
+}

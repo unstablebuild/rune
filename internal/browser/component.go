@@ -1557,11 +1557,36 @@ func (c *Component) Prompt(
 	if win, ok := c.prompts[cfg.Message]; ok {
 		return win
 	}
+	return c.openPrompt(cfg, promptHandler, func(pcfg handler.PromptConfig) Floating {
+		return handler.NewPrompt(pcfg)
+	})
+}
+
+// openPrompt opens the prompt newPrompt builds from cfg, styled with
+// Config.PromptConfig, and registers it under cfg.Message so that Prompt
+// and OpenPreviewPrompt de-duplicate it until it closes.
+func (c *Component) openPrompt(
+	cfg browserapi.PromptConfig, promptHandler handler.PromptHandler,
+	newPrompt func(handler.PromptConfig) Floating,
+) Window {
 	clearHandler := &clearOnClosePromptHandler{
 		root:    promptHandler,
 		c:       c,
 		message: cfg.Message,
 	}
+	win := c.Floating(newPrompt(c.promptConfig(cfg, clearHandler)), browserapi.FloatingConfig{
+		Alignment: component.AlignmentCentered,
+	})
+	clearHandler.win = win
+	c.prompts[cfg.Message] = win
+	return win
+}
+
+// promptConfig returns cfg styled with Config.PromptConfig, answering
+// promptHandler.
+func (c *Component) promptConfig(
+	cfg browserapi.PromptConfig, promptHandler handler.PromptHandler,
+) handler.PromptConfig {
 	style := c.config.PromptConfig
 	wm := c.config.WindowManagerConfig
 	fields := make([]handler.PromptField, len(cfg.Fields))
@@ -1574,7 +1599,7 @@ func (c *Component) Prompt(
 			Placeholder: f.Placeholder,
 		}
 	}
-	promptConfig := handler.PromptConfig{
+	return handler.PromptConfig{
 		PromptConfig: component.PromptConfig{
 			Message:              cfg.Message,
 			Options:              cfg.Options,
@@ -1591,7 +1616,7 @@ func (c *Component) Prompt(
 			},
 			ButtonImages: c.ButtonImages(),
 		},
-		PromptHandler: clearHandler,
+		PromptHandler: promptHandler,
 		Fields:        fields,
 		OnUnanswered: func(i int) {
 			if q := cfg.Fields[i].Question; q != "" {
@@ -1606,16 +1631,6 @@ func (c *Component) Prompt(
 		ClickedAttr:     style.ClickedAttr,
 		PlaceholderAttr: style.PlaceholderAttr,
 	}
-
-	prompt := handler.NewPrompt(promptConfig)
-	floatingConfig := browserapi.FloatingConfig{
-		Alignment: component.AlignmentCentered,
-	}
-
-	win := c.Floating(prompt, floatingConfig)
-	clearHandler.win = win
-	c.prompts[cfg.Message] = win
-	return win
 }
 
 // OpenPrompt satisfies Prompter.
@@ -1629,6 +1644,29 @@ func (c *Component) OpenPrompt(
 		return win, false, nil
 	}
 	return c.Prompt(cfg, h), true, nil
+}
+
+// OpenPreviewPrompt opens cfg as OpenPrompt does, and also tells onFocus
+// the index of the option the keyboard or the pointer is on: once when
+// it opens, on the first option, and each time that changes, before h
+// hears of a pick. It suits options whose effect the caller previews
+// while the user moves between them. The prompt is as wide as its
+// message or a few options, whichever is wider, so that many options
+// wrap onto rows. It must be called on the host event loop.
+func (c *Component) OpenPreviewPrompt(
+	cfg browserapi.PromptConfig, onFocus func(idx int), h handler.PromptHandler,
+) (Window, bool, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, false, err
+	}
+	if win, ok := c.prompts[cfg.Message]; ok {
+		return win, false, nil
+	}
+	win := c.openPrompt(cfg, h, func(pcfg handler.PromptConfig) Floating {
+		return newPreviewPrompt(pcfg, onFocus)
+	})
+	onFocus(0)
+	return win, true, nil
 }
 
 // Prompting reports whether a prompt that Prompt or OpenPrompt opened is

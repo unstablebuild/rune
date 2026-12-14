@@ -789,6 +789,7 @@ func (i *IDE) init(
 	i.workspaceHandler = new(workspaceManagerHandler)
 	commandObserver := newCommandObserverRegistry()
 	i.workspaceHandler.configChangeHook = op.configChangeHook
+	i.workspaceHandler.colorThemePreview = op.colorThemePreview
 	i.workspaceHandler.configChange.lastApplied = i.ideConfig.cfg
 	i.workspaceHandler.configChange.lastShaders = readShaderSources(i.ideConfig.shaderFiles())
 	i.workspaceHandler.watchedFilesChangeHook = op.watchedFilesChangeHook

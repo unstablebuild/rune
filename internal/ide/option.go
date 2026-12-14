@@ -116,6 +116,18 @@ func WithConfigChangeHook(
 	}
 }
 
+// WithColorThemePreview installs how the IDE shows the color theme
+// name, one of gui.themes, while the user considers it. preview returns
+// what shows again the one shown before, which may be called any number
+// of times, or reports false, showing nothing, for a color theme it
+// does not have. Both run on the event loop. Without it, a package
+// install that adds color themes does not offer them.
+func WithColorThemePreview(preview func(name string) (restore func(), ok bool)) Option {
+	return func(opts *options) {
+		opts.colorThemePreview = preview
+	}
+}
+
 // WithExtensionsRunner sets the Extensions facility of this IDE.
 // The default is no extension runner.
 func WithExtensionsRunner(p ExtensionsRunner) Option {
@@ -657,6 +669,8 @@ type options struct {
 	startingTutorial       string
 
 	configChangeHook func(ConfigChange) (ConfigChangeResult, error)
+
+	colorThemePreview func(name string) (restore func(), ok bool)
 
 	watchedFilesChangeHook func(int)
 

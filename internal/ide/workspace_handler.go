@@ -211,6 +211,7 @@ type workspaceManagerHandler struct {
 	// it starts its extensions; nil starts them at once.
 	extensionStartDelay     func() time.Duration
 	configChangeHook        func(ConfigChange) (ConfigChangeResult, error)
+	colorThemePreview       func(name string) (restore func(), ok bool)
 	configChange            configChangeState
 	configWatcher           *configWatcher
 	watchedFilesChangeHook  func(int)
@@ -1848,12 +1849,16 @@ type configChangeRequest struct {
 	// force applies the config even when it did not change, which reads
 	// the images it names again, and notifies what that did either way.
 	force bool
+	// pkgs are the packages whose install or removal wrote the config,
+	// sorted.
+	pkgs []string
 }
 
 // merge returns the request that asks for what r and then next do: the
-// source of next, forced when either is.
+// source of next, forced when either is, for the packages of both.
 func (r configChangeRequest) merge(next configChangeRequest) configChangeRequest {
 	next.force = next.force || r.force
+	next.pkgs = slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(r.pkgs), next.pkgs...))))
 	return next
 }
 
@@ -1889,7 +1894,7 @@ func (h *workspaceManagerHandler) configChanged(req configChangeRequest) {
 		h.runConfigChange(req)
 		s.mu.Lock()
 		req, s.rerun = s.rerun, configChangeRequest{}
-		if req == (configChangeRequest{}) {
+		if req.source == "" {
 			s.running = false
 			s.mu.Unlock()
 			return
@@ -1901,6 +1906,11 @@ func (h *workspaceManagerHandler) configChanged(req configChangeRequest) {
 func (h *workspaceManagerHandler) runConfigChange(req configChangeRequest) {
 	change, result, err := h.applyConfigChange(req)
 	notifyConfigChange(h.notifications.current(), req, change, result, err)
+	if err == nil {
+		// Scheduled after the change hook scheduled installing the HUD,
+		// which gives the GUI the added color themes to preview.
+		offerColorThemes(h, req.pkgs, change)
+	}
 }
 
 // applyConfigChange reads the config again and applies what differs from
