@@ -892,34 +892,38 @@ agent["input_box_frame_charset"] = {
 
 ### Wallpaper and app icon
 
-`workspace.wallpaper_image` fills empty windows with a picture, and
-`gui.app_icon` sets the icon your desktop shows for Rune. Both take plain
-paths, which may use `~` and environment variables. Violet Ledger's
-wallpaper is a violet keycap, with edges in the exact color of the theme's
-background so it blends into the window:
+`workspace.wallpaper_shader` paints empty windows with a shader drawn on the
+GPU, and `gui.app_icon` sets the icon your desktop shows for Rune. Both take
+plain paths, which may use `~` and environment variables. Violet Ledger's
+wallpaper is Star Drift, a violet nebula with drifting wave lines and
+sparkling stars over the theme's background. It sizes every shape from the
+window's shorter side, so it fits any window. The focused window gets a
+lighter `Base`:
 
 ```yaml tab
 workspace:
-  wallpaper_image:
-    path: $RUNE_DATADIR/hud/violet-ledger/wallpaper.png
-    width: 100%
-    height: 100%
-    fit: contain
+  wallpaper_shader:
+    shader: $RUNE_DATADIR/hud/violet-ledger/star-drift.kage
+  focus_wallpaper_shader:
+    shader: $RUNE_DATADIR/hud/violet-ledger/star-drift.kage
+    uniforms:
+      Base: "#262230"
 gui:
   app_icon: $RUNE_DATADIR/hud/violet-ledger/icon.png
 ```
 
 ```python tab
-config["workspace"]["wallpaper_image"] = {
-    "path": "$RUNE_DATADIR/hud/violet-ledger/wallpaper.png",
-    "width": "100%",
-    "height": "100%",
-    "fit": "contain",
+config["workspace"]["wallpaper_shader"] = {
+    "shader": "$RUNE_DATADIR/hud/violet-ledger/star-drift.kage",
+}
+config["workspace"]["focus_wallpaper_shader"] = {
+    "shader": "$RUNE_DATADIR/hud/violet-ledger/star-drift.kage",
+    "uniforms": {"Base": "#262230"},
 }
 config["gui"]["app_icon"] = "$RUNE_DATADIR/hud/violet-ledger/icon.png"
 ```
 
-<Shot name="vl-wallpaper" alt="An empty window showing a glossy violet keycap with a lightning bolt, under a window with the agent chat" />
+<Shot name="vl-wallpaper-star-drift" alt="An empty window showing the Star Drift wallpaper: a violet and pink nebula across a dark plum sky, with faint wave lines drifting into it and sparkling stars" />
 
 See [Wallpaper](./wallpaper.md) and [Sounds](./sounds.md) for the rest of a
 theme's surroundings.
