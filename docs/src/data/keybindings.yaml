@@ -617,6 +617,7 @@ standard:
       <meta-s>: write
       <shift-meta-s>: writeall
       <meta-o>: searchfile
+      <meta-p>: searchfile
       <meta-\\>: searchtext
       <shift-meta-o>: fexplorer
       <shift-meta-;>: history
@@ -691,7 +692,7 @@ standard:
       <shift-meta-r>: echo {prompt}lsp<space>references<space>
       <meta-d>: lsp definition
       <shift-meta-d>: echo {prompt}lsp<space>definition<space>
-      <m-p>: lsp implementation
+      <ctrl-meta-p>: lsp implementation
       <shift-meta-p>: echo {prompt}lsp<space>implementation<space>
       <meta-c>: lsp declaration
       <shift-meta-c>: echo {prompt}lsp<space>declaration<space>

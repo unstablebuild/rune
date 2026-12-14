@@ -136,6 +136,7 @@ command:
     "<meta-s>": "write"
     "<shift-meta-s>": "writeall"
     "<meta-o>": "searchfile"
+    "<meta-p>": "searchfile"
     "<meta-\\\\>": "searchtext"
     "<shift-meta-o>": "fexplorer"
     "<shift-meta-;>": "history"
@@ -215,8 +216,8 @@ command:
     "<shift-meta-r>": "echo {prompt}lsp<space>references<space>"
     "<meta-d>": "lsp definition"
     "<shift-meta-d>": "echo {prompt}lsp<space>definition<space>"
-    # Spelled as fuzzy_search spells its searchfile chord so this wins.
-    "<m-p>": "lsp implementation"
+    # <meta-p> opens searchfile, as in the other presets.
+    "<ctrl-meta-p>": "lsp implementation"
     "<shift-meta-p>": "echo {prompt}lsp<space>implementation<space>"
     "<meta-c>": "lsp declaration"
     "<shift-meta-c>": "echo {prompt}lsp<space>declaration<space>"

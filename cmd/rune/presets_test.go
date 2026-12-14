@@ -177,10 +177,11 @@ func TestPresetsBindTheFuzzyFinders(t *testing.T) {
 			"<meta-o>": "searchfile", "<meta-p>": "searchfile",
 			"<shift-meta-f>": "searchtext", `<meta-\\>`: "searchtext",
 		},
-		// <meta-p> is lsp implementation there.
-		"preset_standard_linux.yaml": {"<meta-o>": "searchfile", `<meta-\\>`: "searchtext"},
-		"preset_emacs_darwin.yaml":   emacs,
-		"preset_emacs_linux.yaml":    emacs,
+		"preset_standard_linux.yaml": {
+			"<meta-o>": "searchfile", "<meta-p>": "searchfile", `<meta-\\>`: "searchtext",
+		},
+		"preset_emacs_darwin.yaml": emacs,
+		"preset_emacs_linux.yaml":  emacs,
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := map[handler.Sequence]string{}
