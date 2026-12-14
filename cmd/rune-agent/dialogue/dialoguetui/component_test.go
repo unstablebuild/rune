@@ -1042,10 +1042,10 @@ func TestComponentToolCallBreaksTextStream(t *testing.T) {
 
 func TestComponentToolCallInsertedBeforeActivePrompt(t *testing.T) {
 	comp := NewComponent(ComponentConfig{})
-	comp.Resize(40, 12)
+	comp.Resize(40, 15)
 
 	resultCh := make(chan []string, 1)
-	w := term.NewStringWriter(41, 13)
+	w := term.NewStringWriter(41, 16)
 	tests := []comptest.TestCase{
 		{
 			Action: func() {
@@ -1068,6 +1068,9 @@ func TestComponentToolCallInsertedBeforeActivePrompt(t *testing.T) {
 				"                                         \n" +
 				"> Postgres                               \n" +
 				"  SQLite                                 \n" +
+				"                                         \n" +
+				" <up/down> <c-j/k> move · <enter> submit \n" +
+				"                            <esc> cancel \n" +
 				"                                         \n" +
 				"   ┌───────────────────────────────┐     \n" +
 				"   │                               │     \n" +

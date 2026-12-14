@@ -1257,7 +1257,7 @@ func TestE2ECtrlCDismissesSelectionPrompt(t *testing.T) {
 		}},
 	})
 	h := newPromptHandler(t, promptHandlerOpts{toolArgs: args})
-	handlertest.RunHandlerSequence(t, h, frameWidth, frameHeight, []handlertest.SequenceTestCase{
+	handlertest.RunHandlerSequence(t, h, frameWidth, promptFrameHeight, []handlertest.SequenceTestCase{
 		{
 			// Submit the user message; the agent loop emits the
 			// tool call and the selection prompt becomes visible.
@@ -1270,6 +1270,9 @@ func TestE2ECtrlCDismissesSelectionPrompt(t *testing.T) {
 				"  B",
 				"  Other",
 				"      None of the above",
+				blanks(),
+				" <up/down> <c-j/k> move · <enter> submit",
+				"                            <esc> cancel",
 				"   ┌───────────────────────────────┐    ",
 				"   │                               │    ",
 				"   └───────────────────────────────┘    ",
@@ -1281,7 +1284,7 @@ func TestE2ECtrlCDismissesSelectionPrompt(t *testing.T) {
 			InputSequence: "<c-c>",
 			Expected: frame(
 				"hi",
-				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
+				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
 				"   ┌───────────────────────────────┐    ",
 				"   │▐                              │    ",
 				"   └───────────────────────────────┘    ",
@@ -1310,11 +1313,14 @@ func TestE2EMultiSelectSpaceToggles(t *testing.T) {
 		"[ ] B",
 		"[ ] Other",
 		"      None of the above",
+		blanks(),
+		" <space> toggle · <up/down> <c-j/k> move",
+		"           <enter> submit · <esc> cancel",
 		"   ┌───────────────────────────────┐    ",
 		"   │                               │    ",
 		"   └───────────────────────────────┘    ",
 	)
-	handlertest.RunHandlerSequence(t, h, frameWidth, frameHeight, []handlertest.SequenceTestCase{
+	handlertest.RunHandlerSequence(t, h, frameWidth, promptFrameHeight, []handlertest.SequenceTestCase{
 		{
 			// Submit the user message; the agent loop emits the
 			// tool call and the multiSelect prompt becomes visible.
@@ -1338,6 +1344,9 @@ func TestE2EMultiSelectSpaceToggles(t *testing.T) {
 				"[ ] B",
 				"[ ] Other",
 				"      None of the above",
+				blanks(),
+				" <space> toggle · <up/down> <c-j/k> move",
+				"           <enter> submit · <esc> cancel",
 				"   ┌───────────────────────────────┐    ",
 				"   │                               │    ",
 				"   └───────────────────────────────┘    ",
@@ -1349,7 +1358,7 @@ func TestE2EMultiSelectSpaceToggles(t *testing.T) {
 			InputSequence: "<enter>",
 			Expected: frame(
 				"hi",
-				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
+				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
 				"   ┌───────────────────────────────┐    ",
 				"   │▐                              │    ",
 				"   └───────────────────────────────┘    ",
@@ -1838,7 +1847,10 @@ func TestE2ECtrlCDismissesRequiresInputPrompt(t *testing.T) {
 				"Choose                          [Choice]",
 				blanks(),
 				"> Other",
-				blanks(), blanks(), blanks(), blanks(),
+				blanks(),
+				" <up/down> <c-j/k> move · <enter> submit",
+				"                            <esc> cancel",
+				blanks(),
 				"   ┌───────────────────────────────┐    ",
 				"   │                               │    ",
 				"   └───────────────────────────────┘    ",
@@ -1875,12 +1887,15 @@ func TestE2ECtrlCGoesBackFromPlanFeedbackWithoutCancelingTheTurn(t *testing.T) {
 			"      ting",
 			feedback,
 			"      Suggest changes to the plan",
+			blanks(),
+			" <up/down> <c-j/k> move · <enter> submit",
+			"                            <esc> cancel",
 			"   ┌───────────────────────────────┐    ",
 			"   │                               │    ",
 			"   └───────────────────────────────┘    ",
 		)
 	}
-	handlertest.RunHandlerSequence(t, h, frameWidth, frameHeight, []handlertest.SequenceTestCase{
+	handlertest.RunHandlerSequence(t, h, frameWidth, promptFrameHeight, []handlertest.SequenceTestCase{
 		{InputSequence: "hi<enter>", Expected: options("Approve")},
 		{
 			InputSequence: "<down><enter>wip",
@@ -1890,7 +1905,7 @@ func TestE2ECtrlCGoesBackFromPlanFeedbackWithoutCancelingTheTurn(t *testing.T) {
 				blanks(),
 				"Plan: Give feedback (type below, Enter",
 				"to send, Ctrl-C to go back)",
-				blanks(), blanks(),
+				blanks(), blanks(), blanks(), blanks(), blanks(),
 				"   ┌───────────────────────────────┐    ",
 				"   │wip▐                           │    ",
 				"   └───────────────────────────────┘    ",

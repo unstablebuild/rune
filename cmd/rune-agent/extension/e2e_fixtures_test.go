@@ -600,6 +600,9 @@ func mustJSON(t *testing.T, v any) string {
 const (
 	frameWidth  = 40
 	frameHeight = 10
+	// promptFrameHeight leaves room for a selection prompt's key hint, so
+	// the prompt's title stays on screen.
+	promptFrameHeight = frameHeight + 3
 )
 
 // blanks builds a row of trailing spaces of frameWidth length.
