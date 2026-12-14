@@ -1,0 +1,53 @@
+//kage:unit pixels
+
+// Shockwave: a ring bursts from the center of the screen a workspace takes
+// over and leaves the workspace behind it, lit in the theme's foreground.
+
+package main
+
+var Progress float
+var Resolution vec2
+var CellSize vec2
+var Foreground vec4
+
+// at reads input i, 0 for the workspace and 1 for the screen it takes
+// over, clamped to its edges so that the refraction never reads past them.
+func at(i int, pos vec2) vec4 {
+	pos = clamp(pos, imageSrc0Origin(), imageSrc0Origin()+imageSrc0Size()-1)
+	if i == 0 {
+		return imageSrc0At(pos)
+	}
+	return imageSrc1At(pos)
+}
+
+// split reads input i at pos displaced by off, pulling red and blue apart
+// along off by spread.
+func split(i int, pos, off vec2, spread float) vec4 {
+	c := at(i, pos+off)
+	c.r = at(i, pos+off*(1+spread)).r
+	c.b = at(i, pos+off*(1-spread)).b
+	return c
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	p := dstPos.xy - imageDstOrigin()
+	d := p - Resolution/2
+	dist := length(d)
+	dir := d / max(dist, 1)
+
+	width := CellSize.x * 6
+	// The ring has passed the corners by 90% of the run, so the last
+	// frames show the workspace as it is and the hand-off does not jump.
+	t := smoothstep(0, 0.9, Progress)
+	radius := t * (length(Resolution/2) + 2*width)
+
+	front := (dist - radius) / width
+	ring := exp(-front * front * 4)
+	off := dir * ring * CellSize.y * 0.5
+
+	inside := smoothstep(0.5, -0.5, front)
+	old := split(1, srcPos, off, 0.25)
+	ws := split(0, srcPos, -off, 0.25)
+	c := mix(old, ws, inside)
+	return c + Foreground*ring*0.3*(1-t)
+}

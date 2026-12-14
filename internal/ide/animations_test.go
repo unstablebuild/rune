@@ -1325,6 +1325,87 @@ func TestIDEKageAnimationsKeepTheBuiltInsAsFallbacks(t *testing.T) {
 	}
 }
 
+func TestIDEOpenKageShaderPlaysUntilTheConfigSetsAnother(t *testing.T) {
+	reveal, err := filepath.Abs("testdata/animation_reveal.kage")
+	require.NoError(t, err)
+	builtIn := revealProgram(t)
+	tests := []struct {
+		name string
+		open string
+		// wantKage is the program that plays where Kage programs run:
+		// "built-in", "configured" or "" for none.
+		wantKage string
+		// wantFallback is whether WithOpenShader's shader plays elsewhere.
+		wantFallback bool
+		wantNoOpen   bool
+	}{
+		{
+			name:     "it plays over the built-in cell shader by default",
+			open:     `{"enabled": True}`,
+			wantKage: "built-in", wantFallback: true,
+		},
+		{
+			name:     "an empty shader keeps it",
+			open:     `{"shader": ""}`,
+			wantKage: "built-in", wantFallback: true,
+		},
+		{
+			name: "a cell shader plays everywhere in its place",
+			open: `{"shader": "rain"}`,
+		},
+		{
+			name:     "a Kage shader plays in its place",
+			open:     fmt.Sprintf(`{"shader": %q}`, reveal),
+			wantKage: "configured", wantFallback: true,
+		},
+		{
+			name:       "it stays off with the animation",
+			open:       `False`,
+			wantNoOpen: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			configFile, _ := makeTestFiles(t)
+			require.NoError(t, os.WriteFile(configFile.Name(), []byte(""), 0666))
+			dir := t.TempDir()
+			opening := 0
+			i := new(IDE)
+			require.NoError(t, i.init(".", configFile.Name(), dir, pkgtrust.NewStore(), newTestStorage(t, dir),
+				WithPublishEvent(nopPublishEvent),
+				WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
+				WithLocker(new(sync.Mutex)),
+				WithDefaultConfigStarlark(fmt.Sprintf(`config = {"animations": {"open_workspace": %s}}`, tc.open), true, true),
+				WithOpenShader(func(term.Attributes, shader.Snapshot) shader.Shader { opening++; return shader.Nop() },
+					30, time.Second),
+				WithOpenKageShader(builtIn),
+			))
+			t.Cleanup(func() { _ = i.closeResources() })
+			assert.Empty(t, i.ideConfig.errors)
+
+			openCfg := i.root.openShaderCfg
+			if tc.wantNoOpen {
+				assert.False(t, openCfg.plays())
+				return
+			}
+			switch tc.wantKage {
+			case "built-in":
+				require.NotNil(t, openCfg.kage)
+				assert.Same(t, builtIn, openCfg.kage.program)
+				assert.NotNil(t, openCfg.kage.onError, "the errors of the built-in are reported")
+			case "configured":
+				require.NotNil(t, openCfg.kage)
+				assert.NotSame(t, builtIn, openCfg.kage.program)
+			default:
+				assert.Nil(t, openCfg.kage)
+			}
+			require.NotNil(t, openCfg.shader)
+			openCfg.shader(term.Attributes{}, shader.Snapshot{})
+			assert.Equal(t, tc.wantFallback, opening == 1, "the WithOpenShader shader plays where Kage cannot")
+		})
+	}
+}
+
 func TestIDEOpenShaderConfigRevealsTheScreenTakenOver(t *testing.T) {
 	configFile, _ := makeTestFiles(t)
 	require.NoError(t, os.WriteFile(configFile.Name(), []byte(""), 0666))

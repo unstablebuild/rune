@@ -857,6 +857,12 @@ func (i *IDE) init(
 		fps:      op.openShaderFPS,
 		duration: op.openShaderDuration,
 	}
+	if op.openKageProgram != nil {
+		openShaderCfg.kage = &kageAnimation{
+			program: op.openKageProgram,
+			onError: i.ideConfig.shaderErrors("animations.open_workspace"),
+		}
+	}
 	// Suppress the loading/open workspace animations when the
 	// rune.star config explicitly disables them. Defaults are
 	// enabled. The open shader has no effect without a loading
@@ -872,7 +878,7 @@ func (i *IDE) init(
 		loadingShaderCfg = loadingShaderCfg.withShader(spec, run, fc)
 	}
 	if !i.ideConfig.animationsOpenWorkspace() {
-		openShaderCfg.shader = nil
+		openShaderCfg.shader, openShaderCfg.kage = nil, nil
 	} else {
 		if spec, ok := i.ideConfig.animationsOpenWorkspaceShader(); ok {
 			openShaderCfg = openShaderCfg.withShader(spec, fc)

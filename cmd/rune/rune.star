@@ -310,7 +310,8 @@ config = {
         # "shader" is any shader of :shaderrun. The reveals uncover the
         # workspace from the screen it takes over: burn, beams,
         # binaryPath, decrypt, expand, matrix, middleOut, pour, print,
-        # rain and slide.
+        # rain and slide. By default, the GUI plays a shockwave from the
+        # center, and a terminal burn.
         "open_workspace": {
             "enabled":  True,
             #"shader":   "burn",

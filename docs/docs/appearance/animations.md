@@ -110,7 +110,9 @@ those that take settings, set `enabled: false` in its section.
   - `duration`: how long `shader` plays, such as `"500ms"`. Defaults to `"1s"`.
     It then holds its last frame until the workspace has loaded.
 - `animations.open_workspace` reveals the workspace once it has loaded. By
-  default, a quick `burn` sweeps over the screen the workspace takes over.
+  default, the GUI sends a shockwave from the center of the screen the
+  workspace takes over, leaving the workspace behind it, and a terminal sweeps
+  a quick `burn` over that screen.
   - `shader`: any cell shader, by name, or the path of a
     [Kage shader](#kage-shaders). The [reveals](#reveals) uncover the
     workspace from the screen it takes over, and so can a Kage shader, which

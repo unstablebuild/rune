@@ -264,6 +264,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithShutdownShader(shutdownShader, shutdownShaderFPS, shutdownShaderDuration),
 		ide.WithLoadingShader(loadingShader, loadingShaderFPS, loadingShaderDuration),
 		ide.WithOpenShader(openShader, openShaderFPS, openShaderDuration),
+		ide.WithOpenKageShader(openKageShader),
 		ide.WithStreamingOpen(true),
 		ide.WithLocker(b.mu),
 		ide.WithConfigFilename(workspaceConfigFilename),

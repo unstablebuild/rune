@@ -17,9 +17,11 @@
 package main
 
 import (
+	_ "embed"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/shader"
 )
 
@@ -50,12 +52,13 @@ const (
 	openShaderFPS = 30
 
 	// openShaderDuration is the lifetime of the open shader's
-	// [shader.Component]. The first portion runs the burn sweep at
-	// full intensity; the last [openShaderFadeOutDuration] fades the
-	// burn output back to the live workspace cells via a cross-fade
+	// [shader.Component], and of [openKageShader]'s where it plays
+	// instead. The first portion runs the burn sweep at full
+	// intensity; the last [openShaderFadeOutDuration] fades the burn
+	// output back to the live workspace cells via a cross-fade
 	// transition with [shader.Nop] so the new content emerges
 	// smoothly instead of snapping into place.
-	openShaderDuration = 800 * time.Millisecond
+	openShaderDuration = 1200 * time.Millisecond
 
 	// openShaderFadeOutDuration is how long the trailing cross-fade
 	// from the burn output to the live cells lasts. Must be strictly
@@ -63,6 +66,14 @@ const (
 	// during the leading openShaderDuration-openShaderFadeOutDuration.
 	openShaderFadeOutDuration = 100 * time.Millisecond
 )
+
+//go:embed shockwave.kage
+var shockwaveKage []byte
+
+// openKageShader is the reveal played in place of [openShader] where
+// Kage programs run: a ring bursts from the center and leaves the
+// workspace behind it.
+var openKageShader = gshader.MustProgram("shockwave.kage", shockwaveKage)
 
 // loadingShader returns the shader played while a workspace is
 // loading. It slowly fades the current screen to gray; the runner

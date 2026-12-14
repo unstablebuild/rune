@@ -39,6 +39,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	yaml "gopkg.in/yaml.v3"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/extension"
@@ -458,6 +459,18 @@ func WithOpenShader(
 	}
 }
 
+// WithOpenKageShader configures the IDE to play program, a Kage program,
+// in place of the [WithOpenShader] shader where Kage programs run, which
+// still plays elsewhere. It plays at the fps and for the duration that
+// WithOpenShader sets, reading the workspace as imageSrc0 and the screen
+// it takes over as imageSrc1. A shader that animations.open_workspace
+// sets replaces it.
+func WithOpenKageShader(program *gshader.Program) Option {
+	return func(opts *options) {
+		opts.openKageProgram = program
+	}
+}
+
 // WithTabBarOffset configures the IDE to render
 // with a tab bar x offset in cells to accomodate
 // perhaps another UI element.
@@ -664,6 +677,7 @@ type options struct {
 	openShaderFn           func(term.Attributes, shader.Snapshot) shader.Shader
 	openShaderFPS          int
 	openShaderDuration     time.Duration
+	openKageProgram        *gshader.Program
 	starlarkTutorials      map[string]string
 	tutorialPlaylist       []TutorialPlaylistItem
 	startingTutorial       string
