@@ -23,6 +23,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -302,6 +305,84 @@ func TestNewClientOAuthBearerAuth(t *testing.T) {
 			assert.Equal(t, tt.wantAuth, gotAuth)
 			assert.Equal(t, tt.wantAPIKey, gotAPIKey)
 			assert.Equal(t, tt.wantBeta, gotBeta)
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewClientIgnoresAnthropicEnvironment(t *testing.T) {
+	tests := []struct {
+		name    string
+		profile string
+		env     map[string]string
+	}{
+		{
+			name:    "profile workspace_id",
+			profile: `{"authentication":{"type":"user_oauth"},"workspace_id":"wrkspc_profile"}`,
+		},
+		{
+			name:    "profile base_url",
+			profile: `{"authentication":{"type":"user_oauth"},"base_url":"https://profile.invalid"}`,
+		},
+		{
+			name: "ANTHROPIC_BASE_URL",
+			env:  map[string]string{"ANTHROPIC_BASE_URL": "https://env.invalid"},
+		},
+		{
+			name: "ANTHROPIC_CUSTOM_HEADERS",
+			env:  map[string]string{"ANTHROPIC_CUSTOM_HEADERS": "anthropic-workspace-id: wrkspc_env"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Any of these set on the host would make the SDK skip the
+			// profile and custom-header lookups this test exercises.
+			for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE",
+				"ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_FEDERATION_RULE_ID"} {
+				t.Setenv(k, "")
+				require.NoError(t, os.Unsetenv(k))
+			}
+			dir := t.TempDir()
+			t.Setenv("ANTHROPIC_CONFIG_DIR", dir)
+			if tt.profile != "" {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "configs"), 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "configs", "default.json"), []byte(tt.profile), 0o600))
+			}
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			var got *http.Request
+			httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				got = r
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(minimalSSEResponse("ok"))),
+					Request:    r,
+				}, nil
+			})}
+			c := NewClientWithHTTP("test-key", Config{MaxTokens: 1024}, httpClient)
+
+			it, err := c.CreateCompletion(context.Background(),
+				llmapi.ModelEntry{Name: "claude-test"},
+				llmapi.Request{Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "Hello"}}})
+			require.NoError(t, err)
+			for {
+				if _, ok := it.Next(context.Background()); !ok {
+					break
+				}
+			}
+			require.NoError(t, it.Err())
+			require.NoError(t, it.Close())
+
+			require.NotNil(t, got)
+			assert.Equal(t, "api.anthropic.com", got.URL.Host)
+			assert.Empty(t, got.Header.Get("anthropic-workspace-id"))
+			assert.Equal(t, "test-key", got.Header.Get("x-api-key"))
 		})
 	}
 }

@@ -361,7 +361,22 @@ func oauthHeaderMiddleware(headers map[string]string) option.Middleware {
 // Intended for tests and benchmarks that need an in-process transport without
 // starting a real server.
 func NewClientWithHTTP(token string, config Config, httpClient *http.Client) llmapi.Service {
+	if httpClient == nil {
+		// The client the SDK defaults to, which WithoutEnvironmentDefaults
+		// drops: a server that accepts the connection but never answers
+		// fails the request instead of hanging it. Streamed bodies are not
+		// bounded by the timeout.
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.ResponseHeaderTimeout = 10 * time.Minute
+		httpClient = &http.Client{Transport: transport}
+	}
 	opts := []option.RequestOption{
+		// Rune resolves credentials, base URL and headers itself. Otherwise
+		// the SDK also applies ANTHROPIC_* variables and the profile the
+		// Anthropic CLIs write under ~/.config/anthropic, sending its
+		// workspace_id or base_url along with Rune's unrelated credential.
+		option.WithoutEnvironmentDefaults(),
+		option.WithHTTPClient(httpClient),
 		option.WithMaxRetries(0), // We handle retries ourselves.
 	}
 	if config.OAuthToken != "" {
@@ -377,9 +392,6 @@ func NewClientWithHTTP(token string, config Config, httpClient *http.Client) llm
 	}
 	if config.BaseURL != "" {
 		opts = append(opts, option.WithBaseURL(config.BaseURL))
-	}
-	if httpClient != nil {
-		opts = append(opts, option.WithHTTPClient(httpClient))
 	}
 	if config.DebugHTTP {
 		opts = append(opts, option.WithMiddleware(debugMiddleware()))
