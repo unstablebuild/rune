@@ -39,3 +39,9 @@ func (c *Component) Canvases() []image.Point {
 	}
 	return canvases
 }
+
+// Swap shows asset in place of what c shows, as a load that lands late
+// does.
+func (c *Component) Swap(asset Asset) {
+	c.swap(asset)
+}

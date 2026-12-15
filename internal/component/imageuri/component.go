@@ -81,13 +81,15 @@ type Component struct {
 	// draws counts the Draws of the shader, which order its children by
 	// when they were last drawn.
 	draws uint64
-	// last is the child the last Draw of the shader drew, through the
-	// answers lastAnswers over lastSize cells, and lastUnder the one it
-	// drew under the text first, if any: a Draw through the same answers
-	// over as many cells draws them again without looking further.
+	// last is the child the last Draw of the shader of the asset numbered
+	// lastVersion drew, through the answers lastAnswers over lastSize
+	// cells, and lastUnder the one it drew under the text first, if any:
+	// a Draw of the same asset through the same answers over as many
+	// cells draws them again without looking further.
 	last, lastUnder *shaderChild
 	lastAnswers     *Answers
 	lastSize        image.Point
+	lastVersion     uint64
 	sw              shaderWriter
 	reported        map[string]bool
 
@@ -398,7 +400,7 @@ func (c *Component) Draw(w term.Writer) {
 	case err != nil:
 		c.drawProblem(w)
 	case asset.Program != nil:
-		if !c.drawShader(w, asset.Program, preset) {
+		if !c.drawShader(w, asset.Program, preset, version) {
 			c.drawProblem(w)
 		}
 	case !w.DrawImage(term.Image{
@@ -446,14 +448,17 @@ func (c *Component) drawForHost(w term.Writer) bool {
 	return true
 }
 
-// drawShader draws the picture p renders with preset, as the answers of
-// w's context ask for it, and reports whether w placed it.
-func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader.Uniforms) bool {
+// drawShader draws the picture p, the shader of the asset numbered
+// version, renders with preset, as the answers of w's context ask for
+// it, and reports whether w placed it.
+func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader.Uniforms, version uint64) bool {
 	size := image.Pt(c.width, c.height)
 	answers := answersFromContext(w.Context())
 	c.draws++
 	child, under := c.last, c.lastUnder
-	if child == nil || child.program != p || answers != c.lastAnswers || size != c.lastSize {
+	// The renderings of the asset shown before are closed, even when the
+	// asset swapped in has the same shader.
+	if child == nil || version != c.lastVersion || answers != c.lastAnswers || size != c.lastSize {
 		var a Answers
 		if answers != nil {
 			a = *answers
@@ -480,7 +485,7 @@ func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader
 			}
 		}
 		child = c.shaderChild(p, canvas, uniforms, partWhole)
-		c.last, c.lastUnder, c.lastAnswers, c.lastSize = child, under, answers, size
+		c.last, c.lastUnder, c.lastAnswers, c.lastSize, c.lastVersion = child, under, answers, size, version
 	}
 	c.sw = shaderWriter{Writer: w}
 	if child.canvas != size {

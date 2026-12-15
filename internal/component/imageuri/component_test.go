@@ -1314,6 +1314,49 @@ func TestComponentDrawsShaderOnceAtATime(t *testing.T) {
 	}
 }
 
+func TestComponentRendersTheShaderSwappedIn(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	tests := []struct {
+		name string
+		// next returns the asset that lands in place of shown.
+		next func(shown imageuri.Asset) imageuri.Asset
+	}{
+		{
+			name: "the shader it shows already",
+			next: func(shown imageuri.Asset) imageuri.Asset { return shown },
+		},
+		{
+			name: "another shader",
+			next: func(imageuri.Asset) imageuri.Asset {
+				return imageuri.Asset{Program: gshader.MustProgram("t.kage", []byte(kage("var Glow float")))}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newShader(t, "", term.NopInterrupter(), 1, 1)
+			dev := &gshadertest.Device{}
+			w := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+			c.Draw(w)
+			require.Len(t, c.Canvases(), 1)
+
+			next := tt.next(c.Loaded())
+			c.Swap(next)
+			require.Empty(t, c.Canvases(), "the swap closes the renderings of the shader shown before")
+			w.Images, dev.Calls = w.Images[:0], dev.Calls[:0]
+			c.Draw(w)
+			assert.Len(t, c.Canvases(), 1, "it renders anew rather than draw a rendering that is closed")
+			require.Len(t, w.Images, 1)
+			assert.True(t, gshader.IsRendering(w.Images[0].Src))
+			require.NotEmpty(t, dev.Calls)
+			run, ok := dev.Calls[len(dev.Calls)-1].Node.(gshader.RunNode)
+			require.True(t, ok)
+			assert.Same(t, next.Program, run.Program)
+		})
+	}
+}
+
 func TestComponentShaderFallsBack(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
