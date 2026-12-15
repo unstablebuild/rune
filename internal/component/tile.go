@@ -856,6 +856,18 @@ func (t *TileTree) Iterate(op func(*TileNode)) {
 	t.root.iterate(op)
 }
 
+// appendTiles appends to tiles the nodes under t that hold content, in
+// the order iterate visits them, and returns it.
+func (t *TileNode) appendTiles(tiles []*TileNode) []*TileNode {
+	if t.content != nil {
+		return append(tiles, t)
+	}
+	for _, ti := range t.children {
+		tiles = ti.C.appendTiles(tiles)
+	}
+	return tiles
+}
+
 // Closed returns if this Window has been closed.
 func (t *TileNode) Closed() bool {
 	return t.parent == nil

@@ -2356,6 +2356,72 @@ func TestWindowManagerIterateCloseTilesDuringIteration(t *testing.T) {
 	assert.NotPanics(t, func() { _ = keep.Position() })
 }
 
+// closingContent counts its draws, and calls onDraw as it is first drawn.
+type closingContent struct {
+	component.TestComponent
+	draws  int
+	onDraw func()
+}
+
+func (c *closingContent) Draw(w term.Writer) {
+	c.draws++
+	c.TestComponent.Draw(w)
+	if fn := c.onDraw; fn != nil {
+		c.onDraw = nil
+		fn()
+	}
+}
+
+func TestWindowManagerDrawTilesClosedWhileDrawing(t *testing.T) {
+	// The first two tiles share a split beside the third, and are drawn
+	// in that order. closer closes closed as it is drawn.
+	tests := []struct {
+		name           string
+		closer, closed int
+		draws          [3]int
+	}{
+		{name: "the tile drawn before it in its split", closer: 1, closed: 0, draws: [3]int{1, 1, 1}},
+		{name: "the tile drawn after it in its split", closer: 0, closed: 1, draws: [3]int{1, 0, 1}},
+		{name: "a tile drawn before it in another split", closer: 2, closed: 0, draws: [3]int{1, 1, 1}},
+		{name: "a tile drawn after it in another split", closer: 0, closed: 2, draws: [3]int{1, 1, 0}},
+	}
+	for _, frame := range []bool{true, false} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s, frame=%v", tt.name, frame), func(t *testing.T) {
+				var contents [3]*closingContent
+				for i := range contents {
+					contents[i] = &closingContent{TestComponent: component.TestComponent{Ch: rune('A' + i)}}
+				}
+				cfg := testWindowManagerConfig()
+				cfg.Frame = frame
+				wm, first := NewWindowManager(contents[0], cfg)
+				wm.Resize(40, 8)
+				third, ok := wm.SplitVertical(first, contents[2])
+				require.True(t, ok)
+				second, ok := wm.SplitHorizontal(first, contents[1])
+				require.True(t, ok)
+				wins := [3]Window{first, second, third}
+				contents[tt.closer].onDraw = func() { assert.NoError(t, wins[tt.closed].Close()) }
+
+				require.NotPanics(t, func() { wm.Draw(term.NewStringWriter(40, 8)) })
+				for i, c := range contents {
+					assert.Equal(t, tt.draws[i], c.draws, "the draws of tile %d", i)
+				}
+				assert.Equal(t, 2, wm.SizeTiles())
+
+				wm.Draw(term.NewStringWriter(40, 8))
+				for i, c := range contents {
+					want := tt.draws[i] + 1
+					if i == tt.closed {
+						want = tt.draws[i]
+					}
+					assert.Equal(t, want, c.draws, "the draws of tile %d after the next frame", i)
+				}
+			})
+		}
+	}
+}
+
 func TestWindowBarDraw(t *testing.T) {
 	newFloating := func() component.Floating {
 		return component.StaticFloating(&component.TestComponent{Ch: 'B'}, 2, 2)

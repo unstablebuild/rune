@@ -189,18 +189,32 @@ func (wm *WindowManager) DrawWindows(
 	w term.Writer, style func(win Window, w term.Writer) term.Writer,
 ) {
 	tiles := &overflowDeferWriter{Writer: w}
-	wm.Iterate(func(win Window) {
-		var target term.Writer = tiles
-		if win.IsFloating() {
-			tiles.flush()
-			target = w
+	// The tiles are listed before any is drawn: one that closes another
+	// as it is drawn moves those left in the tree.
+	for _, t := range wm.tree.root.appendTiles(nil) {
+		if !t.Closed() {
+			wm.drawStyled(wm.nodeToWindow(t), tiles, style)
 		}
-		if style != nil {
-			target = style(win, target)
-		}
-		wm.DrawWindow(win, target)
-	})
+	}
 	tiles.flush()
+	for i := 0; i < len(wm.float); {
+		fw := wm.float[i]
+		wm.drawStyled(wm.nodeToWindow(fw), w, style)
+		// A window that closes as it is drawn leaves its place to the
+		// next.
+		if i < len(wm.float) && wm.float[i] == fw {
+			i++
+		}
+	}
+}
+
+func (wm *WindowManager) drawStyled(
+	win Window, w term.Writer, style func(win Window, w term.Writer) term.Writer,
+) {
+	if style != nil {
+		w = style(win, w)
+	}
+	wm.DrawWindow(win, w)
 }
 
 // FloatingWindows return a slice of all the open floating windows.
