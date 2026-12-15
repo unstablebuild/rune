@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -3180,7 +3181,8 @@ func TestWindowBarGraphicsOutset(t *testing.T) {
 │CC│BBBBBBBB││
 │CC│BBBBBBBB││
 └──└────────┘┘`,
-			ends: []image.Rectangle{image.Rect(1, 1, 4, 4), image.Rect(12, 1, 15, 4)},
+			// The cells of the right end past the screen draw nothing.
+			ends: []image.Rectangle{image.Rect(1, 1, 4, 4), image.Rect(12, 1, 14, 4)},
 		},
 		{
 			name:   "inward ends cover the bar, its close icon and the content",
@@ -3258,16 +3260,12 @@ func TestWindowBarGraphicsOutset(t *testing.T) {
 
 			s := newImageScreen(14, 7)
 			s.noImages = tt.noImages
-			s.over = image.Rect(3, 2, 13, 7)
+			// The bar's images go over the cells as they are, also past
+			// the window.
+			s.over = image.Rect(0, 0, 14, 7)
 			wm.Draw(s)
 			assert.Equal(t, tt.expected, s.render(t, pics, attr, false))
-			var ends []image.Rectangle
-			for _, img := range s.images {
-				if img.Width > 1 || img.Pos.X == 3 || img.Pos.X == 12 {
-					ends = append(ends, img.Bounds())
-				}
-			}
-			assert.Equal(t, tt.ends, ends)
+			assert.Equal(t, tt.ends, barEnds(t, pics, s.images, 8))
 			if !tt.noImages {
 				for _, x := range []int{3, 12} {
 					assert.Equal(t, term.NewCell('C', 1, term.Attributes{}), s.Cells()[2*14+x],
@@ -3403,19 +3401,42 @@ func TestWindowBarGraphicsCornerWidth(t *testing.T) {
 			wm.Draw(s)
 			assert.Equal(t, tt.expected, s.composite(t, pics))
 			var strip []int
-			var ends []image.Rectangle
 			for _, img := range s.images {
 				if pics.name(img) == 'R' {
 					strip = append(strip, img.Pos.X)
-					continue
 				}
-				ends = append(ends, img.Bounds())
 			}
 			slices.Sort(strip)
 			assert.Equal(t, tt.strip, strip)
-			assert.Equal(t, tt.ends, ends)
+			assert.Equal(t, tt.ends, barEnds(t, pics, s.images, 8))
 		})
 	}
+}
+
+// barEnds returns the cells that the images of a bar's ends, all but
+// those of the picture named R, cover left of x and from x on, and checks
+// that each covers one cell, as those of a frame's corners do.
+func barEnds(t *testing.T, pics framePictures, images []term.Image, x int) []image.Rectangle {
+	t.Helper()
+	var left, right image.Rectangle
+	for _, img := range images {
+		if pics.name(img) == 'R' {
+			continue
+		}
+		assert.Equal(t, image.Pt(1, 1), img.Bounds().Size(), "the end's image at %v", img.Pos)
+		if img.Pos.X < x {
+			left = left.Union(img.Bounds())
+		} else {
+			right = right.Union(img.Bounds())
+		}
+	}
+	var ends []image.Rectangle
+	for _, r := range []image.Rectangle{left, right} {
+		if !r.Empty() {
+			ends = append(ends, r)
+		}
+	}
+	return ends
 }
 
 func TestWindowManagerFloatingGraphicsShowWhatIsUnder(t *testing.T) {
@@ -4515,6 +4536,341 @@ func TestWindowManagerFloatingBorderInsides(t *testing.T) {
 .tt...ttt.
 .tttttttt.
 ..........`, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
+}
+
+// The cells of the pictures of barPicture, four pixels square: a line
+// across the bar's row parts each cell's inside from its outside but
+// barClear's, and bends down the window's side in the outermost cell of
+// an end.
+var (
+	barCross    = [4]string{".#..", "####", ".#..", ".#.."}
+	barMirrored = [4]string{"..#.", "####", "..#.", "..#."}
+	barLine     = [4]string{"....", "####", "....", "...."}
+	barClear    = [4]string{"....", "....", "....", "...."}
+)
+
+// barPicture returns a picture of a row of cells under top rows and over
+// bottom rows of barClear ones.
+func barPicture(top, bottom int, cells ...[4]string) imageuri.Asset {
+	blank := strings.Repeat("....", len(cells))
+	var rows []string
+	for range 4 * top {
+		rows = append(rows, blank)
+	}
+	for y := range 4 {
+		var b strings.Builder
+		for _, c := range cells {
+			b.WriteString(c[y])
+		}
+		rows = append(rows, b.String())
+	}
+	for range 4 * bottom {
+		rows = append(rows, blank)
+	}
+	return imageuri.Asset{Image: spritePixels(strings.Join(rows, "\n"))}
+}
+
+const (
+	barFrameCorner = "file:///corner.png"
+	barFrameSide   = "file:///side.png"
+	barFrameEdge   = "file:///edge.png"
+)
+
+// barFrame returns the graphics of a frame drawn with the lines of
+// barPicture, and their pictures along with assets.
+func barFrame(assets map[string]imageuri.Asset) (component.FrameCharSetGraphics, map[string]imageuri.Asset) {
+	all := map[string]imageuri.Asset{
+		barFrameCorner: barPicture(0, 0, barCross),
+		barFrameSide:   {Image: spritePixels(".#..\n.#..\n.#..\n.#..")},
+		barFrameEdge:   barPicture(0, 0, barLine),
+	}
+	maps.Copy(all, assets)
+	return component.FrameCharSetGraphics{
+		TopLeft: barFrameCorner, TopRight: barFrameCorner,
+		BottomLeft: barFrameCorner, BottomRight: barFrameCorner,
+		HorizontalTop: barFrameEdge, HorizontalBottom: barFrameEdge,
+		VerticalLeft: barFrameSide, VerticalRight: barFrameSide,
+	}, all
+}
+
+func TestWindowManagerWindowBarInsides(t *testing.T) {
+	const left, middle, right = "file:///left.png", "file:///middle.png", "file:///right.png"
+	const panel = "file:///panel.png"
+	bar := WindowBarGraphics{Left: left, Horizontal: middle, Right: right}
+	wide := func(n int) WindowBarGraphics {
+		g := bar
+		g.CornerWidth = n
+		return g
+	}
+	outsets := wide(2)
+	outsets.Outset = WindowBarOutset{Top: 1, Bottom: 1, Sides: 1, Inward: 1}
+	above := bar
+	above.Outset = WindowBarOutset{HorizontalTop: 1}
+	overlay := wide(2)
+	overlay.Overlay = true
+	shader := imageuri.Asset{Program: shaderProgram("var InsideColor vec4")}
+	solid := imageuri.Asset{Image: spritePixels("####\n####\n####\n####")}
+
+	// The window's colour fills inside the lines of its frame and bar,
+	// and the cells under them keep the teal under the window.
+	ring := `
+............
+..ffffffff..
+..f......f..
+..f......f..
+..ffffffff..
+............`
+	under := `
+............
+.tttttttttt.
+.ttnnnnnntt.
+.ttnnnnnntt.
+.tttttttttt.
+............`
+	noBar := `
+............
+............
+..f......f..
+..f......f..
+..ffffffff..
+............`
+	// The text of each cell, . for a blank one: the cells under the
+	// pictures that part them are blank, and the close icon and title
+	// stay over theirs.
+	text := `
+............
+.T.●..ab..T.
+.T.BBBBBB.T.
+.T.BBBBBB.T.
+.T........T.
+............`
+	tests := []struct {
+		name   string
+		bar    WindowBarGraphics
+		assets map[string]imageuri.Asset
+		// colour is the window's, navy when unset.
+		colour *term.Color
+		// background are the pictures of the window's background.
+		background BackgroundGraphics
+		text       string
+		fills      string
+		bg         string
+	}{
+		{
+			name: "ends of one cell",
+			bar:  bar,
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barMirrored),
+			},
+			text:  text,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name: "a picture of the window's background under the bar",
+			bar:  bar,
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barMirrored),
+				panel: solid,
+			},
+			background: BackgroundGraphics{HorizontalTop: panel, Center: panel},
+			text:       text,
+			// The window's colour stays out of the cells the picture
+			// covers, those of the close icon and the title too.
+			fills: `
+............
+..f......f..
+..f......f..
+..f......f..
+..ffffffff..
+............`,
+			bg: `
+............
+.tttttttttt.
+.tt......tt.
+.tt......tt.
+.tttttttttt.
+............`,
+		},
+		{
+			name: "ends of two cells",
+			bar:  wide(2),
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross, barLine), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barLine, barMirrored),
+			},
+			text:  text,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name: "ends of three cells",
+			bar:  wide(3),
+			assets: map[string]imageuri.Asset{
+				left:   barPicture(0, 0, barCross, barLine, barLine),
+				middle: barPicture(0, 0, barLine),
+				right:  barPicture(0, 0, barLine, barLine, barMirrored),
+			},
+			// The ends leave the title too few cells.
+			text: `
+............
+.T.●......T.
+.T.BBBBBB.T.
+.T.BBBBBB.T.
+.T........T.
+............`,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name: "ends reaching past their cells",
+			bar:  outsets,
+			assets: map[string]imageuri.Asset{
+				left:   barPicture(1, 1, barClear, barCross, barLine, barLine),
+				middle: barPicture(0, 0, barLine),
+				right:  barPicture(1, 1, barLine, barLine, barMirrored, barClear),
+			},
+			// The right end reaches over the title's last cell, which
+			// keeps its text under the picture.
+			text:  text,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name: "a middle reaching above the bar",
+			bar:  above,
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross), middle: barPicture(1, 0, barLine), right: barPicture(0, 0, barMirrored),
+			},
+			text:  text,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name:   "shaders paint their insides themselves",
+			bar:    wide(2),
+			assets: map[string]imageuri.Asset{left: shader, middle: shader, right: shader},
+			text:   text,
+			fills:  noBar,
+			bg:     under,
+		},
+		{
+			name:   "shaders of one cell paint their insides themselves",
+			bar:    bar,
+			assets: map[string]imageuri.Asset{left: shader, middle: shader, right: shader},
+			text:   text,
+			fills:  noBar,
+			bg:     under,
+		},
+		{
+			name: "a window without a colour fills the insides with the default",
+			bar:  wide(2),
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross, barLine), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barLine, barMirrored),
+			},
+			colour: new(term.ColorDefault),
+			text:   text,
+			fills: `
+............
+..????????..
+..?......?..
+..?......?..
+..????????..
+............`,
+			bg: `
+............
+.tttttttttt.
+.tt......tt.
+.tt......tt.
+.tttttttttt.
+............`,
+		},
+		{
+			name: "overlay pictures",
+			bar:  overlay,
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross, barLine), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barLine, barMirrored),
+			},
+			// The images go over the bar's runes, and the close icon and
+			// title keep the bar's colours, the default here, which the
+			// window's colour fills.
+			text: `
+............
+.T█●█.ab██T.
+.T.BBBBBB.T.
+.T.BBBBBB.T.
+.T........T.
+............`,
+			fills: `
+............
+..f.f...ff..
+..f......f..
+..f......f..
+..ffffffff..
+............`,
+			bg: `
+............
+.ttntnnnttt.
+.ttnnnnnntt.
+.ttnnnnnntt.
+.tttttttttt.
+............`,
+		},
+		{
+			name:   "opaque pictures part nothing and take the window's colour",
+			bar:    wide(2),
+			assets: map[string]imageuri.Asset{left: solid, middle: solid, right: solid},
+			// The cells under the bar's images show what is under the
+			// window, hidden by the pictures.
+			text: `
+............
+.TT●T.abTTT.
+.T.BBBBBB.T.
+.T.BBBBBB.T.
+.T........T.
+............`,
+			fills: noBar,
+			bg: `
+............
+.tnnnnnnnnt.
+.ttnnnnnntt.
+.ttnnnnnntt.
+.tttttttttt.
+............`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			frame, assets := barFrame(tt.assets)
+			cfg := testWindowManagerConfig()
+			cfg.WindowBar = true
+			cfg.FrameCharSet.Graphics = frame
+			cfg.WindowBarCharSet.Graphics = tt.bar
+			cfg.FrameGraphicsImages = imageuritest.NewAssetCache(assets)
+			cfg.Interrupter = term.NopInterrupter()
+			wm, _ := NewWindowManager(&component.TestComponent{
+				Ch: 'T', Attributes: term.Attributes{Bg: term.ColorTeal},
+			}, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(12, 6)
+			float := wm.FloatingWindow(
+				component.StaticFloating(&component.TestComponent{Ch: 'B'}, 6, 2),
+				FloatingConfig{Offset: term.Coordinates{X: 2, Y: 1}, Title: "ab"},
+			)
+			colour := term.ColorNavy
+			if tt.colour != nil {
+				colour = *tt.colour
+			}
+			float.SetBackground(&WindowBackground{Attr: term.Attributes{Bg: colour}, Graphics: tt.background})
+
+			dev := &gshadertest.Device{}
+			s := newImageScreen(12, 6)
+			wm.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())})
+			require.NoError(t, s.Flush())
+			assert.Equal(t, tt.text, "\n"+strings.ReplaceAll(s.String(), " ", "."))
+			assert.Equal(t, tt.fills, fillMap(t, s))
+			assert.Equal(t, tt.bg, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
+		})
+	}
 }
 
 // statusRowContent draws B in every row but the last, which the renderer

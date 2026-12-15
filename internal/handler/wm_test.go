@@ -697,6 +697,218 @@ func (f interruptFunc) Interrupt(context.Context) error {
 	return nil
 }
 
+// spriteURI writes to name in dir a PNG of rows of pixels, # for an
+// opaque one and . for a transparent one, and returns its file URI.
+func spriteURI(t *testing.T, dir, name string, rows ...string) string {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, len(rows[0]), len(rows)))
+	for y, row := range rows {
+		for x, ch := range row {
+			if ch == '#' {
+				img.SetNRGBA(x, y, color.NRGBA{R: 0x80, A: 0xff})
+			}
+		}
+	}
+	var b bytes.Buffer
+	require.NoError(t, png.Encode(&b, img))
+	path := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(path, b.Bytes(), 0o600))
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+}
+
+// backgroundsWriter is a term.StringWriter that draws every image, and
+// whose String shows each row's text, . for a blank cell, beside the
+// backgrounds of its cells, and beside the colours of the fills that
+// paint the inside of a line under the text of its cells, drawn since it
+// was cleared: t for teal, n for navy, w for white, . for the default or
+// no fill and ? for another.
+type backgroundsWriter struct {
+	*term.StringWriter
+	fills map[term.Coordinates]term.Color
+}
+
+func newBackgroundsWriter(width, height int) backgroundsWriter {
+	return backgroundsWriter{
+		StringWriter: term.NewStringWriter(width, height),
+		fills:        make(map[term.Coordinates]term.Color),
+	}
+}
+
+func (w backgroundsWriter) DrawImage(img term.Image) bool {
+	if img.Fill && img.Src != nil && img.Layer == term.ImageLayerBelowText {
+		w.fills[img.Pos] = img.FillColor
+	}
+	return true
+}
+
+func (w backgroundsWriter) Clear(attr term.Attributes) error {
+	clear(w.fills)
+	return w.StringWriter.Clear(attr)
+}
+
+func (w backgroundsWriter) String() string {
+	rows := strings.Split(w.StringWriter.String(), "\n")
+	cells := w.Cells()
+	width := len(cells) / len(rows)
+	letter := func(c term.Color) byte {
+		switch c {
+		case term.ColorTeal:
+			return 't'
+		case term.ColorNavy:
+			return 'n'
+		case term.ColorWhite:
+			return 'w'
+		case term.ColorDefault:
+			return '.'
+		}
+		return '?'
+	}
+	var b strings.Builder
+	for y, row := range rows {
+		b.WriteString("\n" + strings.ReplaceAll(row, " ", ".") + " ")
+		for _, c := range cells[y*width : (y+1)*width] {
+			b.WriteByte(letter(c.Bg))
+		}
+		b.WriteByte(' ')
+		for x := range width {
+			fill, ok := w.fills[term.Coordinates{X: x, Y: y}]
+			if !ok {
+				b.WriteByte('.')
+				continue
+			}
+			b.WriteByte(letter(fill))
+		}
+	}
+	return b.String()
+}
+
+func TestWindowManagerWindowBarKeepsWhatIsUnder(t *testing.T) {
+	dir := t.TempDir()
+	// Lines through the middle of the cells, whose ends bend down the
+	// window's sides: each parts its cells' insides from their outsides.
+	horizontal := spriteURI(t, dir, "horizontal.png", "....", "####", "....", "....")
+	vertical := spriteURI(t, dir, "vertical.png", ".#..", ".#..", ".#..", ".#..")
+	corner := spriteURI(t, dir, "corner.png", ".#..", "####", ".#..", ".#..")
+	left := spriteURI(t, dir, "left.png", ".#......", "########", ".#......", ".#......")
+	right := spriteURI(t, dir, "right.png", "......#.", "########", "......#.", "......#.")
+	panel := spriteURI(t, dir, "panel.png", "####", "####", "####", "####")
+	lines := compapi.FrameCharSetGraphics{
+		TopLeft: corner, TopRight: corner, BottomLeft: corner, BottomRight: corner,
+		HorizontalTop: horizontal, HorizontalBottom: horizontal,
+		VerticalLeft: vertical, VerticalRight: vertical,
+	}
+	tests := []struct {
+		name string
+		// background are the pictures of the background of a window
+		// that does not hold the focus style, and loads how many
+		// pictures the first draw loads.
+		background component.BackgroundGraphics
+		loads      int
+		cases      []handlertest.SequenceTestCase
+	}{
+		{
+			// Every cell of the bar keeps the teal under the window,
+			// the close icon's and the title's too, and each window's
+			// colour fills inside its lines: the tile's along the
+			// outermost ring.
+			name:  "whatever the window's colour",
+			loads: 5,
+			cases: []handlertest.SequenceTestCase{
+				{Expected: `
+............ ............ wwwwwwwwwwww
+.T.●..ab..T. .tttttttttt. w.nnnnnnnn.w
+.T.AAAAAA.T. .ttnnnnnntt. w.n......n.w
+.T.AAAAAA.T. .ttnnnnnntt. w.n......n.w
+.T........T. .tttttttttt. w.nnnnnnnn.w
+............ ............ wwwwwwwwwwww`},
+				{InputSequence: "f", Expected: `
+............ ............ nnnnnnnnnnnn
+.T.●..ab..T. .tttttttttt. n.wwwwwwww.n
+.T.AAAAAA.T. .ttwwwwwwtt. n.w......w.n
+.T.AAAAAA.T. .ttwwwwwwtt. n.w......w.n
+.T........T. .tttttttttt. n.wwwwwwww.n
+............ ............ nnnnnnnnnnnn`},
+				{InputSequence: "x", Expected: `
+............ ............ nnnnnnnnnnnn
+.T.●..ab..T. .tttttttttt. n.wwwwwwww.n
+.T.BBBBBB.T. .ttwwwwwwtt. n.w......w.n
+.T.BBBBBB.T. .ttwwwwwwtt. n.w......w.n
+.T........T. .tttttttttt. n.wwwwwwww.n
+............ ............ nnnnnnnnnnnn`},
+			},
+		},
+		{
+			// A window's colour stays out of the cells of its border
+			// that the picture covers, those of the close icon and the
+			// title too: the floating window's, then the tile's once
+			// the floating window takes the background of the focus,
+			// which has no picture.
+			name:       "under a picture of the window's background",
+			background: component.BackgroundGraphics{HorizontalTop: panel, Center: panel},
+			loads:      6,
+			cases: []handlertest.SequenceTestCase{
+				{Expected: `
+............ ............ wwwwwwwwwwww
+.T.●..ab..T. .tttttttttt. w.n......n.w
+.T.AAAAAA.T. .tt......tt. w.n......n.w
+.T.AAAAAA.T. .tt......tt. w.n......n.w
+.T........T. .tttttttttt. w.nnnnnnnn.w
+............ ............ wwwwwwwwwwww`},
+				{InputSequence: "f", Expected: `
+............ ............ n..........n
+.T.●..ab..T. .tttttttttt. n.wwwwwwww.n
+.T.AAAAAA.T. .ttwwwwwwtt. n.w......w.n
+.T.AAAAAA.T. .ttwwwwwwtt. n.w......w.n
+.T........T. .tttttttttt. n.wwwwwwww.n
+............ ............ nnnnnnnnnnnn`},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultWindowManagerConfig()
+			cfg.Dim = false
+			cfg.FrameCharSet.Graphics = lines
+			cfg.FocusFrameCharSet.Graphics = lines
+			cfg.WindowBarCharSet.Graphics = component.WindowBarGraphics{
+				Left: left, Horizontal: horizontal, Right: right, CornerWidth: 2,
+			}
+			cfg.Background = component.WindowBackground{
+				Attr: term.Attributes{Bg: term.ColorNavy}, Graphics: tt.background,
+			}
+			cfg.FocusBackground = &component.WindowBackground{Attr: term.Attributes{Bg: term.ColorWhite}}
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
+			irq := make(chan struct{}, 8)
+			cfg.Interrupter = interruptFunc(func() { irq <- struct{}{} })
+
+			root := handler.NewTestHandler()
+			root.Ch = 'T'
+			root.Attributes = term.Attributes{Bg: term.ColorTeal}
+			wm := NewWindowManager(root, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(12, 6)
+			float := handler.NewTestHandler()
+			floatWin := wm.FloatingWindow(handler.StaticFloating(float, 6, 2),
+				component.FloatingConfig{Offset: term.Coordinates{X: 2, Y: 1}, Title: "ab"})
+			// A key the tile takes focuses the floating window, as a
+			// command does.
+			root.HandleOverride = func(term.Event) (bool, bool) {
+				wm.SetFocus(floatWin)
+				return false, true
+			}
+			wm.Draw(term.NewStringWriter(12, 6))
+			for range tt.loads {
+				select {
+				case <-irq:
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "timed out waiting for the frame images")
+				}
+			}
+			handlertest.RunHandlerSequenceWriter(t, newBackgroundsWriter(12, 6), wm, 12, 6, tt.cases)
+		})
+	}
+}
+
 type recordingWMWriter struct {
 	cell term.Cell
 }
