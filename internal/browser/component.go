@@ -183,13 +183,7 @@ func (c *Component) Init(config Config) {
 
 	c.styleTabs()
 	c.shadedTabs = thandler.NewShadedTabs(&c.tabs, thandler.ShadedTabsConfig{
-		Shader:      config.ActiveTabShader,
-		Kage:        config.ActiveTabKage,
-		Outset:      config.ActiveTabKageOutset,
-		OnError:     config.ActiveTabKageOnError,
-		FPS:         config.ActiveTabShaderFPS,
-		Loop:        config.ActiveTabShaderLoop,
-		Params:      config.ActiveTabShaderParams,
+		TabEffect:   config.ActiveTab,
 		DefAttr:     config.NonFocusTabAttr,
 		Interrupter: config.Interrupter,
 		Active:      c.activeTabIndices,
@@ -225,10 +219,10 @@ func (c *Component) styleTabs() {
 }
 
 // Restyle draws c with s from the next Draw on: its windows, frame union
-// and tab bar, the prompts it opens later, and the wallpaper of every
-// window showing it. Prompts already open keep their style. The tab bar
-// takes its images from FrameGraphics as it is now, so a Reload of it
-// must come first.
+// and tab bar, the effect over its working tabs, which starts over, the
+// prompts it opens later, and the wallpaper of every window showing it.
+// Prompts already open keep their style. The tab bar takes its images
+// from FrameGraphics as it is now, so a Reload of it must come first.
 func (c *Component) Restyle(s Style) {
 	c.config = c.config.Restyled(s)
 	c.wm.Restyle(c.config.WindowManagerConfig)
@@ -238,6 +232,8 @@ func (c *Component) Restyle(s Style) {
 	c.union.Top = c.config.FrameUnionCharSet.Top
 	c.union.Bottom = c.config.FrameUnionCharSet.Bottom
 	c.styleTabs()
+	c.shadedTabs.SetEffect(c.config.ActiveTab)
+	c.shadedTabs.SetRunning(c.HasWorkingTabs())
 	for _, bw := range c.windows {
 		if isWallpaper(bw.win.Content().(browserapi.Handler)) {
 			c.updateWindowContent(bw, c.wallpaper(), nil)

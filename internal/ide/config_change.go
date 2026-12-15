@@ -119,6 +119,8 @@ type ConfigChangeResult struct {
 // host applies. The other keys of their sections take workspacereload or
 // a restart.
 var HUDLivePaths = [][]string{
+	{"animations", "active_content_tab"},
+	{"animations", "active_workspace_tab"},
 	{"browser", "focus_tab_attr"},
 	{"browser", "focus_tab_highlight_attr"},
 	{"browser", "focus_tab_highlight_char"},

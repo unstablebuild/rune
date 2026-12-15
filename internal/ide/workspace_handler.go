@@ -2055,8 +2055,6 @@ func (h *workspaceManagerHandler) textOpts(
 	promptConfig.Parser = parser
 	promptConfig.ScheduleNextTick = cfg.scheduleNextTick
 	tabs := cfg.browserTabStyle()
-	contentTabShader := cfg.animationsActiveTabShader(animActiveContentTab)
-	contentKage, onContentKageError := contentTabShader.kageShader()
 	ret := []text.Option{
 		text.WithTabspaces(cfg.editorTabspaces()),
 		text.WithComments(cfg.editorComments()),
@@ -2085,13 +2083,7 @@ func (h *workspaceManagerHandler) textOpts(
 				"rune-agent": "Drop files here to add to chat",
 			}),
 		text.WithDirtyTabAttr(cfg.dirtyTabAttr()),
-		text.WithActiveTabShader(
-			contentTabShader.name,
-			cfg.animationsActiveTabFPS(animActiveContentTab),
-			cfg.animationsLoop(animActiveContentTab),
-			cfg.animationsActiveTabParams(animActiveContentTab)),
-		text.WithActiveTabKage(contentKage, cfg.animationsActiveTabOutset(animActiveContentTab),
-			onContentKageError),
+		text.WithActiveTab(tabs.ActiveTab),
 		text.WithOnTabStatus(func(
 			tab workspaceapi.URI, _, status programstatus.Summary,
 		) {
@@ -3825,8 +3817,9 @@ func (h *workspaceManagerHandler) logNonFatalErrs(
 }
 
 // styleWorkspaceBar styles the workspace bar with s, and its frame with
-// frameAttr and cs. The images of s come from frameGraphics as it is
-// now, so a Reload of it must come first.
+// frameAttr and cs, and starts over the effect over its working tabs. The
+// images of s come from frameGraphics as it is now, so a Reload of it
+// must come first.
 func (h *workspaceManagerHandler) styleWorkspaceBar(
 	s workspaceBarStyle, frameAttr term.Attributes, cs component.FrameCharSet,
 ) {
@@ -3851,6 +3844,8 @@ func (h *workspaceManagerHandler) styleWorkspaceBar(
 	h.bar.Sounds = s.sounds
 	if h.shadedBar != nil {
 		h.shadedBar.SetDefAttr(s.nonFocusTabAttr)
+		h.shadedBar.SetEffect(s.activeTab)
+		h.refreshWorkspaceActivity()
 	}
 }
 
@@ -4719,16 +4714,8 @@ func (h *workspaceManagerHandler) initTabs(
 	h.workspacesBarHeight = workspacesBarHeight
 	h.bar.SetBorder(workspacesBarFrame)
 	h.bar.SetNameSeparator(cfg.tabNameSeparator())
-	barShader := cfg.animationsActiveTabShader(animActiveWorkspaceTab)
-	barKage, onBarKageError := barShader.kageShader()
 	h.shadedBar = handler.NewShadedTabs(&h.bar, handler.ShadedTabsConfig{
-		Shader:      barShader.name,
-		Kage:        barKage,
-		Outset:      cfg.animationsActiveTabOutset(animActiveWorkspaceTab),
-		OnError:     onBarKageError,
-		FPS:         cfg.animationsActiveTabFPS(animActiveWorkspaceTab),
-		Loop:        cfg.animationsLoop(animActiveWorkspaceTab),
-		Params:      cfg.animationsActiveTabParams(animActiveWorkspaceTab),
+		TabEffect:   cfg.activeTabEffect(animActiveWorkspaceTab),
 		DefAttr:     cfg.nonFocusTabAttr(),
 		Interrupter: h.events.globalInterrupter(),
 		Active:      h.activeWorkspaceBarIndices,

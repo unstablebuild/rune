@@ -158,6 +158,9 @@ Saving the config, `configreload` and [`runectl
 screenshot`](./develop/runectl.md#screenshots) apply these keys to every open
 workspace without reopening it, and read again every image they name:
 
+- `animations.active_content_tab` and `animations.active_workspace_tab`,
+  every key, and the `.kage` file their `shader` names, which Rune also
+  watches;
 - `browser.window_manager`: `frame_attr`, `focus_frame_attr`,
   `frame_charset`, `focus_frame_charset`, `floating_frame_charset`,
   `focus_floating_frame_charset`, `focus_window_bar_charset`, `scroll_bar_attr`,
@@ -209,7 +212,8 @@ startup and needs a restart:
   `gui.env`: fonts, ligatures, opacity, blur, scroll multiplier, key mapping
 - `log_path` and `log_level`
 - `models.*` (the LLM router), `notifications.auto_close`, `telemetry.*`
-- `animations.*`, `workspace.home`, clipboard and macro settings
+- `animations.*` other than the [appearance keys](#appearance-keys),
+  `workspace.home`, clipboard and macro settings
 - the configuration of the home screen shown when no workspace is open
 
 Some `gui.*` values can be changed for the current session with commands such

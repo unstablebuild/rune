@@ -1376,9 +1376,9 @@ how a change applies depends on the key:
 
 | Keys | How they apply |
 | --- | --- |
-| Window frames, the scroll bar and window bar, tab bar colors and images, the command prompt frame, dialogs, the editor status bar, notifications, the program status inbox, the quick menu, the wallpaper, themes and sounds. Rune Agent's status bar and composer. | Save the config, or run `configreload`, which also reads again an image you overwrote at the same path. Either updates every open workspace in place. See [Appearance keys](../config.md#appearance-keys). |
+| Window frames, the scroll bar and window bar, tab bar colors and images, the effects over working tabs, the command prompt frame, dialogs, the editor status bar, notifications, the program status inbox, the quick menu, the wallpaper, themes and sounds. Rune Agent's status bar and composer. | Save the config, or run `configreload`, which also reads again an image you overwrote at the same path. Either updates every open workspace in place. See [Appearance keys](../config.md#appearance-keys). |
 | Code colors, the gutter, the end-of-file hatch, search matches, diagnostic highlights, the command prompt list, dirty-tab colors, tab icons, dimming, `frame`, the terminal program bar, and Rune Agent's messages. | Run `workspacereload`. |
-| Fonts and cell spacing, the workspace bar, `notifications.auto_close`, and every animation. | Restart Rune, or open a fresh process with `guiwindownew`. |
+| Fonts and cell spacing, the workspace bar, `notifications.auto_close`, and every other animation. | Restart Rune, or open a fresh process with `guiwindownew`. |
 
 Some GUI settings also have commands that change them for the current
 session only, which is handy while you experiment. Write the value you settle
@@ -2680,8 +2680,9 @@ Rune animates two things:
   jumps. It plays in the GUI only.
 
 Both are set under `animations`, and Rune reads them when it starts, so
-restart it after changing them. [Animations](./animations.md) has every key
-and shader in detail.
+restart it after changing them, but for the effects over working tabs, which
+change as soon as you save. [Animations](./animations.md) has every key and
+shader in detail.
 
 ### Cell shaders
 

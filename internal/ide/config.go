@@ -2018,6 +2018,22 @@ func (c ideConfig) animationsActiveTabShader(key string) activeTabShader {
 	return activeTabShader{name: cmp.Or(spec.fallback, defaultActiveTabShader), kage: spec.kage}
 }
 
+// activeTabEffect reads the effect that animations.<key> runs over working
+// tabs, where key is animActiveContentTab or animActiveWorkspaceTab.
+func (c ideConfig) activeTabEffect(key string) handler.TabEffect {
+	s := c.animationsActiveTabShader(key)
+	kage, onError := s.kageShader()
+	return handler.TabEffect{
+		Shader:  s.name,
+		Kage:    kage,
+		Outset:  c.animationsActiveTabOutset(key),
+		OnError: onError,
+		FPS:     c.animationsActiveTabFPS(key),
+		Loop:    c.animationsLoop(key),
+		Params:  c.animationsActiveTabParams(key),
+	}
+}
+
 // animationsActiveTabFPS returns the cadence of the effect configured
 // under animations.<key>.
 func (c ideConfig) animationsActiveTabFPS(key string) int {
@@ -2755,7 +2771,8 @@ func (c ideConfig) tabHighlightGraphics(cfg config.Config, errKey string) tcompo
 		"left", "horizontal", "right")
 }
 
-// browserTabStyle reads how the tab bar of a workspace looks.
+// browserTabStyle reads how the tab bar of a workspace looks, and the
+// effect over its working tabs.
 func (c ideConfig) browserTabStyle() browser.TabStyle {
 	ret := browser.TabStyle{
 		FocusTabAttr:          c.focusTabAttr(),
@@ -2765,6 +2782,7 @@ func (c ideConfig) browserTabStyle() browser.TabStyle {
 		FocusTabHighlightAttr: c.highlightTabAttr(),
 		FocusTabHighlightChar: c.highlightTabChar(),
 		HoverTabAttr:          c.hoverTabAttr(),
+		ActiveTab:             c.activeTabEffect(animActiveContentTab),
 	}
 	if cfg, ok := c.browser(); ok {
 		ret.Images = c.tabImages(cfg, "browser")
@@ -2776,7 +2794,7 @@ func (c ideConfig) browserTabStyle() browser.TabStyle {
 
 // workspaceBarStyle reads how the workspace bar looks: the tab colours
 // of browser, with the highlight character, images and sounds of
-// workspace.
+// workspace, and the effect over its working tabs.
 func (c ideConfig) workspaceBarStyle() workspaceBarStyle {
 	ws := c.workspace()
 	return workspaceBarStyle{
@@ -2790,6 +2808,7 @@ func (c ideConfig) workspaceBarStyle() workspaceBarStyle {
 		images:              c.tabImages(ws, "workspace"),
 		highlight:           c.tabHighlightGraphics(ws, "workspace"),
 		sounds:              c.tabSounds(ws),
+		activeTab:           c.activeTabEffect(animActiveWorkspaceTab),
 	}
 }
 
@@ -5946,9 +5965,10 @@ type shaderFile struct {
 	path string
 }
 
-// shaderFiles lists the .kage files workspace.wallpaper_shader and
-// workspace.focus_wallpaper_shader name, which the HUD reads each time it
-// loads. It leaves the errors of those keys to the HUD to report.
+// shaderFiles lists the .kage files workspace.wallpaper_shader,
+// workspace.focus_wallpaper_shader and the shaders over working tabs
+// name, which the HUD reads each time it loads. It leaves the errors of
+// those keys to the HUD to report.
 func (c ideConfig) shaderFiles() []shaderFile {
 	cfg := c.workspace()
 	var files []shaderFile
@@ -5959,6 +5979,19 @@ func (c ideConfig) shaderFiles() []shaderFile {
 		}
 		if path, isFile, err := wallpaperShaderFile(name); err == nil && isFile {
 			files = append(files, shaderFile{key: []string{"workspace", key}, path: path})
+		}
+	}
+	for _, key := range []string{animActiveContentTab, animActiveWorkspaceTab} {
+		d, ok := c.animationsDict(key)
+		if !ok {
+			continue
+		}
+		name, err := config.MapConfig(d).GetString("shader")
+		if err != nil || name == "" {
+			continue
+		}
+		if path, isFile, err := wallpaperShaderFile(name); err == nil && isFile {
+			files = append(files, shaderFile{key: []string{"animations", key, "shader"}, path: path})
 		}
 	}
 	return files

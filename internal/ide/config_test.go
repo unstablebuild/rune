@@ -4119,7 +4119,9 @@ func TestConfigHUDStyle(t *testing.T) {
 		},
 		{
 			name: "tab style",
-			cfg: map[string]any{"browser": map[string]any{
+			cfg: map[string]any{"animations": map[string]any{
+				"active_content_tab": map[string]any{"shader": "blaze", "fps": 12, "loop": "500ms", "outset": 2},
+			}, "browser": map[string]any{
 				"focus_tab_attr":           map[string]any{"fg": "green"},
 				"non_focus_tab_attr":       map[string]any{"fg": "red"},
 				"focus_tab_icon_attr":      map[string]any{"fg": "yellow"},
@@ -4163,6 +4165,9 @@ func TestConfigHUDStyle(t *testing.T) {
 						Middle: "file:///tab/hl.png", End: "file:///tab/r.png", Overlay: true,
 					},
 					Sounds: handler.TabSounds{Hover: "tick", Click: "info"},
+					ActiveTab: handler.TabEffect{
+						Shader: "blaze", FPS: 12, Loop: 500 * time.Millisecond, Outset: 2,
+					},
 				}, s.browser.Tabs)
 			},
 			wantURIs: []string{
@@ -4253,6 +4258,9 @@ func TestConfigHUDStyle(t *testing.T) {
 		{
 			name: "workspace bar style",
 			cfg: map[string]any{
+				"animations": map[string]any{
+					"active_workspace_tab": map[string]any{"shader": "burn", "fps": 8, "loop": "2s", "outset": 3},
+				},
 				"browser": map[string]any{
 					"focus_tab_attr":           map[string]any{"fg": "green"},
 					"non_focus_tab_attr":       map[string]any{"fg": "red"},
@@ -4302,6 +4310,9 @@ func TestConfigHUDStyle(t *testing.T) {
 						Start: "file:///ws/hl-l.png", Middle: "file:///ws/hl.png",
 					},
 					sounds: handler.TabSounds{Hover: "tick"},
+					activeTab: handler.TabEffect{
+						Shader: "burn", FPS: 8, Loop: 2 * time.Second, Outset: 3,
+					},
 				}, s.workspaceBar)
 				assert.Equal(t, '▔', s.browser.Tabs.FocusTabHighlightChar)
 				assert.Equal(t, handler.TabSounds{Click: "info"}, s.browser.Tabs.Sounds)
@@ -6350,9 +6361,10 @@ func TestConfigShaderFiles(t *testing.T) {
 		return shaderFile{key: []string{"workspace", key}, path: path}
 	}
 	tests := []struct {
-		name      string
-		workspace map[string]any
-		want      []shaderFile
+		name       string
+		workspace  map[string]any
+		animations map[string]any
+		want       []shaderFile
 	}{
 		{name: "no shader", workspace: map[string]any{}},
 		{name: "a built-in", workspace: map[string]any{"wallpaper_shader": "gradient"}},
@@ -6378,10 +6390,29 @@ func TestConfigShaderFiles(t *testing.T) {
 			workspace: map[string]any{"wallpaper_shader": map[string]any{"fps": 12}},
 		},
 		{name: "not a shader", workspace: map[string]any{"wallpaper_shader": 42}},
+		{
+			name:      "the shaders over working tabs",
+			workspace: map[string]any{"wallpaper_shader": "/etc/wall.kage"},
+			animations: map[string]any{
+				"active_content_tab":   map[string]any{"shader": "$HOME/tab.kage", "fps": 30},
+				"active_workspace_tab": map[string]any{"shader": "shine"},
+			},
+			want: []shaderFile{
+				shader("wallpaper_shader", "/etc/wall.kage"),
+				{key: []string{"animations", "active_content_tab", "shader"}, path: filepath.Join(home, "tab.kage")},
+			},
+		},
+		{
+			name:       "working tabs without a shader file",
+			workspace:  map[string]any{},
+			animations: map[string]any{"active_content_tab": false, "active_workspace_tab": map[string]any{"shader": 42}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := ideConfig{cfg: map[string]any{"workspace": tt.workspace}, errors: map[string]error{}}
+			cfg := ideConfig{cfg: map[string]any{
+				"workspace": tt.workspace, "animations": tt.animations,
+			}, errors: map[string]error{}}
 			assert.Equal(t, tt.want, cfg.shaderFiles())
 			assert.Empty(t, cfg.errors, "the HUD reports them")
 		})

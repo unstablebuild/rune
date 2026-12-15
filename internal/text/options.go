@@ -34,9 +34,7 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
-	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/markdown"
-	"unstable.build/rune/internal/component/shader/shaderloop"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/ide/idelsp/languages"
@@ -800,30 +798,12 @@ func WithDirtyTabAttr(attr term.Attributes) Option {
 	}
 }
 
-// WithActiveTabShader defines the continuous effect run over the labels
-// of tabs whose program reported working via SetTabStatus, and its
-// cadence, colour and strength. An empty name disables it; zero fps,
-// loop or params keep the catalog defaults.
-func WithActiveTabShader(
-	name string, fps int, loop time.Duration, params shaderloop.Params,
-) Option {
+// WithActiveTab defines the continuous effect run over the tabs whose
+// program reported working via SetTabStatus. Without a Shader or a Kage
+// there is none.
+func WithActiveTab(effect handler.TabEffect) Option {
 	return func(cfg *Config) {
-		cfg.ActiveTabShader = name
-		cfg.ActiveTabShaderFPS = fps
-		cfg.ActiveTabShaderLoop = loop
-		cfg.ActiveTabShaderParams = params
-	}
-}
-
-// WithActiveTabKage runs sh over working tabs, and outset cells around
-// them, in place of the effect WithActiveTabShader names, which plays
-// instead where sh cannot run, and reports the errors of sh to onError as
-// it runs.
-func WithActiveTabKage(sh gshader.Shader, outset int, onError func(error)) Option {
-	return func(cfg *Config) {
-		cfg.ActiveTabKage = sh
-		cfg.ActiveTabKageOutset = outset
-		cfg.ActiveTabKageOnError = onError
+		cfg.ActiveTab = effect
 	}
 }
 

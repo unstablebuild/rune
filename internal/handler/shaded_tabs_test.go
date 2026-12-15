@@ -68,7 +68,7 @@ func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
 func TestShadedTabsRunsOnlyWhileActive(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	s := newTestShadedTabs(ShadedTabsConfig{
-		Shader:      "pulse",
+		TabEffect:   TabEffect{Shader: "pulse"},
 		Interrupter: term.NopInterrupter(),
 		Active:      func() []int { return []int{1} },
 	})
@@ -93,8 +93,7 @@ func TestShadedTabsLeavesIconsAlone(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent(), goleak.IgnoreAnyFunction(
 		"unstable.build/rune/internal/component/shader/glslshader.(*glslHelper).initWorkers.func1"))
 	s := newTestShadedTabs(ShadedTabsConfig{
-		Shader:      "inferno",
-		FPS:         100,
+		TabEffect:   TabEffect{Shader: "inferno", FPS: 100},
 		Interrupter: term.NopInterrupter(),
 		Active:      func() []int { return []int{1} },
 	})
@@ -124,10 +123,12 @@ func TestShadedTabsLeavesIconsAlone(t *testing.T) {
 func TestShadedTabsColor(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	s := newTestShadedTabs(ShadedTabsConfig{
-		Shader: "pulse",
-		FPS:    100,
-		Params: shaderloop.Params{
-			Pulse: shaderloop.PulseParams{Color: term.NewRGBColor(0, 255, 0)},
+		TabEffect: TabEffect{
+			Shader: "pulse",
+			FPS:    100,
+			Params: shaderloop.Params{
+				Pulse: shaderloop.PulseParams{Color: term.NewRGBColor(0, 255, 0)},
+			},
 		},
 		DefAttr:     term.Attributes{Fg: term.NewRGBColor(0, 0, 0)},
 		Interrupter: term.NopInterrupter(),
@@ -157,10 +158,12 @@ func TestShadedTabsColor(t *testing.T) {
 func TestShadedTabsSetDefAttr(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	s := newTestShadedTabs(ShadedTabsConfig{
-		Shader: "pulse",
-		FPS:    100,
-		Params: shaderloop.Params{
-			Pulse: shaderloop.PulseParams{Color: term.NewRGBColor(0, 255, 0)},
+		TabEffect: TabEffect{
+			Shader: "pulse",
+			FPS:    100,
+			Params: shaderloop.Params{
+				Pulse: shaderloop.PulseParams{Color: term.NewRGBColor(0, 255, 0)},
+			},
 		},
 		DefAttr:     term.Attributes{Fg: term.NewRGBColor(255, 0, 0)},
 		Interrupter: term.NopInterrupter(),
@@ -194,7 +197,7 @@ func TestShadedTabsDrawsImagesWhileRunning(t *testing.T) {
 	defer func() { assert.NoError(t, g.Close()) }()
 	img := g.Image(uri)
 	s := newTestShadedTabs(ShadedTabsConfig{
-		Shader:      "pulse",
+		TabEffect:   TabEffect{Shader: "pulse"},
 		Interrupter: term.NopInterrupter(),
 		Active:      func() []int { return []int{1} },
 	})
@@ -212,6 +215,28 @@ func TestShadedTabsDrawsImagesWhileRunning(t *testing.T) {
 	require.True(t, s.SetRunning(true))
 	defer s.SetRunning(false)
 	assert.Len(t, draw(), len(plain), "every tab image draws under the effect")
+}
+
+func TestShadedTabsSetEffect(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	s := newTestShadedTabs(ShadedTabsConfig{
+		TabEffect:   TabEffect{Shader: "pulse"},
+		Interrupter: term.NopInterrupter(),
+		Active:      func() []int { return []int{1} },
+	})
+	require.True(t, s.SetRunning(true))
+	require.IsType(t, &shader.Component{}, s.shader)
+
+	s.SetEffect(TabEffect{Kage: gshader.FromProgram(tabKage, nil), Outset: 2})
+	assert.False(t, s.Running(), "the effect it ran stops")
+	assert.Equal(t, 'A', drawShadedTabs(s)[2].Ch, "the bar keeps room for the outset at its ends")
+	require.True(t, s.SetRunning(true))
+	assert.IsType(t, &gshader.Component{}, s.shader, "it starts the effect set last")
+
+	s.SetEffect(TabEffect{})
+	assert.False(t, s.Running())
+	assert.Equal(t, 'A', drawShadedTabs(s)[0].Ch, "without Kage the bar keeps no room")
+	assert.False(t, s.SetRunning(true), "there is no effect to start")
 }
 
 // imageRecorder records the images drawn on it.
@@ -234,10 +259,10 @@ func TestShadedTabsWithoutShaderDrawsTabs(t *testing.T) {
 		{"empty name", ShadedTabsConfig{
 			Interrupter: term.NopInterrupter(), Active: active}},
 		{"unknown name", ShadedTabsConfig{
-			Shader: "radarFrame", Interrupter: term.NopInterrupter(), Active: active}},
-		{"no interrupter", ShadedTabsConfig{Shader: "pulse", Active: active}},
+			TabEffect: TabEffect{Shader: "radarFrame"}, Interrupter: term.NopInterrupter(), Active: active}},
+		{"no interrupter", ShadedTabsConfig{TabEffect: TabEffect{Shader: "pulse"}, Active: active}},
 		{"no active callback", ShadedTabsConfig{
-			Shader: "pulse", Interrupter: term.NopInterrupter()}},
+			TabEffect: TabEffect{Shader: "pulse"}, Interrupter: term.NopInterrupter()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestShadedTabs(tc.cfg)
@@ -259,8 +284,7 @@ func TestShadedTabsHonoursConfiguredFPS(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestShadedTabs(ShadedTabsConfig{
-				Shader:      "pulse",
-				FPS:         tc.fps,
+				TabEffect:   TabEffect{Shader: "pulse", FPS: tc.fps},
 				Interrupter: term.NopInterrupter(),
 				Active:      func() []int { return nil },
 			})
@@ -278,12 +302,14 @@ func TestShadedTabsKage(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	newKage := func(effect string) *ShadedTabs {
 		return newTestShadedTabs(ShadedTabsConfig{
-			Shader: effect,
-			Kage:   gshader.FromProgram(tabKage, nil),
-			FPS:    10,
-			Loop:   2 * time.Second,
-			Params: shaderloop.Params{
-				Pulse: shaderloop.PulseParams{Color: term.NewRGBColor(0, 255, 0), Intensity: 1},
+			TabEffect: TabEffect{
+				Shader: effect,
+				Kage:   gshader.FromProgram(tabKage, nil),
+				FPS:    10,
+				Loop:   2 * time.Second,
+				Params: shaderloop.Params{
+					Pulse: shaderloop.PulseParams{Color: term.NewRGBColor(0, 255, 0), Intensity: 1},
+				},
 			},
 			DefAttr:     term.Attributes{Fg: term.NewRGBColor(0, 0, 0)},
 			Interrupter: term.NopInterrupter(),
@@ -405,9 +431,8 @@ func TestShadedTabsActiveRegions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newTestShadedTabs(ShadedTabsConfig{
-				Kage:   gshader.FromProgram(tabKage, nil),
-				Active: func() []int { return tt.active },
-				Outset: tt.outset,
+				TabEffect: TabEffect{Kage: gshader.FromProgram(tabKage, nil), Outset: tt.outset},
+				Active:    func() []int { return tt.active },
 			})
 			_ = drawShadedTabs(s)
 			assert.Equal(t, tt.want, s.activeRegions())
@@ -442,7 +467,7 @@ func TestShadedTabsPointerLeaves(t *testing.T) {
 	for _, size := range [][2]int{{60, 15}, {60, 1}, {1, 1}} {
 		var clicks, iconClicks int
 		s := NewShadedTabs(newPointerTabs(&clicks, &iconClicks), ShadedTabsConfig{
-			Shader:      "pulse",
+			TabEffect:   TabEffect{Shader: "pulse"},
 			Interrupter: term.NopInterrupter(),
 			Active:      func() []int { return []int{1, 3, 11} },
 		})

@@ -59,8 +59,8 @@ type hudStyle struct {
 }
 
 // workspaceBarStyle is how the workspace bar looks and sounds: the tab
-// colours of the browser's tab bar, with a highlight character, images
-// and sounds of its own.
+// colours of the browser's tab bar, with a highlight character, images,
+// sounds and an effect over working tabs of its own.
 type workspaceBarStyle struct {
 	focusTabAttr        term.Attributes
 	nonFocusTabAttr     term.Attributes
@@ -73,6 +73,7 @@ type workspaceBarStyle struct {
 	images        browser.TabImages
 	highlight     tcomponent.LineGraphics
 	sounds        handler.TabSounds
+	activeTab     handler.TabEffect
 }
 
 // imageURIs returns, sorted and once each, the URI of every image the
@@ -236,9 +237,10 @@ func prefetchImages(
 // HUD holds what IDE.LoadHUD read from the config file for ApplyHUD to
 // install: the keys of window frames, scroll bars, floating window bars,
 // frame unions, the command prompt frame, separator and manual, prompt
-// buttons, the tab bars, the editor status bar, the wallpaper, the
-// terminal bell, notifications, the program status notifications and
-// inbox, and the images they name, and the config extensions fetch.
+// buttons, the tab bars and the effects over their working tabs, the
+// editor status bar, the wallpaper, the terminal bell, notifications, the
+// program status notifications and inbox, and the images they name, and
+// the config extensions fetch.
 type HUD struct {
 	// load orders HUDs by when their load started.
 	load uint64

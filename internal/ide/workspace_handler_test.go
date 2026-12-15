@@ -15061,6 +15061,41 @@ func TestApplyHUD(t *testing.T) {
 		"a workspace whose overlay the HUD did not read keeps its style")
 }
 
+func TestApplyHUDRestylesTheEffectsOverWorkingTabs(t *testing.T) {
+	m, slot := newActivityTestManager(t, defaultConfigWithWrap(false))
+	t.Cleanup(func() { _ = m.Close() })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w := m.workspaces[slot]
+	chat, err := workspaceapi.ParseURI("rune-agent://model/hud")
+	require.NoError(t, err)
+	_, err = w.ex.comp.Tab(chat, 'x', "hud", browsertest.NewTestHandler())
+	require.NoError(t, err)
+	require.NoError(t, w.ex.comp.SetTabStatus(chat, workingStatus()))
+	require.True(t, m.shadedBar.Running())
+	require.Equal(t, defaultActiveTabShader, w.ex.config.ActiveTab.Shader)
+
+	style := func(animations map[string]any) hudStyle {
+		return ideConfig{cfg: map[string]any{"animations": animations}, errors: map[string]error{}}.hudStyle()
+	}
+	applied, _ := m.applyHUD(&HUD{load: 1, base: style(map[string]any{
+		"active_content_tab": false, "active_workspace_tab": false,
+	})})
+	require.True(t, applied)
+	assert.False(t, m.shadedBar.Running(), "the workspace bar stops the effect turned off")
+	assert.Empty(t, w.ex.config.ActiveTab.Shader, "the content tabs run no effect")
+	assert.Nil(t, w.ex.config.ActiveTab.Kage)
+
+	applied, _ = m.applyHUD(&HUD{load: 2, base: style(map[string]any{
+		"active_content_tab":   map[string]any{"shader": "shine", "fps": 7},
+		"active_workspace_tab": map[string]any{"shader": "shine"},
+	})})
+	require.True(t, applied)
+	assert.True(t, m.shadedBar.Running(), "the workspace bar starts the effect over the working workspace")
+	assert.Equal(t, "shine", w.ex.config.ActiveTab.Shader)
+	assert.Equal(t, 7, w.ex.config.ActiveTab.FPS)
+}
+
 // capturedServices is a registrar that keeps the services registered on it.
 type capturedServices map[string]any
 

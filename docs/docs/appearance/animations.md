@@ -21,7 +21,9 @@ when the cursor jumps. They come in three kinds:
   cursor shaders or write your own.
 
 Animations are set under `animations` in your [config](../config.md). Rune
-reads them when it starts, so restart it after changing them.
+reads them when it starts, so restart it after changing them. The effects
+[over working tabs](#over-working-tabs) are the exception: they change as soon
+as you save the config, or the `.kage` file of their shader.
 
 ## Cell shaders
 
@@ -381,7 +383,8 @@ A shader that cannot be read, or that declares one of these uniforms with
 another type, shows the error when Rune starts, and the animation plays as if
 it had no `shader`. One that fails to compile shows the error when it first
 plays, and its `fallback` plays in its place. Rune reads the shader when it
-starts, so restart it to see your changes, or try them with `shaderrun`.
+starts, so restart it to see your changes, or try them with `shaderrun`. The
+shaders over working tabs are read again each time you save them.
 
 ## Cursor effect
 

@@ -1783,7 +1783,7 @@ func TestRemoveTabDoesNotRetainPointersInTail(t *testing.T) {
 func newActivityComponent(t *testing.T, onActivity func()) (*Component, []*Tab) {
 	t.Helper()
 	cfg := DefaultConfig()
-	cfg.ActiveTabShader = "pulse"
+	cfg.ActiveTab.Shader = "pulse"
 	if onActivity != nil {
 		cfg.OnTabStatus = func(workspaceapi.URI, programstatus.Summary, programstatus.Summary) {
 			onActivity()
@@ -2189,7 +2189,7 @@ func TestRemoveTabClearsStatus(t *testing.T) {
 
 func TestCloseStopsTabActivity(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.ActiveTabShader = "pulse"
+	cfg.ActiveTab.Shader = "pulse"
 	cfg.Interrupter = term.NopInterrupter()
 	b := NewComponent(cfg)
 	uri, err := workspaceapi.ParseURI("file:///a")
@@ -2207,6 +2207,29 @@ func TestCloseStopsTabActivity(t *testing.T) {
 	assert.Nil(t, b.spinner)
 }
 
+func TestComponentRestyleActiveTab(t *testing.T) {
+	b, tabs := newActivityComponent(t, nil)
+	restyle := func(effect thandler.TabEffect) {
+		b.Restyle(Style{
+			WindowManager: b.config.WindowManagerConfig,
+			Wallpaper:     b.config.Wallpaper,
+			Tabs:          TabStyle{ActiveTab: effect},
+		})
+	}
+	restyle(thandler.TabEffect{})
+	assert.False(t, b.shadedTabs.Running(), "no tab is working")
+
+	require.True(t, b.SetTabStatus(tabs[1].uri, programstatus.Report{State: programstatus.Working, Progress: -1}))
+	assert.False(t, b.shadedTabs.Running(), "without an effect there is nothing to run")
+
+	restyle(thandler.TabEffect{Shader: "pulse"})
+	assert.True(t, b.shadedTabs.Running(), "the effect starts over the working tab")
+	assert.Equal(t, "pulse", b.config.ActiveTab.Shader)
+
+	restyle(thandler.TabEffect{})
+	assert.False(t, b.shadedTabs.Running(), "the effect stops once it is turned off")
+}
+
 // newStatusComponent returns a frameless Component with the tabs
 // "abcdefghij" (icon 'a') and "b" (icon 'B') open, the second one in
 // the focused window, so the first tab's icon lands on cell 0 and its
@@ -2217,7 +2240,7 @@ func newStatusComponent(t *testing.T) (*Component, []*Tab, func() []term.Cell) {
 	cfg.Frame = false
 	cfg.FrameUnion = false
 	cfg.Dim = false
-	cfg.ActiveTabShader = "pulse"
+	cfg.ActiveTab.Shader = "pulse"
 	cfg.Interrupter = term.NopInterrupter()
 	b := NewComponent(cfg)
 	t.Cleanup(func() { _ = b.Close() })
@@ -4273,7 +4296,7 @@ func newPointerLess(t *testing.T) *thandler.Less {
 func newPointerComponent(t *testing.T, tabBarOffset int) *Component {
 	t.Helper()
 	cfg := DefaultConfig()
-	cfg.ActiveTabShader = "pulse"
+	cfg.ActiveTab.Shader = "pulse"
 	cfg.RightInset = 2
 	cfg.TabBarOffset = tabBarOffset
 	cfg.WindowManagerConfig.WindowBar = true

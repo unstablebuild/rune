@@ -385,6 +385,8 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 		base map[string]any
 	}
 	samples := map[string]sample{
+		"animations.active_content_tab":                       {value: false},
+		"animations.active_workspace_tab":                     {value: false},
 		"browser.focus_tab_attr":                              {value: attr},
 		"browser.focus_tab_highlight_attr":                    {value: attr},
 		"browser.focus_tab_highlight_char":                    {value: "X"},

@@ -31,8 +31,8 @@ import (
 
 var _ tui.Handler = (*ShadedTabs)(nil)
 
-// ShadedTabsConfig configures the effect a ShadedTabs runs.
-type ShadedTabsConfig struct {
+// TabEffect is the effect a ShadedTabs runs over its active tabs.
+type TabEffect struct {
 	// Shader names an effect from shaderloop.Names. An empty or unknown
 	// name leaves the bar unshaded, but for Kage.
 	Shader string
@@ -58,6 +58,19 @@ type ShadedTabsConfig struct {
 	// Params tunes the colour and strength of the effects that blend
 	// text toward a colour.
 	Params shaderloop.Params
+}
+
+// padding returns how many cells the bar keeps free at its ends for e.
+func (e TabEffect) padding() int {
+	if e.Kage == nil {
+		return 0
+	}
+	return e.Outset
+}
+
+// ShadedTabsConfig configures the effect a ShadedTabs runs.
+type ShadedTabsConfig struct {
+	TabEffect
 	// DefAttr resolves term.ColorDefault cells for the effect.
 	DefAttr term.Attributes
 	// Interrupter drives the animation. Without one the bar is never
@@ -88,7 +101,7 @@ type ShadedTabs struct {
 // config.Kage, it pads the ends of tabs as config.Outset tells.
 func NewShadedTabs(tabs *Tabs, config ShadedTabsConfig) *ShadedTabs {
 	if config.Kage != nil {
-		tabs.SetPadding(config.Outset)
+		tabs.SetPadding(config.padding())
 	}
 	return &ShadedTabs{Tabs: tabs, config: config}
 }
@@ -102,6 +115,14 @@ func (s *ShadedTabs) Running() bool {
 // for the effect from the next time it starts.
 func (s *ShadedTabs) SetDefAttr(attr term.Attributes) {
 	s.config.DefAttr = attr
+}
+
+// SetEffect stops the effect, which is e from the next time it starts,
+// and pads the ends of the tabs for e as NewShadedTabs does.
+func (s *ShadedTabs) SetEffect(e TabEffect) {
+	s.SetRunning(false)
+	s.config.TabEffect = e
+	s.SetPadding(e.padding())
 }
 
 // SetRunning starts or stops the effect. It reports whether the state
