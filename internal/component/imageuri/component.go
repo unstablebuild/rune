@@ -81,17 +81,19 @@ type Component struct {
 	// draws counts the Draws of the shader, which order its children by
 	// when they were last drawn.
 	draws uint64
-	// last is the child the last Draw of the shader of the asset numbered
-	// lastVersion drew, through the answers lastAnswers over lastSize
-	// cells, and lastUnder the one it drew under the text first, if any:
-	// a Draw of the same asset through the same answers over as many
-	// cells draws them again without looking further.
-	last, lastUnder *shaderChild
-	lastAnswers     *Answers
-	lastSize        image.Point
-	lastVersion     uint64
-	sw              shaderWriter
-	reported        map[string]bool
+	// resolved are the children the Draws of the shader of the asset
+	// numbered resolvedFor drew, for each answers and size they were
+	// given, and last the one of the last Draw: a Draw given the same
+	// draws them again without looking further.
+	resolved    []shaderDraw
+	resolvedFor uint64
+	last        int
+	// hostMerged are hostWith merged over hostFrom, the answers of the
+	// last draw for a host that was drawn with some: the cells of a slot,
+	// drawn one after another with the same, share them.
+	hostFrom, hostWith, hostMerged *Answers
+	sw                             shaderWriter
+	reported                       map[string]bool
 
 	mu      sync.Mutex
 	started bool
@@ -119,6 +121,19 @@ type shaderChild struct {
 	uniforms gshader.Uniforms
 	part     shaderPart
 	comp     *gshader.Component
+	// drawn is the Draw of the shader that last drew it.
+	drawn uint64
+}
+
+// shaderDraw is what a Draw of the shader of program over size cells
+// drew: child and, under the text first, under, if any. from are the
+// answers of the context it was drawn in and with those it was drawn
+// with, either nil for none, which no one modifies.
+type shaderDraw struct {
+	program      *gshader.Program
+	size         image.Point
+	from, with   *Answers
+	child, under *shaderChild
 	// drawn is the Draw of the shader that last drew it.
 	drawn uint64
 }
@@ -374,10 +389,19 @@ func (c *Component) Resize(width, height int) {
 
 // Draw satisfies tui.Component.
 func (c *Component) Draw(w term.Writer) {
+	c.DrawWith(w, nil)
+}
+
+// DrawWith draws c as Draw does through a writer whose context carries a
+// merged over the answers it carries already, as ContextWithAnswers
+// merges them: it is for the parent that draws the image itself to answer
+// it without deriving that context. a must not be modified afterwards. A
+// nil a gives no answers.
+func (c *Component) DrawWith(w term.Writer, a *Answers) {
 	if c.width <= 0 || c.height <= 0 {
 		return
 	}
-	if c.drawForHost(w) {
+	if c.drawForHost(w, a) {
 		return
 	}
 	c.Start()
@@ -400,7 +424,7 @@ func (c *Component) Draw(w term.Writer) {
 	case err != nil:
 		c.drawProblem(w)
 	case asset.Program != nil:
-		if !c.drawShader(w, asset.Program, preset, version) {
+		if !c.drawShader(w, asset.Program, preset, version, a) {
 			c.drawProblem(w)
 		}
 	case !w.DrawImage(term.Image{
@@ -418,17 +442,22 @@ func (c *Component) Draw(w term.Writer) {
 
 // drawForHost draws the shader of c's URI as a term.ShaderImage, for the
 // host of a writer that renders those and has no gshader.Device to render
-// it itself, and reports whether it did. It draws the problem art where
-// the writer draws no image.
-func (c *Component) drawForHost(w term.Writer) bool {
+// it itself, with the answers of w's context and, over them, with. It
+// reports whether it did, and draws the problem art where the writer
+// draws no image.
+func (c *Component) drawForHost(w term.Writer, with *Answers) bool {
+	// A picture has no use for the context, which a writer may derive.
+	if c.hostShader == "" {
+		return false
+	}
 	ctx := w.Context()
-	if c.hostShader == "" || !term.ShaderImagesFromContext(ctx) {
+	if !term.ShaderImagesFromContext(ctx) {
 		return false
 	}
 	if _, ok := gshader.DeviceFromContext(ctx); ok {
 		return false
 	}
-	answers := AnswersFromContext(ctx)
+	answers := c.hostAnswers(answersFromContext(ctx), with)
 	size := image.Pt(c.width, c.height)
 	canvas, fit := answers.Canvas, term.ImageFitFill
 	if !validCanvas(canvas) {
@@ -448,45 +477,42 @@ func (c *Component) drawForHost(w term.Writer) bool {
 	return true
 }
 
-// drawShader draws the picture p, the shader of the asset numbered
-// version, renders with preset, as the answers of w's context ask for
-// it, and reports whether w placed it.
-func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader.Uniforms, version uint64) bool {
-	size := image.Pt(c.width, c.height)
-	answers := answersFromContext(w.Context())
-	c.draws++
-	child, under := c.last, c.lastUnder
-	// The renderings of the asset shown before are closed, even when the
-	// asset swapped in has the same shader.
-	if child == nil || version != c.lastVersion || answers != c.lastAnswers || size != c.lastSize {
-		var a Answers
-		if answers != nil {
-			a = *answers
-		}
-		canvas := a.Canvas
-		if !validCanvas(canvas) {
-			canvas = size
-		}
-		uniforms := shaderUniforms(p, preset, a.Uniforms)
-		under = nil
-		if c.style.Layer == term.ImageLayerAboveText {
-			switch {
-			case a.Backdrop && p.Declares(gshader.UniformInsideColor):
-				uniforms = withoutInside(uniforms)
-				opaque := maps.Clone(uniforms)
-				if opaque == nil {
-					opaque = make(gshader.Uniforms, 1)
-				}
-				opaque[gshader.UniformInsideColor] = [4]float32{1, 1, 1, 1}
-				under = c.shaderChild(p, canvas, opaque, partOutside)
-			case paintsInside(uniforms):
-				under = c.shaderChild(p, canvas, uniforms, partInside)
-				uniforms = withoutInside(uniforms)
-			}
-		}
-		child = c.shaderChild(p, canvas, uniforms, partWhole)
-		c.last, c.lastUnder, c.lastAnswers, c.lastSize, c.lastVersion = child, under, answers, size, version
+// hostAnswers returns with merged over from, as ContextWithAnswers merges
+// them, either nil for none. Their Uniforms must not be modified.
+func (c *Component) hostAnswers(from, with *Answers) Answers {
+	switch {
+	case with == nil && from == nil:
+		return Answers{}
+	case with == nil:
+		return *from
 	}
+	if c.hostMerged == nil || !sameAnswers(c.hostFrom, from) || !sameAnswers(c.hostWith, with) {
+		c.hostMerged = mergeAnswers(from, *with)
+	}
+	c.hostFrom, c.hostWith = from, with
+	return *c.hostMerged
+}
+
+// drawShader draws the picture p, the shader of the asset numbered
+// version, renders with preset, as the answers of w's context and, over
+// them, with ask for it, and reports whether w placed it.
+func (c *Component) drawShader(
+	w term.Writer, p *gshader.Program, preset gshader.Uniforms, version uint64, with *Answers,
+) bool {
+	size := image.Pt(c.width, c.height)
+	from := answersFromContext(w.Context())
+	c.draws++
+	if version != c.resolvedFor {
+		// The renderings of the asset shown before are closed.
+		clear(c.resolved)
+		c.resolved, c.resolvedFor = c.resolved[:0], version
+	}
+	d := c.resolvedDraw(p, size, from, with)
+	if d == nil {
+		d = c.resolve(p, preset, size, from, with)
+	}
+	d.drawn = c.draws
+	child, under := d.child, d.under
 	c.sw = shaderWriter{Writer: w}
 	if child.canvas != size {
 		c.sw.resize, c.sw.width, c.sw.height, c.sw.fit = true, size.X, size.Y, c.style.Fit
@@ -503,6 +529,86 @@ func (c *Component) drawShader(w term.Writer, p *gshader.Program, preset gshader
 	placed := c.sw.placed
 	c.sw = shaderWriter{}
 	return placed
+}
+
+// resolvedDraw returns the draw of p over size cells kept for the answers
+// from and with, or for others that give the same as each, as those a
+// parent merges anew for each frame do, and nil when none is kept.
+func (c *Component) resolvedDraw(p *gshader.Program, size image.Point, from, with *Answers) *shaderDraw {
+	if c.last < len(c.resolved) {
+		if d := &c.resolved[c.last]; d.program == p && d.size == size && d.from == from && d.with == with {
+			return d
+		}
+	}
+	for i := range c.resolved {
+		d := &c.resolved[i]
+		if d.program == p && d.size == size && d.from == from && d.with == with {
+			c.last = i
+			return d
+		}
+	}
+	for i := range c.resolved {
+		d := &c.resolved[i]
+		if d.program == p && d.size == size && sameAnswers(d.from, from) && sameAnswers(d.with, with) {
+			d.from, d.with, c.last = from, with, i
+			return d
+		}
+	}
+	return nil
+}
+
+// resolve returns the draw of p with preset over size cells for the
+// answers from and, over them, with. It keeps it, and once it keeps
+// maxShaderChildren of them, in place of the one drawn least recently.
+func (c *Component) resolve(
+	p *gshader.Program, preset gshader.Uniforms, size image.Point, from, with *Answers,
+) *shaderDraw {
+	var a Answers
+	switch {
+	case with != nil:
+		a = *mergeAnswers(from, *with)
+	case from != nil:
+		a = *from
+	}
+	canvas := a.Canvas
+	if !validCanvas(canvas) {
+		canvas = size
+	}
+	uniforms := shaderUniforms(p, preset, a.Uniforms)
+	var under *shaderChild
+	if c.style.Layer == term.ImageLayerAboveText {
+		switch {
+		case a.Backdrop && p.Declares(gshader.UniformInsideColor):
+			uniforms = withoutInside(uniforms)
+			opaque := maps.Clone(uniforms)
+			if opaque == nil {
+				opaque = make(gshader.Uniforms, 1)
+			}
+			opaque[gshader.UniformInsideColor] = [4]float32{1, 1, 1, 1}
+			under = c.shaderChild(p, canvas, opaque, partOutside)
+		case paintsInside(uniforms):
+			under = c.shaderChild(p, canvas, uniforms, partInside)
+			uniforms = withoutInside(uniforms)
+		}
+	}
+	d := shaderDraw{
+		program: p, size: size, from: from, with: with,
+		child: c.shaderChild(p, canvas, uniforms, partWhole), under: under,
+	}
+	i := len(c.resolved)
+	if i < maxShaderChildren {
+		c.resolved = append(c.resolved, d)
+	} else {
+		i = 0
+		for j := range c.resolved {
+			if c.resolved[j].drawn < c.resolved[i].drawn {
+				i = j
+			}
+		}
+		c.resolved[i] = d
+	}
+	c.last = i
+	return &c.resolved[i]
 }
 
 // shaderUniforms returns preset and, over them, the answers p declares
@@ -578,6 +684,9 @@ func (c *Component) shaderChild(
 	}
 	c.mu.Unlock()
 	if drop != nil {
+		c.resolved = slices.DeleteFunc(c.resolved, func(d shaderDraw) bool {
+			return d.child == drop || d.under == drop
+		})
 		_ = drop.comp.Close()
 	}
 	return child

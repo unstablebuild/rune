@@ -916,6 +916,9 @@ func TestComponentDrawsShader(t *testing.T) {
 	navy, teal := term.ColorNavy, term.ColorTeal
 	type draw struct {
 		answers *imageuri.Answers
+		// with are the answers it is drawn with, apart from those of the
+		// writer's context.
+		with *imageuri.Answers
 		// wantSize is the size in cells the shader renders over, and
 		// wantKey the rendering it renders into, numbered in the order
 		// they first render.
@@ -1045,6 +1048,74 @@ func TestComponentDrawsShader(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:  "takes the answers it is drawn with over those of the context",
+			decls: "var Tint vec4\nvar OutsideSides int", width: 1, height: 1,
+			draws: []draw{
+				{
+					answers: &imageuri.Answers{
+						Canvas: image.Pt(2, 2), Uniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 1},
+					},
+					with: &imageuri.Answers{
+						Canvas: image.Pt(3, 1), Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 4},
+					},
+					wantSize: image.Pt(3, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitContain,
+					wantUniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 4},
+				},
+				{
+					answers:  &imageuri.Answers{Canvas: image.Pt(2, 2), Uniforms: gshader.Uniforms{"Tint": navy}},
+					with:     &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 4}},
+					wantSize: image.Pt(2, 2), wantKey: 1, wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitContain,
+					wantUniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 4},
+				},
+				{
+					with:     &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 4}},
+					wantSize: image.Pt(1, 1), wantKey: 2, wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{"Tint": nil, gshader.UniformOutsideSides: 4},
+				},
+				{
+					answers: &imageuri.Answers{
+						Canvas: image.Pt(2, 2), Uniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 1},
+					},
+					wantSize: image.Pt(2, 2), wantKey: 3, wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitContain,
+					wantUniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 1},
+				},
+			},
+		},
+		{
+			name:  "the same answers share a rendering however they are given",
+			decls: "var Tint vec4\nvar OutsideSides int", width: 1, height: 1,
+			draws: []draw{
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{"Tint": navy}},
+					with:     &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 2}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 2},
+				},
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{"Tint": navy}},
+					with:     &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 2}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 2},
+				},
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 2}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 2},
+				},
+				{
+					with:     &imageuri.Answers{Uniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 2}},
+					wantSize: image.Pt(1, 1), wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{"Tint": navy, gshader.UniformOutsideSides: 2},
+				},
+				{
+					answers:  &imageuri.Answers{Uniforms: gshader.Uniforms{"Tint": teal}},
+					with:     &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 2}},
+					wantSize: image.Pt(1, 1), wantKey: 1, wantPlaced: image.Pt(1, 1), wantFit: term.ImageFitFill,
+					wantUniforms: gshader.Uniforms{"Tint": teal, gshader.UniformOutsideSides: 2},
+				},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1065,7 +1136,11 @@ func TestComponentDrawsShader(t *testing.T) {
 					ctx = imageuri.ContextWithAnswers(ctx, *d.answers)
 				}
 				w := &gshadertest.Writer{Ctx: ctx}
-				c.Draw(w)
+				if d.with != nil {
+					c.DrawWith(w, d.with)
+				} else {
+					c.Draw(w)
+				}
 
 				require.Len(t, dev.Calls, i+1, "draw %d renders once", i)
 				call := dev.Calls[i]
@@ -1089,6 +1164,58 @@ func TestComponentDrawsShader(t *testing.T) {
 				assert.Equal(t, term.Coordinates{}, img.Pos, "draw %d", i)
 				assert.Empty(t, w.Cells, "draw %d writes no cells", i)
 			}
+		})
+	}
+}
+
+func TestComponentDrawsShaderAgainWithoutAllocating(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	inside := imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformInsideColor: term.ColorNavy}}
+	slots := []*imageuri.Answers{
+		{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 1}},
+		{Canvas: image.Pt(2, 1), Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 9}},
+	}
+	tests := []struct {
+		name string
+		// context is set when the context of each frame carries answers,
+		// the same merged anew, and with when the image is drawn with the
+		// answers of each of two slots in turn.
+		context, with bool
+	}{
+		{name: "in the context of each frame"},
+		{name: "through the same answers each frame", context: true},
+		{name: "with the answers of each slot in turn", with: true},
+		{name: "with the answers of each slot through those of each frame", context: true, with: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newShader(t, "var InsideColor vec4\nvar OutsideSides int", term.NopInterrupter(), 1, 1)
+			dev := &gshadertest.Device{}
+			var frames [16]context.Context
+			for i := range frames {
+				frames[i] = dev.Context(context.Background())
+				if tt.context {
+					frames[i] = imageuri.ContextWithAnswers(frames[i], inside)
+				}
+			}
+			w := &gshadertest.Writer{}
+			frame := 0
+			draw := func() {
+				w.Ctx = frames[frame%len(frames)]
+				frame++
+				w.Images, dev.Calls = w.Images[:0], dev.Calls[:0]
+				if !tt.with {
+					c.Draw(w)
+					return
+				}
+				for _, slot := range slots {
+					c.DrawWith(w, slot)
+				}
+			}
+			draw()
+			require.NotEmpty(t, w.Images)
+			assert.Zero(t, testing.AllocsPerRun(len(frames)-2, draw))
 		})
 	}
 }
@@ -1225,8 +1352,10 @@ func TestComponentDrawsShaderImagesForAHost(t *testing.T) {
 		name    string
 		uri     string
 		answers *imageuri.Answers
-		device  bool
-		reject  bool
+		// with are the answers it is drawn with, none when nil.
+		with   *imageuri.Answers
+		device bool
+		reject bool
 		// want is the image placed, without its Src, and wantSrc the
 		// shader it names, nil for a picture or a rendering.
 		want    term.Image
@@ -1242,6 +1371,34 @@ func TestComponentDrawsShaderImagesForAHost(t *testing.T) {
 		{
 			name: "over the canvas and with the uniforms it is answered", uri: missing, answers: &frame,
 			want: term.Image{Width: 2, Height: 1, Fit: term.ImageFitContain, Layer: term.ImageLayerAboveText},
+			wantSrc: &term.ShaderImage{
+				URI: missing, Canvas: image.Pt(2, 2), Size: image.Pt(16, 32), Uniforms: frame.Uniforms,
+			},
+		},
+		{
+			name: "over the canvas and with the uniforms it is drawn with", uri: missing, with: &frame,
+			want: term.Image{Width: 2, Height: 1, Fit: term.ImageFitContain, Layer: term.ImageLayerAboveText},
+			wantSrc: &term.ShaderImage{
+				URI: missing, Canvas: image.Pt(2, 2), Size: image.Pt(16, 32), Uniforms: frame.Uniforms,
+			},
+		},
+		{
+			name: "with what it is drawn with over what it is answered", uri: missing,
+			answers: &imageuri.Answers{
+				Canvas:   image.Pt(3, 3),
+				Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 2, gshader.UniformInsideColor: navy},
+			},
+			with: &imageuri.Answers{Canvas: image.Pt(2, 2), Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 1}},
+			want: term.Image{Width: 2, Height: 1, Fit: term.ImageFitContain, Layer: term.ImageLayerAboveText},
+			wantSrc: &term.ShaderImage{
+				URI: missing, Canvas: image.Pt(2, 2), Size: image.Pt(16, 32), Uniforms: frame.Uniforms,
+			},
+		},
+		{
+			name: "with what it is answered where it is drawn with no canvas", uri: missing,
+			answers: &imageuri.Answers{Canvas: image.Pt(2, 2), Uniforms: gshader.Uniforms{gshader.UniformInsideColor: navy}},
+			with:    &imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 1}},
+			want:    term.Image{Width: 2, Height: 1, Fit: term.ImageFitContain, Layer: term.ImageLayerAboveText},
 			wantSrc: &term.ShaderImage{
 				URI: missing, Canvas: image.Pt(2, 2), Size: image.Pt(16, 32), Uniforms: frame.Uniforms,
 			},
@@ -1273,7 +1430,7 @@ func TestComponentDrawsShaderImagesForAHost(t *testing.T) {
 				ctx = imageuri.ContextWithAnswers(ctx, *tt.answers)
 			}
 			w := &gshadertest.Writer{Ctx: ctx, RejectImages: tt.reject}
-			c.Draw(w)
+			c.DrawWith(w, tt.with)
 
 			if tt.wantArt {
 				assert.Empty(t, w.Images)
@@ -1293,6 +1450,68 @@ func TestComponentDrawsShaderImagesForAHost(t *testing.T) {
 			assert.Equal(t, tt.wantSrc, img.Src)
 			img.Src = nil
 			assert.Equal(t, tt.want, img)
+		})
+	}
+}
+
+func TestComponentDrawsShaderImagesForAHostWithoutMergingAgain(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const uri = "file://$RUNE_DATADIR/missing.kage"
+	inside := imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformInsideColor: term.ColorNavy}}
+	slot := &imageuri.Answers{Canvas: image.Pt(2, 1), Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 9}}
+	tests := []struct {
+		name string
+		// context is set when the context of each frame carries answers,
+		// the same merged anew, and with when each cell is drawn with
+		// the answers of its slot.
+		context, with bool
+		want          map[string]any
+	}{
+		{name: "in the context of each frame"},
+		{name: "through the same answers each frame", context: true, want: map[string]any(inside.Uniforms)},
+		{name: "with the answers of its slot", with: true, want: map[string]any(slot.Uniforms)},
+		{
+			name: "with the answers of its slot through those of each frame", context: true, with: true,
+			want: map[string]any{gshader.UniformInsideColor: term.ColorNavy, gshader.UniformOutsideSides: 9},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := imageuri.New(uri, time.Hour, storagestub.NewInMemoryService(), term.NopInterrupter(), shaderStyle)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Close()) })
+			c.Resize(1, 1)
+			var frames [16]context.Context
+			for i := range frames {
+				frames[i] = term.ContextWithShaderImages(term.ContextWithCellPixelSize(context.Background(), 8, 16))
+				if tt.context {
+					frames[i] = imageuri.ContextWithAnswers(frames[i], inside)
+				}
+			}
+			// A side of a frame draws its image over each of its cells.
+			const cells = 8
+			w := &gshadertest.Writer{}
+			frame := 0
+			draw := func() {
+				w.Ctx = frames[frame%len(frames)]
+				frame++
+				w.Images = w.Images[:0]
+				for range cells {
+					if tt.with {
+						c.DrawWith(w, slot)
+					} else {
+						c.Draw(w)
+					}
+				}
+			}
+			draw()
+			require.Len(t, w.Images, cells)
+			for _, img := range w.Images {
+				assert.Equal(t, tt.want, img.Src.(*term.ShaderImage).Uniforms)
+			}
+			// Each cell names its shader to the host, and no more.
+			assert.LessOrEqual(t, testing.AllocsPerRun(len(frames)-2, draw), float64(cells))
 		})
 	}
 }

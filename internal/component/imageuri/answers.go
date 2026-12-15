@@ -54,22 +54,74 @@ type answersKey struct{}
 // each of a's Uniforms in place of theirs. The Backdrop of either is
 // kept. a.Uniforms may be modified once it returns.
 func ContextWithAnswers(ctx context.Context, a Answers) context.Context {
+	return context.WithValue(ctx, answersKey{}, mergeAnswers(answersFromContext(ctx), a))
+}
+
+// mergeAnswers returns a merged over base, which is nil for none, as
+// ContextWithAnswers merges it over the answers of a context. It shares
+// no map with either.
+func mergeAnswers(base *Answers, a Answers) *Answers {
 	merged := &Answers{Canvas: a.Canvas, Backdrop: a.Backdrop}
-	parent := answersFromContext(ctx)
-	if parent != nil {
+	if base != nil {
 		if !validCanvas(merged.Canvas) {
-			merged.Canvas = parent.Canvas
+			merged.Canvas = base.Canvas
 		}
-		merged.Backdrop = merged.Backdrop || parent.Backdrop
+		merged.Backdrop = merged.Backdrop || base.Backdrop
 	}
-	if parent != nil && len(parent.Uniforms) > 0 || len(a.Uniforms) > 0 {
+	if base != nil && len(base.Uniforms) > 0 || len(a.Uniforms) > 0 {
 		merged.Uniforms = make(gshader.Uniforms, len(a.Uniforms))
-		if parent != nil {
-			maps.Copy(merged.Uniforms, parent.Uniforms)
+		if base != nil {
+			maps.Copy(merged.Uniforms, base.Uniforms)
 		}
 		maps.Copy(merged.Uniforms, a.Uniforms)
 	}
-	return context.WithValue(ctx, answersKey{}, merged)
+	return merged
+}
+
+// sameAnswers reports whether a and b give the same answers, nil giving
+// none.
+func sameAnswers(a, b *Answers) bool {
+	if a == b {
+		return true
+	}
+	var none Answers
+	if a == nil {
+		a = &none
+	}
+	if b == nil {
+		b = &none
+	}
+	return a.Canvas == b.Canvas && a.Backdrop == b.Backdrop && a.Uniforms.Equal(b.Uniforms)
+}
+
+// Answerer gives Answers to the shader images drawn in the contexts it
+// derives, as ContextWithAnswers does, for a parent that draws every
+// frame in a context of its own: Context returns the context it derived
+// last for the same parent, and keeps the answers it merged for the next
+// parent that carries the same, so that a frame allocates its context
+// alone. Answers must not be modified once Context has been called.
+type Answerer struct {
+	Answers Answers
+
+	parent, ctx context.Context
+	// merged are Answers over base, those of the parent they were merged
+	// for.
+	base, merged *Answers
+}
+
+// Context returns parent carrying a's Answers merged over those it
+// carries already.
+func (a *Answerer) Context(parent context.Context) context.Context {
+	if a.ctx != nil && parent == a.parent {
+		return a.ctx
+	}
+	base := answersFromContext(parent)
+	if a.merged == nil || !sameAnswers(base, a.base) {
+		a.merged = mergeAnswers(base, a.Answers)
+	}
+	a.base = base
+	a.parent, a.ctx = parent, context.WithValue(parent, answersKey{}, a.merged)
+	return a.ctx
 }
 
 // ContextWithOnlyAnswers returns ctx carrying a in place of the answers ctx

@@ -2775,6 +2775,60 @@ func TestWindowBarTitleDraw(t *testing.T) {
 └──────────────────┘`,
 		},
 		{
+			name: "a title that fills the bar keeps both its spaces",
+			open: func(wm *WindowManager) {
+				wm.FloatingWindow(newFloating(), FloatingConfig{
+					Offset: term.Coordinates{X: 1, Y: 1},
+					Title:  "abcdef",
+				})
+			},
+			expected: `
+┌──────────────────┐
+│█●█ abcdef █CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+│└──────────┘CCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+└──────────────────┘`,
+		},
+		{
+			name: "a title a cell too long loses the space after it",
+			open: func(wm *WindowManager) {
+				wm.FloatingWindow(newFloating(), FloatingConfig{
+					Offset: term.Coordinates{X: 1, Y: 1},
+					Title:  "abcdefg",
+				})
+			},
+			expected: `
+┌──────────────────┐
+│█●█ abcdefg█CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+│└──────────┘CCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+└──────────────────┘`,
+		},
+		{
+			name: "a title is measured in runes",
+			open: func(wm *WindowManager) {
+				wm.FloatingWindow(newFloating(), FloatingConfig{
+					Offset: term.Coordinates{X: 1, Y: 1},
+					Title:  "héllo",
+				})
+			},
+			expected: `
+┌──────────────────┐
+│█●█ héllo ██CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+│└──────────┘CCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+└──────────────────┘`,
+		},
+		{
 			name: "NoBar windows draw no title",
 			open: func(wm *WindowManager) {
 				wm.FloatingWindow(newFloating(), FloatingConfig{
@@ -4871,6 +4925,220 @@ func TestWindowManagerWindowBarInsides(t *testing.T) {
 			assert.Equal(t, tt.bg, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
 		})
 	}
+}
+
+// barScene is a window manager of two tiles under three floating windows
+// with titles, whose bars have ends corner cells wide that reach outset
+// past them, or runes when corner is 0. The bars are drawn with shaders
+// when shader, and the frames too when frames, their corners as wide as
+// the bars' ends, and with pictures otherwise.
+type barScene struct {
+	name   string
+	corner int
+	outset WindowBarOutset
+	shader bool
+	frames bool
+	// allocs is how many allocations a frame of it takes at most.
+	allocs float64
+}
+
+// A frame of a scene with shaders derives a context for each window
+// style whose images ask for one: the floating windows' for their bars,
+// and the tiles' for their frames, along with the one that tells their
+// content of the backdrop.
+var barScenes = []barScene{
+	{name: "runes"},
+	{name: "pictures of one cell", corner: 1},
+	{name: "pictures of two cells", corner: 2},
+	{name: "pictures of three cells", corner: 3},
+	{name: "pictures with outsets", corner: 2, outset: WindowBarOutset{Top: 1, Bottom: 1, Sides: 1, Inward: 1}},
+	{name: "shaders of two cells", corner: 2, shader: true, allocs: 1},
+	{name: "shaders of two cells in shader frames", corner: 2, shader: true, frames: true, allocs: 3},
+}
+
+// draw returns a function that draws a frame of the scene on a screen,
+// each in a context of its own, as a GUI draws its frames.
+func (sc barScene) draw(tb testing.TB) func() {
+	const left, middle, right = "file:///left.png", "file:///middle.png", "file:///right.png"
+	var bar WindowBarGraphics
+	var assets map[string]imageuri.Asset
+	if sc.corner > 0 {
+		o := sc.outset
+		l := make([][4]string, 0, o.Sides+sc.corner+o.Inward)
+		for range o.Sides {
+			l = append(l, barClear)
+		}
+		l = append(l, barCross)
+		for range sc.corner - 1 + o.Inward {
+			l = append(l, barLine)
+		}
+		r := make([][4]string, len(l))
+		for i, c := range l {
+			if c == barCross {
+				c = barMirrored
+			}
+			r[len(l)-1-i] = c
+		}
+		bar = WindowBarGraphics{Left: left, Horizontal: middle, Right: right, CornerWidth: sc.corner, Outset: o}
+		assets = map[string]imageuri.Asset{
+			left: barPicture(o.Top, o.Bottom, l...), middle: barPicture(0, 0, barLine),
+			right: barPicture(o.Top, o.Bottom, r...),
+		}
+	}
+	shader := imageuri.Asset{Program: shaderProgram("var InsideColor vec4")}
+	if sc.shader {
+		assets = map[string]imageuri.Asset{left: shader, middle: shader, right: shader}
+	}
+	frame, assets := barFrame(assets)
+	if sc.frames {
+		assets[barFrameCorner], assets[barFrameSide], assets[barFrameEdge] = shader, shader, shader
+		frame.CornerWidth = sc.corner
+	}
+	cfg := testWindowManagerConfig()
+	cfg.WindowBar = true
+	cfg.Background = WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+	cfg.FrameCharSet.Graphics = frame
+	cfg.WindowBarCharSet.Graphics = bar
+	cfg.FrameGraphicsImages = imageuritest.NewAssetCache(assets)
+	cfg.Interrupter = term.NopInterrupter()
+	wm, tile := NewWindowManager(&stripedContent{}, cfg)
+	tb.Cleanup(func() { assert.NoError(tb, wm.Close()) })
+	wm.SplitVertical(tile, &stripedContent{})
+	const width, height = 160, 48
+	wm.Resize(width, height)
+	for i := range 3 {
+		wm.FloatingWindow(
+			component.StaticFloating(&stripedContent{}, 60, 16),
+			FloatingConfig{Offset: term.Coordinates{X: 10 + 30*i, Y: 4 + 8*i}, Title: "a floating window"},
+		)
+	}
+
+	dev := &gshadertest.Device{}
+	s := newImageScreen(width, height)
+	var ctxs [64]context.Context
+	for i := range ctxs {
+		ctxs[i] = dev.Context(context.Background())
+	}
+	w := &contextWriter{Writer: s}
+	frames := 0
+	return func() {
+		s.images, s.drawnAt, dev.Calls = s.images[:0], s.drawnAt[:0], dev.Calls[:0]
+		w.ctx = ctxs[frames%len(ctxs)]
+		frames++
+		wm.Draw(w)
+	}
+}
+
+func TestWindowManagerDrawAllocations(t *testing.T) {
+	for _, sc := range barScenes {
+		t.Run(sc.name, func(t *testing.T) {
+			draw := sc.draw(t)
+			// The first frames load the images and render the shaders.
+			draw()
+			draw()
+			assert.LessOrEqual(t, testing.AllocsPerRun(20, draw), sc.allocs)
+		})
+	}
+}
+
+func BenchmarkWindowManagerDrawWindowBar(b *testing.B) {
+	for _, sc := range barScenes {
+		b.Run(sc.name, func(b *testing.B) {
+			draw := sc.draw(b)
+			b.ReportAllocs()
+			for b.Loop() {
+				draw()
+			}
+		})
+	}
+}
+
+func TestWindowContexts(t *testing.T) {
+	type frame struct{}
+	parents := make([]context.Context, 4*maxWindowContexts)
+	for i := range parents {
+		parents[i] = context.WithValue(context.Background(), frame{}, i)
+	}
+	inside := func(c any) gshader.Uniforms { return gshader.Uniforms{gshader.UniformInsideColor: c} }
+	tests := []struct {
+		name     string
+		style    contextStyle
+		answers  imageuri.Answers
+		backdrop bool
+		// allocs is how many allocations the context of a frame takes.
+		allocs float64
+	}{
+		{
+			name:    "a window that paints nothing inside the lines of its border",
+			answers: imageuri.Answers{Uniforms: inside([4]float32{})},
+			allocs:  1,
+		},
+		{
+			name:    "a window that paints its colour inside them",
+			style:   contextStyle{insides: true, inside: term.ColorNavy},
+			answers: imageuri.Answers{Uniforms: inside(term.ColorNavy)},
+			allocs:  1,
+		},
+		{
+			name:     "a window with a backdrop",
+			style:    contextStyle{backdrop: true, insides: true, inside: term.ColorNavy},
+			answers:  imageuri.Answers{Uniforms: inside(term.ColorNavy)},
+			backdrop: true,
+			allocs:   2,
+		},
+		{
+			name:     "a window whose content drew a picture under its border",
+			style:    contextStyle{backdrop: true, drawn: true},
+			answers:  imageuri.Answers{Uniforms: inside([4]float32{}), Backdrop: true},
+			backdrop: true,
+			allocs:   2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var c windowContexts
+			ctx := c.context(parents[0], tt.style)
+			assert.Equal(t, tt.answers, imageuri.AnswersFromContext(ctx))
+			assert.Equal(t, tt.backdrop, cell.FrameBackdropFromContext(ctx))
+			assert.Equal(t, 0, ctx.Value(frame{}))
+
+			// The windows of a frame are drawn in two contexts, of
+			// those that hold the focus style and those that do not.
+			other := c.context(parents[1], tt.style)
+			assert.Equal(t, 1, other.Value(frame{}))
+			same := true
+			assert.Zero(t, testing.AllocsPerRun(10, func() {
+				same = same && c.context(parents[0], tt.style) == ctx && c.context(parents[1], tt.style) == other
+			}))
+			assert.True(t, same, "a parent and a style keep their context")
+
+			unlike := c.context(parents[0], contextStyle{insides: true, inside: term.ColorTeal})
+			assert.Equal(t, imageuri.Answers{Uniforms: inside(term.ColorTeal)}, imageuri.AnswersFromContext(unlike))
+			assert.Equal(t, tt.answers, imageuri.AnswersFromContext(c.context(parents[0], tt.style)))
+
+			next := 2
+			assert.LessOrEqual(t, testing.AllocsPerRun(len(parents)-next-1, func() {
+				c.context(parents[next], tt.style)
+				next++
+			}), tt.allocs)
+			assert.Len(t, c.ctxs, maxWindowContexts)
+			last := c.context(parents[len(parents)-1], tt.style)
+			assert.Equal(t, tt.answers, imageuri.AnswersFromContext(last))
+			assert.Equal(t, len(parents)-1, last.Value(frame{}))
+		})
+	}
+}
+
+func TestWindowContextsKeepsFewStyles(t *testing.T) {
+	var c windowContexts
+	for i := range 4 * maxWindowContexts {
+		s := contextStyle{insides: true, inside: term.NewRGBColor(int32(i), 0, 0)}
+		ctx := c.context(context.Background(), s)
+		assert.Equal(t, imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformInsideColor: s.inside}},
+			imageuri.AnswersFromContext(ctx))
+	}
+	assert.LessOrEqual(t, len(c.styles), maxWindowContexts)
+	assert.LessOrEqual(t, len(c.ctxs), maxWindowContexts)
 }
 
 // statusRowContent draws B in every row but the last, which the renderer

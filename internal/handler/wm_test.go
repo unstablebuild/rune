@@ -924,7 +924,7 @@ func TestWindowManagerDimmedWriter(t *testing.T) {
 	t.Run("dim uses brightness dimming", func(t *testing.T) {
 		wm := &WindowManager{config: WindowManagerConfig{BW: false}}
 		rec := &recordingWMWriter{}
-		wm.dimmedWriter(rec).SetCell(term.Coordinates{}, term.NewCell('x', 0,
+		wm.dimmedWriter(context.Background(), rec).SetCell(term.Coordinates{}, term.NewCell('x', 0,
 			term.Attributes{Fg: red}))
 		assert.Equal(t, red, rec.cell.Fg)
 		assert.NotZero(t, rec.cell.Attrs&term.AttrDim)
@@ -933,7 +933,7 @@ func TestWindowManagerDimmedWriter(t *testing.T) {
 	t.Run("bw grayscales colors", func(t *testing.T) {
 		wm := &WindowManager{config: WindowManagerConfig{BW: true}}
 		rec := &recordingWMWriter{}
-		wm.dimmedWriter(rec).SetCell(term.Coordinates{}, term.NewCell('x', 0,
+		wm.dimmedWriter(context.Background(), rec).SetCell(term.Coordinates{}, term.NewCell('x', 0,
 			term.Attributes{Fg: red}))
 		r, g, b := rec.cell.Fg.RGB()
 		assert.Equal(t, r, g)
@@ -948,12 +948,134 @@ func TestWindowManagerDimmedWriter(t *testing.T) {
 			defAttr: term.Attributes{Fg: tan},
 		}
 		rec := &recordingWMWriter{}
-		wm.dimmedWriter(rec).SetCell(term.Coordinates{}, term.NewCell('x', 0,
+		wm.dimmedWriter(context.Background(), rec).SetCell(term.Coordinates{}, term.NewCell('x', 0,
 			term.Attributes{Fg: term.ColorDefault}))
 		tr, tg, tb := tan.RGB()
 		lum := int32(math.Round(0.299*float64(tr) + 0.587*float64(tg) + 0.114*float64(tb)))
 		assert.Equal(t, term.NewRGBColor(lum, lum, lum), rec.cell.Fg)
 	})
+
+	t.Run("follows the writer, the context and the config as they change", func(t *testing.T) {
+		type frame struct{}
+		ctx := context.WithValue(context.Background(), frame{}, 1)
+		tan := term.NewRGBColor(210, 180, 140)
+		cell := term.NewCell('x', 0, term.Attributes{Fg: term.ColorDefault})
+		wm := &WindowManager{}
+		rec := &recordingWMWriter{}
+		wm.dimmedWriter(context.Background(), rec).SetCell(term.Coordinates{}, cell)
+		assert.NotZero(t, rec.cell.Attrs&term.AttrDim)
+
+		other := &recordingWMWriter{}
+		w := wm.dimmedWriter(ctx, other)
+		w.SetCell(term.Coordinates{}, term.NewCell('y', 0, term.Attributes{}))
+		assert.Equal(t, 'x', rec.cell.Ch)
+		assert.Equal(t, 'y', other.cell.Ch)
+		assert.Equal(t, 1, w.Context().Value(frame{}))
+
+		wm.config.BW = true
+		wm.dimmedWriter(ctx, rec).SetCell(term.Coordinates{}, cell)
+		assert.Zero(t, rec.cell.Attrs&term.AttrDim)
+		assert.Equal(t, term.ColorDefault, rec.cell.Fg)
+
+		wm.defAttr = term.Attributes{Fg: tan}
+		wm.dimmedWriter(ctx, rec).SetCell(term.Coordinates{}, cell)
+		tr, tg, tb := tan.RGB()
+		lum := int32(math.Round(0.299*float64(tr) + 0.587*float64(tg) + 0.114*float64(tb)))
+		assert.Equal(t, term.NewRGBColor(lum, lum, lum), rec.cell.Fg)
+
+		wm.config.BW = false
+		wm.dimmedWriter(ctx, rec).SetCell(term.Coordinates{}, cell)
+		assert.NotZero(t, rec.cell.Attrs&term.AttrDim)
+		assert.Equal(t, term.ColorDefault, rec.cell.Fg)
+	})
+}
+
+// contextReader is a handler that asks its writer for the context, as
+// content that draws by what the context tells does.
+type contextReader struct {
+	*handler.TestHandler
+	asks bool
+}
+
+func (h contextReader) Draw(w term.Writer) {
+	h.TestHandler.Draw(w)
+	if h.asks {
+		w.Context()
+	}
+}
+
+// frameWriter is a Writer drawn on in ctx.
+type frameWriter struct {
+	term.Writer
+	ctx context.Context
+}
+
+func (w *frameWriter) Context() context.Context { return w.ctx }
+
+func TestWindowManagerDrawAllocations(t *testing.T) {
+	// A frame draws in a context of its own, which the two contexts
+	// that tell of the focus style are derived from. Content that asks
+	// for its context has one derived from each for the windows drawn
+	// as its own is: one for the window that holds the focus style, and
+	// one for the others, whether its background is its own or theirs.
+	tests := []struct {
+		name                 string
+		dim, bw, asks, alike bool
+		allocs               float64
+	}{
+		{name: "plain", allocs: 2},
+		{name: "dimmed", dim: true, allocs: 2},
+		{name: "black and white", dim: true, bw: true, allocs: 2},
+		{name: "content that asks for its context", dim: true, asks: true, allocs: 4},
+		{name: "content that asks for it in windows drawn alike", asks: true, alike: true, allocs: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultWindowManagerConfig()
+			cfg.Dim, cfg.BW = tt.dim, tt.bw
+			cfg.Background = component.WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+			if !tt.alike {
+				cfg.FocusBackground = &component.WindowBackground{Attr: term.Attributes{Bg: term.ColorWhite}}
+			}
+			content := func() contextReader {
+				return contextReader{TestHandler: handler.NewTestHandler(), asks: tt.asks}
+			}
+			const width, height = 80, 24
+			wm := NewWindowManager(content(), cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(width, height)
+			// Enough tiles in a row that walking them is not free, the
+			// focus on one in the middle so that the windows before and
+			// after it share a context.
+			var middle Window
+			for range 5 {
+				win, ok := wm.SplitVertical(wm.Focus(), content())
+				require.True(t, ok)
+				middle = win
+			}
+			for i := range 2 {
+				wm.FloatingWindow(handler.StaticFloating(content(), 20, 6), component.FloatingConfig{
+					Offset: term.Coordinates{X: 4 + 30*i, Y: 2 + 4*i}, Title: "a floating window",
+				})
+			}
+			wm.SetFocus(middle)
+
+			type frame struct{}
+			var ctxs [64]context.Context
+			for i := range ctxs {
+				ctxs[i] = context.WithValue(context.Background(), frame{}, i)
+			}
+			w := &frameWriter{Writer: term.NewStringWriter(width, height)}
+			frames := 0
+			draw := func() {
+				w.ctx = ctxs[frames%len(ctxs)]
+				frames++
+				wm.Draw(w)
+			}
+			draw()
+			assert.LessOrEqual(t, testing.AllocsPerRun(20, draw), tt.allocs)
+		})
+	}
 }
 
 // overflowHandler fills its window with its letter and draws img, or a

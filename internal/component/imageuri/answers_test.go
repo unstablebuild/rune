@@ -111,3 +111,65 @@ func TestContextWithOnlyAnswers(t *testing.T) {
 		})
 	}
 }
+
+func TestAnswerer(t *testing.T) {
+	navy, teal := term.ColorNavy, term.ColorTeal
+	sides := imageuri.Answers{Canvas: image.Pt(2, 1), Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: 4}}
+	inside := func(c term.Color) *imageuri.Answers {
+		return &imageuri.Answers{Backdrop: true, Uniforms: gshader.Uniforms{gshader.UniformInsideColor: c}}
+	}
+	type key struct{}
+	// frame returns the context of another frame, which carries outer
+	// unless it is nil.
+	frame := func(outer *imageuri.Answers) context.Context {
+		ctx := context.WithValue(context.Background(), key{}, new(int))
+		if outer != nil {
+			ctx = imageuri.ContextWithAnswers(ctx, *outer)
+		}
+		return ctx
+	}
+	tests := []struct {
+		name string
+		// frames are the answers the context of each frame carries, in
+		// the order contexts are derived from them, nil for none.
+		frames []*imageuri.Answers
+	}{
+		{name: "frames that carry no answers", frames: []*imageuri.Answers{nil, nil}},
+		{name: "frames that carry the same", frames: []*imageuri.Answers{inside(navy), inside(navy)}},
+		{name: "a frame that carries others", frames: []*imageuri.Answers{inside(navy), inside(teal)}},
+		{name: "a frame that carries none after one that did", frames: []*imageuri.Answers{inside(navy), nil}},
+		{name: "a frame that carries some after one that did not", frames: []*imageuri.Answers{nil, inside(navy)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := imageuri.Answerer{Answers: sides}
+			for i, outer := range tt.frames {
+				parent := frame(outer)
+				ctx := a.Context(parent)
+				assert.Equal(t, imageuri.AnswersFromContext(imageuri.ContextWithAnswers(parent, sides)),
+					imageuri.AnswersFromContext(ctx), "frame %d", i)
+				assert.Same(t, parent.Value(key{}), ctx.Value(key{}), "frame %d keeps what its context carries", i)
+				assert.True(t, ctx == a.Context(parent), "the same context for frame %d again", i)
+				assert.Zero(t, testing.AllocsPerRun(5, func() { a.Context(parent) }), "frame %d again", i)
+			}
+
+			// The answers stay merged for the frames that carry the same.
+			var frames [8]context.Context
+			for i := range frames {
+				frames[i] = frame(tt.frames[len(tt.frames)-1])
+			}
+			next := 0
+			assert.LessOrEqual(t, testing.AllocsPerRun(len(frames)-1, func() {
+				a.Context(frames[next])
+				next++
+			}), 1.0, "the context alone")
+		})
+	}
+}
+
+func TestAnswererWithoutAnswers(t *testing.T) {
+	var a imageuri.Answerer
+	ctx := imageuri.ContextWithAnswers(context.Background(), imageuri.Answers{Canvas: image.Pt(2, 2)})
+	assert.Equal(t, imageuri.Answers{Canvas: image.Pt(2, 2)}, imageuri.AnswersFromContext(a.Context(ctx)))
+	assert.Equal(t, imageuri.Answers{}, imageuri.AnswersFromContext(a.Context(context.Background())))
+}

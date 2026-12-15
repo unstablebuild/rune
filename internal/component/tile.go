@@ -54,6 +54,10 @@ type TileNode struct {
 	// background is the window's own background, nil for the
 	// manager's.
 	background *WindowBackground
+	// writer is the node's area of the writer its parent is drawn on,
+	// kept because it escapes to the content, which would allocate one
+	// for every tile drawn.
+	writer component.VirtualWriter
 }
 
 // TileLayout is a serializable representation of a TileTree's structure.
@@ -274,11 +278,11 @@ func (t *TileNode) drawTile(node *TileNode, w term.Writer) bool {
 	for _, ti := range t.children {
 		// call drawTile and use Virtual's position, width, height
 		// to emulate Virtual.Draw via VirtualWriter
-		vwriter := component.VirtualWriter{
+		ti.C.writer = component.VirtualWriter{
 			Writer: w, Offset: ti.Position(),
 			Height: ti.Height(), Width: ti.Width(),
 		}
-		if ok := ti.C.drawTile(node, &vwriter); ok {
+		if ok := ti.C.drawTile(node, &ti.C.writer); ok {
 			return true
 		}
 	}

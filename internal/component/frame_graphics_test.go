@@ -1780,6 +1780,49 @@ func TestFrameGraphicsDrawsShaders(t *testing.T) {
 		assert.Equal(t, bare.String(), s.String())
 	})
 
+	t.Run("a host is named the shader of each cell with its slot's canvas and sides", func(t *testing.T) {
+		g, f := newFrame(t)
+		s := newImageScreen(6, 5)
+		f.Draw(s)
+		ctx := term.ContextWithShaderImages(term.ContextWithCellPixelSize(context.Background(), 2, 2))
+		g.Draw(contextWriter{Writer: s, ctx: ctx}, f, 6, 5)
+
+		// Each cell shows the sides its slot faces and how many cells
+		// wide the canvas of its shader is.
+		grid := make([][]string, 5)
+		for y := range grid {
+			grid[y] = strings.Fields(strings.Repeat("... ", 6))
+		}
+		for _, img := range s.images {
+			src, ok := img.Src.(*term.ShaderImage)
+			require.True(t, ok, "the image at %v names a shader", img.Pos)
+			sides := Sides(src.Uniforms[gshader.UniformOutsideSides].(int))
+			code := []byte("--")
+			for _, faced := range []struct {
+				side Sides
+				at   int
+				ch   byte
+			}{{SideTop, 0, 'T'}, {SideBottom, 0, 'B'}, {SideLeft, 1, 'L'}, {SideRight, 1, 'R'}} {
+				if sides&faced.side != 0 {
+					code[faced.at] = faced.ch
+				}
+			}
+			assert.Equal(t, src.Canvas.X, src.Canvas.Y, "the canvas of the image at %v", img.Pos)
+			grid[img.Pos.Y][img.Pos.X] = fmt.Sprintf("%s%d", code, src.Canvas.X)
+		}
+		var b strings.Builder
+		for _, row := range grid {
+			b.WriteByte('\n')
+			b.WriteString(strings.Join(row, " "))
+		}
+		assert.Equal(t, `
+TL2 TL2 T-1 T-1 TR2 TR2
+TL2 ... ... ... ... TR2
+-L1 ... ... ... ... -R1
+BL2 ... ... ... ... BR2
+BL2 BL2 B-1 B-1 BR2 BR2`, b.String())
+	})
+
 	t.Run("every surface renders it over the cells it gives it, and reloads", func(t *testing.T) {
 		const width, height = 6, 7
 		cell := term.NewCell('c', 1, term.Attributes{Fg: term.ColorBlue})
@@ -1890,4 +1933,92 @@ func TestFrameGraphicsDrawsShaders(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestFrameGraphicsDrawAllocations(t *testing.T) {
+	const corner, edge = "file:///corner", "file:///edge"
+	const width, height = 8, 7
+	cell := term.NewCell('c', 1, term.Attributes{Fg: term.ColorBlue})
+	separator := SeparatorCharSet{Graphics: SeparatorGraphics{
+		Left: corner, Horizontal: edge, Right: corner,
+		Outset: SeparatorOutset{Top: 1, Bottom: 1, Inward: 1},
+	}}
+	// The slices of a background that show no image, kept as a window
+	// manager keeps them.
+	var bare []image.Rectangle
+	surfaces := []struct {
+		name string
+		draw func(g *FrameGraphics, f *component.Frame, w term.Writer)
+	}{
+		{"a frame", func(g *FrameGraphics, f *component.Frame, w term.Writer) {
+			g.Draw(w, f, width, height)
+		}},
+		{"a frame over what is under it", func(g *FrameGraphics, f *component.Frame, w term.Writer) {
+			g.DrawOver(w, f, width, height)
+		}},
+		{"a border", func(g *FrameGraphics, f *component.Frame, w term.Writer) {
+			g.drawBorder(w, f, width, height, false)
+		}},
+		{"a scroll bar", func(g *FrameGraphics, f *component.Frame, w term.Writer) {
+			g.DrawScrollBar(w, f, width, height, 1)
+		}},
+		{"a separator", func(g *FrameGraphics, f *component.Frame, w term.Writer) {
+			g.DrawSeparator(w, f, separator, width, height, 3)
+		}},
+		{"a cell", func(g *FrameGraphics, _ *component.Frame, w term.Writer) {
+			g.DrawCell(w, edge, term.Coordinates{X: 1, Y: 1}, cell)
+		}},
+		{"a line", func(g *FrameGraphics, _ *component.Frame, w term.Writer) {
+			g.DrawLine(w, LineGraphics{Middle: edge}, term.Coordinates{Y: 4}, width, false, cell, term.ImageLayerBelowText)
+		}},
+		{"a background", func(g *FrameGraphics, _ *component.Frame, w term.Writer) {
+			bare = g.DrawBackground(w, BackgroundGraphics{Center: edge, Fit: term.ImageFitTile}, image.Rect(0, 0, 5, 4), bare[:0])
+		}},
+	}
+	assets := []struct {
+		name  string
+		asset imageuri.Asset
+	}{
+		{"pictures", imageuri.Asset{Image: spritePixels("....\n####\n....\n....")}},
+		{"shaders", imageuri.Asset{Program: shaderProgram("var OutsideSides int")}},
+	}
+	for _, a := range assets {
+		for _, sf := range surfaces {
+			t.Run(sf.name+" of "+a.name, func(t *testing.T) {
+				g := NewFrameGraphics(imageuritest.NewAssetCache(map[string]imageuri.Asset{
+					corner: a.asset, edge: a.asset,
+				}), term.NopInterrupter())
+				t.Cleanup(func() { assert.NoError(t, g.Close()) })
+				f := component.NewFrame(scrollingContent{TestComponent: &component.TestComponent{Ch: 'x'}})
+				f.Graphics = component.FrameCharSetGraphics{
+					TopLeft: corner, TopRight: corner, BottomLeft: corner, BottomRight: corner,
+					HorizontalTop: edge, HorizontalBottom: edge, VerticalLeft: edge, VerticalRight: edge,
+					CornerWidth: 2, CornerHeight: 2,
+				}
+				f.ScrollBarCharSet.Graphics.Middle = edge
+				f.Resize(width, height)
+
+				// Each frame is drawn in a context of its own, as a GUI's.
+				dev := &gshadertest.Device{}
+				var ctxs [64]context.Context
+				for i := range ctxs {
+					ctxs[i] = dev.Context(context.Background())
+				}
+				s := newImageScreen(width, height)
+				w := &contextWriter{Writer: s}
+				frames := 0
+				draw := func() {
+					s.images, s.drawnAt, dev.Calls = s.images[:0], s.drawnAt[:0], dev.Calls[:0]
+					w.ctx = ctxs[frames%len(ctxs)]
+					frames++
+					sf.draw(g, f, w)
+				}
+				// The first frames load the images and render the shaders.
+				draw()
+				draw()
+				require.NotEmpty(t, s.images)
+				assert.Zero(t, testing.AllocsPerRun(20, draw))
+			})
+		}
+	}
 }
