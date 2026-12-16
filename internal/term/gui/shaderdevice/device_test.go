@@ -66,15 +66,23 @@ var (
 	gen     = gshader.MustProgram("generator.kage", []byte(generatorSrc))
 	blend   = gshader.MustProgram("blend.kage", []byte(blendSrc))
 	tintRed = gshader.Uniforms{"Tint": term.ColorRed, "Progress": float32(1)}
+	// drawTime is when the draws of frame end.
+	drawTime = time.Unix(100, 0)
 )
 
 // frame runs fn between a Begin and End of d, in a benchdraw frame.
 func frame(t testing.TB, d *Device, px cell.PixelSize, theme Theme, fn func()) {
 	t.Helper()
+	frameAt(t, d, px, theme, drawTime, fn)
+}
+
+// frameAt is frame for a draw that ends at now.
+func frameAt(t testing.TB, d *Device, px cell.PixelSize, theme Theme, now time.Time, fn func()) {
+	t.Helper()
 	benchdraw.BeginFrame(t)
 	defer benchdraw.EndFrame(t)
 	d.Begin(px, theme)
-	defer d.End()
+	defer d.End(now)
 	fn()
 }
 
@@ -178,10 +186,39 @@ func TestDeviceEndFreesWhatADrawDidNotUse(t *testing.T) {
 	assert.False(t, ok, "a freed rendering has no texture")
 	assert.Equal(t, color.RGBA{}, droppedFrame.Src.At(0, 0), "and reads as transparent")
 
-	frame(t, d, px, black, func() {})
+	frameAt(t, d, px, black, drawTime.Add(scratchIdle), func() {})
 	assert.Empty(t, d.targets)
 	assert.Empty(t, d.programs)
-	assert.Empty(t, d.scratch, "unused scratch textures are freed")
+	assert.Empty(t, d.scratch, "idle scratch textures are freed")
+}
+
+func TestDeviceKeepsScratchTexturesBetweenRenders(t *testing.T) {
+	tree := func(tint term.Color) gshader.Node {
+		return gshader.Run(blend, nil,
+			gshader.Run(gen, gshader.Uniforms{"Tint": tint, "Progress": float32(1)}), gshader.Source())
+	}
+	const frameEvery = 30 * time.Millisecond
+	steps := []struct {
+		name        string
+		at          time.Duration
+		tint        term.Color
+		wantAllocs  int
+		wantScratch int
+	}{
+		{name: "a render allocates one per input", tint: term.ColorRed, wantAllocs: 2, wantScratch: 2},
+		{name: "a draw that reuses the rendering keeps them", at: frameEvery, tint: term.ColorRed, wantAllocs: 2, wantScratch: 2},
+		{name: "for the next render", at: 2 * frameEvery, tint: term.ColorBlue, wantAllocs: 2, wantScratch: 2},
+		{name: "and while they are not idle", at: 2*frameEvery + scratchIdle - 1, tint: term.ColorBlue, wantAllocs: 2, wantScratch: 2},
+		{name: "idle ones are freed", at: 2*frameEvery + scratchIdle, tint: term.ColorBlue, wantAllocs: 2},
+		{name: "and allocated again", at: 2 * scratchIdle, tint: term.ColorGreen, wantAllocs: 4, wantScratch: 2},
+	}
+	d := newDevice(t)
+	key := term.NewImageID()
+	for _, s := range steps {
+		frameAt(t, d, px, black, drawTime.Add(s.at), func() { render(t, d, key, area, tree(s.tint)) })
+		assert.Equal(t, s.wantAllocs, d.stats.allocs, "%s: allocs", s.name)
+		assert.Len(t, d.scratch[image.Pt(80, 80)], s.wantScratch, "%s: scratch", s.name)
+	}
 }
 
 func TestDeviceErrors(t *testing.T) {
@@ -741,7 +778,7 @@ func (w *placements) DrawImage(img term.Image) bool {
 func TestDeviceDefaults(t *testing.T) {
 	d := newDevice(t)
 	d.Begin(px, black)
-	d.End()
+	d.End(drawTime)
 	assert.Equal(t, gshader.Defaults{
 		Resolution: [2]float32{80, 60}, CellSize: [2]float32{10, 20},
 		Background: black.Background, Foreground: black.Foreground,
@@ -751,14 +788,14 @@ func TestDeviceDefaults(t *testing.T) {
 func TestDeviceResolve(t *testing.T) {
 	d := newDevice(t)
 	d.Begin(px, black)
-	d.End()
+	d.End(drawTime)
 	assert.Equal(t, black.Background, d.resolve(term.ColorDefault))
 	assert.Equal(t, color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 0xff}, d.resolve(term.NewHexColor(0x123456)))
 
 	themed := black
 	themed.Resolve = func(term.Color) color.RGBA { return color.RGBA{G: 1} }
 	d.Begin(px, themed)
-	d.End()
+	d.End(drawTime)
 	assert.Equal(t, color.RGBA{G: 1}, d.resolve(term.ColorRed))
 }
 

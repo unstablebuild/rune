@@ -1067,7 +1067,7 @@ func (g *GUI) drawHandler(ctx context.Context) {
 	g.writer.SetContext(gshader.ContextWithDevice(frameContext(ctx, g.fontManager), g.shaders))
 	_ = g.writer.Clear(g.defaultAttr)
 	g.handler.Draw(g.writer)
-	g.shaders.End()
+	g.shaders.End(g.shaderClock())
 	g.cursor.pos, g.cursor.style, g.cursor.show = g.handler.Cursor()
 	g.hasContent = true
 	g.needsDraw = false

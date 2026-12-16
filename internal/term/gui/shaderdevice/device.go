@@ -37,6 +37,11 @@ import (
 // the graphics drivers ebiten supports all allow.
 const maxImageSize = 16384
 
+// scratchIdle is how long a scratch texture outlives the draw that last
+// evaluated into it. An animation renders in some draws only, and the
+// draws between its frames must not cost the next frame its textures.
+const scratchIdle = time.Second
+
 var errOutsideDraw = errors.New("shaderdevice: Render outside a draw")
 
 // Theme is what a Device resolves colours with. Colours are premultiplied.
@@ -87,7 +92,7 @@ type CellRenderer func(dst *ebiten.Image, cells [][]term.Cell, images []term.Ima
 
 // stats count the work a Device did, for tests.
 type stats struct {
-	compiles, renders, uploads, passes, sources int
+	compiles, renders, uploads, passes, sources, allocs int
 }
 
 type targetKey struct {
@@ -143,8 +148,10 @@ type keptCells struct {
 
 type scratchTexture struct {
 	img *ebiten.Image
-	// busy is set while acquired, and used once acquired since Begin.
+	// busy is set while acquired, and used once acquired since the last
+	// End that saw it in use, which was at lastUsed.
 	busy, used bool
+	lastUsed   time.Time
 }
 
 var _ gshader.Animator = (*Device)(nil)
@@ -177,9 +184,10 @@ func (d *Device) Begin(px cell.PixelSize, theme Theme) {
 // to the palette Theme.Resolve resolves.
 func (d *Device) Invalidate() { d.gen++ }
 
-// End ends a draw. It frees the renderings, programs and pictures that no
-// Render used since Begin.
-func (d *Device) End() {
+// End ends a draw, at now. It frees the renderings, programs and pictures
+// that no Render used since Begin, and the scratch textures that nothing
+// was evaluated into for scratchIdle.
+func (d *Device) End(now time.Time) {
 	d.active = false
 	for k, t := range d.targets {
 		if t.used {
@@ -217,7 +225,9 @@ func (d *Device) End() {
 		kept := free[:0]
 		for _, s := range free {
 			if s.used {
-				s.used = false
+				s.used, s.lastUsed = false, now
+			}
+			if now.Sub(s.lastUsed) < scratchIdle {
 				kept = append(kept, s)
 				continue
 			}
@@ -831,6 +841,7 @@ func (d *Device) acquire(size image.Point) *ebiten.Image {
 	}
 	s := &scratchTexture{img: newTexture(size), busy: true, used: true}
 	d.scratch[size] = append(free, s)
+	d.stats.allocs++
 	return s.img
 }
 
@@ -843,7 +854,7 @@ func newTexture(size image.Point) *ebiten.Image {
 }
 
 // release returns a scratch texture acquire returned, for the next acquire
-// to reuse. End frees the textures no acquire took since Begin.
+// to reuse. End frees the textures no acquire took for scratchIdle.
 func (d *Device) release(img *ebiten.Image) {
 	for _, s := range d.scratch[img.Bounds().Size()] {
 		if s.img == img {
