@@ -77,8 +77,11 @@ type imageStore struct {
 	// context is shaderParent.
 	shaders      []hostShader
 	shaderParent context.Context
-	warned       bool
-	log          func(level log.Level, msg string, args ...any)
+	// drawnURIs remembers, across draws, whether the host draws the shader
+	// of each URI placed, which takes parsing the URI to tell.
+	drawnURIs map[string]bool
+	warned    bool
+	log       func(level log.Level, msg string, args ...any)
 }
 
 type hostImage struct {
@@ -515,12 +518,33 @@ func (st *imageStore) shaderContext(
 		clear(st.shaders)
 		st.shaders = st.shaders[:0]
 	}
-	sh := hostShader{uri: uri, canvas: canvas, uniforms: uniforms, drawn: hostShaderURI(uri)}
+	sh := hostShader{uri: uri, canvas: canvas, uniforms: uniforms, drawn: st.drawsShader(uri)}
 	if sh.drawn {
 		sh.ctx = imageuri.ContextWithOnlyAnswers(parent, imageuri.Answers{Canvas: canvas, Uniforms: uniforms})
 	}
 	st.shaders = append(st.shaders, sh)
 	return sh.ctx, sh.drawn
+}
+
+// drawsShader reports hostShaderURI of uri, which it parses once for the
+// draws that place it: an extension places the same few URIs in every
+// frame, once for each canvas and set of uniforms.
+func (st *imageStore) drawsShader(uri string) bool {
+	drawn, ok := st.drawnURIs[uri]
+	if ok {
+		return drawn
+	}
+	// The extension chooses the URIs, so they are bounded as the shader
+	// images are.
+	if len(st.drawnURIs) >= maxHostShaders {
+		clear(st.drawnURIs)
+	}
+	if st.drawnURIs == nil {
+		st.drawnURIs = make(map[string]bool)
+	}
+	drawn = hostShaderURI(uri)
+	st.drawnURIs[uri] = drawn
+	return drawn
 }
 
 // hostShaderURI reports whether the host draws the shader of uri for an

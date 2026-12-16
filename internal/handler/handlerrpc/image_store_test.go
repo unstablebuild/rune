@@ -18,6 +18,7 @@ package handlerrpc
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"os"
 	"path/filepath"
@@ -556,6 +557,34 @@ func TestImageStoreDrawsEachShaderImageWithItsUniforms(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestImageStoreParsesAShaderURIOnce(t *testing.T) {
+	const uri = "file://$RUNE_DATADIR/lib/frame.kage"
+	type drawKey struct{}
+	const draws = 10
+	// AllocsPerRun runs once more, to warm up: that draw parses the URI.
+	parents := make([]context.Context, draws+1)
+	for i := range parents {
+		parents[i] = context.WithValue(context.Background(), drawKey{}, i)
+	}
+	st := &imageStore{enabled: true, log: func(log.Level, string, ...any) {}}
+	draw := 0
+	allocs := testing.AllocsPerRun(draws, func() {
+		_, drawn := st.shaderContext(parents[draw], uri, image.Pt(2, 1), nil)
+		assert.True(t, drawn)
+		draw++
+	})
+	assert.LessOrEqual(t, allocs, 4.0, "a draw only makes the context of the image")
+
+	for i := range 2 * maxHostShaders {
+		other := fmt.Sprintf("file://$RUNE_DATADIR/lib/%d.png", i)
+		_, drawn := st.shaderContext(parents[0], other, image.Pt(2, 1), nil)
+		assert.False(t, drawn, "%s is no shader", other)
+	}
+	assert.LessOrEqual(t, len(st.drawnURIs), maxHostShaders, "it remembers no more URIs than shader images")
+	_, drawn := st.shaderContext(parents[1], uri, image.Pt(2, 1), nil)
+	assert.True(t, drawn, "a URI it forgot is parsed again")
 }
 
 func BenchmarkImageStoreDrawShaders(b *testing.B) {
