@@ -609,6 +609,12 @@ func (h *mockHandler) setCursorAtScroll(pos term.Coordinates) bool {
 func (h *mockHandler) cursorAtScroll() term.Coordinates {
 	return term.Coordinates{}
 }
+func (h *mockHandler) searchOpPending() bool {
+	return h.h.searchOpPending()
+}
+func (h *mockHandler) takeResolvedSearchOp() (string, bool) {
+	return h.h.takeResolvedSearchOp()
+}
 
 func TestViHandle100(t *testing.T) {
 	testViHandleSize(t, 100, 99)
@@ -2449,5 +2455,60 @@ func TestViInitWithScrollLeavesEditsToEditor(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestSearchHistoryDotRepeat(t *testing.T) {
+	suite := []struct {
+		name      string
+		content   string
+		events    string
+		wantFirst string
+		move      string
+		wantAfter string
+	}{
+		{
+			name:      "delete search operator replays resolved pattern",
+			content:   "x A B x A B",
+			events:    "d/<up><up>\n",
+			wantFirst: "A B x A B",
+			wantAfter: "A B",
+		},
+		{
+			name:      "change search operator replays resolved pattern and insert text",
+			content:   "x A B x A B",
+			events:    "c/<up><up>\nZ<esc>",
+			wantFirst: "ZA B x A B",
+			move:      "l",
+			wantAfter: "ZZA B",
+		},
+	}
+
+	for _, tcase := range suite {
+		t.Run(tcase.name, func(t *testing.T) {
+			h := &searchHistory{}
+			h.add("A")
+			h.add("B")
+			buf := cell.NewBuffer()
+			buf.WriteString(tcase.content)
+			vi := New(buf, workspaceapi.URI{}, withSearchHistory(h))
+			vi.Resize(40, 10)
+
+			for _, ev := range parseSearchOpEvents(tcase.events) {
+				quit, _ := vi.Handle(ev)
+				require.False(t, quit)
+			}
+			require.Equal(t, tcase.wantFirst, buf.String())
+
+			for _, ev := range parseSearchOpEvents(tcase.move) {
+				quit, _ := vi.Handle(ev)
+				require.False(t, quit)
+			}
+
+			quit, handled := vi.Handle(term.Event{Type: term.EventKey, Ch: '.'})
+			require.False(t, quit)
+			require.True(t, handled)
+			assert.Equal(t, tcase.wantAfter, buf.String())
+		})
 	}
 }

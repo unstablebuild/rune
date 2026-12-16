@@ -239,6 +239,12 @@ func (vi *Vi) appendLastEdit(ev term.Event) {
 	vi.currEdits = append(vi.currEdits, ev)
 }
 
+func (vi *Vi) appendSearchPattern(pattern string) {
+	for _, r := range pattern {
+		vi.appendLastEdit(term.Event{Type: term.EventKey, Ch: r})
+	}
+}
+
 func (vi *Vi) copyRepeat() {
 	if !vi.currEdited {
 		return
@@ -354,12 +360,23 @@ func (vi *Vi) Handle(ev term.Event) (quit, handled bool) {
 	vi.evEdited = false
 	vi.oob = false
 	prevMode := vi.handler.mode()
+	wasSearchOp := vi.handler.searchOpPending()
 	quit, handled = vi.handler.Handle(ev)
 	nextMode := vi.handler.mode()
+	isSearchOp := vi.handler.searchOpPending()
+	resolvedSearch, hasResolvedSearch := vi.handler.takeResolvedSearchOp()
 	vi.oob = true
 
 	if oobEdited {
 		return
+	}
+
+	if wasSearchOp && isSearchOp {
+		return
+	}
+
+	if hasResolvedSearch && isEditMode(prevMode) {
+		vi.appendSearchPattern(resolvedSearch)
 	}
 
 	if prevMode == nextMode {
