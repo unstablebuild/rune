@@ -464,8 +464,55 @@ func newCommandEventHandler(
 			ret.connectMCPServers(mcpServers)
 		})
 	}
+	go debug.CapturePanicReport(func() {
+		backfillTranscriptsLater(ret.ctx, dialogueStore, w.Notifications(ctx), transcriptsBackfillDelay)
+	})
 
 	return ret, nil
+}
+
+const (
+	// transcriptsBackfillDelay keeps the backfill out of the way of startup.
+	transcriptsBackfillDelay = time.Minute
+	// transcriptsBackfillNotice is how many pending transcripts make the
+	// backfill worth telling the user about.
+	transcriptsBackfillNotice = 100
+)
+
+// backfillTranscriptsLater writes missing and stale conversation transcripts
+// after delay, showing its progress when there are many to write.
+func backfillTranscriptsLater(
+	ctx context.Context, store dialoguemanager.Store, noti browserapi.Notifications, delay time.Duration,
+) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(delay):
+	}
+	var id string
+	stats, err := dialoguemanager.BackfillTranscripts(ctx, store, dialoguemanager.BackfillOptions{
+		Progress: func(done, total int) {
+			if total <= transcriptsBackfillNotice {
+				return
+			}
+			if done == 0 {
+				id, _ = noti.Notify(browserapi.LevelInfo,
+					"Rune Agent is preparing %d past conversations for search…", total)
+				return
+			}
+			if id != "" {
+				_ = noti.UpdateNotificationProgress(id, "", int64(done), int64(total))
+			}
+		},
+	})
+	switch {
+	case errors.Is(err, dialoguemanager.ErrBackfillBusy), ctx.Err() != nil:
+	case err != nil:
+		slog.Warn("backfill transcripts", "error", err)
+	case id != "":
+		_, _ = noti.Notify(browserapi.LevelInfo,
+			"Rune Agent finished preparing %d past conversations for search.", stats.Written)
+	}
 }
 
 // newLinkClickHandler shows http, https and file links through o, resolving

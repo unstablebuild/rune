@@ -251,7 +251,7 @@ func TestPoliciesWriteRecordsTrust(t *testing.T) {
 func TestReflectionBrief(t *testing.T) {
 	ctx := context.Background()
 	cwd := mustURI(t, "file:///work/repo")
-	store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+	store := newDiskDialogueStore(t)
 	auditStore := audit.NewStore(storagestub.NewInMemoryService())
 	for _, d := range []dialoguemanager.Dialogue{
 		{ID: "mine", WorkspaceURI: cwd.String(), Messages: []llmapi.Message{

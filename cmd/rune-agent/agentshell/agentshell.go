@@ -235,6 +235,7 @@ var commandNames = []string{
 	"skills",
 	"system-prompt",
 	"tools",
+	"transcripts",
 }
 
 var commandManual = textapi.CommandManual{
@@ -291,6 +292,7 @@ var commandManual = textapi.CommandManual{
 		},
 		{Name: "system-prompt", Summary: "Show the system prompt for an agent.", Synopsis: "[<agent>]"},
 		{Name: "tools", Summary: "List registered agent tools."},
+		{Name: "transcripts", Summary: "Write the searchable transcripts of past conversations that are missing or out of date. --rewrite rewrites them all.", Synopsis: "[--rewrite]"},
 	},
 }
 
@@ -441,6 +443,8 @@ func (s *shell) handleCommand(
 		return s.showConfig(), nil
 	case "dream":
 		return s.handleDream(ctx, cmd.Args, pw)
+	case "transcripts":
+		return s.handleTranscripts(ctx, cmd.Args, pw)
 	case "effort":
 		return s.handleEffort(cmd.Args)
 	case "exit":

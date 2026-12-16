@@ -1309,6 +1309,64 @@ func runAgentCommand(
 	return c
 }
 
+// newDiskDialogueStore returns a dialogue store writing sessions and
+// transcripts to a temporary directory. An agent persists a turn after the
+// chat shows it, so the store fails writes once the test is over and waits
+// for those in flight before the directory is removed.
+func newDiskDialogueStore(t *testing.T) dialoguemanager.Store {
+	t.Helper()
+	s := &settledStore{Store: dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())}
+	t.Cleanup(s.settle)
+	return s
+}
+
+// settledStore is a store that stops writing once settled.
+type settledStore struct {
+	dialoguemanager.Store
+	mu      sync.RWMutex
+	settled bool
+}
+
+var errTestOver = errors.New("the test is over")
+
+func (s *settledStore) settle() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.settled = true
+}
+
+// write runs fn unless the store is settled, which waits for it.
+func (s *settledStore) write(fn func() error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.settled {
+		return errTestOver
+	}
+	return fn()
+}
+
+func (s *settledStore) Create(ctx context.Context, d dialoguemanager.Dialogue) error {
+	return s.write(func() error { return s.Store.Create(ctx, d) })
+}
+
+func (s *settledStore) Delete(ctx context.Context, id string) error {
+	return s.write(func() error { return s.Store.Delete(ctx, id) })
+}
+
+func (s *settledStore) AppendMessages(
+	ctx context.Context, d dialoguemanager.Dialogue, msgs []llmapi.Message, usage llmapi.DialogueUsage,
+) error {
+	return s.write(func() error { return s.Store.AppendMessages(ctx, d, msgs, usage) })
+}
+
+func (s *settledStore) ArchiveAndReplace(ctx context.Context, p dialoguemanager.ArchiveAndReplaceParams) error {
+	return s.write(func() error { return s.Store.ArchiveAndReplace(ctx, p) })
+}
+
+func (s *settledStore) SetTurnState(ctx context.Context, id string, ts dialoguemanager.TurnState) error {
+	return s.write(func() error { return s.Store.SetTurnState(ctx, id, ts) })
+}
+
 func TestAgentCommandAutoCompactsOnContextWindowError(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -1326,7 +1384,7 @@ func TestAgentCommandAutoCompactsOnContextWindowError(t *testing.T) {
 				llmtest.Response{Chunks: []string{summary}}, llmtest.Response{Chunks: []string{answer}},
 			)}
 			svc.SetAlias(agent.CompactModelAlias, compactModel)
-			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			store := newDiskDialogueStore(t)
 			history := strings.Repeat("detail ", model.ContextWindow-3)
 			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 				ID: id, Model: model.Name, Messages: []llmapi.Message{
@@ -1809,7 +1867,7 @@ func TestAgentCommandContextWindowErrorWhenCompactionCannotHelp(t *testing.T) {
 			svc := &windowLimitedLLM{Service: llmtest.New([]llmapi.ModelEntry{model, compactModel},
 				llmtest.Response{Chunks: []string{tc.summary}})}
 			svc.SetAlias(agent.CompactModelAlias, compactModel)
-			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			store := newDiskDialogueStore(t)
 			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 				ID: id, Model: model.Name, Messages: tc.history,
 			}))
@@ -1869,7 +1927,7 @@ func TestAgentCommandCompactsWithTheCompactAliasOfTheTime(t *testing.T) {
 		return 0, nil
 	}
 	svc.SetAlias(agent.CompactModelAlias, first)
-	store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+	store := newDiskDialogueStore(t)
 	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 		ID: id, Model: model.Name, Messages: []llmapi.Message{
 			{Role: llmapi.RoleSystem, Content: "system"},

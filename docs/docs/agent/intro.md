@@ -97,6 +97,24 @@ decisions, project conventions, and prior fixes, and surface them when
 they are relevant. It is in active development and will land in an
 upcoming Rune Agent release.
 
+### Conversation transcripts
+
+Rune Agent keeps a readable Markdown transcript of every conversation in
+the `transcripts` folder of Rune's data directory, next to the saved
+sessions. Transcripts include each message, the tools the agent called and
+their output, shortened to a few thousand characters per result. They are
+what Rune Agent reads when it looks back at past conversations, and you can
+open them like any other file.
+
+Transcripts are kept up to date as you chat. The first time Rune Agent
+starts after an upgrade, it prepares transcripts of your existing
+conversations in the background, and shows its progress when there are
+many. Run `agent transcripts` to prepare any that are missing right away, or
+`agent transcripts --rewrite` to write them all again.
+
+Transcripts hold the same content as your conversations, are only readable
+by you, and are deleted along with their conversation.
+
 ## The `agent` console command
 
 Alongside `?` and `agent`, Rune Agent registers an `agent` command in
@@ -116,6 +134,7 @@ everything it offers. The most useful subcommands:
 | `agent chats compact <id>` | Compact a conversation into a summarized copy. |
 | `agent chats fork <id>` | Fork a conversation at a chosen message. |
 | `agent chats clear <id>` | Clear a conversation (its contents are archived). |
+| `agent transcripts [--rewrite]` | Prepare the transcripts of past conversations that are missing or out of date. |
 | `agent skills ...` | Inspect and manage skills (see above). |
 | `agent tools` | List the tools the agent can use. |
 | `agent mcp ...` | Show MCP server status, and sign in to, trust or reconnect servers (see [MCP servers](./mcp.md#commands)). |

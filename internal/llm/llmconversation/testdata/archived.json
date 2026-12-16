@@ -1,0 +1,8 @@
+[
+  {"Role": "user", "Content": "Resume from the compacted context below and continue the user's current task immediately. Do NOT restart the task, create a new plan, or ask for approval unless the user explicitly requests that. The summary below captures the earlier portion of the conversation and the current state of work.\n\nWe fixed the scrollbar flicker."},
+  {"Role": "assistant", "Content": "Continuing."},
+  {"Role": "user", "Content": "Plan approved. Saved to /tmp/plan.md\n\n## Step 1"},
+  {"Role": "assistant", "Content": "On it."},
+  {"Role": "user", "Content": "Now add a test"},
+  {"Role": "assistant", "Content": "Added TestScroll."}
+]

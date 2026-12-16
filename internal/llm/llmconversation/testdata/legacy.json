@@ -1,0 +1,8 @@
+[
+  {"Role": "user", "Content": "Where is the config read?"},
+  {"Role": "assistant", "Content": "",
+   "Metadata": {"ToolCalls": [{"ID": "c9", "Type": "function",
+     "Function": {"Name": "search_content", "Arguments": "{\"pattern\":\"LoadConfig\",\"path\":\"cmd\"}"}}]}},
+  {"Role": "tool", "Content": "cmd/rune/config.go:12", "ToolCallID": "c9", "Name": "search_content"},
+  {"Role": "assistant", "Content": "", "OtherContent": [{"Type": 0, "Text": "In cmd/rune/config.go."}]}
+]

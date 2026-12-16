@@ -22,9 +22,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
@@ -32,6 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/retry"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 const storeIndexRecordID = "dialogue-index"
@@ -90,6 +94,7 @@ type PolicyRecord struct {
 
 // NewStore allocates storage for a new Store using the given backend for
 // dialogue metadata and the given directory for dialogue message bodies.
+// Every dialogue also gets a Markdown transcript in TranscriptsDir(messagesDir).
 func NewStore(backend storageapi.Service, messagesDir string) Store {
 	return store{backend: backend, messagesDir: messagesDir}
 }
@@ -265,8 +270,41 @@ func encodedDialogueID(id string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(id))
 }
 
+// TranscriptsDir is where a store keeping messages in messagesDir writes
+// transcripts: a sibling directory, so that indexes of transcripts never see
+// the session files or tool outputs.
+func TranscriptsDir(messagesDir string) string {
+	return filepath.Join(filepath.Dir(messagesDir), "transcripts")
+}
+
+// TranscriptName is the file name of a dialogue's transcript.
+func TranscriptName(id string) string {
+	return encodedDialogueID(id) + ".md"
+}
+
+// DialogueIDFromTranscriptName is the dialogue ID a transcript file name
+// encodes.
+func DialogueIDFromTranscriptName(name string) (string, bool) {
+	enc, ok := strings.CutSuffix(name, ".md")
+	if !ok {
+		return "", false
+	}
+	id, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil || len(id) == 0 {
+		return "", false
+	}
+	return string(id), true
+}
+
 func (s store) messagesPathForID(id string) string {
 	return filepath.Join(s.messagesDir, encodedDialogueID(id)+".json")
+}
+
+func (s store) transcriptPath(id string) string {
+	if s.messagesDir == "" {
+		return ""
+	}
+	return filepath.Join(TranscriptsDir(s.messagesDir), TranscriptName(id))
 }
 
 func (s store) ensureMessagesDir() error {
@@ -292,30 +330,60 @@ func (s store) readMessages(path string) ([]llmapi.Message, error) {
 	return msgs, nil
 }
 
-func (s store) writeMessages(path string, msgs []llmapi.Message) error {
-	if path == "" {
+// writeMessages writes d's messages to d.MessagesPath, then its transcript.
+// A transcript that fails to write is logged and left for the backfill to
+// repair: the session file is the source of truth.
+func (s store) writeMessages(d Dialogue) error {
+	if d.MessagesPath == "" {
 		return fmt.Errorf("messages path is empty")
 	}
+	if err := writeFileAtomic(d.MessagesPath, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(d.Messages)
+	}); err != nil {
+		return fmt.Errorf("write dialogue messages: %w", err)
+	}
+	if err := s.writeTranscript(d.Header(), llmconversation.FromLLM(d.Messages)); err != nil {
+		slog.Warn("write dialogue transcript", "dialogue", d.ID, "error", err)
+	}
+	return nil
+}
+
+func (s store) writeTranscript(h DialogueHeader, msgs []llmconversation.Message) error {
+	path := s.transcriptPath(h.ID)
+	if path == "" {
+		return nil
+	}
+	return writeFileAtomic(path, func(w io.Writer) error {
+		return llmconversation.WriteTranscript(w, llmconversation.TranscriptHeader{
+			ID: h.ID, Workspace: h.WorkspaceURI, Updated: h.UpdatedAt,
+		}, msgs)
+	})
+}
+
+// writeFileAtomic writes path through a temporary file renamed over it, so
+// that readers never see a partial file. Files are 0600 in a 0700 directory:
+// they hold conversations.
+func writeFileAtomic(path string, write func(io.Writer) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create dialogue messages dir: %w", err)
+		return fmt.Errorf("create dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("create temp messages file: %w", err)
+		return fmt.Errorf("create temp file: %w", err)
 	}
 	tmpPath := tmp.Name()
-	if err := json.NewEncoder(tmp).Encode(msgs); err != nil {
+	if err := write(tmp); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("encode dialogue messages: %w", err)
+		return fmt.Errorf("encode: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp messages file: %w", err)
+		return fmt.Errorf("close temp file: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename temp messages file: %w", err)
+		return fmt.Errorf("rename temp file: %w", err)
 	}
 	return nil
 }
@@ -348,15 +416,23 @@ func (s store) loadDialogueMessages(d Dialogue) ([]llmapi.Message, error) {
 	return s.readMessages(d.MessagesPath)
 }
 
-func (s store) rollbackMessages(path string, msgs []llmapi.Message) {
-	if path == "" {
+// rollbackMessages restores d as it was stored before a failed write.
+func (s store) rollbackMessages(d Dialogue) {
+	if d.MessagesPath == "" {
 		return
 	}
-	if len(msgs) == 0 {
+	if len(d.Messages) == 0 {
+		_ = os.Remove(d.MessagesPath)
+		s.removeTranscript(d.ID)
+		return
+	}
+	_ = s.writeMessages(d)
+}
+
+func (s store) removeTranscript(id string) {
+	if path := s.transcriptPath(id); path != "" {
 		_ = os.Remove(path)
-		return
 	}
-	_ = s.writeMessages(path, msgs)
 }
 
 // ArchiveAndReplaceParams holds the parameters for an ArchiveAndReplace
@@ -544,9 +620,10 @@ func (s store) Create(ctx context.Context, d Dialogue) error {
 	if err != nil {
 		return fmt.Errorf("document service create: %w", err)
 	}
-	if err := s.writeMessages(d.MessagesPath, d.Messages); err != nil {
+	if err := s.writeMessages(d); err != nil {
 		_ = s.backend.Delete(ctx, d.ID)
 		_ = os.Remove(d.MessagesPath)
+		s.removeTranscript(d.ID)
 		return err
 	}
 	err = s.updateIndex(ctx, func(idx dialogueIndex) dialogueIndex {
@@ -556,6 +633,7 @@ func (s store) Create(ctx context.Context, d Dialogue) error {
 	if err != nil {
 		_ = s.backend.Delete(ctx, d.ID)
 		_ = os.Remove(d.MessagesPath)
+		s.removeTranscript(d.ID)
 		return err
 	}
 	return nil
@@ -580,25 +658,30 @@ func (s store) ArchiveAndReplace(ctx context.Context, p ArchiveAndReplaceParams)
 		replaced.MessagesPath = s.messagesPathForID(replaced.ID)
 	}
 
-	if err := s.writeMessages(archived.MessagesPath, archived.Messages); err != nil {
+	if err := s.writeMessages(archived); err != nil {
 		return fmt.Errorf("archive-and-replace archive write: %w", err)
 	}
 	storedArchived := storedDialogueFromDialogue(archived)
 	err := s.backend.Create(ctx, archived.ID, &storedArchived)
 	if err != nil {
 		_ = os.Remove(archived.MessagesPath)
+		s.removeTranscript(archived.ID)
 		return fmt.Errorf("archive-and-replace archive: document service create: %w", err)
 	}
-	if err := s.writeMessages(replaced.MessagesPath, replaced.Messages); err != nil {
+	if err := s.writeMessages(replaced); err != nil {
 		_ = s.backend.Delete(ctx, archived.ID)
 		_ = os.Remove(archived.MessagesPath)
+		s.removeTranscript(archived.ID)
 		return fmt.Errorf("archive-and-replace replace write: %w", err)
 	}
 	storedReplaced := storedDialogueFromDialogue(replaced)
 	if err := s.backend.Set(ctx, replaced.ID, &storedReplaced); err != nil {
-		s.rollbackMessages(replaced.MessagesPath, p.Dialogue.Messages)
+		previous := p.Dialogue
+		previous.MessagesPath = replaced.MessagesPath
+		s.rollbackMessages(previous)
 		_ = s.backend.Delete(ctx, archived.ID)
 		_ = os.Remove(archived.MessagesPath)
+		s.removeTranscript(archived.ID)
 		return fmt.Errorf("archive-and-replace replace: document service set: %w", err)
 	}
 	return s.updateIndex(ctx, func(idx dialogueIndex) dialogueIndex {
@@ -641,6 +724,7 @@ func (s store) Delete(
 		_ = os.Remove(d.MessagesPath)
 	}
 	_ = os.Remove(s.messagesPathForID(ID))
+	s.removeTranscript(ID)
 	if s.messagesDir != "" {
 		_ = os.RemoveAll(outputsDir(s.messagesDir, ID))
 	}
@@ -690,13 +774,16 @@ func (s store) AppendMessages(
 	updated.Usage.InferenceDuration += usage.InferenceDuration
 	updated.Usage.ToolCallDuration += usage.ToolCallDuration
 
-	if err := s.writeMessages(updated.MessagesPath, updated.Messages); err != nil {
+	if err := s.writeMessages(updated); err != nil {
 		return fmt.Errorf("append messages: write dialogue messages: %w", err)
 	}
 	stored := storedDialogueFromDialogue(updated)
 	err = s.backend.Set(ctx, updated.ID, &stored)
 	if err != nil {
-		s.rollbackMessages(updated.MessagesPath, currentMessages)
+		previous := current
+		previous.Messages = currentMessages
+		previous.MessagesPath = updated.MessagesPath
+		s.rollbackMessages(previous)
 		return fmt.Errorf("append messages: document service set: %w", err)
 	}
 	err = s.updateIndex(ctx, func(idx dialogueIndex) dialogueIndex {

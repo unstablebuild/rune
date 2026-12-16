@@ -31,6 +31,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 type listFailingBackend struct {
@@ -45,7 +46,93 @@ func (b *listFailingBackend) List(ctx context.Context, filters []storageapi.Filt
 
 func newTempStore(t *testing.T, backend storageapi.Service) Store {
 	t.Helper()
-	return NewStore(backend, t.TempDir())
+	return NewStore(backend, filepath.Join(t.TempDir(), "sessions"))
+}
+
+func readTranscriptFile(t *testing.T, path string) (llmconversation.TranscriptHeader, []llmconversation.TranscriptMessage) {
+	t.Helper()
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer f.Close()
+	h, msgs, err := llmconversation.ReadTranscript(f)
+	require.NoError(t, err)
+	return h, msgs
+}
+
+func TestStoreWritesTranscripts(t *testing.T) {
+	ctx := context.Background()
+	sessions := filepath.Join(t.TempDir(), "sessions")
+	s := NewStore(storagestub.NewInMemoryService(), sessions)
+	dir := TranscriptsDir(sessions)
+	path := func(id string) string { return filepath.Join(dir, TranscriptName(id)) }
+
+	require.NoError(t, s.Create(ctx, Dialogue{
+		ID: "d1", WorkspaceURI: "file:///w",
+		Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "Fix the flicker"}},
+	}))
+	h, msgs := readTranscriptFile(t, path("d1"))
+	assert.Equal(t, "d1", h.ID)
+	assert.Equal(t, "file:///w", h.Workspace)
+	assert.Equal(t, "Fix the flicker", h.Title)
+	assert.Len(t, msgs, 1)
+	info, err := os.Stat(path("d1"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	info, err = os.Stat(dir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+
+	d, err := s.Get(ctx, "d1")
+	require.NoError(t, err)
+	require.NoError(t, s.AppendMessages(ctx, d, []llmapi.Message{
+		{Role: llmapi.RoleAssistant, Content: "Done."},
+	}, llmapi.DialogueUsage{}))
+	_, msgs = readTranscriptFile(t, path("d1"))
+	assert.Len(t, msgs, 2)
+
+	d, err = s.Get(ctx, "d1")
+	require.NoError(t, err)
+	require.NoError(t, s.ArchiveAndReplace(ctx, ArchiveAndReplaceParams{
+		Dialogue: d, ArchivedDialogueID: "d1-archived",
+		Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "summary"}},
+	}))
+	_, msgs = readTranscriptFile(t, path("d1-archived"))
+	assert.Len(t, msgs, 2)
+	h, msgs = readTranscriptFile(t, path("d1"))
+	assert.Len(t, msgs, 1)
+	assert.Equal(t, "summary", h.Title)
+
+	require.NoError(t, s.Delete(ctx, "d1-archived"))
+	assert.NoFileExists(t, path("d1-archived"))
+	assert.FileExists(t, path("d1"))
+}
+
+func TestStoreTranscriptFailureKeepsSession(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	sessions := filepath.Join(root, "sessions")
+	// A file where the transcripts directory should be makes every
+	// transcript write fail.
+	require.NoError(t, os.WriteFile(TranscriptsDir(sessions), nil, 0o600))
+	s := NewStore(storagestub.NewInMemoryService(), sessions)
+
+	msgs := []llmapi.Message{{Role: llmapi.RoleUser, Content: "hello"}}
+	require.NoError(t, s.Create(ctx, Dialogue{ID: "d1", Messages: msgs}))
+	d, err := s.Get(ctx, "d1")
+	require.NoError(t, err)
+	assert.Equal(t, msgs, d.Messages)
+}
+
+func TestTranscriptNames(t *testing.T) {
+	for _, id := range []string{"brave-otter", "d1-archived-2", "with/slash and space"} {
+		got, ok := DialogueIDFromTranscriptName(TranscriptName(id))
+		assert.True(t, ok)
+		assert.Equal(t, id, got)
+	}
+	for _, name := range []string{"x.json", ".md", "!!.md"} {
+		_, ok := DialogueIDFromTranscriptName(name)
+		assert.False(t, ok, name)
+	}
 }
 
 func TestStoreCreateStoresMessagesOutsideBackendDocument(t *testing.T) {

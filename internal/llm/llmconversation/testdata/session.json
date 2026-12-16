@@ -1,0 +1,14 @@
+[
+  {"Role": "user", "Content": "Fix the scrollbar flicker"},
+  {"Role": "assistant", "Content": "", "ReasoningContent": "thinking about it",
+   "ReasoningBlocks": [{"Kind": "thinking", "Text": "secret", "Signature": "sig"}],
+   "ToolCalls": [{"ID": "c1", "Type": "function",
+     "Function": {"Name": "read_file", "Arguments": "{\"path\":\"internal/ui/scroll.go\",\"offset\":10}"}}]},
+  {"Role": "tool", "Content": "package ui\n\nfunc scroll() {}", "ToolCallID": "c1"},
+  {"Role": "assistant", "Content": "The flicker comes from redrawing twice.",
+   "MultiContent": [{"Type": 0, "Text": "See scroll.go."}, {"Type": 1, "ImageURL": "data:image/png;base64,AAAA"}]},
+  {"Role": "user", "Content": "", "MultiContent": [{"Type": 1, "ImageURL": "data:image/png;base64,BBBB"}]},
+  {"Role": "assistant", "Content": "Nice screenshot."},
+  {"Role": "user", "Content": "Now add a test"},
+  {"Role": "assistant", "Content": "Added TestScroll.", "ProviderItems": [{"type": "reasoning", "encrypted_content": "xyz"}]}
+]

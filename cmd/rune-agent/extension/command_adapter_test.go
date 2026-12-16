@@ -28,7 +28,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
@@ -574,7 +573,7 @@ func TestCommandAdapterPolicy(t *testing.T) {
 func TestCommandAdapterPolicyReflect(t *testing.T) {
 	ctx := t.Context()
 	p, ws, _ := newTestPolicies(t, &answeringPrompter{})
-	store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+	store := newDiskDialogueStore(t)
 	require.NoError(t, store.Create(ctx, dialoguemanager.Dialogue{
 		ID: "earlier", WorkspaceURI: p.cwd.String(),
 		Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "Port the parser to the new API"}},

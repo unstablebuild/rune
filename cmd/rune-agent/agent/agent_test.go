@@ -45,9 +45,18 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/hooks"
 	"unstable.build/rune/internal/llm/anthropic"
+	"unstable.build/rune/internal/llm/llmconversation"
 	"unstable.build/rune/internal/llm/openai"
 	"unstable.build/rune/internal/llm/turnpolicy"
 )
+
+func TestConversationReadersShareContextPrefixes(t *testing.T) {
+	assert.Equal(t, CompactSummaryPrefix, llmconversation.CompactSummaryPrefix)
+	assert.Equal(t, CompactResumePrefix, llmconversation.CompactResumePrefix)
+	plan := approvedPlanMessages(&dialoguemanager.ApprovedPlan{Path: "/tmp/p.md", Body: "body"})
+	require.Len(t, plan, 1)
+	assert.True(t, strings.HasPrefix(plan[0].Content, llmconversation.PlanApprovedPrefix), plan[0].Content)
+}
 
 func TestAgentRun(t *testing.T) {
 	tests := []struct {
