@@ -31,6 +31,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 func TestComponentDraw(t *testing.T) {
@@ -994,6 +995,32 @@ func TestContainerRestyleProgressBarRepaints(t *testing.T) {
 				assert.False(t, tt.wantRepaints, "no repaint")
 			}
 		})
+	}
+}
+
+func TestContainerProgressBarInterruptsForAnimationFrames(t *testing.T) {
+	frames := make(chan bool, 1)
+	c := New(&component.TestComponent{}, Config{
+		AutoClose: time.Hour,
+		Width:     10,
+		Interrupter: term.FuncInterrupter(func(ctx context.Context) error {
+			select {
+			case frames <- animframe.FromContext(ctx):
+			default:
+			}
+			return nil
+		}),
+		ProgressBar: true,
+	})
+	t.Cleanup(func() { _ = c.Close() })
+	c.Resize(20, 5)
+	c.Notify(LevelInfo, "hi")
+
+	select {
+	case frame := <-frames:
+		assert.True(t, frame, "the progress bar asks for a draw that shows nothing new but its next frame")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the progress bar never interrupted")
 	}
 }
 

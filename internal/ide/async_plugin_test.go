@@ -29,6 +29,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
+	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/texttest"
 )
 
@@ -94,6 +96,36 @@ func TestAsyncPlugin(t *testing.T) {
 		b.flushScheduled()
 
 		require.NotNil(t, ap.real)
+		require.NoError(t, ap.Close())
+	})
+
+	t.Run("asks for animation frames while the factory blocks", func(t *testing.T) {
+		frames := make(chan struct{}, 1)
+		b := newExForTesting(t, texttest.NopEditor(), text.WithEventPublisher(func(ev term.Event) bool {
+			if animframe.IsEvent(ev) {
+				select {
+				case frames <- struct{}{}:
+				default:
+				}
+			}
+			return true
+		}))
+		defer b.Close()
+
+		release := make(chan struct{})
+		ap := newAsyncPlugin(b.ex, "sleep 20", 100, func() (pluginHandler, error) {
+			<-release
+			return newTestVte(), nil
+		})
+		select {
+		case <-frames:
+		case <-time.After(5 * time.Second):
+			t.Error("the loading animation never asked for a draw that shows nothing new but its next frame")
+		}
+
+		close(release)
+		b.waitAsyncVTELoads()
+		b.flushScheduled()
 		require.NoError(t, ap.Close())
 	})
 

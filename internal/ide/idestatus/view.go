@@ -35,6 +35,7 @@ import (
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 )
 
@@ -990,7 +991,7 @@ type statusTicker struct {
 }
 
 func newStatusTicker(interrupter term.Interrupter, fps int) *statusTicker {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(animframe.NewContext(context.Background()))
 	t := &statusTicker{cancel: cancel}
 	go debug.CapturePanicReport(func() {
 		ticker := time.NewTicker(time.Second / time.Duration(fps))

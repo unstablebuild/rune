@@ -48,6 +48,7 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	thandler "unstable.build/rune/internal/handler"
 	rhandlertest "unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 )
 
@@ -2499,6 +2500,26 @@ func TestSetTabStatusSpinnerCycles(t *testing.T) {
 	b.Draw(term.NewStringWriter(40, 10))
 	assert.Equal(t, frames[1], b.tabs.TabIcon(0))
 	assert.Equal(t, frames[1], b.tabs.TabIcon(1))
+}
+
+func TestStatusSpinnerInterruptsForAnimationFrames(t *testing.T) {
+	frames := make(chan context.Context, 1)
+	s := newStatusSpinner(term.FuncInterrupter(func(ctx context.Context) error {
+		select {
+		case frames <- ctx:
+		default:
+		}
+		return nil
+	}), 1000)
+	t.Cleanup(s.cancel)
+
+	select {
+	case ctx := <-frames:
+		assert.True(t, animframe.FromContext(ctx))
+		assert.Positive(t, s.epoch.Load())
+	case <-time.After(5 * time.Second):
+		t.Fatal("the spinner did not interrupt")
+	}
 }
 
 func TestSetTabStatusWithoutSpinnerKeepsIcon(t *testing.T) {

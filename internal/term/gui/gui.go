@@ -42,6 +42,7 @@ import (
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/gui/appicon"
 	"unstable.build/rune/internal/term/gui/drawrect"
 	"unstable.build/rune/internal/term/gui/font"
@@ -145,7 +146,10 @@ type GUI struct {
 	lastPositionX int
 	lastPositionY int
 	iteration     int64
-	deviceScale   float64
+	// draws counts the draws of the handler, for what it draws to tell
+	// whether it took part in the one before.
+	draws       uint64
+	deviceScale float64
 	// cellPixelSize is the cell pitch in device pixels, packed as
 	// width<<32|height and published on every resize for readers off
 	// the event loop.
@@ -163,6 +167,9 @@ type GUI struct {
 	prevTickKey bool
 
 	interruptPending atomic.Bool
+	// animationPending coalesces the interrupts of animation frames, which
+	// the next draw shows, whatever it is drawn for.
+	animationPending atomic.Bool
 	started          atomic.Bool
 	// publish is publishClosed plus the count of in-flight enqueues.
 	publish  atomic.Uint64
@@ -606,6 +613,11 @@ func (g *GUI) PublishEvent(ev term.Event) bool {
 		g.scheduleFrame()
 		return true
 	}
+	if animframe.IsEvent(ev) {
+		g.animationPending.Store(true)
+		g.scheduleFrame()
+		return true
+	}
 	if !g.beginEnqueue() {
 		return false
 	}
@@ -694,6 +706,7 @@ func (g *GUI) Update() error {
 	g.pointer.sync()
 
 	interruptPending := g.interruptPending.Swap(false)
+	animationFrame := g.animationPending.Swap(false)
 	for len(g.updateChan) > 0 {
 		g.pendingEvents = append(g.pendingEvents, <-g.updateChan)
 	}
@@ -709,7 +722,7 @@ func (g *GUI) Update() error {
 	// with the extension RPC goroutines that need it, and the loop holds
 	// it for the whole tick. An empty queue means no interrupt was
 	// pending either, so no draw and no echo wait can be owed.
-	if len(g.pendingEvents) == 0 && !needsDraw && g.drag.idle() &&
+	if len(g.pendingEvents) == 0 && !needsDraw && !animationFrame && g.drag.idle() &&
 		!g.appIconPending && !g.windowTitlePending {
 		g.prevTickKey = false
 		g.iteration++
@@ -753,7 +766,7 @@ func (g *GUI) Update() error {
 					payloadCtx = term.ContextWithPayload(g.ctx, ev.Raw)
 				}
 			}
-			needsDraw = false
+			needsDraw, animationFrame = false, false
 			g.drawHandler(payloadCtx)
 		case term.EventError, term.EventResize:
 			/* not dispatched by GUI */
@@ -792,7 +805,7 @@ func (g *GUI) Update() error {
 	// under key repeat).
 	if keyEvents == 1 && !sawInterrupt && g.echoLikely && len(g.updateChan) == 0 {
 		if g.awaitEchoInterrupt() && g.interruptPending.Swap(false) {
-			needsDraw = false
+			needsDraw, animationFrame = false, false
 			g.drawHandler(context.Background())
 		} else {
 			g.echoLikely = false
@@ -800,6 +813,8 @@ func (g *GUI) Update() error {
 	}
 	if needsDraw {
 		g.drawHandler(ctx)
+	} else if animationFrame {
+		g.drawHandler(animframe.NewContext(g.ctx))
 	}
 	// After the events, so an icon a UserFunc set shows in its own frame.
 	if g.appIconPending {
@@ -1060,6 +1075,8 @@ func (g *GUI) LastPosition() (x, y int) {
 }
 
 func (g *GUI) drawHandler(ctx context.Context) {
+	g.draws++
+	ctx = animframe.ContextWithDraw(ctx, g.draws)
 	// Every draw redraws the whole handler, so whatever the device
 	// rendered for an earlier draw and not for this one is no longer
 	// placed, and End can free it.

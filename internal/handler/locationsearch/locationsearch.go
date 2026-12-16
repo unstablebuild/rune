@@ -38,6 +38,7 @@ import (
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/finder"
 	"unstable.build/rune/internal/handler/search"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/workspace/linecol"
 )
 
@@ -489,7 +490,7 @@ func (h *Handler) startScanSpinner(interrupter term.Interrupter) {
 		interrupter = term.NopInterrupter()
 	}
 	frames, seq := component.ProgressAnimationFrames()
-	h.scanAnim = component.NewAnimation(interrupter, frames, seq, scanSpinnerFPS)
+	h.scanAnim = component.NewAnimation(animframe.Interrupter(interrupter), frames, seq, scanSpinnerFPS)
 	h.scanRunning.Store(true)
 
 	stopCtx, stop := context.WithCancel(context.Background())

@@ -29,6 +29,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 type dropRecorder struct {
@@ -189,11 +190,11 @@ func TestComponentDragDropClearsVeil(t *testing.T) {
 }
 
 func TestComponentDragVeilAnimates(t *testing.T) {
-	interrupts := make(chan struct{}, 64)
+	interrupts := make(chan bool, 64)
 	cfg := dragConfig()
-	cfg.Interrupter = term.FuncInterrupter(func(context.Context) error {
+	cfg.Interrupter = term.FuncInterrupter(func(ctx context.Context) error {
 		select {
-		case interrupts <- struct{}{}:
+		case interrupts <- animframe.FromContext(ctx):
 		default:
 		}
 		return nil
@@ -201,11 +202,16 @@ func TestComponentDragVeilAnimates(t *testing.T) {
 	b, left, _, _, _ := splitBrowser(t, cfg, 60, 10)
 
 	require.True(t, b.DragHover(windowCenter(b, left)))
-	for range 2 {
+	// Showing the veil asks for a draw of its own.
+	deadline := time.After(5 * time.Second)
+	for frames := 0; frames < 2; {
 		select {
-		case <-interrupts:
-		case <-time.After(5 * time.Second):
-			t.Fatal("drop-target veil did not request a redraw")
+		case frame := <-interrupts:
+			if frame {
+				frames++
+			}
+		case <-deadline:
+			t.Fatal("drop-target veil did not ask for the draws of its next frames")
 		}
 	}
 

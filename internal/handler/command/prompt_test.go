@@ -38,6 +38,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term/graphemecluster"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 func TestCommandHandlerManualsDrawTooSmallForManual(t *testing.T) {
@@ -1614,6 +1615,41 @@ func (d *delayedIter) Next(ctx context.Context) (string, bool) {
 
 func (d *delayedIter) Close() error { return nil }
 func (d *delayedIter) Err() error   { return d.ctx.Err() }
+
+func TestCommandHandlerProgressHintInterruptsForAnimationFrames(t *testing.T) {
+	cfg := testDefaultConfig()
+	cfg.ShowManual = false
+	cfg.ShowProgressHint = true
+	cfg.Sync = false
+	completer := FuncCompleter(func(
+		ctx context.Context, _ []string,
+	) (iterator.Iterator[string], string, error) {
+		return &delayedIter{ctx: ctx, delay: 500 * time.Millisecond, value: "opt"}, "", nil
+	})
+	frames := make(chan struct{}, 1)
+	interrupter := term.FuncInterrupter(func(ctx context.Context) error {
+		if animframe.FromContext(ctx) {
+			select {
+			case frames <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	})
+	b := NewPrompt(storagestub.NewInMemoryService(), completer,
+		FuncDispatcher(func(string, ...string) bool { return true }),
+		interrupter, []Manual{{Name: "kotomichi", Summary: "doc"}}, cfg)
+	defer b.Close()
+
+	// It returns once the completions are in, which the hint spins for.
+	b.Handle(term.Event{Type: term.EventKey, Key: term.KeyTab})
+
+	select {
+	case <-frames:
+	default:
+		t.Fatal("the progress hint never asked for a draw that shows nothing new but its next frame")
+	}
+}
 
 func TestPromptDeleteAfterMultilineArg(t *testing.T) {
 	backspace := term.Event{Type: term.EventKey, Key: term.KeyBackspace}

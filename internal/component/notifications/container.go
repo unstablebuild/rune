@@ -31,6 +31,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 // Level represents the notification level.
@@ -561,7 +562,7 @@ func (n *Container) startAutoClose(
 
 	if n.cfg.Interrupter != nil {
 		go debug.CapturePanicReport(func() {
-			term.InterruptAt(ctx, n.cfg.Interrupter, 10)
+			term.InterruptAt(animframe.NewContext(ctx), n.cfg.Interrupter, 10)
 		})
 	}
 }

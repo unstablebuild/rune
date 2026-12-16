@@ -45,6 +45,7 @@ import (
 	"unstable.build/rune/internal/component/shader/glslshader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
 	"unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 // fakeLoadingShader returns a deterministic, cheap shader factory
@@ -68,6 +69,29 @@ func newTestShaderRunner(loading, open loadingShaderConfig) *shaderRunner {
 		nopShutdownShaderConfig(), loading, openCfg,
 		component.FrameCharSetDefault())
 	return r
+}
+
+func TestShaderRunnerInterruptsForAnimationFrames(t *testing.T) {
+	frames := make(chan bool, 1)
+	interrupter := term.FuncInterrupter(func(ctx context.Context) error {
+		select {
+		case frames <- animframe.FromContext(ctx):
+		default:
+		}
+		return nil
+	})
+	r := new(shaderRunner)
+	r.init(handler.Nop(), interrupter, term.Attributes{},
+		nopShutdownShaderConfig(), loadingShaderConfig{}, openShaderConfig{},
+		component.FrameCharSetDefault())
+	t.Cleanup(func() { _ = r.Close() })
+
+	select {
+	case frame := <-frames:
+		assert.True(t, frame, "a shader asks for a draw that shows nothing new but its next frame")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shader never interrupted")
+	}
 }
 
 func TestShaderRunnerLoadingNoOpWithoutConfig(t *testing.T) {

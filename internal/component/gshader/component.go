@@ -29,6 +29,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 // DefaultFPS is the frame rate of a Component whose Config sets none. At
@@ -409,7 +410,7 @@ func (c *Component) wake() {
 	c.armed = false
 	c.mu.Unlock()
 	if !c.closed.Load() {
-		_ = c.cfg.Interrupter.Interrupt(context.Background())
+		_ = c.cfg.Interrupter.Interrupt(animframe.NewContext(context.Background()))
 	}
 }
 

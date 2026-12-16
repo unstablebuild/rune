@@ -17,6 +17,7 @@
 package html
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/markdown"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 func waitFor(t *testing.T, fn func() bool, timeout time.Duration) {
@@ -61,6 +63,35 @@ func TestNew(t *testing.T) {
 
 	require.NotNil(t, c)
 	assert.Equal(t, StateLoading, c.State())
+}
+
+func TestLoadingInterruptsForAnimationFrames(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	frames := make(chan bool, 1)
+	interrupter := term.FuncInterrupter(func(ctx context.Context) error {
+		select {
+		case frames <- animframe.FromContext(ctx):
+		default:
+		}
+		return nil
+	})
+	c := New(interrupter, mustParseURL(t, srv.URL))
+	defer func() { _ = c.Close() }()
+
+	select {
+	case frame := <-frames:
+		assert.True(t, frame, "the loading animation asks for a draw that shows nothing new but its next frame")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loading animation never asked for a draw")
+	}
 }
 
 func TestLoadContent(t *testing.T) {

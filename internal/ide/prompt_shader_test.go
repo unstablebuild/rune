@@ -30,6 +30,7 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 type recordingShader struct {
@@ -307,4 +308,43 @@ func TestPromptShaderShadesSeparatorRunes(t *testing.T) {
 	c := w.Cells()[1*3+2]
 	require.Equal(t, '┤', c.Ch)
 	assert.NotEqual(t, attr.Fg, c.Fg, "the sweep colors the separator's junction")
+}
+
+func TestPromptShaderInterruptsForAnimationFrames(t *testing.T) {
+	kage := &kageAnimation{program: revealProgram(t), uniforms: gshader.Uniforms{}, onError: func(error) {}}
+	tests := []struct {
+		name string
+		cfg  commandPromptShaderConfig
+	}{
+		{name: "the radar", cfg: commandPromptShaderConfig{enabled: true}},
+		{
+			name: "the radar that sweeps where Kage cannot run",
+			cfg:  commandPromptShaderConfig{enabled: true, kage: kage},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			frames := make(chan bool, 1)
+			interrupter := term.FuncInterrupter(func(ctx context.Context) error {
+				select {
+				case frames <- animframe.FromContext(ctx):
+				default:
+				}
+				return nil
+			})
+			sh := newPromptShader(component.FrameCharSetDefault(), term.Attributes{},
+				defaultCommandPromptSeparatorCharset(), &fakeWindow{w: 3, h: 3},
+				term.Coordinates{}, drawFunc(func(term.Writer) {}), interrupter, tt.cfg)
+			t.Cleanup(func() { _ = sh.Close() })
+			sh.Resize(3, 3)
+			sh.Draw(term.NewStringWriter(3, 3))
+
+			select {
+			case frame := <-frames:
+				assert.True(t, frame, "the radar asks for a draw that shows nothing new but its next frame")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the radar never interrupted")
+			}
+		})
+	}
 }

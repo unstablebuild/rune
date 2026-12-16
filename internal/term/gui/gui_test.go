@@ -51,6 +51,7 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/gui/shaderdevice"
 )
 
@@ -382,6 +383,100 @@ func TestUpdate(t *testing.T) {
 		input.events = action(press(ebiten.KeyEnter))
 		require.Equal(t, ErrHandlerExited, gui.Update())
 	})
+}
+
+func TestGUIDrawsAnAnimationFrameOnce(t *testing.T) {
+	animation := animframe.NewContext(context.Background())
+	payload, _ := term.PayloadFromContext(animation)
+	frame := term.Event{Type: term.EventInterrupt, Raw: payload, Context: animation}
+	const client = "AsyncClient:0x1"
+	tests := []struct {
+		name   string
+		events []term.Event
+		// wantAnimation, wantPayload and wantTick tell the context of the
+		// one draw.
+		wantAnimation bool
+		wantPayload   string
+		wantTick      bool
+	}{
+		{
+			name:          "alone, however many asked for it",
+			events:        []term.Event{frame, frame, frame},
+			wantAnimation: true, wantPayload: string(payload),
+		},
+		{
+			name:   "by the draw of a plain interrupt",
+			events: []term.Event{frame, {Type: term.EventInterrupt}},
+		},
+		{
+			name:        "by the draw of the frame of an async client",
+			events:      []term.Event{{Type: term.EventInterrupt, Raw: []byte(client)}, frame},
+			wantPayload: client,
+		},
+		{
+			name:        "by the draw that follows an event",
+			events:      []term.Event{frame, {Type: term.EventKey, Ch: 'a', Raw: []byte("a")}},
+			wantPayload: "1", wantTick: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var draws []context.Context
+			mock := mockHandler{
+				assertDraw:  func(w term.Writer) { draws = append(draws, w.Context()) },
+				assertEvent: func(term.Event) (bool, bool) { return false, true },
+			}
+			gui, _ := newTestGUI(t, &mock)
+			require.NoError(t, gui.Update())
+			draws = nil
+
+			for _, ev := range tt.events {
+				require.True(t, gui.PublishEvent(ev))
+			}
+			require.NoError(t, gui.Update())
+			require.Len(t, draws, 1)
+			assert.Equal(t, tt.wantAnimation, animframe.FromContext(draws[0]))
+			got, _ := term.PayloadFromContext(draws[0])
+			assert.Equal(t, tt.wantPayload, string(got))
+			_, tick := tui.IterationFromContext(draws[0])
+			assert.Equal(t, tt.wantTick, tick)
+
+			require.NoError(t, gui.Update())
+			assert.Len(t, draws, 1, "a tick with none pending draws nothing")
+		})
+	}
+}
+
+func TestGUICountsItsDraws(t *testing.T) {
+	animation, _ := term.PayloadFromContext(animframe.NewContext(context.Background()))
+	events := []term.Event{
+		{Type: term.EventInterrupt},
+		{Type: term.EventInterrupt, Raw: animation},
+		{Type: term.EventInterrupt, Raw: []byte("AsyncClient:0x1")},
+		{Type: term.EventKey, Ch: 'a', Raw: []byte("a")},
+		{Type: term.EventInterrupt, Raw: animation},
+	}
+	var draws []uint64
+	mock := mockHandler{
+		assertDraw: func(w term.Writer) {
+			n, ok := animframe.DrawFromContext(w.Context())
+			require.True(t, ok, "a draw that is not counted")
+			draws = append(draws, n)
+		},
+		assertEvent: func(term.Event) (bool, bool) { return false, true },
+	}
+	gui, _ := newTestGUI(t, &mock)
+	require.NoError(t, gui.Update())
+	require.Len(t, draws, 1)
+
+	for _, ev := range events {
+		require.True(t, gui.PublishEvent(ev))
+		require.NoError(t, gui.Update())
+	}
+	require.Len(t, draws, 1+len(events))
+	for i := 1; i < len(draws); i++ {
+		assert.Equal(t, draws[i-1]+1, draws[i], "draw %d", i)
+	}
 }
 
 func TestPublishEventSchedulesUserFunc(t *testing.T) {

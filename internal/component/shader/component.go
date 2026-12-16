@@ -25,6 +25,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 // Component wraps a tui.Component with a Shader.
@@ -54,7 +55,7 @@ func New(
 		fps = defaultFPS
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(animframe.NewContext(context.Background()))
 	ret := &Component{
 		shader:      shader,
 		root:        comp,

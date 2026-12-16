@@ -36,6 +36,7 @@ import (
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/handlerrpc/handlerrpctest"
 	"unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 const testTimeout = 5 * time.Second
@@ -524,6 +525,102 @@ func TestClientStreamRequestsAgain(t *testing.T) {
 		client.Draw(frame(term.ContextWithWindowFocus(self, false)))
 		draw = ext.next(handlerrpc.MessageType_Draw).GetDraw()
 		assert.Equal(t, handlerrpc.WindowFocus_WindowFocusUnfocused, draw.GetWindowFocus())
+	})
+}
+
+func TestClientStreamDrawsTheFrameItHasForAnAnimationFrame(t *testing.T) {
+	animation := animframe.NewContext(context.Background())
+
+	t.Run("and requests none", func(t *testing.T) {
+		ext, client := newFakeExtension(t)
+		ext.start(client, frame(animframe.ContextWithDraw(context.Background(), 1)))
+		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		client.Draw(frame(animframe.ContextWithDraw(self, 2)))
+		ext.assertNoDrawRequest()
+
+		for n := uint64(3); n < 6; n++ {
+			w := frame(animframe.ContextWithDraw(animation, n))
+			client.Draw(w)
+			assert.Equal(t, 8, w.Cells)
+			ext.assertNoDrawRequest()
+		}
+
+		client.Draw(frame(animframe.ContextWithDraw(context.Background(), 6)))
+		ext.next(handlerrpc.MessageType_Draw)
+	})
+
+	t.Run("while it waits for another", func(t *testing.T) {
+		ext, client := newFakeExtension(t)
+		ext.start(client, frame(animframe.ContextWithDraw(context.Background(), 1)))
+		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		client.Draw(frame(animframe.ContextWithDraw(self, 2)))
+		client.Draw(frame(animframe.ContextWithDraw(context.Background(), 3)))
+		ext.next(handlerrpc.MessageType_Draw)
+
+		w := frame(animframe.ContextWithDraw(animation, 4))
+		client.Draw(w)
+		assert.Equal(t, 8, w.Cells)
+		ext.assertNoDrawRequest()
+	})
+
+	t.Run("unless what the extension draws from changed", func(t *testing.T) {
+		ext, client := newFakeExtension(t)
+		focused := func(ctx context.Context, focus bool, n uint64) context.Context {
+			return animframe.ContextWithDraw(term.ContextWithWindowFocus(ctx, focus), n)
+		}
+		ext.start(client, frame(focused(context.Background(), true, 1)))
+		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		client.Draw(frame(focused(self, true, 2)))
+		ext.assertNoDrawRequest()
+
+		client.Draw(frame(focused(animation, false, 3)))
+		draw := ext.next(handlerrpc.MessageType_Draw).GetDraw()
+		assert.Equal(t, handlerrpc.WindowFocus_WindowFocusUnfocused, draw.GetWindowFocus())
+	})
+
+	// An extension that asked for a draw while its handler was hidden got
+	// none it took part in, so it is owed one that asks it for its frame.
+	t.Run("unless it took no part in the draw before", func(t *testing.T) {
+		ext, client := newFakeExtension(t)
+		ext.start(client, frame(animframe.ContextWithDraw(context.Background(), 1)))
+		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		client.Draw(frame(animframe.ContextWithDraw(self, 2)))
+		ext.assertNoDrawRequest()
+
+		w := frame(animframe.ContextWithDraw(animation, 4))
+		client.Draw(w)
+		assert.Equal(t, 8, w.Cells, "the frame it has must still be drawn")
+		ext.next(handlerrpc.MessageType_Draw)
+
+		self = ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		client.Draw(frame(animframe.ContextWithDraw(self, 5)))
+		client.Draw(frame(animframe.ContextWithDraw(animation, 6)))
+		ext.assertNoDrawRequest()
+	})
+
+	t.Run("unless the loop does not count its draws", func(t *testing.T) {
+		ext, client := newFakeExtension(t)
+		ext.start(client, frame(context.Background()))
+		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		client.Draw(frame(self))
+		ext.assertNoDrawRequest()
+
+		client.Draw(frame(animation))
+		ext.next(handlerrpc.MessageType_Draw)
+	})
+
+	// A draw into a buffer, such as the one a shader shades, is of the
+	// same frame as the draw that the loop counted.
+	t.Run("after a draw that is not counted", func(t *testing.T) {
+		ext, client := newFakeExtension(t)
+		ext.start(client, frame(animframe.ContextWithDraw(context.Background(), 1)))
+		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		client.Draw(frame(animframe.ContextWithDraw(self, 2)))
+		client.Draw(frame(self))
+		ext.assertNoDrawRequest()
+
+		client.Draw(frame(animframe.ContextWithDraw(animation, 3)))
+		ext.assertNoDrawRequest()
 	})
 }
 

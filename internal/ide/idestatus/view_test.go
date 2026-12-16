@@ -45,6 +45,7 @@ import (
 	"unstable.build/rune/internal/component/asciiart"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 )
 
@@ -2534,6 +2535,7 @@ func TestStatusViewSpinnerTurns(t *testing.T) {
 		require.Equal(t, rest, still(cells), "only the icons of working rows move")
 		return seen["a"] && seen["b"]
 	}, 5*time.Second, time.Millisecond, "the spinner turns while the inbox is open")
+	assert.Positive(t, interrupts.frames.Load(), "the spinner asks for draws that show nothing new but its next frame")
 
 	require.NoError(t, v.Close())
 	n := interrupts.count.Load()
@@ -2618,10 +2620,15 @@ func TestStatusProgress(t *testing.T) {
 	}
 }
 
-type statusTestInterrupter struct{ count atomic.Int64 }
+// statusTestInterrupter counts its interrupts, and those of them that
+// are for animation frames.
+type statusTestInterrupter struct{ count, frames atomic.Int64 }
 
-func (i *statusTestInterrupter) Interrupt(context.Context) error {
+func (i *statusTestInterrupter) Interrupt(ctx context.Context) error {
 	i.count.Add(1)
+	if animframe.FromContext(ctx) {
+		i.frames.Add(1)
+	}
 	return nil
 }
 

@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -46,6 +47,7 @@ import (
 	rhandlertest "unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/ide/vctrl/testgit"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/workspace"
 )
 
@@ -607,13 +609,17 @@ func TestHandlerScanSpinnerAnimates(t *testing.T) {
 		context.Background(), config.NopConfig(), uri)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = scheme.Close() })
+	var sawFrame atomic.Bool
 	clients := finder.Clients{
 		ResourceOpener: stubResourceOpener{},
 		WindowManager:  stubWindowManager{},
-		Interrupter:    term.NopInterrupter(),
-		Notifications:  stubNotifications{},
-		FileSystem:     scheme,
-		Executor:       schemeExecutor{scheme: scheme},
+		Interrupter: term.FuncInterrupter(func(ctx context.Context) error {
+			sawFrame.CompareAndSwap(false, animframe.FromContext(ctx))
+			return nil
+		}),
+		Notifications: stubNotifications{},
+		FileSystem:    scheme,
+		Executor:      schemeExecutor{scheme: scheme},
 	}
 	cfg := DefaultConfig()
 	cfg.PreviewContextLines = 1
@@ -663,6 +669,8 @@ func TestHandlerScanSpinnerAnimates(t *testing.T) {
 
 	// Wait for the command to finish and the scan to drain.
 	waitForScan(t, h)
+	assert.True(t, sawFrame.Load(),
+		"the spinner asks for draws that show nothing new but its next frame")
 	deadline := time.Now().Add(time.Second)
 	for h.scanRunning.Load() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)

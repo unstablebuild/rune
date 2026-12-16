@@ -28,6 +28,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
 	"unstable.build/rune/internal/term/vte/vtereservoir"
@@ -296,7 +297,7 @@ func newAsyncVTE(s *terminalSessions, factory vteFactory) *asyncVTE {
 	}
 	frames, sequence := component.ProgressAnimationFrames()
 	av.anim = component.NewAnimation(
-		browser.EventPublisherInterrupter(s.cfg.Publisher), frames, sequence, 0)
+		animframe.Interrupter(browser.EventPublisherInterrupter(s.cfg.Publisher)), frames, sequence, 0)
 	av.anim.Resize(2, 1)
 	s.inflight.Add(1)
 	go debug.CapturePanicReport(func() {
