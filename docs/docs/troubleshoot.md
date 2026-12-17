@@ -187,6 +187,19 @@ command:
 new key still does nothing, confirm it actually reaches Rune with the `keydump`
 command; the guest editor or the OS may be claiming it.
 
+## gopls keeps asking to run govulncheck
+
+gopls prompts when a `go.mod` or `go.work` is created or saved with changed
+require/exclude/replace directives. Answering **Always** or **Never** writes
+your choice to `gopls/vulncheck/settings.json` under your user config
+directory, and gopls stops asking after that.
+
+If you answered **Never** and want the prompt back, delete that file. The
+paths and the `GOPLS_CONFIG_DIR` override are listed under
+[Vulnerability checks](./languages/go.md#vulnerability-checks). The file is
+written on the machine gopls runs on, so over an SSH workspace it is on the
+remote host, not your local machine.
+
 ## Inspect any process Rune starts
 
 Rune tracks every process it starts. This includes language servers, debug
