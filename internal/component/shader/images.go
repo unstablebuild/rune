@@ -68,18 +68,6 @@ func (c *imageCutter) cut(
 	return append(dst, c.buf.Images()...)
 }
 
-// rgbaPixels returns the part of img's source it shows, with its origin
-// at 0, 0, sharing the source's pixels when they already are.
-func rgbaPixels(img term.Image) *image.RGBA {
-	crop := cropOf(img)
-	if rgba, ok := img.Src.(*image.RGBA); ok && crop == rgba.Rect && crop.Min == (image.Point{}) {
-		return rgba
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
-	draw.Draw(dst, dst.Rect, pixelsOf(img.Src), crop.Min, draw.Src)
-	return dst
-}
-
 // pixelSource is a picture that hands over its pixels at once, such as a
 // rendering of the GUI's shader device: image/draw reads any image it has
 // no fast path for a pixel at a time, through an interface, which costs

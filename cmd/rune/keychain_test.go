@@ -24,10 +24,13 @@ import (
 	"github.com/zalando/go-keyring"
 )
 
+// The e2e suite runs the tests inside an Ebiten game for GPU readback.
+var runTests = func(m *testing.M) { os.Exit(m.Run()) }
+
 func TestMain(m *testing.M) {
 	keyring.MockInitWithError(errors.New("keychain disabled in tests"))
 	if os.Getenv(runMainEnv) != "" {
 		main()
 	}
-	os.Exit(m.Run())
+	runTests(m)
 }

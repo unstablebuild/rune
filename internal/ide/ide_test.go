@@ -62,7 +62,6 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/codesearch"
-	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
@@ -225,7 +224,6 @@ func TestIDEInitializationIntegration(t *testing.T) {
 
 	t.Run("intro of the built-in logo is run", func(t *testing.T) {
 		configPath := makeConfigFile(t, logoConfig)
-		initShader := new(mockShader)
 
 		dataDir, err := os.MkdirTemp("", "")
 		require.NoError(t, err)
@@ -238,25 +236,22 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			WithPublishEvent(nopPublishEvent),
 			WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
 			WithLocker(new(sync.Mutex)),
-			withTestLogo(func(_ term.Attributes, _ component.FrameCharSet) shader.Shader {
-				return initShader
-			}))
+			withTestLogo())
 		require.NoError(t, err)
 
 		i.initRunning()
 		i.root.Draw(&term.NoopWriter{})
-		assert.True(t, initShader.called)
+		assert.IsType(t, &wallpaperIntro{}, i.root.shader)
 
 		reloaded, err := i.workspaceHandler.reloadConfig()
 		require.NoError(t, err)
-		assert.NotNil(t, reloaded.intro().shader, "a reload keeps the logo")
+		assert.True(t, reloaded.intro().plays(), "a reload keeps the logo")
 		assert.Empty(t, reloaded.errors)
 		assert.NoError(t, i.closeResources())
 	})
 
 	t.Run("intro is not run over a wallpaper of the user", func(t *testing.T) {
 		configPath := makeConfigFile(t, "workspace:\n  wallpaper_ascii: art\n")
-		initShader := new(mockShader)
 		dataDir := t.TempDir()
 
 		i := new(IDE)
@@ -264,14 +259,13 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			WithPublishEvent(nopPublishEvent),
 			WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
 			WithLocker(new(sync.Mutex)),
-			withTestLogo(func(_ term.Attributes, _ component.FrameCharSet) shader.Shader {
-				return initShader
-			}))
+			withTestLogo())
 		require.NoError(t, err)
 
+		initial := i.root.shader
 		i.initRunning()
 		i.root.Draw(&term.NoopWriter{})
-		assert.False(t, initShader.called)
+		assert.Same(t, initial, i.root.shader)
 
 		err = i.root.HandleCommand(context.Background(), textapi.Command{
 			Name: "shaderrun", Args: []string{introShaderName},
@@ -282,7 +276,6 @@ func TestIDEInitializationIntegration(t *testing.T) {
 
 	t.Run("intro is not run when animations.intro is off, but can be previewed", func(t *testing.T) {
 		configPath := makeConfigFile(t, logoConfig+"animations:\n  intro: false\n")
-		initShader := new(mockShader)
 		dataDir := t.TempDir()
 
 		i := new(IDE)
@@ -290,30 +283,24 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			WithPublishEvent(nopPublishEvent),
 			WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
 			WithLocker(new(sync.Mutex)),
-			withTestLogo(func(_ term.Attributes, _ component.FrameCharSet) shader.Shader {
-				return initShader
-			}))
+			withTestLogo())
 		require.NoError(t, err)
 
+		initial := i.root.shader
 		i.initRunning()
 		i.root.Draw(&term.NoopWriter{})
-		assert.False(t, initShader.called)
+		assert.Same(t, initial, i.root.shader)
 
 		err = i.root.HandleCommand(context.Background(), textapi.Command{
 			Name: "shaderrun", Args: []string{introShaderName},
 		})
 		require.NoError(t, err)
 		i.root.Draw(&term.NoopWriter{})
-		assert.True(t, initShader.called)
+		assert.IsType(t, &wallpaperIntro{}, i.root.shader)
 		assert.NoError(t, i.closeResources())
 	})
 
-	t.Run("init shader factory receives attrs set via SetThemeColors before Ready", func(t *testing.T) {
-		// Documents RUNE-203 contract: callers MUST invoke
-		// SetThemeColors before Ready() so the init-shader
-		// factory observes the configured GUI theme background.
-		// Calling SetThemeColors after Ready() leaves the
-		// shader runner painting with the stale config defAttr.
+	t.Run("the shader runner keeps theme colors set before Ready", func(t *testing.T) {
 		configPath := makeConfigFile(t, logoConfig)
 
 		dataDir, err := os.MkdirTemp("", "")
@@ -322,15 +309,11 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			_ = os.RemoveAll(dataDir)
 		})
 
-		var captured term.Attributes
 		i, err := New("", configPath, dataDir, pkgtrust.NewStore(), newTestStorage(t, dataDir),
 			WithPublishEvent(nopPublishEvent),
 			WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
 			WithLocker(new(sync.Mutex)),
-			withTestLogo(func(attr term.Attributes, _ component.FrameCharSet) shader.Shader {
-				captured = attr
-				return new(mockShader)
-			}))
+			withTestLogo())
 		require.NoError(t, err)
 
 		wantAttr := term.Attributes{
@@ -341,9 +324,7 @@ func TestIDEInitializationIntegration(t *testing.T) {
 
 		_ = i.Ready()
 
-		assert.Equal(t, wantAttr, captured,
-			"init shader factory must observe attrs set via "+
-				"SetThemeColors prior to Ready()")
+		assert.Equal(t, wantAttr, i.root.defAttr)
 		assert.NoError(t, i.closeResources())
 	})
 
@@ -3032,12 +3013,9 @@ func makeTestFiles(t *testing.T) (*os.File, *os.File) {
 // logoConfig names no wallpaper, so windows show the built-in logo.
 const logoConfig = "workspace:\n  wallpaper_ascii: \"\"\n"
 
-// withTestLogo sets the built-in logo, which intro animates in for a
-// second.
-func withTestLogo(intro func(term.Attributes, component.FrameCharSet) shader.Shader) Option {
+func withTestLogo() Option {
 	return WithLogo(Logo{
 		Wallpaper:      browser.NopWallpaper(),
-		Shader:         intro,
 		ShaderFPS:      30,
 		ShaderDuration: time.Second,
 	})
@@ -3300,9 +3278,7 @@ func TestIDEStartingTutorialDispatchesOnReady(t *testing.T) {
 				WithLocker(mu),
 				WithScheduleNextTick(scheduleNextTick),
 				WithStarlarkTutorial("basics", minimalStarTutorial),
-				withTestLogo(func(_ term.Attributes, _ component.FrameCharSet) shader.Shader {
-					return new(mockShader)
-				}),
+				withTestLogo(),
 			}
 			if tc.starting != "" {
 				opts = append(opts, WithStartingTutorial(tc.starting))

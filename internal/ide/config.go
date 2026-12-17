@@ -5456,11 +5456,7 @@ func (c ideConfig) wallpaper() browser.Wallpaper {
 // which only the built-in logo has.
 func (c ideConfig) intro() initShaderConfig {
 	_, logo := c.resolveWallpaper()
-	return initShaderConfig{
-		shader:   logo.Shader,
-		fps:      logo.ShaderFPS,
-		duration: logo.ShaderDuration,
-	}
+	return initShaderConfig{fps: logo.ShaderFPS, duration: logo.ShaderDuration}
 }
 
 // resolveWallpaper returns the wallpaper of windows without a tab: the shader
@@ -5514,6 +5510,7 @@ func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
 // when those are not set, for focused windows if focused.
 func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (browser.Wallpaper, Logo) {
 	wallpaper := browser.NopWallpaper()
+	background := c.wallpaperStyleAttr(style, "wallpaper_background_attr")
 	var logo Logo
 	var ownBackground bool
 	if c.cfg != nil {
@@ -5523,10 +5520,13 @@ func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (br
 			wallpaper, picture = w, img
 		} else if w, ok := c.wallpaperImageASCII(cfg, content, style); ok {
 			wallpaper = w
-		} else if w, ok := c.wallpaperText(cfg, content, style); ok {
+		} else if w, ok := c.wallpaperText(cfg, content, style, background); ok {
 			wallpaper, ownBackground = w, true
 		} else if c.logo != nil {
 			wallpaper, logo = c.logo.Wallpaper, *c.logo
+			if background.Bg != term.ColorDefault && logo.NewOnBackground != nil {
+				wallpaper.NewComponent = logo.NewOnBackground
+			}
 		}
 		// The rest of the chain is what windows show where shaders cannot
 		// run, such as in the terminal.
@@ -5537,7 +5537,7 @@ func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (br
 	// The text draws its own background: drawn on the BackgroundAttr, its
 	// characters would lose their attributes but the foreground colour.
 	if !ownBackground {
-		wallpaper.BackgroundAttr = c.wallpaperStyleAttr(style, "wallpaper_background_attr")
+		wallpaper.BackgroundAttr = background
 	}
 	return wallpaper, logo
 }
@@ -5754,7 +5754,7 @@ func openImage(imagePath string) (image.Image, error) {
 // before the rename still set and the defaults leave out, in the
 // attributes of style, on the background of style, whose colour overrides
 // the one of the text's attributes.
-func (c ideConfig) wallpaperText(cfg config.Config, prefix, style string) (browser.Wallpaper, bool) {
+func (c ideConfig) wallpaperText(cfg config.Config, prefix, style string, background term.Attributes) (browser.Wallpaper, bool) {
 	keys := []string{prefix + "wallpaper_ascii"}
 	if prefix == "" {
 		keys = append(keys, "wallpaper")
@@ -5778,7 +5778,7 @@ func (c ideConfig) wallpaperText(cfg config.Config, prefix, style string) (brows
 	}
 	strcfg := component.StringConfig{
 		Attributes:           c.wallpaperStyleAttr(style, "wallpaper_attr"),
-		BackgroundAttributes: c.wallpaperStyleAttr(style, "wallpaper_background_attr"),
+		BackgroundAttributes: background,
 		Alignment:            component.AlignmentCentered,
 	}
 	if strcfg.BackgroundAttributes != (term.Attributes{}) {

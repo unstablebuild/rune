@@ -23,6 +23,9 @@ import (
 	"image"
 	"image/png"
 	"sync"
+
+	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/component/gshader"
 )
 
 //go:generate go run ./logogen
@@ -52,25 +55,25 @@ var (
 	logoPictureHopperPNG []byte
 )
 
-// The pictures are the logo art at full resolution, which only the GUI
-// draws, so they are decoded on first use.
-var (
-	logoPictureBase   = sync.OnceValue(func() image.Image { return decodeLogoPicture(logoPictureBasePNG) })
-	logoPictureHopper = sync.OnceValue(func() image.Image { return decodeLogoPicture(logoPictureHopperPNG) })
-)
-
-// logoPictureVariants is logoVariants for the pictures.
-var logoPictureVariants = map[string]func() image.Image{
-	"hopper": logoPictureHopper,
+// A picture's ID belongs to its pixels, not to the window drawing them.
+// Equal-size windows can then reuse the same rendering and texture.
+func logoPicture(data []byte) func() gshader.ResourceNode {
+	return sync.OnceValue(func() gshader.ResourceNode {
+		return gshader.ResourceNode{Src: decodeLogoPicture(data), ID: term.NewImageID()}
+	})
 }
 
-// logoPictureForTheme returns the picture of the logo art logoForTheme
-// returns for theme.
-func logoPictureForTheme(theme string) func() image.Image {
+var logoPictureBase = logoPicture(logoPictureBasePNG)
+
+var logoPictureVariants = map[string]func() gshader.ResourceNode{
+	"hopper": logoPicture(logoPictureHopperPNG),
+}
+
+func logoPictureForTheme(theme string) gshader.ResourceNode {
 	if picture, ok := logoPictureVariants[theme]; ok {
-		return picture
+		return picture()
 	}
-	return logoPictureBase
+	return logoPictureBase()
 }
 
 var (

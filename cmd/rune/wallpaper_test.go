@@ -28,6 +28,9 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/braille"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/term/gui/shaderdevice/shaderdevicetest"
 )
 
 var allLogoThemes = []string{
@@ -68,7 +71,7 @@ func TestLogoForThemeReturnsStableGlobal(t *testing.T) {
 func TestLogoPictureForThemeIsASharperLogo(t *testing.T) {
 	for _, theme := range allLogoThemes {
 		t.Run(theme, func(t *testing.T) {
-			picture := logoPictureForTheme(theme)()
+			picture := logoPictureForTheme(theme).Src
 			logo := logoForTheme(theme).Bounds()
 			require.Greater(t, picture.Bounds().Dy(), logo.Dy())
 			assert.InDelta(t,
@@ -77,13 +80,7 @@ func TestLogoPictureForThemeIsASharperLogo(t *testing.T) {
 				"the picture is stretched over the logo's layout")
 		})
 	}
-	assert.NotEqual(t, logoPictureForTheme("default")(), logoPictureForTheme("hopper")())
-}
-
-func drawLogoSpan(
-	img image.Image, cellPixelSize func() (int, int), style braille.Style, w, h int,
-) [][]term.Cell {
-	return drawCells(newLogoSpan(img, nil, cellPixelSize, style), w, h)
+	assert.NotEqual(t, logoPictureForTheme("default").Src, logoPictureForTheme("hopper").Src)
 }
 
 // drawCells returns the cells c draws when it is w by h cells.
@@ -97,7 +94,7 @@ func drawCells(c tui.Component, w, h int) [][]term.Cell {
 func TestLogoWallpaperIsBlocksOnBlankBraille(t *testing.T) {
 	for _, size := range [][2]int{{80, 24}, {200, 60}, {30, 10}} {
 		w, h := size[0], size[1]
-		cells := drawLogoSpan(logoImageBase, nil, braille.Blocks, w, h)
+		cells := drawCells(newLogoSpan(logoThemeDefault, nil), w, h)
 
 		blocks := 0
 		for y, row := range cells {
@@ -116,12 +113,12 @@ func TestLogoWallpaperIsBlocksOnBlankBraille(t *testing.T) {
 	}
 }
 
-func TestLogoWallpaperTakesUpTheCentral48Percent(t *testing.T) {
+func TestLogoWallpaperFitsTheCenteredLogo(t *testing.T) {
 	cellSize := func() (int, int) { return 9, 20 }
 	for _, size := range [][2]int{{200, 60}, {120, 40}, {80, 24}} {
 		w, h := size[0], size[1]
 		var logo image.Rectangle
-		for y, row := range drawLogoSpan(logoImageBase, cellSize, braille.Blocks, w, h) {
+		for y, row := range drawCells(newLogoSpan(logoThemeDefault, cellSize), w, h) {
 			for x, c := range row {
 				if c.Ch != braille.Blank {
 					logo = logo.Union(image.Rect(x, y, x+1, y+1))
@@ -129,39 +126,15 @@ func TestLogoWallpaperTakesUpTheCentral48Percent(t *testing.T) {
 			}
 		}
 		// Windows this wide fit the logo to their height.
-		assert.InDelta(t, 0.48*float64(h), float64(logo.Dy()), 1, "%dx%d: %v", w, h, logo)
+		assert.InDelta(t, 0.384*float64(h), float64(logo.Dy()), 1, "%dx%d: %v", w, h, logo)
 		assert.InDelta(t, float64(w)/2, float64(logo.Min.X+logo.Max.X)/2, 1,
 			"%dx%d: %v is centered", w, h, logo)
 	}
 }
 
-func TestLogoDotsLineUpWithTheWallpaper(t *testing.T) {
-	cellSize := func() (int, int) { return 9, 20 }
-	for _, theme := range []string{"default", "hopper"} {
-		themeName := func() string { return theme }
-		wallpaper := makeThemedWallpaper(themeName, cellSize).NewComponent()
-		wallpaper.Resize(120, 40)
-		buf := cell.NewBufferWriter(context.Background(), 120, 40)
-		wallpaper.Draw(buf)
-		dots := drawCells(logoDots(themeName, cellSize), 120, 40)
-
-		assert.Equal(t, drawLogoSpan(logoForTheme(theme), cellSize, braille.Dots, 120, 40), dots,
-			"%s: dots draw the theme's logo on the wallpaper's layout", theme)
-		for y, row := range buf.RawCells() {
-			for x, c := range row {
-				require.True(t, braille.IsPattern(dots[y][x].Ch), "%s: %d,%d", theme, x, y)
-				if c.Ch == braille.Block {
-					require.NotEqual(t, braille.Blank, dots[y][x].Ch,
-						"%s: block at %d,%d has no dots", theme, x, y)
-				}
-			}
-		}
-	}
-}
-
 func newThemedWallpaper(t *testing.T, themeName func() string) *themedWallpaper {
 	t.Helper()
-	w, ok := makeThemedWallpaper(themeName, nil).NewComponent().(*themedWallpaper)
+	w, ok := makeRuneLogo(themeName, nil).Wallpaper.NewComponent().(*themedWallpaper)
 	require.True(t, ok)
 	return w
 }
@@ -202,22 +175,22 @@ func TestThemedWallpaperNilThemeNameUsesDefault(t *testing.T) {
 
 func TestThemedWallpaperDrawsForTheCellSize(t *testing.T) {
 	cellSize := func() (int, int) { return 10, 10 }
-	themed := makeThemedWallpaper(nil, cellSize).NewComponent()
+	themed := makeRuneLogo(nil, cellSize).Wallpaper.NewComponent()
 	themed.Resize(80, 24)
 	got := cell.NewBufferWriter(context.Background(), 80, 24)
 	themed.Draw(got)
 
-	assert.Equal(t, drawLogoSpan(logoImageBase, cellSize, braille.Blocks, 80, 24), got.RawCells())
-	assert.NotEqual(t, drawLogoSpan(logoImageBase, nil, braille.Blocks, 80, 24), got.RawCells(),
+	assert.Equal(t, drawCells(newLogoSpan(logoThemeDefault, cellSize), 80, 24), got.RawCells())
+	assert.NotEqual(t, drawCells(newLogoSpan(logoThemeDefault, nil), 80, 24), got.RawCells(),
 		"square cells must draw the logo differently than tall ones")
 }
 
-func TestThemedWallpaperDrawsThePictureOverTheDots(t *testing.T) {
+func TestThemedWallpaperFallsBackToACenteredPicture(t *testing.T) {
 	cellSize := func() (int, int) { return 9, 20 }
 	ctx := cell.ContextWithPixelSize(context.Background(), cell.PixelSize{Width: 9, Height: 20})
 	for _, theme := range []string{"default", "hopper"} {
 		themeName := func() string { return theme }
-		wallpaper := makeThemedWallpaper(themeName, cellSize).NewComponent()
+		wallpaper := makeRuneLogo(themeName, cellSize).Wallpaper.NewComponent()
 		wallpaper.Resize(120, 40)
 		buf := cell.NewBufferWriter(ctx, 120, 40)
 		wallpaper.Draw(buf)
@@ -227,20 +200,116 @@ func TestThemedWallpaperDrawsThePictureOverTheDots(t *testing.T) {
 				require.Equal(t, braille.Blank, c.Ch, "%s: %d,%d", theme, x, y)
 			}
 		}
-		var dotted image.Rectangle
-		for y, row := range drawCells(logoDots(themeName, cellSize), 120, 40) {
-			for x, c := range row {
-				if c.Ch != braille.Blank {
-					dotted = dotted.Union(image.Rect(x, y, x+1, y+1))
-				}
-			}
-		}
 		require.Len(t, buf.Images(), 1, theme)
 		picture := buf.Images()[0]
-		assert.True(t, dotted.In(picture.Visible()), "%s: the picture covers the dots", theme)
-		assert.True(t, picture.Visible().In(dotted.Inset(-1)),
-			"%s: the picture covers no more than the dots' layout", theme)
+		rect := picture.Visible()
+		assert.InDelta(t, 60, (rect.Min.X+rect.Max.X)/2, 1, theme)
+		assert.InDelta(t, 20, (rect.Min.Y+rect.Max.Y)/2, 1, theme)
+		assert.InDelta(t, 0.384*40, rect.Dy(), 1, theme)
 		assert.Equal(t, term.ImageFitFill, picture.Fit, theme)
+	}
+}
+
+func TestRuneWallpaperReusesRenderingAcrossWindows(t *testing.T) {
+	theme := "romero"
+	wallpaper := makeRuneLogo(func() string { return theme }, nil).Wallpaper
+	a, b := wallpaper.NewComponent(), wallpaper.NewComponent()
+	defer a.Close()
+	defer b.Close()
+	device := &gshadertest.Device{}
+	draw := func(w browser.ComponentCloser) term.Image {
+		buf := cell.NewBufferWriter(device.Context(t.Context()), 80, 24)
+		w.Draw(buf)
+		require.Len(t, buf.Images(), 1)
+		return buf.Images()[0]
+	}
+	a.Resize(80, 24)
+	b.Resize(80, 24)
+	first := draw(a)
+	for _, name := range []string{"romero", "carmack", "hopper"} {
+		theme = name
+		left, right := draw(a), draw(b)
+		assert.Equal(t, first.ID, left.ID)
+		assert.Equal(t, left.ID, right.ID)
+		assert.Equal(t, left.Version, right.Version, name)
+		if name == "hopper" {
+			assert.Greater(t, left.Version, first.Version, "a different picture invalidates the rendering")
+		} else {
+			assert.Equal(t, first.Version, left.Version, "the base picture keeps its resource ID")
+		}
+	}
+}
+
+func TestRuneWallpaperUsesTheLivePaletteAndLogo(t *testing.T) {
+	theme := "romero"
+	w := makeRuneLogo(func() string { return theme }, nil).Wallpaper.NewComponent()
+	defer w.Close()
+	w.Resize(80, 24)
+	device := &gshadertest.Device{}
+	for _, name := range []string{"romero", "hopper"} {
+		theme = name
+		buf := cell.NewBufferWriter(device.Context(t.Context()), 80, 24)
+		w.Draw(buf)
+		require.Len(t, buf.Images(), 1)
+		node := device.Calls[len(device.Calls)-1].Node.(gshader.RunNode)
+		assert.Same(t, wallpaperProgram, node.Program)
+		assert.EqualValues(t, 1, node.Uniforms["Total"], "the wallpaper at rest has no animation")
+		assert.Equal(t, term.ColorRed, node.Uniforms["Red"])
+		assert.Equal(t, term.ColorYellow, node.Uniforms["Yellow"])
+		assert.Equal(t, term.ColorFuchsia, node.Uniforms["Fuchsia"])
+		assert.Equal(t, term.ColorBlue, node.Uniforms["Blue"])
+		require.Len(t, node.Inputs, 2)
+		assert.Same(t, logoPictureForTheme(name).Src, node.Inputs[1].(gshader.ResourceNode).Src)
+	}
+}
+
+func TestRuneWallpaperCompiles(t *testing.T) {
+	h := shaderdevicetest.New(t)
+	for _, fog := range []bool{false, true} {
+		_, err := h.Render(logoShader("romero", fog), 0, 1, image.Pt(80, 24))
+		require.NoError(t, err)
+	}
+}
+
+func TestRuneGlowFollowsTheLogoSilhouette(t *testing.T) {
+	mask := logoGlow().(gshader.ResourceNode).Src
+	width, height := mask.Bounds().Dx(), mask.Bounds().Dy()
+	halo := func(x, y int) uint32 {
+		r, _, _, _ := mask.At(x, y).RGBA()
+		return r
+	}
+	assert.Zero(t, halo(0, height/2), "the local glow fades into the wider fog")
+	assert.Positive(t, halo(width/4-1, height/2), "light spills past the left elbow")
+	assert.Greater(t, halo(5*width/8, 3*height/8), halo(3*width/8, 5*height/8),
+		"the mask follows the upper right bend rather than a centered oval")
+}
+
+func TestRuneWallpaperCoversThePaneAcrossResizes(t *testing.T) {
+	w := makeRuneLogo(nil, func() (int, int) { return 9, 20 }).Wallpaper.NewComponent()
+	defer w.Close()
+	device := &gshadertest.Device{CellSize: image.Pt(9, 20)}
+	for _, tc := range []struct {
+		size  image.Point
+		frame int
+	}{
+		{image.Pt(121, 33), 0},
+		{image.Pt(31, 48), 1},
+	} {
+		size := tc.size
+		w.Resize(size.X, size.Y)
+		ctx := device.Context(t.Context())
+		if tc.frame != 0 {
+			ctx = cell.ContextWithFrameBackdrop(ctx)
+		}
+		buf := cell.NewBufferWriter(ctx, size.X, size.Y)
+		w.Draw(buf)
+		require.Len(t, buf.Images(), 1)
+		pane := image.Rectangle{Max: size}.Inset(-tc.frame)
+		require.Equal(t, pane, buf.Images()[0].Bounds(), "the fog reaches the frame")
+		require.Equal(t, term.ImageLayerBelowText, buf.Images()[0].Layer)
+		node := device.Calls[len(device.Calls)-1].Node.(gshader.RunNode)
+		require.Equal(t, float32(0.384), node.Uniforms["LogoScale"])
+		require.Equal(t, float32(1), node.Uniforms["Fog"])
 	}
 }
 
@@ -248,21 +317,22 @@ func TestThemedWallpaperDrawsThePictureOnAConfiguredBackground(t *testing.T) {
 	const width, height = 120, 40
 	cellSize := func() (int, int) { return 9, 20 }
 	cfg := browser.DefaultConfig()
-	cfg.Wallpaper = makeThemedWallpaper(nil, cellSize)
+	cfg.Wallpaper.NewComponent = makeRuneLogo(nil, cellSize).NewOnBackground
 	cfg.Wallpaper.BackgroundAttr = term.Attributes{Bg: term.ColorBlue}
 	b := browser.NewComponent(cfg)
 	b.Resize(width, height)
 
-	ctx := cell.ContextWithPixelSize(context.Background(), cell.PixelSize{Width: 9, Height: 20})
-	buf := cell.NewBufferWriter(ctx, width, height)
+	device := &gshadertest.Device{CellSize: image.Pt(9, 20)}
+	buf := cell.NewBufferWriter(device.Context(t.Context()), width, height)
 	b.Draw(buf)
 
-	require.Len(t, buf.Images(), 1, "the logo must be drawn as its picture")
+	require.Len(t, device.Calls, 1)
+	assert.NotContains(t, device.Calls[0].Node.(gshader.RunNode).Uniforms, "Fog")
+	require.Len(t, buf.Images(), 1)
 	under := buf.Images()[0].Visible()
 	for y := under.Min.Y; y < under.Max.Y; y++ {
 		for x := under.Min.X; x < under.Max.X; x++ {
 			c := buf.RawCells()[y][x]
-			require.Equal(t, braille.Blank, c.Ch, "%d,%d", x, y)
 			require.Equal(t, term.ColorBlue, c.Bg, "%d,%d", x, y)
 		}
 	}
@@ -315,13 +385,12 @@ func TestUnstableBuildWallpaperIsAsciiArtOnThinSpaces(t *testing.T) {
 func TestRuneLogoHasItsIntro(t *testing.T) {
 	logo := makeRuneLogo(func() string { return "hopper" }, func() (int, int) { return 9, 20 })
 	assert.NotNil(t, logo.Wallpaper.NewComponent)
-	assert.NotNil(t, logo.Shader)
-	assert.Equal(t, initShaderFPS, logo.ShaderFPS)
-	assert.Equal(t, initShaderDuration, logo.ShaderDuration)
+	assert.Positive(t, logo.ShaderFPS)
+	assert.Positive(t, logo.ShaderDuration)
 }
 
 func TestUnstableBuildLogoHasNoIntro(t *testing.T) {
 	logo := makeUnstableBuildLogo()
 	assert.NotNil(t, logo.Wallpaper.NewComponent)
-	assert.Nil(t, logo.Shader)
+	assert.Zero(t, logo.ShaderDuration)
 }

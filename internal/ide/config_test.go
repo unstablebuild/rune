@@ -2763,6 +2763,52 @@ func TestConfigWallpaperResolvesTheImagesThenTheTextThenTheLogo(t *testing.T) {
 	}
 }
 
+func TestConfigLogoBackground(t *testing.T) {
+	makeLogo := func(text string) func() browser.ComponentCloser {
+		return func() browser.ComponentCloser { return browser.NopCloser(component.NewString(text)) }
+	}
+	solid := map[string]any{"bg": "navy"}
+	for _, tc := range []struct {
+		name      string
+		workspace map[string]any
+		noPlain   bool
+		normal    string
+		focus     string
+	}{
+		{"default", map[string]any{}, false, "glow", ""},
+		{"solid", map[string]any{"wallpaper_background_attr": solid}, false, "plain", ""},
+		{"no variant", map[string]any{"wallpaper_background_attr": solid}, true, "glow", ""},
+		{"focus only", map[string]any{"focus_wallpaper_background_attr": solid}, false, "glow", "plain"},
+		{"focus inherits", map[string]any{"wallpaper_background_attr": solid, "focus_wallpaper_attr": map[string]any{"fg": "red"}}, false, "plain", "plain"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logo := Logo{Wallpaper: browser.Wallpaper{NewComponent: makeLogo("glow")}}
+			if !tc.noPlain {
+				logo.NewOnBackground = makeLogo("plain")
+			}
+			cfg := ideConfig{cfg: map[string]any{"workspace": tc.workspace}, errors: map[string]error{}, logo: &logo}
+			wallpaper := cfg.wallpaper()
+			require.Empty(t, cfg.errors)
+			check := func(w browser.Wallpaper, want string) {
+				c := w.NewComponent()
+				defer c.Close()
+				c.Resize(10, 1)
+				out := term.NewStringWriter(10, 1)
+				c.Draw(out)
+				require.NoError(t, out.Flush())
+				assert.Equal(t, want, strings.TrimSpace(out.String()))
+			}
+			check(wallpaper, tc.normal)
+			if tc.focus == "" {
+				assert.Nil(t, wallpaper.Focus)
+			} else {
+				require.NotNil(t, wallpaper.Focus)
+				check(*wallpaper.Focus, tc.focus)
+			}
+		})
+	}
+}
+
 func TestConfigWallpaperResolvesTheFocusWallpaper(t *testing.T) {
 	logo := Logo{
 		Wallpaper: browser.Wallpaper{NewComponent: func() browser.ComponentCloser {
@@ -5766,6 +5812,9 @@ func TestConfigWallpaperShader(t *testing.T) {
 		Wallpaper: browser.Wallpaper{NewComponent: func() browser.ComponentCloser {
 			return browser.NopCloser(component.NewString("logo"))
 		}},
+		NewOnBackground: func() browser.ComponentCloser {
+			return browser.NopCloser(component.NewString("plain"))
+		},
 		ShaderFPS: 1,
 	}
 	defaults := func(name string, set gshader.Uniforms) gshader.Uniforms {
@@ -5793,6 +5842,17 @@ func TestConfigWallpaperShader(t *testing.T) {
 			wantUniforms: gshader.Uniforms{},
 			wantTotal:    1,
 			wantFallback: "art",
+		},
+		{
+			name: "a shader fallback respects a solid logo background",
+			workspace: map[string]any{
+				"wallpaper_shader":          still,
+				"wallpaper_background_attr": map[string]any{"bg": "navy"},
+			},
+			wantShader:   "wallpaper_still.kage",
+			wantUniforms: gshader.Uniforms{},
+			wantTotal:    1,
+			wantFallback: "plain",
 		},
 		{
 			name:         "an animation loops for 10s at 30 fps",

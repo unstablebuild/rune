@@ -1,0 +1,125 @@
+// Copyright (C) 2017-2026 The Rune Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at
+// your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var Background vec4
+var Foreground vec4
+var Blue, Fuchsia, Red, Yellow vec4
+var LogoScale float
+var Frame, Total, Fog float
+
+func tint(uv vec2) vec3 {
+	x := smoothstep(0.1, 0.9, uv.x)
+	upper := mix(Blue.rgb, Fuchsia.rgb, x)
+	lower := mix(Red.rgb, Yellow.rgb, x)
+	return mix(upper, lower, smoothstep(0.2, 0.7, uv.y))
+}
+
+// Anchor the noise to the logo so the clouds don't jump when the intro ends.
+func mist(p vec2) float {
+	n := dot(floor(p), vec2(1, 57))
+	h := fract((n + vec4(0, 1, 57, 58)) * 0.1031)
+	h *= h + 33.33
+	h = fract(2*h*h)
+	f := fract(p)
+	u := f*f*(3 - 2*f)
+	return mix(mix(h.x, h.y, u.x), mix(h.z, h.w, u.x), u.y)
+}
+
+func fogDensity(p vec2) float {
+	// Keep a diffuse base between the two banks so the mist never breaks
+	// into narrow, high-contrast trails.
+	p.y += 0.25 * (mist(p + 3.1) - 0.5)
+	d := (p - vec2(0.32, 0.08)) * vec2(0.70, 1.08)
+	broad := mist(p*vec2(1.25, 1.75) + vec2(7.3, 5.1))
+	soft := mist(mat2(2.1, 1.3, -1.3, 2.1)*p + 3.7)
+	return exp(-dot(d, d)) * (0.20 + 0.55*broad + 0.25*soft)
+}
+
+// The blurred silhouette occupies the middle half of the texture. Blend
+// neighboring samples so it stays smooth when enlarged on a dense display.
+func glow(uv vec2) vec2 {
+	if uv.x < -0.5 || uv.x > 1.5 || uv.y < -0.5 || uv.y > 1.5 {
+		return vec2(0)
+	}
+	p := (0.25 + 0.5*uv) * imageSrc0Size() - 0.5
+	f := fract(p)
+	p = floor(p) + 0.5
+	a := mix(imageSrc0At(p).rg, imageSrc0At(p+vec2(1, 0)).rg, f.x)
+	b := mix(imageSrc0At(p+vec2(0, 1)).rg, imageSrc0At(p+vec2(1, 1)).rg, f.x)
+	return mix(a, b, f.y)
+}
+
+func logo(uv vec2) vec4 {
+	if uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 {
+		return vec4(0)
+	}
+	p := uv * imageSrc1Size() - 0.5
+	f := fract(p)
+	p = floor(p) + 0.5
+	a := mix(imageSrc1At(p), imageSrc1At(p+vec2(1, 0)), f.x)
+	b := mix(imageSrc1At(p+vec2(0, 1)), imageSrc1At(p+vec2(1, 1)), f.x)
+	return mix(a, b, f.y)
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	pos := dstPos.xy - imageDstOrigin()
+	pane := pos / Resolution
+	fit := Resolution / imageSrc1Size()
+	size := imageSrc1Size() * (LogoScale * min(fit.x, fit.y))
+	uv := (pos - Resolution/2) / size + 0.5
+	mark := logo(uv)
+
+	// The still (Total == 1) and the last frame take exactly the same path.
+	settle := 1.0
+	flare := 0.0
+	if Frame < Total-1 {
+		t := Frame / (Total-1)
+		// Tilt the advancing edge with each fold of the mark.
+		fold := cos(8.5 * uv.y) * (uv.x-0.5)
+		front := mix(-0.3, 1.4, smoothstep(0.04, 0.88, t)) - uv.y - 0.14*fold
+		settle = smoothstep(0, 0.85, t)
+		flare = (1-smoothstep(0, 0.25, abs(front))) * sin(3.14159265*t)
+		mark.rgb = mix(mark.rgb, Foreground.rgb*mark.a, flare*0.78)
+		mark *= smoothstep(-0.09, 0.09, front)
+	}
+	if Fog == 0 {
+		return mark
+	}
+
+	density := fogDensity((pos - Resolution/2) / size.y)
+	fog := (0.045 + 0.17*density) * settle
+	haze := mix(Foreground.rgb, tint(pane), 0.55)
+	mask := glow(uv)
+	strength := mask.r
+	light := mix(tint(uv), Foreground.rgb, 0.55*smoothstep(0, 0.42, strength))
+	opacity := (0.25*settle + 0.42*flare)*strength / (0.27 + strength)
+	result := mix(vec4(haze, 1)*fog, vec4(light, 1), opacity)
+
+	// Dither all four premultiplied channels to avoid bands in the faint fog.
+	noise := fract(52.9829189 * fract(dot(pos, vec2(0.06711056, 0.00583715))))
+	result = floor(result*255 + noise) / 255
+
+	// The narrow tips are all edge, so retain a little of their own color.
+	feather := 0.688 * (1-smoothstep(0.51, 0.82, mask.g))
+	veil := result.rgb + (1-result.a)*Background.rgb
+	mark.rgb = mix(mark.rgb, veil*mark.a, feather)
+	return mark + (1-mark.a)*result
+}

@@ -315,7 +315,7 @@ func (i *IDE) maybeStartTutorial() {
 	}
 	// Defer the tutorial until the init shader finishes so the shader
 	// does not animate on top of the freshly-mounted tutorial prompt.
-	if intro, ok := i.startupIntro(); ok && intro.duration > 0 {
+	if intro, ok := i.startupIntro(); ok {
 		i.options.afterFunc(intro.duration+tutorialInitShaderBuffer, func() {
 			debug.CapturePanicReport(dispatch)
 		})
@@ -342,7 +342,7 @@ func (i *IDE) maybeReopenLastSession() {
 	}
 	// Defer behind the init shader the same way maybeStartTutorial does
 	// so the shader does not animate on top of the reopen prompt.
-	if intro, ok := i.startupIntro(); ok && intro.duration > 0 {
+	if intro, ok := i.startupIntro(); ok {
 		i.options.afterFunc(intro.duration+reopenPromptInitShaderBuffer, func() {
 			debug.CapturePanicReport(dispatch)
 		})
@@ -991,5 +991,5 @@ func (i *IDE) notifyError(err error) {
 // plays none.
 func (i *IDE) startupIntro() (initShaderConfig, bool) {
 	intro := i.root.initShaderCfg
-	return intro, intro.shader != nil && i.playIntro
+	return intro, intro.plays() && i.playIntro
 }

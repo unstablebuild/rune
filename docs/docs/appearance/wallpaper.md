@@ -53,15 +53,16 @@ images, to lay them out, recolor them or animate them (see
 
 ## The built-in logo
 
-Without a wallpaper of your own, Rune draws the Rune logo as a full-resolution
-picture.
+The glow around the Rune logo blends your theme's blue, fuchsia, red and
+yellow into the background of each empty window. To keep the logo and its
+intro on a solid background, set `workspace.wallpaper_background_attr.bg`
+to a color such as `"#000000"`.
 
 ### The intro
 
-The intro is the animation that plays over the logo when Rune starts: braille
-dots fly in and assemble the logo, then bloom into its picture. Set
-`animations.intro` to `false` to start on the logo directly, and run
-`shaderrun intro` to play the intro at any time:
+When Rune starts, a band of light reveals the logo along its folds and fades
+smoothly into the still wallpaper. Set `animations.intro` to `false` to skip
+the intro at startup. You can replay it at any time with `shaderrun intro`.
 
 ```yaml tab
 animations:
@@ -556,7 +557,7 @@ own `images`, and takes neither from `wallpaper_shader`.
 | `workspace.wallpaper_ascii` | ASCII art drawn as written and centered as a block. Defaults to `""`, no art. |
 | `workspace.wallpaper_density_characters` | Brightness ramp used to encode images as ASCII, ordered from least to most dense. Defaults to `" ▓▓▓▓"`. |
 | `workspace.wallpaper_attr` | Foreground, background, and flags of the characters of `wallpaper_ascii`. Ignored by image wallpapers, whose colors come from the image. |
-| `workspace.wallpaper_background_attr` | Background and flags of the window behind any wallpaper, including the built-in logo. Once set, its `bg` also replaces the `bg` of `wallpaper_attr`. |
+| `workspace.wallpaper_background_attr` | Background and flags behind any wallpaper. Setting `bg` to a color other than `default` turns off the built-in logo's glow and overrides the `bg` of `wallpaper_attr`. |
 | `animations.intro` | Plays the intro of the built-in logo when Rune starts. Defaults to `true`. |
 
 Rune shows the first of `wallpaper_shader`, `wallpaper_image`,

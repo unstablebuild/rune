@@ -35,7 +35,7 @@ func TestOpenShaderBurnsThePicturesOfTheLoadingScreenIntoTheNewOnes(t *testing.T
 	cellSize := func() (int, int) { return 9, 20 }
 	ctx := cell.ContextWithPixelSize(context.Background(), cell.PixelSize{Width: 9, Height: 20})
 	draw := func(theme string) ([][]term.Cell, []term.Image) {
-		wallpaper := makeThemedWallpaper(func() string { return theme }, cellSize).NewComponent()
+		wallpaper := makeRuneLogo(func() string { return theme }, cellSize).Wallpaper.NewComponent()
 		wallpaper.Resize(cols, rows)
 		buf := cell.NewBufferWriter(ctx, cols, rows)
 		wallpaper.Draw(buf)

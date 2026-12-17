@@ -45,6 +45,7 @@ const (
 	// latency; the shader is cancelled cleanly when the load completes.
 	loadingShaderDuration = 30 * time.Second
 
+	shutdownShaderFPS      = 30
 	shutdownShaderDuration = 30 * time.Second
 
 	// openShaderFPS is the cadence at which the shader played when a

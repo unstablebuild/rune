@@ -34,7 +34,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
-	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	yaml "gopkg.in/yaml.v3"
@@ -259,9 +258,11 @@ func WithWorkspaceOpenCompleter(scheme string, c command.Completer) Option {
 // the intro that animates it in at startup.
 type Logo struct {
 	Wallpaper browser.Wallpaper
-	// Shader returns the intro, which runs at ShaderFPS for ShaderDuration.
-	// It is nil for a logo without an intro.
-	Shader         func(term.Attributes, component.FrameCharSet) shader.Shader
+	// NewOnBackground draws the logo without its glow when the wallpaper
+	// background color is explicit. Nil keeps Wallpaper.NewComponent.
+	NewOnBackground func() browser.ComponentCloser
+	// A positive ShaderDuration enables the wallpaper's intro. Its playback
+	// settings are available through WallpaperIntroFromContext during a run.
 	ShaderFPS      int
 	ShaderDuration time.Duration
 }

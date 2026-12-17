@@ -320,20 +320,42 @@ func TestShaderRunnerReplaysTheIntro(t *testing.T) {
 	assert.Same(t, initial, r.shader)
 	assert.NotContains(t, completions(), "intro")
 
-	var built []term.Attributes
-	r.defAttr = term.Attributes{Fg: term.ColorWhite}
-	r.initShaderCfg = initShaderConfig{
-		shader: func(attr term.Attributes, _ component.FrameCharSet) shader.Shader {
-			built = append(built, attr)
-			return shader.Nop()
-		},
-		fps:      30,
-		duration: 2 * time.Second,
-	}
+	r.initShaderCfg = initShaderConfig{fps: 30, duration: 2 * time.Second}
 	require.NoError(t, r.HandleCommand(ctx, intro))
-	assert.Equal(t, []term.Attributes{{Fg: term.ColorWhite}}, built)
-	assert.Equal(t, 60, cellTotal(t, r.shader), "the intro keeps its own length")
+	cfg := r.shader.(*wallpaperIntro).cfg
+	assert.Equal(t, 30, cfg.FPS)
+	assert.Equal(t, 2*time.Second, cfg.Duration, "the intro keeps its own length")
 	assert.Equal(t, "intro", completions()[0])
+}
+
+func TestShaderRunnerReplaysTheWallpaperInPlace(t *testing.T) {
+	r := newTestShaderRunner(loadingShaderConfig{}, loadingShaderConfig{})
+	defer r.Close()
+	now := time.Unix(100, 0)
+	r.now = func() time.Time { return now }
+	r.initShaderCfg = initShaderConfig{fps: 60, duration: time.Second}
+	buf := cell.NewBufferWriter(t.Context(), 80, 24)
+	var got gshader.Config
+	r.Handler = handler.NopFromComponent(drawFunc(func(w term.Writer) { got = WallpaperIntroFromContext(w.Context()) }))
+	r.runIntro()
+	r.Draw(buf)
+	start := got.Start
+	require.Equal(t, now, start)
+	assert.Equal(t, 60, got.FPS)
+	assert.Equal(t, time.Second, got.Duration)
+	assert.NotNil(t, got.Interrupter)
+	now = now.Add(time.Second / 2)
+	r.Draw(buf)
+	assert.Equal(t, start, got.Start, "redrawing does not restart the intro")
+
+	now = start.Add(time.Second)
+	r.Draw(buf)
+	assert.True(t, r.shader.Done())
+	assert.Zero(t, got, "the still wallpaper has no clock")
+	require.NoError(t, r.HandleCommand(t.Context(), textapi.Command{Name: "shaderrun", Args: []string{"intro"}}))
+	r.Draw(buf)
+	assert.False(t, r.shader.Done())
+	assert.Equal(t, now, got.Start)
 }
 
 func TestNamedShadersShadeThePicturesOnScreenWithTheCells(t *testing.T) {
@@ -868,7 +890,6 @@ func TestShaderRunnerLoadingCover(t *testing.T) {
 				},
 				component.FrameCharSetDefault())
 			r.initShaderCfg = initShaderConfig{
-				shader:   func(term.Attributes, component.FrameCharSet) shader.Shader { return shader.Nop() },
 				fps:      1,
 				duration: introFrames * time.Second,
 			}
@@ -924,6 +945,11 @@ func TestShaderRunnerLoadingCover(t *testing.T) {
 			if tt.want == 0 {
 				assert.Same(t, initial, r.shader)
 				assert.Equal(t, cols*rows, screen(first))
+				return
+			}
+			if tt.introDue {
+				require.IsType(t, &wallpaperIntro{}, r.shader)
+				assert.Equal(t, time.Duration(tt.want)*time.Second, r.shader.(*wallpaperIntro).cfg.Duration)
 				return
 			}
 			assert.Equal(t, tt.want, cellTotal(t, r.shader))

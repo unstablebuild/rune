@@ -58,10 +58,11 @@ const (
 )
 
 type initShaderConfig struct {
-	shader   func(term.Attributes, component.FrameCharSet) shader.Shader
 	fps      int
 	duration time.Duration
 }
+
+func (c initShaderConfig) plays() bool { return c.duration > 0 }
 
 type shutdownShaderConfig struct {
 	shader   func(term.Attributes) shader.Shader
@@ -460,7 +461,7 @@ func (r *shaderRunner) Complete(ctx context.Context, cmd textapi.Command) (
 ) {
 	if len(cmd.Args) <= 1 {
 		names := namedShaderNames()
-		if r.initShaderCfg.shader != nil {
+		if r.initShaderCfg.plays() {
 			names = append([]string{introShaderName}, names...)
 		}
 		return iterator.FromSlice(names), "", nil
@@ -855,12 +856,59 @@ func (r *shaderRunner) cancel() {
 
 // runInitShader runs the init shader, reporting false when there is none.
 func (r *shaderRunner) runInitShader() bool {
-	if r.initShaderCfg.shader == nil {
+	cfg := r.initShaderCfg
+	if !cfg.plays() {
 		return false
 	}
-	r.runShader(r.initShaderCfg.shader(r.defAttr, r.fc), r.initShaderCfg.fps, r.initShaderCfg.duration)
+	r.play(&wallpaperIntro{
+		Component: r.Handler,
+		now:       r.now,
+		cfg: gshader.Config{
+			FPS: cfg.fps, Duration: cfg.duration, Interrupter: r.interrupter, OnError: r.notifyError,
+		},
+	})
 	return true
 }
+
+// The generator in each empty window owns its frames. Sharing only the
+// clock keeps other panes and the chrome out of the animation.
+type wallpaperIntro struct {
+	tui.Component
+	now func() time.Time
+	cfg gshader.Config
+}
+
+type wallpaperIntroKey struct{}
+
+type introWriter struct {
+	term.Writer
+	ctx context.Context
+}
+
+func (w introWriter) Context() context.Context { return w.ctx }
+
+// WallpaperIntroFromContext returns the playback settings shared by the
+// visible logos, or a zero config for the still wallpaper outside a run.
+func WallpaperIntroFromContext(ctx context.Context) gshader.Config {
+	cfg, _ := ctx.Value(wallpaperIntroKey{}).(gshader.Config)
+	return cfg
+}
+
+func (i *wallpaperIntro) Draw(w term.Writer) {
+	if i.cfg.Start.IsZero() {
+		i.cfg.Start = i.now()
+	}
+	if !i.Done() {
+		w = introWriter{w, context.WithValue(w.Context(), wallpaperIntroKey{}, i.cfg)}
+	}
+	i.Component.Draw(w)
+}
+
+func (i *wallpaperIntro) Done() bool {
+	return !i.cfg.Start.IsZero() && i.now().Sub(i.cfg.Start) >= i.cfg.Duration
+}
+
+func (*wallpaperIntro) Close() error { return nil }
 
 // runIntro runs the init shader, or, while the cover is up, once the
 // cover is gone, when the screen shows.
