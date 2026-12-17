@@ -16,7 +16,7 @@
 
 package builtins
 
-import _ "embed"
+import "embed"
 
 // Explore contains the embedded builtin explore skill definition.
 //
@@ -32,3 +32,9 @@ var Plan []byte
 //
 //go:embed rune-hud/SKILL.md
 var RuneHUD []byte
+
+// References contains only the read-only companions of built-in skills.
+// Skill bodies stay separate so they still load through the skill tool.
+//
+//go:embed rune-hud/references/*.md
+var References embed.FS

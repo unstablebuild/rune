@@ -35,7 +35,9 @@ import (
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/agent/utf8validate"
+	builtins "unstable.build/rune/cmd/rune-agent/skills"
 )
 
 // maxImageBytes is the maximum raw file size for image reads. The image
@@ -62,6 +64,7 @@ type readFileTool struct {
 	cwd          workspaceapi.URI
 	tracker      *FileTracker
 	maxLineBytes int
+	policy       toolpolicy.Policy
 }
 
 type readFileArgs struct {
@@ -78,6 +81,13 @@ func newReadFile(fs workspaceapi.FileSystem, cwd workspaceapi.URI, tracker *File
 }
 
 func (t *readFileTool) NeedsDeterministicOrder() bool { return false }
+
+// WithPolicy keeps a hidden skill's references hidden too.
+func (t *readFileTool) WithPolicy(p toolpolicy.Policy) agent.Tool {
+	c := *t
+	c.policy = p
+	return &c
+}
 
 func (t *readFileTool) Definition() llmapi.Tool {
 	return llmapi.Tool{
@@ -147,6 +157,17 @@ func (t *readFileTool) Execute(ctx context.Context, arguments string) agent.Tool
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
 	}
+	// Embedded references have no workspace path or mutable file to track.
+	if ref, ok := strings.CutPrefix(args.Path, "<builtin>/"); ok {
+		name, _, _ := strings.Cut(ref, "/")
+		if t.policy.AllowsSkill(name) {
+			if data, err := builtins.References.ReadFile(ref); err == nil {
+				content, _, _ := t.textSlice(data, args)
+				return agent.ToolResult{Content: content}
+			}
+		}
+		return agent.ToolResult{Content: "error: unknown built-in skill reference", IsError: true}
+	}
 	path := resolvePath(t.cwd, args.Path)
 
 	data, err := readFile(t.fs, path)
@@ -175,32 +196,7 @@ func (t *readFileTool) Execute(ctx context.Context, arguments string) agent.Tool
 		}
 	}
 
-	lines := strings.Split(string(data), "\n")
-
-	// Apply offset (1-based)
-	start := 0
-	if args.Offset > 0 {
-		start = args.Offset - 1
-	}
-	if start > len(lines) {
-		start = len(lines)
-	}
-
-	end := len(lines)
-	if args.Limit > 0 && start+args.Limit < end {
-		end = start + args.Limit
-	}
-
-	var sb strings.Builder
-	for i := start; i < end; i++ {
-		fmt.Fprintf(&sb, "L%d: %s\n", i+1, agent.TruncateLine(lines[i], t.maxLineBytes))
-	}
-
-	content := sb.String()
-	if n := utf8validate.CountInvalidBytes(content); n > 0 {
-		content = utf8validate.Sanitize(content) + "\n" + utf8validate.InvalidBytesMarker(n) + "\n"
-	}
-
+	content, start, end := t.textSlice(data, args)
 	staleIDs := t.tracker.TrackRead(ctx, "read_file", path, variant)
 	staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(path)...)
 	return agent.ToolResult{
@@ -213,6 +209,35 @@ func (t *readFileTool) Execute(ctx context.Context, arguments string) agent.Tool
 			EndLine:     end,
 		},
 	}
+}
+
+func (t *readFileTool) textSlice(data []byte, args readFileArgs) (string, int, int) {
+	lines := strings.Split(string(data), "\n")
+
+	// Apply offset (1-based)
+	start := 0
+	if args.Offset > 0 {
+		start = args.Offset - 1
+	}
+	if start > len(lines) {
+		start = len(lines)
+	}
+
+	end := len(lines)
+	if args.Limit > 0 && args.Limit < end-start {
+		end = start + args.Limit
+	}
+
+	var sb strings.Builder
+	for i := start; i < end; i++ {
+		fmt.Fprintf(&sb, "L%d: %s\n", i+1, agent.TruncateLine(lines[i], t.maxLineBytes))
+	}
+
+	content := sb.String()
+	if n := utf8validate.CountInvalidBytes(content); n > 0 {
+		content = utf8validate.Sanitize(content) + "\n" + utf8validate.InvalidBytesMarker(n) + "\n"
+	}
+	return content, start, end
 }
 
 // readFileVariant returns a string that distinguishes ranged reads
