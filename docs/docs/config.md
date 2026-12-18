@@ -510,8 +510,10 @@ pixels are rejected.
     icon of Rune's launcher instead, so also set the `Icon=` line of
     `~/.local/share/applications/rune.desktop` to the absolute path of the
     image. Rune's installer writes that file; with the Debian package, copy
-    `/usr/share/applications/rune.desktop` there first. Upgrades from within
-    Rune keep the edit, but running the installer again replaces the file.
+    `/usr/share/applications/rune.desktop` there first. With Homebrew the file
+    is a link that `brew upgrade` replaces, so first replace the link with a
+    copy of the file it points to; Homebrew leaves a copy alone. Upgrades from
+    within Rune keep the edit, but running the installer again replaces the file.
   - On macOS the image replaces the icon in the Dock and the Command-Tab
     switcher. Finder, Launchpad and the Dock tile shown while Rune is not
     running keep the bundled icon.
