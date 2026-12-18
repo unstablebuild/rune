@@ -147,6 +147,8 @@ Abbreviations:
 - The app icon is the window icon on Linux, but GNOME and KDE Plasma show the
   icon of Rune's launcher instead; the user can set the `Icon=` line of
   `~/.local/share/applications/rune.desktop` (copied from
-  `/usr/share/applications/` for the Debian package) to the image's absolute
-  path. On macOS it replaces the Dock and Command-Tab icon while Rune runs;
-  Finder and the Dock tile of a Rune that is not running keep the bundled icon.
+  `/usr/share/applications/` for the Debian package; with Homebrew, a link the
+  user first replaces with a copy of its target, or `brew upgrade` undoes the
+  edit) to the image's absolute path. On macOS it replaces the Dock and
+  Command-Tab icon while Rune runs; Finder and the Dock tile of a Rune that is
+  not running keep the bundled icon.

@@ -45,6 +45,14 @@ version=${version#v}
 
 # brew style caps desc at 80 characters with no trailing period, so this is
 # the short form of the package description rather than the full sentence.
+#
+# On Linux the menu entry links to a rewritten copy of rune.desktop beside
+# rune.app, not inside it: Rune's in-app upgrade replaces rune.app, which must
+# neither drop the absolute Exec= (desktop sessions rarely source brew shellenv)
+# nor break brew uninstall. Uninstall removes the link only while it points at
+# that copy, so an entry the user wrote, e.g. with install.sh, is kept. Paths in
+# the home directory need base: :home, because Homebrew sandboxes the steps with
+# HOME pointing at a scratch directory.
 cat <<EOF
 cask "$token" do
   arch arm: "arm64", intel: "amd64"
@@ -73,6 +81,18 @@ cask "$token" do
     url "https://github.com/$release_repo/releases/download/v#{version}/rune-v#{version}-linux-#{arch}.tar.gz"
 
     binary "rune.app/bin/rune"
+
+    preflight_steps do
+      copy "rune.app/share/applications/rune.desktop", "rune.desktop"
+      inreplace "rune.desktop", /^Exec=.*/, "Exec={{HOMEBREW_PREFIX}}/bin/rune %F"
+      inreplace "rune.desktop", /^Icon=.*/,
+                "Icon={{staged_path}}/rune.app/share/icons/hicolor/512x512/apps/rune.png"
+      mkdir_p ".local/share/applications", base: :home
+      unless_path_exists ".local/share/applications/rune.desktop", base: :home do
+        symlink "rune.desktop", ".local/share/applications/rune.desktop",
+                target_base: :home, overwrite: true, remove_on_uninstall: true
+      end
+    end
 
     zap trash: [
       "~/.cache/rune",
