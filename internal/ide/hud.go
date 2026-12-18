@@ -43,10 +43,12 @@ type hudStyle struct {
 	// which draws the command prompt with the window frame charset.
 	commandPromptFrame     *component.FrameCharSet
 	commandPromptSeparator tcomponent.SeparatorCharSet
-	commandShowManual      bool
-	statusBar              text.StatusBarStyle
-	bellSound              string
-	notifications          notifications.Style
+	// commandOverlay colours the command prompts opened from then on,
+	// and whether they show the manual and progress hints.
+	commandOverlay text.CommandOverlayConfig
+	statusBar      text.StatusBarStyle
+	bellSound      string
+	notifications  notifications.Style
 	// notifyStatus applies to every workspace, from the user's config
 	// alone.
 	notifyStatus idestatus.NotifyConfig

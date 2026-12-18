@@ -2302,9 +2302,9 @@ command. Its keys live under `command`:
 
 | Key | Styles | Applies with |
 | --- | --- | --- |
-| `element_attr` | The suggestions. | `workspacereload` |
-| `matched_text_attr` | The letters of each suggestion that match what you typed. | `workspacereload` |
-| `focus_element_attr` | The suggestion you moved to in the list. | `workspacereload` |
+| `element_attr` | The suggestions. | Saving the config |
+| `matched_text_attr` | The letters of each suggestion that match what you typed. | Saving the config |
+| `focus_element_attr` | The suggestion you moved to in the list. | Saving the config |
 | `frame_charset` | The prompt's frame, in place of the window frame. Slots you leave out keep the window's. | Saving the config |
 | `separator_charset` | The `left` and `right` ends of the separator above the manual, and optionally `horizontal_left` and `horizontal_right`. | Saving the config |
 | `show_manual` | `false` hides the manual. | Saving the config |

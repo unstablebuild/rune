@@ -176,8 +176,9 @@ workspace without reopening it, and read again every image they name:
 - `browser.prompt`: `text_attr`, `highlight_attr`, `hover_attr`,
   `clicked_attr`, `background_attr`, `field_attr`, `focus_field_attr`,
   `placeholder_attr` and `images`;
-- `command.frame_charset`, `command.separator_charset` and
-  `command.show_manual`;
+- `command`: `frame_charset`, `separator_charset`, `element_attr`,
+  `focus_element_attr`, `matched_text_attr`, `manual_attr`, `show_manual`
+  and `show_progress_hint`, from the next prompt you open;
 - `editor.status_bar`: `layout`, `background_attr`,
   `foreground_error_attr` and `focus`;
 - `gui`: [`quick_menu`](./appearance/styling.md#quick-menu),

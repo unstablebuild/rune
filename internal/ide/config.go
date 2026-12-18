@@ -2589,7 +2589,7 @@ func (c ideConfig) hudStyle() hudStyle {
 		},
 		commandPromptFrame:     frame,
 		commandPromptSeparator: separator,
-		commandShowManual:      c.commandOverlayShowManual(),
+		commandOverlay:         c.commandOverlayConfig(),
 		statusBar:              c.statusBarStyle(),
 		bellSound:              c.terminalBellSound(),
 		notifications:          c.notificationsStyle(),

@@ -14999,7 +14999,10 @@ func TestApplyHUD(t *testing.T) {
 
 	base, overlaid := hudTestStyle("╭", "┳"), hudTestStyle("┏", "┳")
 	base.bellSound, overlaid.bellSound = "base-bell", "overlay-bell"
-	base.commandShowManual, overlaid.commandShowManual = true, true
+	base.commandOverlay.ShowManual, overlaid.commandOverlay.ShowManual = true, true
+	base.commandOverlay.ElementAttr.Bg = term.ColorNavy
+	overlaid.commandOverlay.ElementAttr.Bg = term.ColorTeal
+	untouchedElement := skipped.ex.config.CommandOverlay.ElementAttr
 	base.notifyStatus = idestatus.NotifyConfig{
 		Sounds: map[programstatus.State]string{programstatus.Working: "tick"},
 	}
@@ -15027,6 +15030,11 @@ func TestApplyHUD(t *testing.T) {
 	assert.True(t, m.empty.config.CommandOverlay.ShowManual)
 	assert.True(t, focused.ex.config.CommandOverlay.ShowManual)
 	assert.False(t, skipped.ex.config.CommandOverlay.ShowManual)
+	assert.Equal(t, term.ColorNavy, m.empty.config.CommandOverlay.ElementAttr.Bg,
+		"the home workspace's command prompt takes the base colours")
+	assert.Equal(t, term.ColorTeal, focused.ex.config.CommandOverlay.ElementAttr.Bg,
+		"a workspace's command prompt takes its overlay's colours")
+	assert.Equal(t, untouchedElement, skipped.ex.config.CommandOverlay.ElementAttr)
 	assert.Equal(t, base.browser.WindowManager.FocusBackground, m.empty.config.FocusBackground,
 		"the home workspace's focused window takes the focus background")
 	assert.Nil(t, focused.ex.config.FocusBackground, "an overlay without one draws none")

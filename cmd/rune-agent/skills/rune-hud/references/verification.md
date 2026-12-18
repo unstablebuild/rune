@@ -98,8 +98,9 @@ these keys to every open workspace:
   `tab_sounds`;
 - `browser.prompt`: `text_attr`, `highlight_attr`, `hover_attr`,
   `clicked_attr`, `background_attr` and `images`;
-- `command.frame_charset`, `command.separator_charset` and
-  `command.show_manual`;
+- `command`: `frame_charset`, `separator_charset`, `element_attr`,
+  `focus_element_attr`, `matched_text_attr`, `manual_attr`, `show_manual`
+  and `show_progress_hint`, from the next prompt opened;
 - `editor.status_bar`: `layout`, `background_attr`, `foreground_error_attr`
   and `focus`;
 - `extensions.rune-agent.config.status_bar`, every key,

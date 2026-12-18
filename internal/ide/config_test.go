@@ -4550,14 +4550,18 @@ func TestConfigHUDStyle(t *testing.T) {
 			name: "the bell, the command manual and program status sounds",
 			cfg: map[string]any{
 				"terminal": map[string]any{"bell": "ding"},
-				"command":  map[string]any{"show_manual": false},
+				"command": map[string]any{
+					"show_manual":  false,
+					"element_attr": map[string]any{"bg": "#16202a"},
+				},
 				"program_status": map[string]any{"sounds": map[string]any{
 					"working": "tick", "done": "",
 				}},
 			},
 			check: func(t *testing.T, s hudStyle) {
 				assert.Equal(t, "ding", s.bellSound)
-				assert.False(t, s.commandShowManual)
+				assert.False(t, s.commandOverlay.ShowManual)
+				assert.Equal(t, term.NewRGBColor(0x16, 0x20, 0x2a), s.commandOverlay.ElementAttr.Bg)
 				want := idestatus.DefaultNotifyConfig()
 				want.Sounds[programstatus.Working] = "tick"
 				want.Sounds[programstatus.Done] = ""
@@ -4571,7 +4575,7 @@ func TestConfigHUDStyle(t *testing.T) {
 			}},
 			check: func(t *testing.T, s hudStyle) {
 				assert.Equal(t, sounds.Warning, s.bellSound)
-				assert.Equal(t, text.DefaultCommandOverlayConfig().ShowManual, s.commandShowManual)
+				assert.Equal(t, text.DefaultCommandOverlayConfig(), s.commandOverlay)
 				assert.Equal(t, idestatus.NotifyConfig{}, s.notifyStatus)
 			},
 		},
