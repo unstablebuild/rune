@@ -63,6 +63,11 @@ Every argument is read-only. Token counts are estimates.
 - `tokens_after_compact`: `ctx_tokens` right after the last automatic
   compaction this turn, 0 before one
 - `compactions_this_run`: automatic compactions this turn
+- `compact_excess`: tokens a compaction's summary request must shed to fit
+  the model that writes it. It is above 0 only while `compact_action` is
+  asked again to refit a rejected summary request; 0 otherwise
+- `compact_fallbacks`: compactions this turn whose summary the compact model
+  could not fit, so that the chat model wrote it
 - `steps_since_compact`, `marks_since_compact`: tool results and
   `mark_subtask` calls since the last compaction
 - `step`: model requests completed this turn
@@ -106,6 +111,14 @@ that breaks one:
    needs `ctx_tokens * 3 >= tokens_after_compact * 4`.
 
 Operators can add rules of their own; a counterexample names the rule.
+
+A compaction's summary request is also refitted to the model that writes
+it. When the compact model rejects it as too large, the chat model writes the
+summary. When the chat model rejects it too, `compact_action` is asked again
+for every step with `compact_excess` above 0, so that you choose what to mask
+first; the harness then masks the largest steps still marked `SUMMARIZE`,
+outside the current subtask first, until the request sheds `compact_excess`.
+A fallback is reported to you after the summary.
 
 ## Example
 

@@ -2992,6 +2992,12 @@ func createAgentCompletions(
 				case agent.EventCompacting:
 					setPhase(phaseCompacting)
 					syncComp.tab.setTitle(statusTitleCompacting)
+				case agent.EventCompactFallback:
+					select {
+					case tx <- dialoguetui.MessageEvent{Type: dialoguetui.MessageEventWarning, Text: ev.Text}:
+					case <-ctx.Done():
+						return
+					}
 				case agent.EventCompacted:
 					setPhase(phaseSending)
 					syncComp.tab.setTitle(statusTitleSending)

@@ -126,6 +126,13 @@ func TestCheckOperatorRules(t *testing.T) {
 	assert.Equal(t, "no-mask", c.Rule)
 	assert.Contains(t, c.Inputs, "b.age=4")
 
+	refitMasker := mustCompile(t, "def compact_action(b, s):\n"+
+		"    return MASK if s.compact_excess > 0 and b.age > 3 and not b.pinned else SUMMARIZE\n")
+	c = Check(refitMasker, Default{}, noMask)
+	require.NotNil(t, c, "a policy that masks only to refit is checked with an excess")
+	assert.Equal(t, "no-mask", c.Rule)
+	assert.Contains(t, c.Inputs, "s.compact_excess=1")
+
 	assert.Nil(t, Check(nil, Default{}, noMask), "the default never masks")
 	early := []Rule{{Name: "early", Expr: "implies(s.window > 0 and s.ctx_tokens * 100 >= s.window * 60, should_compact(s))"}}
 	c = Check(nil, Default{}, early)

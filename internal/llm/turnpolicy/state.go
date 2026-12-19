@@ -51,6 +51,13 @@ type State struct {
 	StopRefusals       int // stops refused this Run, by the policy or the Stop hook
 	TokensSent         int // tokens sent this Run, as the provider reported them
 	TokensReceived     int // tokens received this Run, as the provider reported them
+	// CompactExcess is the estimated tokens a compaction's summary request
+	// must shed to fit the model that writes it. It is nonzero only while
+	// compact_action is asked again to refit a rejected summary request.
+	CompactExcess int
+	// CompactFallbacks counts the compactions this Run whose summary the
+	// compact model could not fit, so that the chat model wrote it.
+	CompactFallbacks int
 }
 
 // RecentWindow is the number of trailing tool results State.RecentErrors

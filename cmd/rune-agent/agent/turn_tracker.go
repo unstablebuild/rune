@@ -54,6 +54,7 @@ type turnTracker struct {
 	// compactions counts the automatic compactions started this Run,
 	// including failed ones, so that a failure is not retried every request.
 	compactions       int
+	compactFallbacks  int // compactions this Run the compact model could not fit
 	stepsSinceCompact int
 	step              int
 
@@ -348,6 +349,16 @@ func (t *turnTracker) noteFallback(hook string, err error) {
 	t.authorReason = "the " + hook + " hook failed"
 }
 
+// compactFellBack records a compaction whose summary the compact model
+// could not fit, so that the model to, named as provider/name, wrote it.
+// The side-channel author revises after one.
+func (t *turnTracker) compactFellBack(to string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.compactFallbacks++
+	t.authorReason = "compaction fell back to " + to
+}
+
 func (t *turnTracker) takeAuthorReason() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -380,6 +391,9 @@ func (t *turnTracker) digest(messages []llmapi.Message, reason string) string {
 	fmt.Fprintf(&b, " Automatic compactions this turn: %d", s.CompactionsThisRun)
 	if s.TokensAfterCompact > 0 && s.Window > 0 {
 		fmt.Fprintf(&b, " (context after the last: %d%%)", s.TokensAfterCompact*100/s.Window)
+	}
+	if s.CompactFallbacks > 0 {
+		fmt.Fprintf(&b, ". Compaction fallbacks this turn: %d", s.CompactFallbacks)
 	}
 	fmt.Fprintf(&b, ".\nTool results since the last compaction: %d; subtask marks: %d; "+
 		"consecutive errors: %d; errors in the last %d results: %d; refused stops: %d.\n",
@@ -439,6 +453,7 @@ func (t *turnTracker) state() turnpolicy.State {
 		StopRefusals:       t.stopRefusals,
 		TokensSent:         t.tokensSent,
 		TokensReceived:     t.tokensReceived,
+		CompactFallbacks:   t.compactFallbacks,
 	}
 }
 

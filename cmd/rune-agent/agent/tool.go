@@ -413,12 +413,17 @@ const (
 	// EventPolicyFallback reports that a turn policy hook failed and the
 	// default policy decided instead. Error holds the failure.
 	EventPolicyFallback
+	// EventCompactFallback reports, just before EventCompacted, that the
+	// compact model could not fit the conversation, so the chat model
+	// summarized it, masking tool outputs when it could not fit it either.
+	// Text describes the fallback.
+	EventCompactFallback
 )
 
 // Event is emitted by the agent loop to drive the TUI.
 type Event struct {
 	Type               EventType
-	Text               string                // For EventText: the text chunk
+	Text               string                // For EventText: the text chunk; for EventCompactFallback: the description
 	Reasoning          string                // For EventReasoning: reasoning chunk
 	FinishReason       llmapi.FinishReason   // For EventDone: why the turn ended
 	ToolCallID         string                // For EventToolCall/EventToolResult: unique call identifier

@@ -372,6 +372,8 @@ func StateValue(s State) starlark.Value {
 		"stop_refusals":        starlark.MakeInt(s.StopRefusals),
 		"tokens_sent":          starlark.MakeInt(s.TokensSent),
 		"tokens_received":      starlark.MakeInt(s.TokensReceived),
+		"compact_excess":       starlark.MakeInt(s.CompactExcess),
+		"compact_fallbacks":    starlark.MakeInt(s.CompactFallbacks),
 	})
 }
 

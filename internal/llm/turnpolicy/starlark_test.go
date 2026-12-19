@@ -56,7 +56,7 @@ def over(s, pct):
     return s.ctx_tokens * 100 >= s.window * pct
 
 def start(s):
-    return "step %d" % s.step
+    return "step %d, excess %d, fallbacks %d" % (s.step, s.compact_excess, s.compact_fallbacks)
 
 def should_compact(s):
     return over(s, LIMIT) and s.marks_since_compact > 0
@@ -89,10 +89,10 @@ def stop_note(s):
 		HookOutputAction, HookOutputTokens, HookAllowStop, HookStopNote,
 	}, p.Defined())
 
-	s := State{CtxTokens: 700, Window: 1000, MarksSinceCompact: 1, Step: 3}
+	s := State{CtxTokens: 700, Window: 1000, MarksSinceCompact: 1, Step: 3, CompactExcess: 120, CompactFallbacks: 1}
 	start, err := p.Start(s)
 	require.NoError(t, err)
-	assert.Equal(t, "step 3", start)
+	assert.Equal(t, "step 3, excess 120, fallbacks 1", start)
 
 	compact, err := p.ShouldCompact(s)
 	require.NoError(t, err)

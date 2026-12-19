@@ -896,10 +896,8 @@ func (a *Agent) run(
 				d := dialogue
 				d.Messages = messages
 				d.TurnState = tracker.turnState()
-				actions := a.stepActions(pol, tracker, dialogueID, d.Messages)
-				compacted, err := a.compact(ctx, ch, d,
-					WithCompactInstructions(pol.SummaryFocus(tracker.state())),
-					WithStepActions(actions))
+				compacted, err := a.compact(ctx, ch, pol, tracker, d,
+					pol.SummaryFocus(tracker.state()), lastAPITokensSent)
 				if err == nil {
 					tracker.compacted(true)
 					tracker.compactedTo(compacted.TurnState)
@@ -1409,11 +1407,9 @@ func (a *Agent) run(
 							compactD := dialogue
 							compactD.Messages = messages[:len(messages)-1]
 							compactD.TurnState = tracker.turnState()
-							actions := a.stepActions(pol, tracker, dialogueID, compactD.Messages)
-							compactedDialogue, compactErr := a.compact(ctx, ch, compactD,
-								WithCompactInstructions(joinNonEmpty(result.CompactInstructions,
-									pol.SummaryFocus(tracker.state()))),
-								WithStepActions(actions))
+							compactedDialogue, compactErr := a.compact(ctx, ch, pol, tracker, compactD,
+								joinNonEmpty(result.CompactInstructions, pol.SummaryFocus(tracker.state())),
+								lastAPITokensSent)
 							if compactErr != nil {
 								emit(ctx, ch, Event{Type: EventError, Error: compactErr})
 								result = ToolResult{
@@ -2019,37 +2015,222 @@ func SummarizeMaxOutputTokens(sessionValue int, model llmapi.ModelEntry) int {
 	return 0
 }
 
-// compact summarizes the conversation with the model CompactModelAlias
-// names at the time of the call, persists the compacted messages, and
-// returns them. EventCompacted is only emitted after persistence succeeds.
+// compact summarizes d with the model CompactModelAlias names at the time
+// of the call, persists the compacted dialogue, and returns it. pol decides
+// what the compaction does with each tool step, and instructions are added
+// to the summary prompt. tokenCount is the size of the chat model's last
+// request as its provider reported it, 0 when unknown.
+//
+// When the compact model rejects the summary request as too large, the chat
+// model summarizes it. When the chat model rejects it too, pol is asked
+// again with State.CompactExcess, and the harness masks tool outputs until
+// the request is estimated to fit the chat model; nothing is sent when it
+// cannot be. A fallback emits EventCompactFallback, adds the same note after
+// the summary and is counted in State.CompactFallbacks. Other errors do not
+// fall back. EventCompacted is only emitted after persistence succeeds.
 func (a *Agent) compact(
-	ctx context.Context, ch chan<- Event,
-	d dialoguemanager.Dialogue,
-	opts ...CompactOption,
+	ctx context.Context, ch chan<- Event, pol turnpolicy.Policy, t *turnTracker,
+	d dialoguemanager.Dialogue, instructions string, tokenCount int,
 ) (dialoguemanager.Dialogue, error) {
-	model, err := llmarg.Resolve(ctx, a.svc, CompactModelAlias)
+	compactModel, err := llmarg.Resolve(ctx, a.svc, CompactModelAlias)
 	if err != nil {
 		return dialoguemanager.Dialogue{}, fmt.Errorf("compact: %w", err)
 	}
+	chat := a.ModelEntry()
+	summarize := func(
+		model llmapi.ModelEntry, actions map[string]turnpolicy.Action, tokenCount int, note string,
+	) (dialoguemanager.Dialogue, error) {
+		msgs, archivedID, err := CompactDialogue(ctx, a.svc, model, a.store, d,
+			WithMaxOutputTokens(SummarizeMaxOutputTokens(a.MaxOutputTokens(), model)),
+			WithCompactInstructions(instructions),
+			WithStepActions(actions),
+			WithTokenCount(tokenCount),
+			WithCompactNote(note))
+		if err != nil {
+			return dialoguemanager.Dialogue{}, err
+		}
+		if note != "" {
+			t.compactFellBack(llmarg.Qualify(model))
+			emit(ctx, ch, Event{Type: EventCompactFallback, Text: note})
+		}
+		emit(ctx, ch, Event{Type: EventCompacted, ArchivedDialogueID: archivedID})
+		compacted := d
+		compacted.Messages = msgs
+		compacted.TurnState = compactedTurnState(d.TurnState, actions)
+		compacted.Version = 1
+		return compacted, nil
+	}
+	tooLarge := func(err error) bool { return ctx.Err() == nil && isContextWindowExceeded(err) }
 
-	opts = append([]CompactOption{
-		WithMaxOutputTokens(SummarizeMaxOutputTokens(a.MaxOutputTokens(), model)),
-	}, opts...)
-	compactedMsgs, archivedID, err := CompactDialogue(
-		ctx, a.svc, model, a.store, d, opts...)
+	actions := a.stepActions(pol, t, d.ID, d.Messages, t.state())
+	compacted, first := summarize(compactModel, actions, 0, "")
+	if first == nil {
+		return compacted, nil
+	}
+	errs := fmt.Errorf("compact: %w", first)
+	if !tooLarge(first) {
+		return dialoguemanager.Dialogue{}, errs
+	}
+	rejection := first
+	if compactModel.Provider != chat.Provider || compactModel.Name != chat.Name {
+		compacted, err = summarize(chat, actions, tokenCount, compactFallbackNote(compactModel, chat, first, 0, false))
+		if err == nil {
+			return compacted, nil
+		}
+		errs = fmt.Errorf("%w; %s: %w", errs, llmarg.Qualify(chat), err)
+		if !tooLarge(err) {
+			return dialoguemanager.Dialogue{}, errs
+		}
+		rejection = err
+	}
+	refit, masked, err := a.refit(pol, t, d, actions, instructions, chat.ContextWindow, rejection)
 	if err != nil {
-		return dialoguemanager.Dialogue{}, fmt.Errorf("compact: %w", err)
+		return dialoguemanager.Dialogue{}, fmt.Errorf("%w; %w", errs, err)
 	}
+	// The refit's messages differ from those the chat model's provider
+	// counted, and its target leaves room for that count to drift.
+	compacted, err = summarize(chat, refit, 0, compactFallbackNote(compactModel, chat, first, masked, true))
+	if err != nil {
+		return dialoguemanager.Dialogue{}, fmt.Errorf("%w; %s with %s masked: %w",
+			errs, llmarg.Qualify(chat), toolOutputs(masked), err)
+	}
+	return compacted, nil
+}
 
-	emit(ctx, ch, Event{Type: EventCompacted, ArchivedDialogueID: archivedID})
-	var copts compactOptions
-	for _, o := range opts {
-		o(&copts)
+// compactRefitPercent is the share of the window, in percent, a refitted
+// summary request aims for, which leaves room for the provider counting
+// more than the harness estimates.
+const compactRefitPercent = 85
+
+// refit returns the step actions of a summary request that is estimated to
+// fit a window that rejected the request actions describes, and how many
+// tool outputs they mask that actions did not. pol decides first, asked
+// again with State.CompactExcess; when its actions do not shed the excess,
+// the steps it left to the summary that I2 lets be masked are masked,
+// outside the current subtask first, then the largest and the oldest
+// first. The output of every masked step is saved so that it can be read
+// back. It fails when the excess cannot be shed.
+func (a *Agent) refit(
+	pol turnpolicy.Policy, t *turnTracker, d dialoguemanager.Dialogue,
+	actions map[string]turnpolicy.Action, instructions string, window int, rejection error,
+) (map[string]turnpolicy.Action, int, error) {
+	if a.config.Outputs == nil {
+		return nil, 0, errors.New("no tool output can be masked: tool outputs are not saved")
 	}
-	d.Messages = compactedMsgs
-	d.TurnState = compactedTurnState(d.TurnState, copts.stepActions)
-	d.Version = 1
-	return d, nil
+	s := t.state()
+	summarized, _ := splitSteps(d.Messages, actions)
+	s.CompactExcess = compactExcess(
+		estimateMessages(summaryMessages(summarized, instructions)), rejection, s.CtxTokens, window)
+	refit := a.stepActions(pol, t, d.ID, d.Messages, s)
+
+	steps := t.steps(d.Messages)
+	shed := 0
+	for _, b := range steps {
+		if actions[b.ID] == turnpolicy.Summarize {
+			shed += b.Tokens
+		}
+		if refit[b.ID] == turnpolicy.Summarize {
+			shed -= b.Tokens
+		}
+	}
+	candidates := slices.DeleteFunc(steps, func(b turnpolicy.Step) bool {
+		return refit[b.ID] != turnpolicy.Summarize ||
+			turnpolicy.ClampCompactAction(b, turnpolicy.Mask) != turnpolicy.Mask
+	})
+	slices.SortStableFunc(candidates, func(x, y turnpolicy.Step) int {
+		if x.InCurrentSubtask != y.InCurrentSubtask {
+			if y.InCurrentSubtask {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(y.Tokens, x.Tokens); c != 0 {
+			return c
+		}
+		return cmp.Compare(y.Age, x.Age)
+	})
+	for _, b := range candidates {
+		if shed >= s.CompactExcess {
+			break
+		}
+		refit[b.ID] = turnpolicy.Mask
+		shed += b.Tokens
+	}
+	switch {
+	case shed >= s.CompactExcess:
+	case len(candidates) == 0:
+		return nil, 0, errors.New("no tool output can be masked")
+	default:
+		return nil, 0, fmt.Errorf("masking every tool output that may be masked "+
+			"cannot shed the %d tokens the summary request must shed to fit", s.CompactExcess)
+	}
+	a.saveMasked(d.ID, d.Messages, refit)
+	masked := 0
+	for id, act := range refit {
+		if act == turnpolicy.Mask && actions[id] != turnpolicy.Mask {
+			masked++
+		}
+	}
+	return refit, masked, nil
+}
+
+// compactExcess returns the estimated tokens a summary request, estimated
+// at estimate tokens, must shed to take compactRefitPercent of the window
+// that rejected it. The counts of a typed rejection measure how far over
+// the window the request was; a rejection without them is taken to be
+// at the window, or at ctxTokens when larger.
+func compactExcess(estimate int, rejection error, ctxTokens, window int) int {
+	count, limit := max(ctxTokens, window), window
+	if cw, ok := errors.AsType[*llmapi.ErrContextWindowExceeded](rejection); ok && cw.Count > 0 && cw.Max > 0 {
+		count, limit = cw.Count, cw.Max
+	}
+	if limit <= 0 || count < limit {
+		count, limit = 1, 1
+	}
+	num := estimate * (100*count - compactRefitPercent*limit)
+	den := 100 * count
+	return (num + den - 1) / den
+}
+
+// estimateMessages is the harness's token estimate of messages.
+func estimateMessages(messages []llmapi.Message) int {
+	n := 0
+	for _, m := range messages {
+		n += turnpolicy.EstimateTokens(m.Content)
+		for _, tc := range m.ToolCalls {
+			n += turnpolicy.EstimateTokens(tc.Function.Arguments)
+		}
+	}
+	return n
+}
+
+// compactFallbackNote describes a compaction whose summary request compact
+// rejected with first, so that chat summarized it. refit marks a request
+// refitted to chat, and masked counts the tool outputs the refit masked.
+func compactFallbackNote(compact, chat llmapi.ModelEntry, first error, masked int, refit bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s could not fit this conversation (%v), so ", llmarg.Qualify(compact), first)
+	if compact.Provider == chat.Provider && compact.Name == chat.Name {
+		b.WriteString("it summarized it")
+	} else {
+		fmt.Fprintf(&b, "%s summarized it", llmarg.Qualify(chat))
+	}
+	switch {
+	case masked > 0:
+		fmt.Fprintf(&b, " with %s masked. read_output reads masked outputs back.", toolOutputs(masked))
+	case refit:
+		b.WriteString(" with fewer tool outputs.")
+	default:
+		b.WriteString(".")
+	}
+	return b.String()
+}
+
+func toolOutputs(n int) string {
+	if n == 1 {
+		return "1 tool output"
+	}
+	return strconv.Itoa(n) + " tool outputs"
 }
 
 // extractSkillContent finds tool results containing activated skill content
@@ -2131,29 +2312,32 @@ func (a *Agent) clearContext(
 	return clearedMsgs, nil
 }
 
-// stepActions asks pol what a compaction of messages does with each step,
-// and saves the output of each masked step that is not saved yet, so that
-// it can be recalled. Summarized steps are left out.
+// stepActions asks pol, given s, what a compaction of messages does with
+// each step, and saves the output of each masked step. Summarized steps are
+// left out.
 func (a *Agent) stepActions(
-	pol turnpolicy.Policy, t *turnTracker, dialogueID string, messages []llmapi.Message,
+	pol turnpolicy.Policy, t *turnTracker, dialogueID string, messages []llmapi.Message, s turnpolicy.State,
 ) map[string]turnpolicy.Action {
-	s := t.state()
 	actions := make(map[string]turnpolicy.Action)
-	var masked []string
 	for _, b := range t.steps(messages) {
 		act := pol.CompactAction(b, s)
 		if act == turnpolicy.Mask && a.config.Outputs == nil {
 			act = turnpolicy.Keep
 		}
-		if act == turnpolicy.Mask {
-			masked = append(masked, b.ID)
-		}
 		if act != turnpolicy.Summarize {
 			actions[b.ID] = act
 		}
 	}
+	a.saveMasked(dialogueID, messages, actions)
+	return actions
+}
+
+// saveMasked saves the output of each step actions masks that is not saved
+// yet, so that it can be recalled. A step whose output cannot be saved is
+// kept instead.
+func (a *Agent) saveMasked(dialogueID string, messages []llmapi.Message, actions map[string]turnpolicy.Action) {
 	for _, m := range messages {
-		if m.Role != llmapi.RoleTool || !slices.Contains(masked, m.ToolCallID) {
+		if m.Role != llmapi.RoleTool || actions[m.ToolCallID] != turnpolicy.Mask {
 			continue
 		}
 		if _, _, err := a.config.Outputs.Read(dialogueID, m.ToolCallID, 0, 1); err == nil {
@@ -2163,7 +2347,6 @@ func (a *Agent) stepActions(
 			actions[m.ToolCallID] = turnpolicy.Keep
 		}
 	}
-	return actions
 }
 
 // guardedPolicy returns the tracker's active policy behind the built-in
@@ -2551,7 +2734,9 @@ func cleanSummary(raw string) string {
 // maxOutputTokens is greater than zero it is set on the request so the
 // provider's smaller default cap does not truncate long summaries.
 // Non-empty instructions are appended to SummarizePrompt as additional
-// guidance; they do not replace it.
+// guidance; they do not replace it. A tokenCount greater than zero is the
+// request's size as the provider last reported it, which the provider's
+// context-window check uses instead of counting the request itself.
 func Summarize(
 	ctx context.Context,
 	svc llmapi.Service,
@@ -2559,19 +2744,11 @@ func Summarize(
 	messages []llmapi.Message,
 	maxOutputTokens int,
 	instructions string,
+	tokenCount int,
 ) (string, error) {
-	messages = normalizeMessages(slices.Clone(messages))
-
-	promptText := SummarizePrompt
-	if instructions != "" {
-		promptText += "\n\nAdditional instructions for this summary:\n" + instructions
-	}
-	prompt := llmapi.Message{
-		Role:    llmapi.RoleUser,
-		Content: promptText,
-	}
 	summaryReq := llmapi.Request{
-		Messages: append(messages, prompt),
+		Messages:   summaryMessages(messages, instructions),
+		TokenCount: tokenCount,
 	}
 	if maxOutputTokens > 0 {
 		summaryReq.MaxOutputTokens = maxOutputTokens
@@ -2622,6 +2799,19 @@ func Summarize(
 	return summary, nil
 }
 
+// summaryMessages returns the messages of the request that summarizes
+// messages with the given additional instructions.
+func summaryMessages(messages []llmapi.Message, instructions string) []llmapi.Message {
+	promptText := SummarizePrompt
+	if instructions != "" {
+		promptText += "\n\nAdditional instructions for this summary:\n" + instructions
+	}
+	return append(normalizeMessages(slices.Clone(messages)), llmapi.Message{
+		Role:    llmapi.RoleUser,
+		Content: promptText,
+	})
+}
+
 // CompactDialogue summarizes the conversation, archives the old messages
 // under a unique archived ID, and overwrites the current dialogue in-place
 // with the compacted messages. The dialogue ID never changes. It returns
@@ -2659,9 +2849,13 @@ func CompactDialogue(
 	}
 
 	summarized, carried := splitSteps(d.Messages, copts.stepActions)
-	summaryText, err := Summarize(ctx, svc, model, summarized, copts.maxOutputTokens, copts.instructions)
+	summaryText, err := Summarize(ctx, svc, model, summarized,
+		copts.maxOutputTokens, copts.instructions, copts.tokenCount)
 	if err != nil {
 		return nil, "", err
+	}
+	if copts.note != "" {
+		summaryText += "\n\n" + copts.note
 	}
 
 	archivedID, err := NextArchivedID(ctx, store, d.ID)
@@ -2815,6 +3009,8 @@ type compactOptions struct {
 	maxOutputTokens int
 	instructions    string
 	stepActions     map[string]turnpolicy.Action
+	tokenCount      int
+	note            string
 }
 
 // WithCompactHooks fires the PreCompact hook (manual trigger) before
@@ -2842,6 +3038,19 @@ func WithCompactInstructions(instructions string) CompactOption {
 // without this option.
 func WithStepActions(actions map[string]turnpolicy.Action) CompactOption {
 	return func(o *compactOptions) { o.stepActions = actions }
+}
+
+// WithTokenCount sets the size of the summarize request as the provider
+// last reported it, so that the provider does not count the request with a
+// tokenizer of its own. 0, or unset, lets the provider count it.
+func WithTokenCount(n int) CompactOption {
+	return func(o *compactOptions) { o.tokenCount = n }
+}
+
+// WithCompactNote adds note as a paragraph after the summary in the
+// compacted transcript. An empty note adds nothing.
+func WithCompactNote(note string) CompactOption {
+	return func(o *compactOptions) { o.note = note }
 }
 
 // joinNonEmpty joins the non-empty parts with a blank line.

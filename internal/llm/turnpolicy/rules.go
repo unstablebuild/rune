@@ -311,6 +311,7 @@ func stateFromValue(v starlark.Value) (State, error) {
 		"steps_since_compact": &s.StepsSinceCompact, "marks_since_compact": &s.MarksSinceCompact,
 		"step": &s.Step, "consecutive_errors": &s.ConsecutiveErrors, "recent_errors": &s.RecentErrors,
 		"stop_refusals": &s.StopRefusals, "tokens_sent": &s.TokensSent, "tokens_received": &s.TokensReceived,
+		"compact_excess": &s.CompactExcess, "compact_fallbacks": &s.CompactFallbacks,
 	})
 	return s, err
 }

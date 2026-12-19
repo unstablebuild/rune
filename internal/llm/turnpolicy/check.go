@@ -185,8 +185,9 @@ func ruleInputs(p *Starlark, policy *syntax.File, rule syntax.Expr) (fields []st
 // s.window precedes the fields generated relative to it.
 var inputFields = []string{
 	"s.window", "s.ctx_tokens", "s.tokens_after_compact", "s.compactions_this_run",
-	"s.steps_since_compact", "s.marks_since_compact", "s.step", "s.consecutive_errors",
-	"s.recent_errors", "s.stop_refusals", "s.tokens_sent", "s.tokens_received",
+	"s.compact_excess", "s.compact_fallbacks", "s.steps_since_compact", "s.marks_since_compact",
+	"s.step", "s.consecutive_errors", "s.recent_errors", "s.stop_refusals", "s.tokens_sent",
+	"s.tokens_received",
 	"b.age", "b.tokens", "b.is_error", "b.pinned", "b.in_current_subtask", "b.tool",
 	"o.tokens", "o.is_error", "o.tool",
 }
@@ -201,6 +202,7 @@ func (c checkCase) value(field string) any {
 	m := map[string]any{
 		"s.window": c.s.Window, "s.ctx_tokens": c.s.CtxTokens,
 		"s.tokens_after_compact": c.s.TokensAfterCompact, "s.compactions_this_run": c.s.CompactionsThisRun,
+		"s.compact_excess": c.s.CompactExcess, "s.compact_fallbacks": c.s.CompactFallbacks,
 		"s.steps_since_compact": c.s.StepsSinceCompact, "s.marks_since_compact": c.s.MarksSinceCompact,
 		"s.step": c.s.Step, "s.consecutive_errors": c.s.ConsecutiveErrors, "s.recent_errors": c.s.RecentErrors,
 		"s.stop_refusals": c.s.StopRefusals, "s.tokens_sent": c.s.TokensSent, "s.tokens_received": c.s.TokensReceived,
@@ -229,6 +231,10 @@ func (c *checkCase) set(field string, v any) {
 		c.s.TokensAfterCompact = v.(int)
 	case "s.compactions_this_run":
 		c.s.CompactionsThisRun = v.(int)
+	case "s.compact_excess":
+		c.s.CompactExcess = v.(int)
+	case "s.compact_fallbacks":
+		c.s.CompactFallbacks = v.(int)
 	case "s.steps_since_compact":
 		c.s.StepsSinceCompact = v.(int)
 	case "s.marks_since_compact":
@@ -269,7 +275,7 @@ func (c *checkCase) set(field string, v any) {
 // tokenFields hold token counts; the others hold small counts.
 var tokenFields = map[string]bool{
 	"s.ctx_tokens": true, "s.tokens_after_compact": true, "s.tokens_sent": true,
-	"s.tokens_received": true, "b.tokens": true, "o.tokens": true,
+	"s.tokens_received": true, "s.compact_excess": true, "b.tokens": true, "o.tokens": true,
 }
 
 // caseSpace generates the inputs of a rule check.

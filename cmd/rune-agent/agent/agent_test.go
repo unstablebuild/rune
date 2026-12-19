@@ -5654,7 +5654,7 @@ func TestSummarizeEmptySummaryReturnsError(t *testing.T) {
 				{Role: llmapi.RoleUser, Content: "hello"},
 				{Role: llmapi.RoleAssistant, Content: "hi there"},
 			}
-			_, err := Summarize(context.Background(), svc, llmapi.ModelEntry{}, msgs, 0, "")
+			_, err := Summarize(context.Background(), svc, llmapi.ModelEntry{}, msgs, 0, "", 0)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "empty summary")
 		})
@@ -5705,7 +5705,7 @@ func TestSummarizeTruncatedSummaryError(t *testing.T) {
 				{Role: llmapi.RoleUser, Content: "hello"},
 				{Role: llmapi.RoleAssistant, Content: "hi there"},
 			}
-			_, err := Summarize(context.Background(), svc, tt.model, msgs, tt.budget, "")
+			_, err := Summarize(context.Background(), svc, tt.model, msgs, tt.budget, "", 0)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.want)
 			if tt.wantRaise {
@@ -6921,4 +6921,19 @@ func TestReviseWithSideAuthor(t *testing.T) {
 	assert.Contains(t, svc.requests[0].Messages[1].Content, "Why now: the should_compact hook failed.")
 	assert.Contains(t, svc.requests[0].Messages[1].Content, "- should_compact: boom")
 	assert.Contains(t, svc.requests[1].Messages[1].Content, "Why now: the policy's revise hook fired.")
+}
+
+func TestReviseWithSideAuthorAfterACompactionFallback(t *testing.T) {
+	low := "def choose_effort(s):\n    return LOW\n"
+	svc := &mockService{responses: []mockResponse{submitResponse("a1", low)}}
+	ag := NewAgent(svc, NewRegistry(), noSkills(), newMockStore(), NoMemory(), Config{PolicyAuthor: PolicyAuthorSide})
+	tracker := newTurnTracker(1000, turnpolicy.Default{}, nil)
+	tracker.compactFellBack("test/test-model")
+
+	assert.Empty(t, ag.revise(t.Context(), tracker, "task", nil, 1, false))
+	require.Equal(t, 1, svc.getCallCount(), "a fallback asks the policy model for a revision")
+	assert.Contains(t, svc.requests[0].Messages[1].Content, "Why now: compaction fell back to test/test-model.")
+	assert.Contains(t, svc.requests[0].Messages[1].Content, "Compaction fallbacks this turn: 1.")
+	_, _, ok := tracker.takeStaged()
+	assert.True(t, ok)
 }

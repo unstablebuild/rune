@@ -73,6 +73,7 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 func TestAddMessageHiddenToolImages(t *testing.T) {
@@ -822,22 +823,67 @@ type windowLimitedLLM struct {
 	*llmtest.Service
 	// inBand rejects in the stream, as text, as OpenAI's Responses API does,
 	// rather than failing the call with a typed error.
-	inBand     bool
+	inBand bool
+	// scale is the tokens a model counts per 100 words, by model name, 100
+	// when unset. It stands in for tokenizers that disagree.
+	scale      map[string]int
 	rejections atomic.Int32
+
+	mu  sync.Mutex
+	log []completionAttempt
+}
+
+// completionAttempt is a request windowLimitedLLM was asked to complete.
+type completionAttempt struct {
+	model    string
+	tokens   int // the tokens the model counted
+	rejected bool
+	req      llmapi.Request
+}
+
+// attempts returns the requests s was asked to complete, rejected or not,
+// in order.
+func (s *windowLimitedLLM) attempts() []completionAttempt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.log)
+}
+
+// outcomes describes each attempt as its model and "ok" or "rejected".
+func (s *windowLimitedLLM) outcomes() []string {
+	var out []string
+	for _, a := range s.attempts() {
+		outcome := "ok"
+		if a.rejected {
+			outcome = "rejected"
+		}
+		out = append(out, a.model+" "+outcome)
+	}
+	return out
 }
 
 func (s *windowLimitedLLM) CreateCompletion(ctx context.Context, model llmapi.ModelEntry, req llmapi.Request) (iterator.Iterator[llmapi.Event], error) {
-	// Count one token per word at the provider, independently of the
-	// intentionally low local estimate from llmtest.Service.CountTokens.
-	// System messages are free, so that the windows of these tests do not
-	// depend on the prompts and skills Rune adds.
-	var tokens int
+	// Count one token per word at the provider, as scaled for the model,
+	// independently of the intentionally low local estimate from
+	// llmtest.Service.CountTokens. System messages are free, so that the
+	// windows of these tests do not depend on the prompts and skills Rune
+	// adds.
+	var words int
 	for _, msg := range req.Messages {
 		if msg.Role != llmapi.RoleSystem {
-			tokens += len(strings.Fields(msg.Content))
+			words += len(strings.Fields(msg.Content))
 		}
 	}
-	if tokens > model.ContextWindow {
+	scale := 100
+	if v := s.scale[model.Name]; v > 0 {
+		scale = v
+	}
+	tokens := words * scale / 100
+	rejected := tokens > model.ContextWindow
+	s.mu.Lock()
+	s.log = append(s.log, completionAttempt{model: model.Name, tokens: tokens, rejected: rejected, req: req})
+	s.mu.Unlock()
+	if rejected {
 		s.rejections.Add(1)
 		if s.inBand {
 			return iterator.FromSlice([]llmapi.Event{{
@@ -909,6 +955,369 @@ func TestAgentCommandAutoCompactsOnContextWindowError(t *testing.T) {
 	}
 }
 
+// toolStep is a tool call and its result in a stored conversation.
+type toolStep struct {
+	id, tool string
+	words    int // the result's words
+}
+
+// toolHistory returns a stored conversation: a task, one tool call and
+// result per step, and an answer. Each result repeats a marker of its step,
+// so that outputsIn tells which results a request holds in full.
+func toolHistory(steps ...toolStep) []llmapi.Message {
+	msgs := []llmapi.Message{
+		{Role: llmapi.RoleSystem, Content: "system"},
+		{Role: llmapi.RoleUser, Content: "explain"},
+	}
+	for _, s := range steps {
+		msgs = append(msgs, assistant(toolCall(s.id, s.tool, "{}")), llmapi.Message{
+			Role: llmapi.RoleTool, ToolCallID: s.id, Name: s.tool, Content: stepOutput(s),
+		})
+	}
+	return append(msgs, llmapi.Message{Role: llmapi.RoleAssistant, Content: "Explained."})
+}
+
+func stepOutput(s toolStep) string {
+	return strings.TrimSpace(strings.Repeat(s.id+"out ", s.words))
+}
+
+// historyWords is the words of steps that windowLimitedLLM counts.
+func historyWords(steps ...toolStep) int {
+	var n int
+	for _, m := range toolHistory(steps...) {
+		if m.Role != llmapi.RoleSystem {
+			n += len(strings.Fields(m.Content))
+		}
+	}
+	return n
+}
+
+// outputsIn returns the IDs of the step outputs req holds in full.
+func outputsIn(req llmapi.Request) []string {
+	var ids []string
+	for _, m := range req.Messages {
+		if m.Role == llmapi.RoleTool && strings.HasPrefix(m.Content, m.ToolCallID+"out ") {
+			ids = append(ids, m.ToolCallID)
+		}
+	}
+	return ids
+}
+
+// containsText reports whether a message of req contains text.
+func containsText(req llmapi.Request, text string) bool {
+	return slices.ContainsFunc(req.Messages, func(m llmapi.Message) bool { return strings.Contains(m.Content, text) })
+}
+
+// summaryPromptWords is the words a summary request adds to the
+// conversation it summarizes.
+var summaryPromptWords = len(strings.Fields(agent.SummarizePrompt))
+
+func TestAgentCommandCompactFallsBackToTheChatModel(t *testing.T) {
+	const id, width, height = "full-chat", 200, 40
+	const message, summary, answer = "Finish the follow-up", "The previous task is complete.", "The follow-up is complete."
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 20_000}
+	history := strings.Repeat("detail ", model.ContextWindow*85/100)
+	summaryWords := len(strings.Fields(history)) + len(strings.Fields(message)) + summaryPromptWords
+	for _, tc := range []struct {
+		name          string
+		compactWindow int
+		compactScale  int
+		first         llmapi.ToolCall
+		tokensSent    int
+	}{
+		{
+			name:          "the compact model's tokenizer counts more",
+			compactWindow: model.ContextWindow,
+			compactScale:  150,
+			first:         toolCall("r1", "read_file", "{}"),
+			tokensSent:    model.ContextWindow * 88 / 100,
+		},
+		{
+			name:          "the compact model's window is smaller",
+			compactWindow: 8_000,
+			first:         toolCall("r1", "read_file", "{}"),
+			tokensSent:    model.ContextWindow * 88 / 100,
+		},
+		{
+			name:          "the model calls the compact tool",
+			compactWindow: model.ContextWindow,
+			compactScale:  150,
+			first:         toolCall("k1", "compact", `{"instructions":null}`),
+			tokensSent:    model.ContextWindow / 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Less(t, summaryWords+20, model.ContextWindow, "the chat model fits the summary request")
+			require.Greater(t, summaryWords*max(tc.compactScale, 100)/100, tc.compactWindow,
+				"the compact model does not")
+			compactModel := llmapi.ModelEntry{Provider: "test", Name: "summarizer", ContextWindow: tc.compactWindow}
+			svc := &windowLimitedLLM{
+				scale: map[string]int{compactModel.Name: tc.compactScale},
+				Service: llmtest.New([]llmapi.ModelEntry{model, compactModel},
+					llmtest.Response{
+						ToolCalls: []llmapi.ToolCall{tc.first}, FinishReason: llmapi.FinishReasonToolCall,
+						Usage: llmapi.Usage{TokensSent: tc.tokensSent},
+					},
+					llmtest.Response{Chunks: []string{summary}},
+					llmtest.Response{Chunks: []string{answer}},
+				),
+			}
+			svc.SetAlias(agent.CompactModelAlias, compactModel)
+			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+				ID: id, Model: model.Name, Messages: []llmapi.Message{
+					{Role: llmapi.RoleSystem, Content: "system"},
+					{Role: llmapi.RoleUser, Content: "explain"},
+					{Role: llmapi.RoleAssistant, Content: history},
+				},
+			}))
+			h, wm := newChatTestHandler(t, svc, store)
+			if tc.first.Function.Name == "compact" {
+				dir := t.TempDir()
+				h.baseTools, _ = agentools.DefaultTools(testLocalFS{root: dir}, testLocalExec{}, dirURI(dir),
+					nil, agentools.NoIndex(), agentools.Config{}, configedit.NopConfig())
+			}
+			c := runAgentCommand(t, h, wm, id, width, height)
+			typeInto(t, c, message+"<enter>")
+			const warning = "test/summarizer could not fit this conversation"
+			screen := awaitScreen(t, c, width, height, warning, "so test/test-model summarized it",
+				"Conversation compacted.", answer)
+			assert.NotContains(t, screen, "agent:", "a compaction that fell back is not an error")
+			assert.Less(t, strings.Index(screen, warning), strings.Index(screen, "Conversation compacted."),
+				"the fallback is reported with the compaction")
+
+			assert.Equal(t, []string{"test-model ok", "summarizer rejected", "test-model ok", "test-model ok"},
+				svc.outcomes())
+			attempts := svc.attempts()
+			require.Len(t, attempts, 4)
+			rejected, fallback := attempts[1].req, attempts[2].req
+			assert.Equal(t, rejected.Messages, fallback.Messages, "the chat model summarizes the same request")
+			assert.Zero(t, rejected.TokenCount)
+			assert.Equal(t, tc.tokensSent, fallback.TokenCount,
+				"the chat model's provider is given the size it reported")
+			assert.True(t, containsText(attempts[3].req, "so test/test-model summarized it."),
+				"the model is told of the fallback")
+
+			d, err := store.Get(t.Context(), id)
+			require.NoError(t, err)
+			i := slices.IndexFunc(d.Messages, func(m llmapi.Message) bool {
+				return strings.HasPrefix(m.Content, agent.CompactSummaryPrefix)
+			})
+			require.GreaterOrEqual(t, i, 0)
+			assert.Contains(t, d.Messages[i].Content, summary)
+			assert.True(t, strings.HasSuffix(d.Messages[i].Content, "so test/test-model summarized it."),
+				d.Messages[i].Content)
+			_, err = store.Get(t.Context(), agent.ArchivedID(id))
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// masksToFitSteps are over a 20,000-token window by themselves. c3 is the
+// largest step compaction may mask; c4 and c5 are the newest, which it may
+// not.
+var masksToFitSteps = []toolStep{
+	{"c1", "read_file", 5_000},
+	{"c2", "read_file", 300},
+	{"c3", "read_file", 7_000},
+	{"c4", "read_file", 4_800},
+	{"c5", "read_file", 3_000},
+}
+
+func TestAgentCommandCompactMasksToFit(t *testing.T) {
+	const id, width, height = "full-chat", 200, 40
+	const summary, answer = "The previous task is complete.", "The follow-up is complete."
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 20_000}
+	require.Greater(t, historyWords(masksToFitSteps...), model.ContextWindow, "the turn is rejected")
+	c3 := masksToFitSteps[2]
+	require.Less(t, historyWords(masksToFitSteps...)+summaryPromptWords-c3.words+20, model.ContextWindow,
+		"masking c3 fits the summary request")
+	placeholder := fmt.Sprintf("[output masked: %d tokens; call read_output with id=c3 to read it]",
+		len(stepOutput(c3))/4)
+	for _, tc := range []struct {
+		name          string
+		compactWindow int // 0 compacts with the chat model
+		inBand        bool
+		want          []string
+	}{
+		{
+			name: "the compact model is the chat model",
+			want: []string{"test-model rejected", "test-model rejected", "test-model ok", "test-model ok"},
+		},
+		{
+			name:          "the compact model's window is smaller",
+			compactWindow: 8_000,
+			want: []string{
+				"test-model rejected", "summarizer rejected", "test-model rejected", "test-model ok", "test-model ok",
+			},
+		},
+		{
+			name:   "rejected in the stream",
+			inBand: true,
+			want:   []string{"test-model rejected", "test-model rejected", "test-model ok", "test-model ok"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compactModel := model
+			if tc.compactWindow > 0 {
+				compactModel = llmapi.ModelEntry{Provider: "test", Name: "summarizer", ContextWindow: tc.compactWindow}
+			}
+			svc := &windowLimitedLLM{inBand: tc.inBand, Service: llmtest.New([]llmapi.ModelEntry{model, compactModel},
+				llmtest.Response{Chunks: []string{summary}}, llmtest.Response{Chunks: []string{answer}},
+			)}
+			svc.SetAlias(agent.CompactModelAlias, compactModel)
+			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+				ID: id, Model: model.Name, Messages: toolHistory(masksToFitSteps...),
+			}))
+			h, wm := newChatTestHandler(t, svc, store)
+			outputs := dialoguemanager.NewOutputStore(t.TempDir())
+			h.outputStore = outputs
+			c := runAgentCommand(t, h, wm, id, width, height)
+			typeInto(t, c, "Finish the follow-up<enter>")
+			screen := awaitScreen(t, c, width, height, "1 tool output masked", "Conversation compacted.", answer)
+			assert.NotContains(t, screen, "agent:", "a compaction that fell back is not an error")
+
+			assert.Equal(t, tc.want, svc.outcomes())
+			attempts := svc.attempts()
+			refit := attempts[len(attempts)-2].req
+			assert.Equal(t, []string{"c1", "c2", "c4", "c5"}, outputsIn(refit),
+				"only the largest step that may be masked is")
+			assert.Zero(t, refit.TokenCount, "the provider counts the request the harness refitted")
+			assert.True(t, containsText(attempts[len(attempts)-1].req, placeholder),
+				"the model sees the masked step")
+
+			d, err := store.Get(t.Context(), id)
+			require.NoError(t, err)
+			got := conversation(d.Messages)
+			require.Len(t, got, 5)
+			assert.True(t, strings.HasPrefix(got[0].Content, agent.CompactSummaryPrefix), got[0].Content)
+			assert.True(t, strings.HasSuffix(got[0].Content, "read_output reads masked outputs back."), got[0].Content)
+			assert.Equal(t, llmapi.RoleAssistant, got[1].Role)
+			assert.Equal(t, []llmapi.ToolCall{toolCall("c3", "read_file", "{}")}, got[1].ToolCalls)
+			assert.Equal(t, llmapi.RoleTool, got[2].Role)
+			assert.Equal(t, "c3", got[2].ToolCallID)
+			assert.Equal(t, placeholder, got[2].Content)
+			assert.Equal(t, llmapi.Message{Role: llmapi.RoleUser, Content: agent.CompactStepsNote}, got[3])
+			assert.Equal(t, answer, got[4].Content)
+
+			saved, _, err := outputs.Read(id, "c3", 0, 0)
+			require.NoError(t, err)
+			assert.Equal(t, stepOutput(c3), saved, "the masked output reads back")
+		})
+	}
+}
+
+func TestAgentCommandCompactRefitAsksThePolicy(t *testing.T) {
+	const id, width, height = "full-chat", 200, 40
+	const policy = `def compact_action(b, s):
+    if s.compact_excess > 0 and b.tool == "search_content":
+        return MASK
+    return SUMMARIZE
+`
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 20_000}
+	searched := slices.Clone(masksToFitSteps)
+	searched[1].tool = "search_content"
+	for _, tc := range []struct {
+		name        string
+		steps       []toolStep
+		wantOutputs []string
+	}{
+		{
+			name: "the policy's masks suffice",
+			steps: []toolStep{
+				{"c1", "read_file", 5_000},
+				{"c2", "search_content", 6_000},
+				{"c3", "read_file", 7_000},
+				{"c4", "read_file", 1_500},
+				{"c5", "read_file", 800},
+			},
+			wantOutputs: []string{"c1", "c3", "c4", "c5"},
+		},
+		{
+			name:        "the harness masks what the policy left",
+			steps:       searched,
+			wantOutputs: []string{"c1", "c4", "c5"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Greater(t, historyWords(tc.steps...), model.ContextWindow, "the turn is rejected")
+			svc := &windowLimitedLLM{Service: llmtest.New([]llmapi.ModelEntry{model},
+				llmtest.Response{Chunks: []string{"Summary."}}, llmtest.Response{Chunks: []string{"Done."}},
+			)}
+			svc.SetAlias(agent.CompactModelAlias, model)
+			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+				ID: id, Model: model.Name, Messages: toolHistory(tc.steps...),
+				TurnState: dialoguemanager.TurnState{Policy: &dialoguemanager.PolicyRecord{
+					Version: 1, Source: policy, Hash: turnpolicy.Hash(policy), Origin: "tool",
+				}},
+			}))
+			h, wm := newChatTestHandler(t, svc, store)
+			h.outputStore = dialoguemanager.NewOutputStore(t.TempDir())
+			c := runAgentCommand(t, h, wm, id, width, height)
+			typeInto(t, c, "Finish the follow-up<enter>")
+			awaitScreen(t, c, width, height, "Conversation compacted.", "Done.")
+
+			assert.Equal(t, []string{"test-model rejected", "test-model rejected", "test-model ok", "test-model ok"},
+				svc.outcomes())
+			attempts := svc.attempts()
+			assert.Contains(t, outputsIn(attempts[1].req), "c2", "the policy masks only to refit")
+			assert.Equal(t, tc.wantOutputs, outputsIn(attempts[2].req))
+		})
+	}
+}
+
+func TestAgentCommandPolicySeesCompactFallbacks(t *testing.T) {
+	const id, width, height = "full-chat", 200, 40
+	const policy = "def revise(s):\n    return s.compact_fallbacks > 0\n"
+	const reviseNote = "revise hook asked for a revision"
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 20_000}
+	compactModel := llmapi.ModelEntry{Provider: "test", Name: "summarizer", ContextWindow: model.ContextWindow}
+	mark := func(id string) llmtest.Response {
+		return llmtest.Response{
+			ToolCalls:    []llmapi.ToolCall{toolCall(id, "mark_subtask", `{"note":"`+id+`"}`)},
+			FinishReason: llmapi.FinishReasonToolCall,
+		}
+	}
+	overThreshold := mark("m1")
+	overThreshold.Usage.TokensSent = model.ContextWindow * 88 / 100
+	svc := &windowLimitedLLM{
+		scale: map[string]int{compactModel.Name: 150},
+		Service: llmtest.New([]llmapi.ModelEntry{model, compactModel},
+			overThreshold,
+			llmtest.Response{Chunks: []string{"Summary."}},
+			mark("m2"),
+			llmtest.Response{Chunks: []string{"Done."}},
+		),
+	}
+	svc.SetAlias(agent.CompactModelAlias, compactModel)
+	store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+		ID: id, Model: model.Name, Messages: []llmapi.Message{
+			{Role: llmapi.RoleSystem, Content: "system"},
+			{Role: llmapi.RoleUser, Content: "explain"},
+			{Role: llmapi.RoleAssistant, Content: strings.Repeat("detail ", model.ContextWindow*85/100)},
+		},
+		TurnState: dialoguemanager.TurnState{Policy: &dialoguemanager.PolicyRecord{
+			Version: 1, Source: policy, Hash: turnpolicy.Hash(policy), Origin: "tool",
+		}},
+	}))
+	h, wm := newChatTestHandler(t, svc, store)
+	h.baseTools = agentools.TurnTools(agent.PolicyAuthorTool)
+	c := runAgentCommand(t, h, wm, id, width, height)
+	typeInto(t, c, "Finish the follow-up<enter>")
+	awaitScreen(t, c, width, height, "so test/test-model summarized it", "Done.")
+
+	assert.Equal(t, []string{
+		"test-model ok", "summarizer rejected", "test-model ok", "test-model ok", "test-model ok",
+	}, svc.outcomes())
+	attempts := svc.attempts()
+	require.Len(t, attempts, 5)
+	assert.False(t, containsText(attempts[3].req, reviseNote), "revise runs after a tool batch")
+	assert.True(t, containsText(attempts[4].req, reviseNote), "the policy saw the fallback")
+}
+
 func TestAgentCommandContextWindowErrorWhenCompactionCannotHelp(t *testing.T) {
 	const id, width, height = "full-chat", 200, 40
 	const message = "Finish the follow-up"
@@ -943,8 +1352,29 @@ func TestAgentCommandContextWindowErrorWhenCompactionCannotHelp(t *testing.T) {
 			},
 			compactWindow: 1024,
 			summary:       "Summary.",
-			wantErr:       []string{"max is 4096); compact: model context window exceeded", "max is 1024)"},
-			wantRejected:  2,
+			wantErr: []string{
+				"max is 4096); compact: model context window exceeded", "max is 1024)",
+				"test/test-model: model context window exceeded", "no tool output can be masked",
+			},
+			wantRejected: 3,
+		},
+		{
+			name: "masking cannot shed enough",
+			history: []llmapi.Message{
+				{Role: llmapi.RoleSystem, Content: "system"},
+				{Role: llmapi.RoleUser, Content: "explain"},
+				{Role: llmapi.RoleAssistant, Content: history},
+				assistant(toolCall("s1", "read_file", "{}")),
+				{Role: llmapi.RoleTool, ToolCallID: "s1", Content: stepOutput(toolStep{"s1", "read_file", 10})},
+				assistant(toolCall("s2", "read_file", "{}")),
+				{Role: llmapi.RoleTool, ToolCallID: "s2", Content: "s2out"},
+				assistant(toolCall("s3", "read_file", "{}")),
+				{Role: llmapi.RoleTool, ToolCallID: "s3", Content: "s3out"},
+			},
+			compactWindow: 1024,
+			summary:       "Summary.",
+			wantErr:       []string{"test/test-model: model context window exceeded", "cannot shed"},
+			wantRejected:  3,
 		},
 		{
 			name: "the summary is still too large",
@@ -970,11 +1400,15 @@ func TestAgentCommandContextWindowErrorWhenCompactionCannotHelp(t *testing.T) {
 				ID: id, Model: model.Name, Messages: tc.history,
 			}))
 			h, wm := newChatTestHandler(t, svc, store)
+			h.outputStore = dialoguemanager.NewOutputStore(t.TempDir())
 			c := runAgentCommand(t, h, wm, id, width, height)
 			typeInto(t, c, message+"<enter>")
 			screen := awaitScreen(t, c, width, height, tc.wantErr...)
 			assert.Equal(t, tc.wantCompacted, strings.Contains(screen, "Conversation compacted."), screen)
 			assert.EqualValues(t, tc.wantRejected, svc.rejections.Load(), "a turn retries a rejection at most once")
+			if !tc.wantCompacted {
+				assert.Len(t, svc.attempts(), tc.wantRejected, "nothing is sent that cannot fit")
+			}
 
 			// The error is shown before the turn persists what it added.
 			require.EventuallyWithT(t, func(ct *assert.CollectT) {
@@ -1048,6 +1482,7 @@ func TestAgentCommandCompactsWithTheCompactAliasOfTheTime(t *testing.T) {
 func TestAgentCommandShowsATurnErrorOnce(t *testing.T) {
 	const id, width, height = "full-chat", 100, 40
 	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 128_000}
+	summarizer := llmapi.ModelEntry{Provider: "test", Name: "summarizer", ContextWindow: 128_000}
 	quota := errors.New("quota exhausted")
 	for _, tc := range []struct {
 		name string
@@ -1055,7 +1490,11 @@ func TestAgentCommandShowsATurnErrorOnce(t *testing.T) {
 		responses []llmtest.Response
 		// overThreshold starts the first turn over the auto-compact threshold.
 		overThreshold bool
-		wantFailed    bool
+		// compactModel compacts, the chat model when unset.
+		compactModel llmapi.ModelEntry
+		wantFailed   bool
+		// wantModels are the models requested, unchecked when nil.
+		wantModels []string
 	}{
 		{name: "rejected request", responses: []llmtest.Response{{Err: quota}}, wantFailed: true},
 		{name: "failed stream", responses: []llmtest.Response{{StreamErr: quota}}, wantFailed: true},
@@ -1064,11 +1503,22 @@ func TestAgentCommandShowsATurnErrorOnce(t *testing.T) {
 			responses:     []llmtest.Response{{Err: quota}, {Chunks: []string{"First answer."}}},
 			overThreshold: true,
 		},
+		{
+			name:          "auto-compaction failing with a non-overflow error does not fall back",
+			responses:     []llmtest.Response{{Err: quota}, {Chunks: []string{"First answer."}}},
+			overThreshold: true,
+			compactModel:  summarizer,
+			wantModels:    []string{summarizer.Name, model.Name, model.Name},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := llmtest.New([]llmapi.ModelEntry{model},
+			svc := llmtest.New([]llmapi.ModelEntry{model, summarizer},
 				append(tc.responses, llmtest.Response{Chunks: []string{"Recovered."}})...)
-			svc.SetAlias(agent.CompactModelAlias, model)
+			compactModel := model
+			if tc.compactModel.Name != "" {
+				compactModel = tc.compactModel
+			}
+			svc.SetAlias(agent.CompactModelAlias, compactModel)
 			if tc.overThreshold {
 				svc.CountTokensFn = func(llmapi.ModelEntry, []llmapi.Message) (int, error) {
 					if svc.CallCount() == 0 {
@@ -1095,10 +1545,18 @@ func TestAgentCommandShowsATurnErrorOnce(t *testing.T) {
 			screen := awaitScreen(t, c, width, height, "Recovered.")
 
 			assert.Equal(t, 1, strings.Count(screen, quota.Error()), screen)
+			assert.NotContains(t, screen, "could not fit", "only an exceeded window falls back")
 			failed := slices.ContainsFunc(wm.tabStatuses(), func(s browserapi.TabStatus) bool {
 				return s.State == browserapi.TabError
 			})
 			assert.Equal(t, tc.wantFailed, failed, "the first turn failed")
+			if tc.wantModels != nil {
+				var models []string
+				for _, r := range svc.Requests() {
+					models = append(models, r.Model.Name)
+				}
+				assert.Equal(t, tc.wantModels, models)
+			}
 		})
 	}
 }
