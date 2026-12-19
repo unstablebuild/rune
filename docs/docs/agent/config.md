@@ -40,7 +40,7 @@ extensions:
 | `pinned_user_msg_max_lines` | integer | `2` | How many lines of your last message stay pinned over the top of the chat once it scrolls out of sight. Longer messages are cut short with an ellipsis, and clicking the pin scrolls back to the message. Set it to `0` to disable the pin. |
 | `editor_modal_start_insert` | boolean | `true` | When the modal (vi-style) composer opens, start in insert mode so the first keystroke types instead of requiring `i`. Set to `false` to open in normal mode. Only affects the modal composer. |
 | `audit_enabled` | boolean | `false` | Record a per-request LLM token audit log you can review with `chatlog` or `agent chats export --audit`. |
-| `force_builtin_tools` | boolean | prompt | When set, decides up front whether bare `grep`-style shell commands are rejected in favor of the agent's built-in search tools. Left unset, the agent asks you the first time and remembers your choice. |
+| `force_builtin_tools` | boolean | `true` | Reject bare `grep`-style shell commands so the agent uses its built-in search tools instead. Set to `false` to let the agent run them. |
 | `policies` | list | `.rune/policies`, `~/.rune/policies` | Ordered list of directories holding [turn policies](#turn-policies), one `<name>.star` file each. The first directory holding a name wins. |
 | `policy.author` | string | `tool` | Who writes a chat's [turn policy](#turn-policies): `tool` (the agent, with its `policy` tool), `side` (the `policy` model, outside the conversation) or `off` (only you). |
 | `policy.file` | string | unset | The turn policy every chat starts with: a name from `policies`, or a path. Left unset, chats start with the default policy. |

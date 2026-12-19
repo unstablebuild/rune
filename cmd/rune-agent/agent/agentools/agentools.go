@@ -41,10 +41,9 @@ type Config struct {
 // workspace working directory and the shared FileTracker that should
 // be passed to LSPTools and SyntaxTools.
 //
-// cfg is mandatory: the bash tool needs it to intercept bare grep
-// invocations (read force_builtin_tools, prompt the user, persist
-// "Always"/"Never" choices). Tests that have no workspace
-// configuration should pass configedit.NopConfig().
+// cfg is mandatory: the bash tool reads force_builtin_tools from it to
+// decide whether to reject bare grep invocations. Tests that have no
+// workspace configuration should pass configedit.NopConfig().
 //
 // searcher is mandatory too: search_content searches through it when
 // it can. Pass NoIndex() for a workspace without an index.
@@ -55,7 +54,7 @@ func DefaultTools(
 	lsp semanticapi.LSP,
 	searcher searchapi.Searcher,
 	toolsCfg Config,
-	cfg configedit.Config,
+	cfg configedit.Getter,
 ) ([]agent.Tool, *FileTracker) {
 	if cfg == nil {
 		panic("agentools.DefaultTools: cfg must not be nil; pass configedit.NopConfig() in tests")

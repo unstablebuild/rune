@@ -22,10 +22,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"mvdan.cc/sh/v3/syntax"
 
-	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/configedit"
 )
 
@@ -322,7 +320,7 @@ func TestBuiltinToolsErrorMessage(t *testing.T) {
 }
 
 // errConfig is a memConfig variant whose GetBool returns a non-ErrNotFound
-// error, exercising the slog.Warn fallthrough in decideGrep.
+// error.
 type errConfig struct {
 	memConfig
 	err error
@@ -340,238 +338,24 @@ func TestNewGrepGuard_PanicsOnNilConfig(t *testing.T) {
 		func() { _ = newGrepGuard(nil) })
 }
 
-func TestNewGrepGuard_StoresCfgAndBoolView(t *testing.T) {
-	cfg := withForce(true)
-	g := newGrepGuard(cfg)
-	require.NotNil(t, g.cfg)
-	v, err := g.forceBuiltinTools.Resolve(context.Background())
-	require.NoError(t, err)
-	assert.True(t, v)
-}
-
-func TestDecideGrep(t *testing.T) {
-	const promptTitle = "Allow grep via shell?"
-
-	t.Run("config true rejects without prompting", func(t *testing.T) {
-		mp := &mockPrompter{}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		g := newGrepGuard(withForce(true))
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-		assert.Empty(t, mp.calls)
-	})
-
-	t.Run("config false allows without prompting", func(t *testing.T) {
-		mp := &mockPrompter{}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		g := newGrepGuard(withForce(false))
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.False(t, rejected)
-		assert.Empty(t, mp.calls)
-	})
-
-	t.Run("config error other than ErrNotFound falls through to prompt", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"yes"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		g := newGrepGuard(&errConfig{err: errors.New("boom")})
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.False(t, rejected)
-		require.Len(t, mp.calls, 1)
-	})
-
-	t.Run("absent and nil prompter falls back to allow undecided", func(t *testing.T) {
-		g := newGrepGuard(newMemConfig())
-		rejected, decided := g.decideGrep(context.Background())
-		assert.False(t, decided)
-		assert.False(t, rejected)
-	})
-
-	t.Run("prompter error rejects single call", func(t *testing.T) {
-		mp := &mockPrompter{err: errors.New("dismissed")}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		g := newGrepGuard(newMemConfig())
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-		require.Len(t, mp.calls, 1)
-		assert.Equal(t, promptTitle, mp.calls[0].Title)
-	})
-
-	t.Run("yes allows, does not persist", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"yes"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := newMemConfig()
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.False(t, rejected)
-		assert.Empty(t, cfg.setCalls)
-	})
-
-	t.Run("no rejects, does not persist", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"no"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := newMemConfig()
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-		assert.Empty(t, cfg.setCalls)
-	})
-
-	t.Run("always persists false and allows", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"always"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := newMemConfig()
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.False(t, rejected)
-		require.Len(t, cfg.setCalls, 1)
-		assert.False(t, cfg.setCalls[0])
-	})
-
-	t.Run("never persists true and rejects", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"never"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := newMemConfig()
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-		require.Len(t, cfg.setCalls, 1)
-		assert.True(t, cfg.setCalls[0])
-	})
-
-	t.Run("session_yes stores ephemeral and allows", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"session_yes"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := newMemConfig()
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.False(t, rejected)
-		assert.Empty(t, cfg.setCalls)
-		require.Len(t, cfg.ephemeralCalls, 1)
-		assert.False(t, cfg.ephemeralCalls[0])
-	})
-
-	t.Run("session_no stores ephemeral and rejects", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"session_no"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := newMemConfig()
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-		assert.Empty(t, cfg.setCalls)
-		require.Len(t, cfg.ephemeralCalls, 1)
-		assert.True(t, cfg.ephemeralCalls[0])
-	})
-
-	t.Run("unknown choice rejects", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"maybe"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		g := newGrepGuard(newMemConfig())
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-	})
-
-	t.Run("empty response values rejects", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: nil}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		g := newGrepGuard(newMemConfig())
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-	})
-
-	t.Run("always with cfg SetBool error still allows", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"always"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := &failingSetCfg{err: errors.New("disk full")}
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.False(t, rejected)
-	})
-
-	t.Run("never with cfg SetBool error still rejects", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"never"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := &failingSetCfg{err: errors.New("disk full")}
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-	})
-
-	t.Run("session_yes with cfg SetBool error still allows", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"session_yes"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := &failingSetCfg{err: errors.New("oom")}
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.False(t, rejected)
-	})
-
-	t.Run("session_no with cfg SetBool error still rejects", func(t *testing.T) {
-		mp := &mockPrompter{
-			responses: []agent.PromptResponse{{Values: []string{"session_no"}}},
-		}
-		ctx := agent.WithPrompter(context.Background(), mp)
-		cfg := &failingSetCfg{err: errors.New("oom")}
-		g := newGrepGuard(cfg)
-		rejected, decided := g.decideGrep(ctx)
-		assert.True(t, decided)
-		assert.True(t, rejected)
-	})
-}
-
-// failingSetCfg is a memConfig whose SetBool returns an error, used to
-// exercise the slog.Warn branches in the always/never code paths.
-type failingSetCfg struct {
-	memConfig
-	err error
-}
-
-func (f *failingSetCfg) GetBool(string) configedit.Bool {
-	return configedit.NewBool(func(context.Context) (bool, error) {
-		return false, configedit.ErrNotFound
-	})
-}
-
-func (f *failingSetCfg) SetBool(context.Context, string, bool, bool) error {
-	return f.err
+func TestRejectGrep(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  configedit.Getter
+		want bool
+	}{
+		{"config true rejects", withForce(true), true},
+		{"config false allows", withForce(false), false},
+		{"absent key rejects", newMemConfig(), true},
+		{"nop config rejects", configedit.NopConfig(), true},
+		{"read error rejects", &errConfig{err: errors.New("boom")}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newGrepGuard(tt.cfg)
+			assert.Equal(t, tt.want, g.rejectGrep(context.Background()))
+		})
+	}
 }
 
 // The remaining tests target defensive nil-guards on internal helpers

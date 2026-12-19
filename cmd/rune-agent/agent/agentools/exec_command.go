@@ -60,14 +60,12 @@ type execCommandOutput struct {
 // NewExecCommand creates an exec_command tool backed by the given
 // SessionManager. It is intended as an OpenAI-specific override that
 // replaces the stateless bash tool with persistent sessions. The guard
-// intercepts bare grep invocations: it reads force_builtin_tools from
-// cfg, asks the user (via agent.PrompterFromContext) when the key is
-// absent, and persists "Always"/"Never" choices back into cfg so
-// subsequent resolves observe the new value in the same session.
+// rejects bare grep invocations unless force_builtin_tools is false in
+// cfg.
 func NewExecCommand(
 	mgr *SessionManager,
 	cwd workspaceapi.URI,
-	cfg configedit.Config,
+	cfg configedit.Getter,
 ) agent.Tool {
 	return &execCommandTool{
 		mgr:   mgr,
@@ -162,7 +160,7 @@ func (t *execCommandTool) Execute(ctx context.Context, arguments string) agent.T
 	}
 
 	if isGrepInvocation(args.Cmd) {
-		if rejected, decided := t.guard.decideGrep(ctx); decided && rejected {
+		if t.guard.rejectGrep(ctx) {
 			return agent.ToolResult{
 				Content: builtinToolsErrorMessage("openai"),
 				IsError: true,

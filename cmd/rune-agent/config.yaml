@@ -2,6 +2,8 @@ extensions:
   rune-agent:
     path: '$RUNE_DATADIR/bin/rune-agent'
     config:
+      # search_tools is now good enough
+      force_builtin_tools: true
       # Provider API keys, custom OpenAI-compatible endpoints, codex login
       # state, and local model registries now live host-side under the
       # top-level `models.*` block in the rune config (managed via the

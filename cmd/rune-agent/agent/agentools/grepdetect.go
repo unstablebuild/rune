@@ -25,7 +25,6 @@ import (
 
 	"mvdan.cc/sh/v3/syntax"
 
-	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/configedit"
 )
 
@@ -359,18 +358,9 @@ func partsMentionGrep(parts []syntax.WordPart) bool {
 }
 
 // forceBuiltinToolsKey is the configedit key consulted by the bash/
-// exec_command grep guard. true = always reject bare grep invocations;
-// false = always allow; absent = ask the user.
+// exec_command grep guard. Only an explicit false allows bare grep
+// invocations; absent means true.
 const forceBuiltinToolsKey = "force_builtin_tools"
-
-// setForceBuiltinTools updates force_builtin_tools via cfg.
-// When ephemeral is false the value is persisted to .rune/config.yaml;
-// when true it is only written to the in-memory overlay and lost on
-// restart. Subsequent Resolve calls on the corresponding configedit.Bool
-// observe the new value either way.
-func setForceBuiltinTools(ctx context.Context, cfg configedit.Setter, v, ephemeral bool) error {
-	return cfg.SetBool(ctx, forceBuiltinToolsKey, v, ephemeral)
-}
 
 // builtinToolsErrorMessage returns the canonical message returned to
 // the model when a grep invocation is rejected. The exact tool names
@@ -418,115 +408,33 @@ func builtinToolsErrorMessage(provider string) string {
 		"` tool."
 }
 
-// grepGuard encapsulates the dependencies needed to decide whether a
-// bare grep invocation should be allowed. The prompter is read from
-// the per-call context (agent.PrompterFromContext); the configuration
-// is consulted for the persisted user preference.
-//
-// forceBuiltinTools is the deferred configedit.Bool view of the
-// "force_builtin_tools" key. It is built once at construction time
-// and resolved per call so writes through cfg.SetBool (Always/Never
-// choices) are observed immediately in the same session.
+// grepGuard decides whether a bare grep invocation is rejected in
+// favor of the builtin search tools. forceBuiltinTools is resolved per
+// call so config changes apply without rebuilding the tool.
 type grepGuard struct {
-	cfg               configedit.Config
 	forceBuiltinTools configedit.Bool
 }
 
 // newGrepGuard returns a grepGuard wired to cfg. Panics if cfg is nil.
-func newGrepGuard(cfg configedit.Config) grepGuard {
+func newGrepGuard(cfg configedit.Getter) grepGuard {
 	if cfg == nil {
 		panic("agentools: grepGuard cfg must not be nil")
 	}
 	return grepGuard{
-		cfg:               cfg,
 		forceBuiltinTools: cfg.GetBool(forceBuiltinToolsKey),
 	}
 }
 
-// decideGrep decides whether to reject a bare grep invocation. The
-// returned (rejected, decided) pair has these meanings:
-//   - decided == false: caller should run the command (no guard is
-//     active, or no prompter is configured to ask the user).
-//   - decided == true && rejected == true: caller should return the
-//     canonical "use builtin tools" error.
-//   - decided == true && rejected == false: user explicitly allowed
-//     this invocation; caller should run the command.
-func (g grepGuard) decideGrep(ctx context.Context) (rejected, decided bool) {
+// rejectGrep reports whether a bare grep invocation must be rejected.
+// It rejects unless force_builtin_tools resolves to false: a missing
+// key or an unreadable value rejects too.
+func (g grepGuard) rejectGrep(ctx context.Context) bool {
 	v, err := g.forceBuiltinTools.Resolve(ctx)
-	switch {
-	case err == nil:
-		return v, true
-	case errors.Is(err, configedit.ErrNotFound):
-		// fall through to prompt
-	default:
+	if err == nil {
+		return v
+	}
+	if !errors.Is(err, configedit.ErrNotFound) {
 		slog.Warn("get force_builtin_tools from config", "error", err)
 	}
-	prompter := agent.PrompterFromContext(ctx)
-	if prompter == nil {
-		// No way to ask the user; default to allowing the command so
-		// that workflows without a prompter (tests, e2e tools) are not
-		// silently blocked.
-		return false, false
-	}
-	resp, err := prompter.Prompt(ctx, agent.PromptRequest{
-		Title:  "Allow grep via shell?",
-		Header: "grep",
-		Kind:   agent.PromptKindPermission,
-		Body: "The model is trying to search code by shelling out to a " +
-			"text-pattern tool (grep, rg, ag, ack, or a " +
-			"wrapper such as `git grep` / `xargs grep`). Rune ships " +
-			"builtin tools that are usually better: semantic " +
-			"symbol-based search (find_definition, find_references, " +
-			"find_implementations, search_symbols) and the structured " +
-			"`search_content` text search. Allow the shell call anyway?",
-		Options: []agent.PromptOption{
-			{Value: "yes", Label: "Yes", Description: "Allow this single call"},
-			{Value: "always", Label: "Always",
-				Description: "Always allow; remember the choice"},
-			{Value: "session_yes", Label: "Yes, this session",
-				Description: "Allow for the rest of this session"},
-			{Value: "no", Label: "No", Description: "Reject this single call"},
-			{Value: "never", Label: "Never",
-				Description: "Always reject; remember the choice"},
-			{Value: "session_no", Label: "Not this session",
-				Description: "Reject for the rest of this session"},
-		},
-	})
-	if err != nil {
-		// Dismissed: treat as "no" — reject this single call.
-		return true, true
-	}
-	var choice string
-	if len(resp.Values) > 0 {
-		choice = resp.Values[0]
-	}
-	switch choice {
-	case "yes":
-		return false, true
-	case "always":
-		if err := setForceBuiltinTools(ctx, g.cfg, false, false); err != nil {
-			slog.Warn("persist force_builtin_tools=false", "error", err)
-		}
-		return false, true
-	case "session_yes":
-		if err := setForceBuiltinTools(ctx, g.cfg, false, true); err != nil {
-			slog.Warn("set force_builtin_tools=false (session)", "error", err)
-		}
-		return false, true
-	case "no":
-		return true, true
-	case "never":
-		if err := setForceBuiltinTools(ctx, g.cfg, true, false); err != nil {
-			slog.Warn("persist force_builtin_tools=true", "error", err)
-		}
-		return true, true
-	case "session_no":
-		if err := setForceBuiltinTools(ctx, g.cfg, true, true); err != nil {
-			slog.Warn("set force_builtin_tools=true (session)", "error", err)
-		}
-		return true, true
-	default:
-		// Unknown response: be safe and reject.
-		return true, true
-	}
+	return true
 }
