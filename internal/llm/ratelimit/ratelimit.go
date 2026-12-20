@@ -99,6 +99,8 @@ var transientNetworkSubstrings = []string{
 	"server closed idle connection",
 	"use of closed network connection",
 	"unexpected EOF",
+	// glibc's EAI_AGAIN, for wrappers that keep only the message.
+	"Temporary failure in name resolution",
 }
 
 // IsTransientNetworkError reports whether err is a transient network error
@@ -112,6 +114,13 @@ func IsTransientNetworkError(err error) bool {
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	// A resolver that is briefly unreachable (e.g. after a network change)
+	// reports EAI_AGAIN as IsTemporary without IsTimeout. Unknown hosts set
+	// neither and stay fatal.
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && (dnsErr.IsTimeout || dnsErr.IsTemporary) {
 		return true
 	}
 	msg := err.Error()

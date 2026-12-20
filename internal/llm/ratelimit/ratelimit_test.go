@@ -18,7 +18,9 @@ package ratelimit
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -95,6 +97,74 @@ func TestIsRetryableStreamError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.retryable, IsRetryableStreamError(tt.err))
+		})
+	}
+}
+
+func TestIsTransientNetworkError(t *testing.T) {
+	dialErr := func(dnsErr *net.DNSError) error {
+		return &url.Error{
+			Op:  "Post",
+			URL: "https://api.anthropic.com/v1/messages",
+			Err: &net.OpError{Op: "dial", Net: "tcp", Err: dnsErr},
+		}
+	}
+	tests := []struct {
+		name      string
+		err       error
+		transient bool
+	}{
+		{
+			name:      "nil error",
+			err:       nil,
+			transient: false,
+		},
+		{
+			name: "temporary DNS failure",
+			err: dialErr(&net.DNSError{
+				Err:         "Temporary failure in name resolution",
+				Name:        "api.anthropic.com",
+				IsTemporary: true,
+			}),
+			transient: true,
+		},
+		{
+			name: "DNS timeout",
+			err: dialErr(&net.DNSError{
+				Err:       "i/o timeout",
+				Name:      "api.anthropic.com",
+				IsTimeout: true,
+			}),
+			transient: true,
+		},
+		{
+			name:      "temporary DNS failure that lost its type",
+			err:       fmt.Errorf(`stream: Post "https://api.anthropic.com/v1/messages": dial tcp: lookup api.anthropic.com: Temporary failure in name resolution`),
+			transient: true,
+		},
+		{
+			name: "unknown host is not transient",
+			err: dialErr(&net.DNSError{
+				Err:        "no such host",
+				Name:       "api.anthropic.invalid",
+				IsNotFound: true,
+			}),
+			transient: false,
+		},
+		{
+			name:      "connection reset by peer",
+			err:       fmt.Errorf("read tcp: connection reset by peer"),
+			transient: true,
+		},
+		{
+			name:      "non-network error",
+			err:       fmt.Errorf("invalid JSON response"),
+			transient: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.transient, IsTransientNetworkError(tt.err))
 		})
 	}
 }
