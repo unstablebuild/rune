@@ -25,6 +25,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
 	"github.com/unstablebuild/rune-go-sdk/api/searchapi/searchrpc"
+	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -40,8 +41,8 @@ type server struct {
 }
 
 // RegisterServer registers s as the Searcher gRPC service. Errors
-// wrapping searchapi.ErrUnsupported, llmapi.ErrModelNotFound or a
-// context error reach clients as those errors.
+// wrapping searchapi.ErrUnsupported, searchapi.ErrNoIndex,
+// llmapi.ErrModelNotFound or a context error reach clients as those errors.
 func RegisterServer(registrar grpc.ServiceRegistrar, s searchapi.Searcher) {
 	searchrpc.RegisterSearcherServer(registrar, &server{s: s})
 }
@@ -52,6 +53,23 @@ func (s *server) RegexpSearch(
 ) error {
 	ctx := stream.Context()
 	it, err := s.s.RegexpSearch(ctx, searchrpc.FromProtoRegexpRequest(req))
+	return sendRegexp(ctx, it, err, stream)
+}
+
+// RegexpSearchDirectory satisfies SearcherServer.
+func (s *server) RegexpSearchDirectory(
+	req *searchrpc.RegexpSearchDirectoryRequest, stream grpc.ServerStreamingServer[searchrpc.RegexpResponse],
+) error {
+	ctx := stream.Context()
+	it, err := s.s.RegexpSearchDirectory(ctx,
+		searchrpc.FromProtoDirectory(req.GetDirectory()), searchrpc.FromProtoRegexpRequest(req.GetRequest()))
+	return sendRegexp(ctx, it, err, stream)
+}
+
+func sendRegexp(
+	ctx context.Context, it iterator.Iterator[searchapi.RegexpResult], err error,
+	stream grpc.ServerStreamingServer[searchrpc.RegexpResponse],
+) error {
 	if err != nil {
 		return toStatus(err)
 	}
@@ -87,6 +105,23 @@ func (s *server) SemanticSearch(
 ) error {
 	ctx := stream.Context()
 	it, st, err := s.s.SemanticSearch(ctx, searchrpc.FromProtoSemanticRequest(req))
+	return sendSemantic(ctx, it, st, err, stream)
+}
+
+// SearchDirectory satisfies SearcherServer.
+func (s *server) SearchDirectory(
+	req *searchrpc.SearchDirectoryRequest, stream grpc.ServerStreamingServer[searchrpc.SemanticResponse],
+) error {
+	ctx := stream.Context()
+	it, st, err := s.s.SearchDirectory(ctx,
+		searchrpc.FromProtoDirectory(req.GetDirectory()), searchrpc.FromProtoSemanticRequest(req.GetRequest()))
+	return sendSemantic(ctx, it, st, err, stream)
+}
+
+func sendSemantic(
+	ctx context.Context, it iterator.Iterator[searchapi.SemanticResult], st searchapi.SemanticStatus, err error,
+	stream grpc.ServerStreamingServer[searchrpc.SemanticResponse],
+) error {
 	if err != nil {
 		return toStatus(err)
 	}
@@ -114,6 +149,8 @@ func toStatus(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, searchapi.ErrNoIndex):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, searchapi.ErrUnsupported):
 		return status.Error(codes.Unimplemented, err.Error())
 	case errors.Is(err, llmapi.ErrModelNotFound):

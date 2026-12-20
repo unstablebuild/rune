@@ -1140,6 +1140,14 @@ func (f *fakeSearcher) SemanticSearch(context.Context, searchapi.SemanticRequest
 	return nil, searchapi.SemanticStatus{}, searchapi.ErrUnsupported
 }
 
+func (f *fakeSearcher) SearchDirectory(context.Context, searchapi.Directory, searchapi.SemanticRequest) (sdkiterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error) {
+	return nil, searchapi.SemanticStatus{}, searchapi.ErrUnsupported
+}
+
+func (f *fakeSearcher) RegexpSearchDirectory(context.Context, searchapi.Directory, searchapi.RegexpRequest) (sdkiterator.Iterator[searchapi.RegexpResult], error) {
+	return nil, searchapi.ErrUnsupported
+}
+
 type fakeResults struct{ f *fakeSearcher }
 
 func (r *fakeResults) Next(context.Context) (searchapi.RegexpResult, bool) {

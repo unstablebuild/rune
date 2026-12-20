@@ -627,6 +627,18 @@ func (s *stubSearcher) SemanticSearch(_ context.Context, req searchapi.SemanticR
 	return iterator.FromSlice(s.hits), s.status, nil
 }
 
+func (s *stubSearcher) SearchDirectory(context.Context, searchapi.Directory, searchapi.SemanticRequest) (
+	iterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error,
+) {
+	return nil, searchapi.SemanticStatus{}, searchapi.ErrUnsupported
+}
+
+func (s *stubSearcher) RegexpSearchDirectory(context.Context, searchapi.Directory, searchapi.RegexpRequest) (
+	iterator.Iterator[searchapi.RegexpResult], error,
+) {
+	return nil, searchapi.ErrUnsupported
+}
+
 func (s *stubSearcher) request(t *testing.T) searchapi.SemanticRequest {
 	t.Helper()
 	var req *searchapi.SemanticRequest

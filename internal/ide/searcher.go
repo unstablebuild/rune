@@ -104,6 +104,20 @@ func (s *workspaceSearcher) SemanticSearch(
 	return it, st, err
 }
 
+// SearchDirectory implements searchapi.Searcher.
+func (s *workspaceSearcher) SearchDirectory(
+	context.Context, searchapi.Directory, searchapi.SemanticRequest,
+) (iterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error) {
+	return nil, searchapi.SemanticStatus{}, fmt.Errorf("directory search: %w", searchapi.ErrUnsupported)
+}
+
+// RegexpSearchDirectory implements searchapi.Searcher.
+func (s *workspaceSearcher) RegexpSearchDirectory(
+	context.Context, searchapi.Directory, searchapi.RegexpRequest,
+) (iterator.Iterator[searchapi.RegexpResult], error) {
+	return nil, fmt.Errorf("directory search: %w", searchapi.ErrUnsupported)
+}
+
 // relRoots returns roots relative to the workspace, slash-separated. A
 // root outside the workspace is searchapi.ErrUnsupported: its files are
 // in no index.

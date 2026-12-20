@@ -48,6 +48,7 @@ type fakeSearcher struct {
 
 	gotRegexp   searchapi.RegexpRequest
 	gotSemantic searchapi.SemanticRequest
+	gotDir      searchapi.Directory
 }
 
 func (f *fakeSearcher) RegexpSearch(
@@ -71,6 +72,20 @@ func (f *fakeSearcher) SemanticSearch(
 	}
 	it, err := answer(ctx, f, f.semantic)
 	return it, f.status, err
+}
+
+func (f *fakeSearcher) SearchDirectory(
+	ctx context.Context, dir searchapi.Directory, req searchapi.SemanticRequest,
+) (iterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error) {
+	f.gotDir = dir
+	return f.SemanticSearch(ctx, req)
+}
+
+func (f *fakeSearcher) RegexpSearchDirectory(
+	ctx context.Context, dir searchapi.Directory, req searchapi.RegexpRequest,
+) (iterator.Iterator[searchapi.RegexpResult], error) {
+	f.gotDir = dir
+	return f.RegexpSearch(ctx, req)
 }
 
 func answer[T any](ctx context.Context, f *fakeSearcher, results []T) (iterator.Iterator[T], error) {
@@ -241,6 +256,83 @@ func TestSemanticSearch(t *testing.T) {
 	}
 }
 
+func TestSearchDirectory(t *testing.T) {
+	dir := searchapi.Directory{Path: "/home/u/.rune/memory", Format: "rune-memories", Title: "memories"}
+	req := searchapi.SemanticRequest{Query: "commit messages", Limit: 8, Meaning: true}
+	hits := []searchapi.SemanticResult{{Path: "commit_style.go", Kind: "rune-memories", Segment: "memory", Loc: 1, LocEnd: 1}}
+	wordsOnly := searchapi.SemanticStatus{WordsOnly: true, Message: "searched by words only"}
+	tests := []struct {
+		name       string
+		s          *fakeSearcher
+		want       []searchapi.SemanticResult
+		wantStatus searchapi.SemanticStatus
+		wantErr    error
+	}{
+		{name: "results and status", s: &fakeSearcher{semantic: hits, status: wordsOnly}, want: hits, wantStatus: wordsOnly},
+		{
+			name:    "not indexed",
+			s:       &fakeSearcher{callErr: fmt.Errorf("declined: %w", searchapi.ErrNoIndex)},
+			wantErr: searchapi.ErrNoIndex,
+		},
+		{
+			name:    "unknown format",
+			s:       &fakeSearcher{callErr: fmt.Errorf("format: %w", searchapi.ErrUnsupported)},
+			wantErr: searchapi.ErrUnsupported,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := serve(t, tc.s)
+			var status searchapi.SemanticStatus
+			got, err := search(t, func() (iterator.Iterator[searchapi.SemanticResult], error) {
+				it, st, err := c.SearchDirectory(t.Context(), dir, req)
+				status = st
+				return it, err
+			})
+			checkErr(t, tc.wantErr, err)
+			if tc.wantErr == nil {
+				assert.Equal(t, tc.want, got)
+				assert.Equal(t, tc.wantStatus, status)
+			}
+			assert.Equal(t, dir, tc.s.gotDir)
+			assert.Equal(t, req, tc.s.gotSemantic)
+		})
+	}
+}
+
+func TestRegexpSearchDirectory(t *testing.T) {
+	dir := searchapi.Directory{Path: "/home/u/.rune/transcripts", Format: "rune-conversations"}
+	req := searchapi.RegexpRequest{Pattern: "panic:", Limit: 10, MaxPerFile: 2}
+	lines := []searchapi.RegexpResult{{Path: "a.md", Line: 4, Text: "panic: boom", Spans: [][2]int{{0, 6}}}}
+	tests := []struct {
+		name    string
+		s       *fakeSearcher
+		want    []searchapi.RegexpResult
+		wantErr error
+	}{
+		{name: "lines", s: &fakeSearcher{regexp: lines}, want: lines},
+		{
+			name:    "relative path",
+			s:       &fakeSearcher{callErr: fmt.Errorf("relative: %w", searchapi.ErrUnsupported)},
+			wantErr: searchapi.ErrUnsupported,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := serve(t, tc.s)
+			got, err := search(t, func() (iterator.Iterator[searchapi.RegexpResult], error) {
+				return c.RegexpSearchDirectory(t.Context(), dir, req)
+			})
+			checkErr(t, tc.wantErr, err)
+			if tc.wantErr == nil {
+				assert.Equal(t, tc.want, got)
+			}
+			assert.Equal(t, dir, tc.s.gotDir)
+			assert.Equal(t, req, tc.s.gotRegexp)
+		})
+	}
+}
+
 func TestCloseStopsTheSearch(t *testing.T) {
 	tests := []struct {
 		name string
@@ -291,7 +383,7 @@ func checkErr(t *testing.T, want, got error) {
 	case errAny:
 		require.Error(t, got)
 		for _, mapped := range []error{
-			searchapi.ErrUnsupported, llmapi.ErrModelNotFound,
+			searchapi.ErrUnsupported, llmapi.ErrModelNotFound, searchapi.ErrNoIndex,
 			context.Canceled, context.DeadlineExceeded,
 		} {
 			assert.NotErrorIs(t, got, mapped)

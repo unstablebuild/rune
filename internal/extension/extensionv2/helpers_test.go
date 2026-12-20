@@ -224,6 +224,18 @@ func (s stubSearcher) SemanticSearch(context.Context, searchapi.SemanticRequest)
 	return nil, searchapi.SemanticStatus{}, s.err
 }
 
+func (s stubSearcher) SearchDirectory(context.Context, searchapi.Directory, searchapi.SemanticRequest) (
+	iterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error,
+) {
+	return nil, searchapi.SemanticStatus{}, searchapi.ErrUnsupported
+}
+
+func (s stubSearcher) RegexpSearchDirectory(context.Context, searchapi.Directory, searchapi.RegexpRequest) (
+	iterator.Iterator[searchapi.RegexpResult], error,
+) {
+	return nil, searchapi.ErrUnsupported
+}
+
 // dialExtensionWorkspace serves res through the runner, authorizer and
 // transport an extension process talks to, and returns the SDK
 // workspace such a process would get, holding the permissions of res,

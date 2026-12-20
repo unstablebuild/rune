@@ -149,6 +149,14 @@ func (noIndex) SemanticSearch(context.Context, searchapi.SemanticRequest) (sdkit
 	return nil, searchapi.SemanticStatus{}, searchapi.ErrUnsupported
 }
 
+func (noIndex) SearchDirectory(context.Context, searchapi.Directory, searchapi.SemanticRequest) (sdkiterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error) {
+	return nil, searchapi.SemanticStatus{}, searchapi.ErrUnsupported
+}
+
+func (noIndex) RegexpSearchDirectory(context.Context, searchapi.Directory, searchapi.RegexpRequest) (sdkiterator.Iterator[searchapi.RegexpResult], error) {
+	return nil, searchapi.ErrUnsupported
+}
+
 // within reports whether path is dir or lies below it.
 func within(dir, path string) bool {
 	rel, err := filepath.Rel(dir, path)
