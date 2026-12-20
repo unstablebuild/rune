@@ -1088,10 +1088,18 @@ func (b *bootstrapHandler) activateAppMenuCommand(cmd appmenu.Command) {
 	}
 	// The panel table otherwise takes precedence over chord replay: a
 	// menu click must open the native panel even when the command is
-	// bound.
+	// bound. Without a native panel, which cannot tell its absence from
+	// a cancel, the command prompt collects the path instead.
 	if opts, ok := appMenuPanelCommands[cmd.Command]; ok {
-		b.activateOpenPanel(cmd, opts)
-		return
+		if openPanelAvailable() {
+			b.activateOpenPanel(cmd, opts)
+			return
+		}
+		cmd = appmenu.Command{
+			Title:   cmd.Title,
+			Command: "echo",
+			Args:    []string{"{prompt}" + cmd.Command + "<space>"},
+		}
 	}
 	// Replaying the chord runs the command through the full handler
 	// chain, so authorization, macros, tutorials and the confirm-exit

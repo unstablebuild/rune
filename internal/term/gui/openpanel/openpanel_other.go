@@ -18,6 +18,8 @@
 
 package openpanel
 
+const available = false
+
 func showPanel(tag int, _ Options) {
 	finish(tag, nil)
 }

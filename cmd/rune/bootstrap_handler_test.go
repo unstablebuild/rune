@@ -466,6 +466,37 @@ func TestQuickMenuToggleReservesColumnAndRoutesClicks(t *testing.T) {
 	assert.Equal(t, appMenuPanelCommands["workspaceopen"], stub.opts[1])
 }
 
+func TestQuickMenuPanelCommandPrefillsPromptWithoutOpenPanel(t *testing.T) {
+	stub := stubOpenPanel(t)
+	stub.unavailable = true
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n"+
+		"animations:\n  intro: false\n  loading_workspace: false\n  open_workspace: false\n"+
+		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
+		"sprite: {idle: file:///nonexistent/open.png}}\n", t.TempDir())
+	render := func() string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.Resize(80, 24)
+		w := term.NewStringWriter(80, 24)
+		b.Draw(w)
+		require.NoError(t, w.Flush())
+		return w.String()
+	}
+	require.NotContains(t, render(), "workspaceopen")
+
+	b.mu.Lock()
+	_, pressed := b.Handle(term.Event{Type: term.EventMouse, Key: term.MouseLeft, MouseX: 76, MouseY: 4})
+	_, released := b.Handle(term.Event{Type: term.EventMouse, Key: term.MouseRelease, MouseX: 76, MouseY: 4})
+	b.mu.Unlock()
+	require.True(t, pressed && released, "the click must land on the button")
+
+	assert.Empty(t, stub.opts, "there is no native panel to show")
+	require.Eventually(t, func() bool {
+		return strings.Contains(render(), "workspaceopen ")
+	}, 10*time.Second, 10*time.Millisecond,
+		"the command prompt must open pre-typed with the command")
+}
+
 // pointingHandler shows the text pointer for every mouse event.
 type pointingHandler struct{ fakeHandler }
 

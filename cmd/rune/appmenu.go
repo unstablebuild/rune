@@ -41,7 +41,8 @@ var appMenuCommands = struct {
 // path to the native open panel that collects it. Menu activation for
 // these commands always shows the panel, even when the command is
 // bound to a chord; the keyboard prompt flow stays reachable through
-// the bindings themselves.
+// the bindings themselves, and replaces the panel on platforms without
+// one.
 var appMenuPanelCommands = map[string]openpanel.Options{
 	"edit":          {Multiple: true},
 	"view":          {Multiple: true, Message: "Choose files to open read-only"},
@@ -50,6 +51,9 @@ var appMenuPanelCommands = map[string]openpanel.Options{
 
 // showOpenPanel is a seam over openpanel.Show for tests.
 var showOpenPanel = openpanel.Show
+
+// openPanelAvailable is a seam over openpanel.Available for tests.
+var openPanelAvailable = openpanel.Available
 
 // appMenuQuickMenu is the state the Quick Menu item reflects. The item
 // is omitted entirely when the platform draws no quick menu or the user

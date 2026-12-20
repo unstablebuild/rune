@@ -529,21 +529,24 @@ func TestActivateAppMenuCommandWithoutBinding(t *testing.T) {
 }
 
 // panelStub replaces the showOpenPanel seam and records each request
-// together with its completion callback.
+// together with its completion callback. The panel is available unless
+// a test sets unavailable.
 type panelStub struct {
-	opts []openpanel.Options
-	done []func([]string)
+	opts        []openpanel.Options
+	done        []func([]string)
+	unavailable bool
 }
 
 func stubOpenPanel(t *testing.T) *panelStub {
 	t.Helper()
 	stub := &panelStub{}
-	prev := showOpenPanel
+	prevShow, prevAvailable := showOpenPanel, openPanelAvailable
 	showOpenPanel = func(opts openpanel.Options, done func([]string)) {
 		stub.opts = append(stub.opts, opts)
 		stub.done = append(stub.done, done)
 	}
-	t.Cleanup(func() { showOpenPanel = prev })
+	openPanelAvailable = func() bool { return !stub.unavailable }
+	t.Cleanup(func() { showOpenPanel, openPanelAvailable = prevShow, prevAvailable })
 	return stub
 }
 
