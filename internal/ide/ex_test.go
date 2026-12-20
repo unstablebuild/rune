@@ -46,6 +46,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
@@ -6875,6 +6876,17 @@ func TestTerminalCommands(t *testing.T) {
 			info, err := f.b.ex.terminals.lookup([]string{got[0]})
 			require.NoError(t, err, "a candidate names its terminal")
 			assert.Equal(t, second.ID(), info.ID)
+		},
+	}, {
+		desc: "terminals complete a blank candidate when there is none",
+		run: func(t *testing.T, f fixture) {
+			// An empty completion makes the prompt offer past arguments,
+			// which name terminals that ended or another workspace's.
+			it, _, err := f.b.ex.completeTerminals(ctx, textapi.Command{})
+			require.NoError(t, err)
+			got, err := iterator.ToSlice(ctx, it)
+			require.NoError(t, err)
+			assert.Equal(t, []string{""}, got)
 		},
 	}, {
 		desc: "terminalclose ends an idle shell at once",
