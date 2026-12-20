@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -34,12 +35,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go4.org/mem"
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
 	"tailscale.com/types/netmap"
+	"tailscale.com/types/views"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/runenet"
 	"unstable.build/rune/internal/tailnet/tailnettest"
@@ -50,8 +54,12 @@ import (
 // stays open, and carries what the test pushes.
 type fakeLocalAPI struct {
 	requests atomic.Int32
-	// mapReads counts the reads of the whole network map.
+	// mapReads counts the reads of the whole network map, from the
+	// notification bus or from the status with peers.
 	mapReads atomic.Int32
+	// netMapRejections counts the requests for the network map refused
+	// because netMapGone is set.
+	netMapRejections atomic.Int32
 
 	mu       sync.Mutex
 	state    ipn.State
@@ -61,6 +69,9 @@ type fakeLocalAPI struct {
 	ssh      *tailcfg.SSHPolicy
 	caps     map[tailcfg.NodeID]tailcfg.PeerCapMap
 	watchers map[chan ipn.Notify]struct{}
+	// netMapGone makes the notification bus refuse to send the network
+	// map, as Tailscale 1.104 and later do.
+	netMapGone bool
 }
 
 func newFakeLocalAPI(t *testing.T, self *tailcfg.Node, peers ...*tailcfg.Node) (*fakeLocalAPI, *local.Client) {
@@ -101,11 +112,7 @@ func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch r.URL.Path {
 	case "/localapi/v0/status":
-		st := &ipnstate.Status{BackendState: f.state.String()}
-		for _, p := range f.self.Addresses {
-			st.TailscaleIPs = append(st.TailscaleIPs, p.Addr())
-		}
-		_ = json.NewEncoder(w).Encode(st)
+		_ = json.NewEncoder(w).Encode(f.statusLocked(r.FormValue("peers") != "false"))
 	case "/localapi/v0/whois":
 		addr, err := netip.ParseAddrPort(r.FormValue("addr"))
 		if err != nil {
@@ -140,6 +147,13 @@ func (f *fakeLocalAPI) watch(w http.ResponseWriter, r *http.Request) {
 	}
 	pushed := make(chan ipn.Notify, 16)
 	f.mu.Lock()
+	if ipn.NotifyWatchOpt(mask)&ipn.NotifyInitialNetMap != 0 && f.netMapGone {
+		f.mu.Unlock()
+		f.netMapRejections.Add(1)
+		http.Error(w, "the NotifyInitialNetMap IPN bus subscription bit is no longer "+
+			"supported; seed from NotifyInitialStatus instead", http.StatusBadRequest)
+		return
+	}
 	state := f.state
 	initial := ipn.Notify{State: &state}
 	if ipn.NotifyWatchOpt(mask)&ipn.NotifyInitialNetMap != 0 {
@@ -182,6 +196,49 @@ func (f *fakeLocalAPI) netMapLocked() *netmap.NetworkMap {
 		UserProfiles: users,
 		SSHPolicy:    f.ssh,
 	}
+}
+
+func (f *fakeLocalAPI) statusLocked(withPeers bool) *ipnstate.Status {
+	st := &ipnstate.Status{BackendState: f.state.String()}
+	for _, p := range f.self.Addresses {
+		st.TailscaleIPs = append(st.TailscaleIPs, p.Addr())
+	}
+	if f.state != ipn.Running {
+		return st
+	}
+	st.Self = peerStatusOf(f.self)
+	if !withPeers {
+		return st
+	}
+	f.mapReads.Add(1)
+	st.Peer = make(map[key.NodePublic]*ipnstate.PeerStatus, len(f.peers))
+	for i, p := range f.peers {
+		var raw [32]byte
+		raw[0] = byte(i + 1)
+		st.Peer[key.NodePublicFromRaw32(mem.B(raw[:]))] = peerStatusOf(p)
+	}
+	st.User = maps.Clone(f.users)
+	return st
+}
+
+func peerStatusOf(n *tailcfg.Node) *ipnstate.PeerStatus {
+	ps := &ipnstate.PeerStatus{
+		ID:       n.StableID,
+		NodeID:   n.ID,
+		HostName: n.Hostinfo.Hostname(),
+		DNSName:  n.Name,
+		OS:       n.Hostinfo.OS(),
+		UserID:   n.User,
+		Online:   n.Online != nil && *n.Online,
+	}
+	if len(n.Tags) > 0 {
+		tags := views.SliceOf(n.Tags)
+		ps.Tags = &tags
+	}
+	for _, p := range n.Addresses {
+		ps.TailscaleIPs = append(ps.TailscaleIPs, p.Addr())
+	}
+	return ps
 }
 
 // push sends n to every open notification bus.
@@ -548,6 +605,24 @@ func TestClientPeers(t *testing.T) {
 		}}, got)
 	})
 
+	t.Run("on a Tailscale client without the network map", func(t *testing.T) {
+		f, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice), peers...)
+		f.set(func(f *fakeLocalAPI) { f.netMapGone = true })
+		c := newTestClient(t, lc, &stubDialer{serving: serving})
+		got, err := c.Peers(context.Background())
+		require.NoError(t, err)
+		// Without the map, nothing tells Rune's own node apart, so it
+		// is asked like any other machine, and does not answer here.
+		assert.Equal(t, []string{"desktop", "nameless", "server"}, peerNames(got))
+		assert.Equal(t, runenet.Peer{
+			Hostname: "desktop",
+			DNSName:  "desktop.tailnet.ts.net",
+			Addrs:    []netip.Addr{testAddr(2)},
+			OS:       "linux",
+			Online:   true,
+		}, got[0])
+	})
+
 	t.Run("fails while Tailscale is not connected", func(t *testing.T) {
 		f, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice), peers...)
 		f.set(func(f *fakeLocalAPI) { f.state = ipn.NeedsLogin })
@@ -580,28 +655,31 @@ func TestClientDial(t *testing.T) {
 		{name: "while Tailscale is not connected", peer: "desktop",
 			state: ipn.Stopped, wantErr: ErrNotRunning},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice),
-				testNode(2, "desktop", alice), testNode(3, "phone", alice))
-			if tc.state != ipn.NoState {
-				f.set(func(f *fakeLocalAPI) { f.state = tc.state })
-			}
-			dialer := &stubDialer{serving: map[netip.Addr]bool{
-				testAddr(2): true, testAddr(9): true,
-			}}
-			c := newTestClient(t, lc, dialer)
+	for _, netMapGone := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s/netMapGone=%v", tc.name, netMapGone), func(t *testing.T) {
+				f, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice),
+					testNode(2, "desktop", alice), testNode(3, "phone", alice))
+				f.set(func(f *fakeLocalAPI) { f.netMapGone = netMapGone })
+				if tc.state != ipn.NoState {
+					f.set(func(f *fakeLocalAPI) { f.state = tc.state })
+				}
+				dialer := &stubDialer{serving: map[netip.Addr]bool{
+					testAddr(2): true, testAddr(9): true,
+				}}
+				c := newTestClient(t, lc, dialer)
 
-			conn, err := c.Dial(context.Background(), tc.peer)
-			if tc.wantErr != nil {
-				assert.ErrorIs(t, err, tc.wantErr)
-				assert.Empty(t, dialer.calls())
-				return
-			}
-			require.NoError(t, err)
-			_ = conn.Close()
-			assert.Equal(t, []string{tc.want}, dialer.calls())
-		})
+				conn, err := c.Dial(context.Background(), tc.peer)
+				if tc.wantErr != nil {
+					assert.ErrorIs(t, err, tc.wantErr)
+					assert.Empty(t, dialer.calls())
+					return
+				}
+				require.NoError(t, err)
+				_ = conn.Close()
+				assert.Equal(t, []string{tc.want}, dialer.calls())
+			})
+		}
 	}
 
 	t.Run("a machine that joined after the map was read", func(t *testing.T) {

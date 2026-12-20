@@ -60,3 +60,33 @@ func TestSnapshots(t *testing.T) {
 	get()
 	assert.Equal(t, int32(6), f.mapReads.Load(), "a failure is not cached")
 }
+
+func TestSnapshotsWithoutNetMap(t *testing.T) {
+	f, lc := newFakeLocalAPI(t, testNode(1, "server", 0, "tag:server"),
+		testNode(2, "desktop", alice))
+	f.set(func(f *fakeLocalAPI) { f.netMapGone = true })
+	s := newSnapshots(lc)
+	ctx := context.Background()
+
+	snap, err := s.get(ctx)
+	require.NoError(t, err)
+	assert.True(t, snap.self().Valid())
+	assert.Equal(t, []string{"tag:server"}, snap.self().Tags().AsSlice())
+	assert.True(t, snap.isSelfAddr(testAddr(1)))
+	assert.Equal(t, "alice@example.com", snap.login(alice))
+	assert.True(t, snap.noSSHPolicy)
+	addr, err := lookup(snap, "desktop")
+	require.NoError(t, err)
+	assert.Equal(t, testAddr(2), addr)
+
+	s.invalidate()
+	_, err = s.get(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), f.netMapRejections.Load(), "the map is not asked for again")
+	assert.Equal(t, int32(2), f.mapReads.Load())
+
+	f.set(func(f *fakeLocalAPI) { f.state = ipn.Stopped })
+	s.invalidate()
+	_, err = s.get(ctx)
+	require.ErrorIs(t, err, ErrNotRunning)
+}

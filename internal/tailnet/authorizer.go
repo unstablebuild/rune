@@ -259,6 +259,12 @@ func (a *Authorizer) refusal(
 	if who.CapMap.HasCapability(WorkspaceCapability) {
 		return ""
 	}
+	if snap.noSSHPolicy {
+		return fmt.Sprintf("%s may not open workspaces here: grant it %s on "+
+			"this machine. Its Tailscale client does not share the tailnet's "+
+			"SSH policy with Rune, so no SSH rule lets anyone in",
+			caller, WorkspaceCapability)
+	}
 	switch evalSSHPolicy(snap.nm.SSHPolicy, who, src, a.local, time.Now()) {
 	case sshAccept:
 		return ""

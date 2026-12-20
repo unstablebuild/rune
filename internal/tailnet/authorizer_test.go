@@ -239,6 +239,40 @@ func TestAuthorizer(t *testing.T) {
 		})
 	}
 
+	t.Run("a Tailscale client without the network map", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			self     *tailcfg.Node
+			caller   *tailcfg.Node
+			caps     tailcfg.PeerCapMap
+			wantCode codes.Code
+			wantMsg  string
+		}{
+			{name: "the same user's machine", self: laptop, caller: desktop},
+			{name: "another user's machine", self: laptop, caller: bobs,
+				wantCode: codes.PermissionDenied, wantMsg: "belongs to bob@example.com"},
+			{name: "a tagged machine granting workspaces", self: server, caller: desktop, caps: grant},
+			{name: "a tagged machine with an SSH rule", self: server, caller: desktop,
+				wantCode: codes.PermissionDenied,
+				wantMsg:  "does not share the tailnet's SSH policy"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				f, lc := newFakeLocalAPI(t, tc.self, tc.caller)
+				f.set(func(f *fakeLocalAPI) {
+					f.netMapGone = true
+					f.caps = map[tailcfg.NodeID]tailcfg.PeerCapMap{tc.caller.ID: tc.caps}
+					f.ssh = sshRule(tailcfg.SSHAction{Accept: true}, asMe)
+				})
+				err := NewAuthorizer(lc).Authorize(callerCtx(tc.caller.Addresses[0].Addr()))
+				assert.Equal(t, tc.wantCode, status.Code(err), "%v", err)
+				if tc.wantMsg != "" {
+					assert.Contains(t, status.Convert(err).Message(), tc.wantMsg)
+				}
+			})
+		}
+	})
+
 	t.Run("a decision holds for all of a machine's connections", func(t *testing.T) {
 		f, lc := newFakeLocalAPI(t, laptop, desktop, bobs)
 		a := NewAuthorizer(lc)

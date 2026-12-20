@@ -99,6 +99,10 @@ A few more rules come from Tailscale SSH:
 - Rules with `"action": "check"` and rules that record sessions only
   Tailscale SSH can enforce, so they let no one in. Grant
   `rune.build/cap/workspace` to the machines that should still get in.
+- Tailscale 1.104 and later no longer share the tailnet's `ssh` rules
+  with other programs on the machine. On a tagged machine running such a
+  client, `ssh` rules let no one in, and only machines granted
+  `rune.build/cap/workspace` get in.
 - Rune refuses connections from the serving machine's own tailnet
   address. Any user of that machine could make one, and Tailscale would
   vouch for each of them as the machine itself.
@@ -272,6 +276,10 @@ to a tagged machine](#granting-access-to-a-tagged-machine).
 **"is a check rule"** or **"records sessions."** The `ssh` rule that
 matches can only be enforced by Tailscale SSH. Make it an `accept` rule
 without session recording, or grant `rune.build/cap/workspace`.
+
+**"does not share the tailnet's SSH policy."** The serving machine is
+tagged and runs Tailscale 1.104 or later, which keeps the `ssh` rules
+to itself. Grant `rune.build/cap/workspace` instead.
 
 **"connections from this machine's own tailnet address are refused."**
 The URL names the machine you are on. Open the directory as a local

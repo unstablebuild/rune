@@ -17,15 +17,24 @@
 package tailnet
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	log "github.com/sirupsen/logrus"
+	"github.com/unstablebuild/blue/logging"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/netmap"
 )
@@ -50,6 +59,9 @@ const snapshotTTL = 5 * time.Second
 // snapshot is the Tailscale client's view of the tailnet at one moment.
 type snapshot struct {
 	nm *netmap.NetworkMap
+	// noSSHPolicy is whether the Tailscale client withholds the
+	// tailnet's SSH policy, rather than the tailnet having none.
+	noSSHPolicy bool
 }
 
 // snapshots caches the Tailscale client's network map, which listing
@@ -58,6 +70,9 @@ type snapshot struct {
 type snapshots struct {
 	lc  *local.Client
 	ttl time.Duration
+	// noNetMap is set once the Tailscale client refused to hand out its
+	// network map, so it is read from the client's status from then on.
+	noNetMap atomic.Bool
 
 	mu     sync.Mutex
 	cached bool
@@ -90,7 +105,7 @@ func (s *snapshots) fresh(ctx context.Context) (snapshot, error) {
 	s.mu.Lock()
 	gen := s.gen
 	s.mu.Unlock()
-	snap, err := readSnapshot(ctx, s.lc)
+	snap, err := s.read(ctx)
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -110,13 +125,16 @@ func (s *snapshots) invalidate() {
 	s.cached = false
 }
 
-// readSnapshot reads the Tailscale client's network map. It fails with
+// read reads the Tailscale client's network map. It fails with
 // ErrNotRunning unless the client is connected to a tailnet.
 //
 // The map comes from the client's notification bus, which every
 // version of the client hands to unprivileged local processes, rather
-// than from a dedicated endpoint that older clients lack.
-func readSnapshot(ctx context.Context, lc *local.Client) (snapshot, error) {
+// than from a dedicated endpoint that older clients lack. Tailscale
+// 1.104 and later no longer send it there, so on those the map is
+// rebuilt from the client's status, which lacks the tailnet's SSH
+// policy and which machines run Rune's own node.
+func (s *snapshots) read(ctx context.Context) (snapshot, error) {
 	var err error
 	for attempt := range snapshotAttempts {
 		if attempt > 0 {
@@ -128,7 +146,7 @@ func readSnapshot(ctx context.Context, lc *local.Client) (snapshot, error) {
 		}
 		var snap snapshot
 		var running bool
-		snap, running, err = readSnapshotOnce(ctx, lc)
+		snap, running, err = s.readOnce(ctx)
 		if err == nil && !running {
 			return snapshot{}, ErrNotRunning
 		}
@@ -142,7 +160,30 @@ func readSnapshot(ctx context.Context, lc *local.Client) (snapshot, error) {
 	return snapshot{}, fmt.Errorf("%w: %v", ErrNotRunning, err)
 }
 
-func readSnapshotOnce(
+func (s *snapshots) readOnce(ctx context.Context) (snap snapshot, running bool, err error) {
+	if !s.noNetMap.Load() {
+		snap, running, err = readNetMap(ctx, s.lc)
+		if !rejectsNetMap(err) {
+			return snap, running, err
+		}
+		if !s.noNetMap.Swap(true) {
+			log.WithField(logging.KeyClass, "tailnet").Infof(
+				"the Tailscale client no longer hands out its network map (%v): "+
+					"reading its status instead, without the tailnet's SSH policy", err)
+		}
+	}
+	return readStatus(ctx, s.lc)
+}
+
+// rejectsNetMap reports whether err is the Tailscale client turning
+// down the request for its network map, as 1.104 and later do. The
+// LocalAPI client keeps only the status line of the response, and a
+// client that cannot be reached fails otherwise.
+func rejectsNetMap(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), strconv.Itoa(http.StatusBadRequest)+" ")
+}
+
+func readNetMap(
 	ctx context.Context, lc *local.Client,
 ) (snap snapshot, running bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -164,6 +205,53 @@ func readSnapshotOnce(
 		return snapshot{}, false, nil
 	}
 	return snapshot{nm: n.NetMap}, true, nil
+}
+
+// readStatus rebuilds the parts of the network map Rune reads from the
+// Tailscale client's status.
+func readStatus(
+	ctx context.Context, lc *local.Client,
+) (snap snapshot, running bool, err error) {
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return snapshot{}, false, err
+	}
+	if st.BackendState != ipn.Running.String() || st.Self == nil {
+		return snapshot{}, false, nil
+	}
+	nm := &netmap.NetworkMap{
+		SelfNode:     nodeOf(st.Self).View(),
+		UserProfiles: make(map[tailcfg.UserID]tailcfg.UserProfileView, len(st.User)),
+	}
+	for _, p := range st.Peer {
+		nm.Peers = append(nm.Peers, nodeOf(p).View())
+	}
+	slices.SortFunc(nm.Peers, func(a, b tailcfg.NodeView) int {
+		return cmp.Compare(a.ID(), b.ID())
+	})
+	for id, u := range st.User {
+		nm.UserProfiles[id] = u.View()
+	}
+	return snapshot{nm: nm, noSSHPolicy: true}, true, nil
+}
+
+func nodeOf(p *ipnstate.PeerStatus) *tailcfg.Node {
+	online := p.Online
+	n := &tailcfg.Node{
+		ID:       p.NodeID,
+		StableID: p.ID,
+		Name:     p.DNSName,
+		User:     p.UserID,
+		Online:   &online,
+		Hostinfo: (&tailcfg.Hostinfo{Hostname: p.HostName, OS: p.OS}).View(),
+	}
+	if p.Tags != nil {
+		n.Tags = p.Tags.AsSlice()
+	}
+	for _, addr := range p.TailscaleIPs {
+		n.Addresses = append(n.Addresses, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return n
 }
 
 func (s snapshot) self() tailcfg.NodeView {
