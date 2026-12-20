@@ -162,7 +162,9 @@ SSH policy to other programs, so Rune reads the rules only from clients
 older than that. On a tagged machine running 1.104 or later, grant
 `rune.build/cap/workspace` to the machines that should get in, as in
 [Granting access to a tagged machine](#granting-access-to-a-tagged-machine).
-Untagged machines and grants work the same on every version.
+Untagged machines and grants work the same on every version. Headless
+Rune's built-in node runs Tailscale 1.106, so on a tagged [headless
+server](#headless-servers) only grants let anyone in.
 
 When Tailscale updates itself on a tagged machine from an older version
 to 1.104 or later, the machines that only an `ssh` rule let in are
@@ -252,7 +254,8 @@ Rune reads the tailnet from the local Tailscale client: the machines on
 it and who owns each one and, from clients older than 1.104, the `ssh`
 rules of the policy that apply to this machine. Any local process may
 read these, and Rune changes nothing in the client. Headless Rune reads
-them from its own built-in node instead.
+them from its own built-in node instead, which is newer than 1.104 and
+so reads no `ssh` rules.
 
 Each machine serves its workspaces on port 7473 of its tailnet addresses
 only, never on its other networks, and the [terminals of those

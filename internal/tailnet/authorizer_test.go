@@ -34,6 +34,7 @@ import (
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
+	"tailscale.com/version"
 	"unstable.build/rune/internal/tailnet/tailnettest"
 )
 
@@ -502,19 +503,19 @@ func TestAuthorizerOnATailnet(t *testing.T) {
 	err = authorize(other)
 	assert.Contains(t, status.Convert(err).Message(), "may not open workspaces here")
 
+	// The linked Tailscale is 1.104 or later, which does not hand out the
+	// SSH policy: an SSH rule lets no one in.
 	me := currentUser(t)
 	tn.Control.SetSSHPolicy(&tailcfg.SSHPolicy{Rules: []*tailcfg.SSHRule{{
 		Principals: []*tailcfg.SSHPrincipal{{NodeIP: other.Addr.String()}},
 		SSHUsers:   map[string]string{me: me},
 		Action:     &tailcfg.SSHAction{Accept: true},
 	}}})
-	require.Eventually(t, func() bool {
-		return NewAuthorizer(server.LocalClient).Authorize(callerCtx(other.Addr)) == nil
-	}, tailnettest.Timeout, 100*time.Millisecond, "the SSH rule never let other in")
 	auth = NewAuthorizer(server.LocalClient)
-	err = authorize(desktop)
-	assert.Contains(t, status.Convert(err).Message(), "may not open workspaces here",
-		"the rule names other only")
+	err = authorize(other)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	assert.Contains(t, status.Convert(err).Message(),
+		"Tailscale client ("+shortVersion(version.Long())+") does not let Rune read the tailnet's SSH policy")
 
 	tn.Control.SetGlobalAppCaps(tailcfg.PeerCapMap{WorkspaceCapability: []tailcfg.RawMessage{"{}"}})
 	tailnettest.WaitWhoIs(t, server, desktop.Addr, func(w *apitype.WhoIsResponse) bool {

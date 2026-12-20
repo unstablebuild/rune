@@ -33,13 +33,14 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/peercap"
 	"unstable.build/rune/internal/debug"
 )
 
 // WorkspaceCapability is the capability a tailnet policy grants a
 // machine to let it open workspaces on a tagged one. Opening a
 // workspace amounts to a shell on that machine.
-const WorkspaceCapability tailcfg.PeerCapability = "rune.build/cap/workspace"
+const WorkspaceCapability peercap.Cap = "rune.build/cap/workspace"
 
 // Every request is authorized, and a workspace issues many, over
 // several connections. A decision about a machine is reused for

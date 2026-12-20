@@ -537,10 +537,8 @@ func TestTailscaleHeadless(t *testing.T) {
 	alice := tailnet.Control.NewAccount(t, "alice")
 	bob := tailnet.Control.NewAccount(t, "bob")
 	builder := tailnet.JoinHeadless(t, "builder", alice)
-	// The built-in node links Tailscale 1.102, which a 1.106 client does
-	// not reach on the harness's tailnet.
-	laptop := tailnet.Join(t, "laptop", alice.UserKey(t), TailscaleLegacy)
-	bobs := tailnet.Join(t, "bobs-laptop", bob.UserKey(t), TailscaleLegacy)
+	laptop := tailnet.Join(t, "laptop", alice.UserKey(t), TailscaleModern)
+	bobs := tailnet.Join(t, "bobs-laptop", bob.UserKey(t), TailscaleModern)
 	uri := workspaceFile(t, builder, "builder", "served by builder\n")
 
 	t.Run("the user who signed it in opens a workspace", func(t *testing.T) {
