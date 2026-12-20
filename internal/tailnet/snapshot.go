@@ -17,17 +17,22 @@
 package tailnet
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/netmap"
 )
 
 // ErrNotRunning is returned when the machine's Tailscale client is not
@@ -41,20 +46,49 @@ const snapshotAttempts = 3
 
 const snapshotRetryDelay = 200 * time.Millisecond
 
-// snapshotTTL bounds how stale a cached network map may get. The
-// Tailscale client announces most changes on its notification bus,
-// which drops the cached map right away; this bounds the rest, such as
-// a new SSH policy, and clients too old to announce changes of peers.
+// snapshotTTL bounds how stale a cached state of the tailnet may get.
+// The Tailscale client announces most changes on its notification bus,
+// which drops the cached state right away; this bounds the rest, such
+// as a new SSH policy, and clients too old to announce changes of
+// peers.
 const snapshotTTL = 5 * time.Second
+
+// notifyInitialNetMap asks the notification bus for the whole network
+// map first. Clients from 1.104 on turn a subscription with it down,
+// and the client library no longer names it.
+const notifyInitialNetMap ipn.NotifyWatchOpt = 1 << 3
+
+// sshPolicyOpts subscribes to the network map, the only place the
+// Tailscale client hands out the tailnet's SSH policy. Older clients
+// only hand the bus to an unprivileged process that asks for no private
+// keys, which later ones always leave out.
+const sshPolicyOpts = ipn.NotifyInitialState | notifyInitialNetMap | ipn.NotifyNoPrivateKeys
 
 // snapshot is the Tailscale client's view of the tailnet at one moment.
 type snapshot struct {
-	nm *netmap.NetworkMap
+	st *ipnstate.Status
+	// peers are the tailnet's other machines, sorted by ID.
+	peers []*ipnstate.PeerStatus
+	// id tells the reads of a [snapshots] apart, so what is read along
+	// with one is not taken for another's.
+	id uint64
 }
 
-// snapshots caches the Tailscale client's network map, which listing
+// sshPolicyUnreadableError is the Tailscale client refusing to hand out
+// the tailnet's SSH policy, as clients from 1.104 on do.
+type sshPolicyUnreadableError struct {
+	// version is the client's, as it reports it.
+	version string
+}
+
+func (e *sshPolicyUnreadableError) Error() string {
+	return fmt.Sprintf("the Tailscale client (%s) does not hand out the tailnet's SSH policy",
+		shortVersion(e.version))
+}
+
+// snapshots caches the Tailscale client's state, which listing
 // machines, dialing one and authorizing a caller all read, and which
-// grows with the tailnet.
+// grows with the tailnet, and the SSH policy read along with it.
 type snapshots struct {
 	lc  *local.Client
 	ttl time.Duration
@@ -64,15 +98,27 @@ type snapshots struct {
 	snap   snapshot
 	at     time.Time
 	// gen counts invalidations, so a read that was under way when the
-	// map changed is not cached.
-	gen uint64
+	// state changed is not cached.
+	gen   uint64
+	reads uint64
+
+	// policy is the SSH policy read along with the snapshot policyOf.
+	policy   *tailcfg.SSHPolicy
+	policyOf uint64
+	// unreadable is the version of the Tailscale client known to refuse
+	// to hand out the SSH policy, and unreadableAsOf the last snapshot
+	// read by then: one that old is not asked about again either.
+	unreadable     string
+	unreadableAsOf uint64
+	// reading is closed once the read of the SSH policy under way ends.
+	reading chan struct{}
 }
 
 func newSnapshots(lc *local.Client) *snapshots {
 	return &snapshots{lc: lc, ttl: snapshotTTL}
 }
 
-// get is the network map as read less than ttl ago, and not invalidated
+// get is the state as read less than ttl ago, and not invalidated
 // since, or as read now; see readSnapshot.
 func (s *snapshots) get(ctx context.Context) (snapshot, error) {
 	s.mu.Lock()
@@ -85,7 +131,7 @@ func (s *snapshots) get(ctx context.Context) (snapshot, error) {
 	return s.fresh(ctx)
 }
 
-// fresh is the network map as read now; see readSnapshot.
+// fresh is the state as read now; see readSnapshot.
 func (s *snapshots) fresh(ctx context.Context) (snapshot, error) {
 	s.mu.Lock()
 	gen := s.gen
@@ -96,13 +142,15 @@ func (s *snapshots) fresh(ctx context.Context) (snapshot, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.reads++
+	snap.id = s.reads
 	if s.gen == gen {
 		s.cached, s.snap, s.at = true, snap, time.Now()
 	}
 	return snap, nil
 }
 
-// invalidate makes the next get read the network map again.
+// invalidate makes the next get read the state again.
 func (s *snapshots) invalidate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -110,12 +158,93 @@ func (s *snapshots) invalidate() {
 	s.cached = false
 }
 
-// readSnapshot reads the Tailscale client's network map. It fails with
+// sshPolicy is the tailnet's SSH policy as the Tailscale client hands
+// it out along with snap, read at most once for it. Nil means the
+// policy lets no one in. It fails with a *sshPolicyUnreadableError when
+// the client refuses to hand it out, and asks the client again only
+// once a newer snap reports another version.
+func (s *snapshots) sshPolicy(ctx context.Context, snap snapshot) (*tailcfg.SSHPolicy, error) {
+	for {
+		s.mu.Lock()
+		if s.unreadable != "" &&
+			(s.unreadable == snap.version() || snap.id <= s.unreadableAsOf) {
+			s.mu.Unlock()
+			return nil, &sshPolicyUnreadableError{version: s.unreadable}
+		}
+		if snap.id != 0 && s.policyOf == snap.id {
+			pol := s.policy
+			s.mu.Unlock()
+			return pol, nil
+		}
+		// One read at a time: a client that refuses is asked once.
+		if wait := s.reading; wait != nil {
+			s.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		s.reading = done
+		s.mu.Unlock()
+
+		pol, err := readSSHPolicy(ctx, s.lc)
+		s.mu.Lock()
+		s.reading = nil
+		close(done)
+		var unreadable *sshPolicyUnreadableError
+		switch {
+		case errors.As(err, &unreadable):
+			if unreadable.version == "" {
+				unreadable.version = snap.version()
+			}
+			s.unreadable, s.unreadableAsOf = unreadable.version, s.reads
+		case err == nil:
+			s.unreadable = ""
+			s.policy, s.policyOf = pol, snap.id
+		}
+		s.mu.Unlock()
+		return pol, err
+	}
+}
+
+// readSSHPolicy reads the tailnet's SSH policy off the network map the
+// Tailscale client sends first when asked for it; see sshPolicyOpts.
+func readSSHPolicy(ctx context.Context, lc *local.Client) (*tailcfg.SSHPolicy, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	b, err := watchBus(ctx, lc, sshPolicyOpts)
+	var refused *busRefusedError
+	if errors.As(err, &refused) && refused.status == http.StatusBadRequest {
+		return nil, &sshPolicyUnreadableError{version: refused.version}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer b.close()
+	var n struct {
+		ErrMessage *string
+		NetMap     *struct{ SSHPolicy *tailcfg.SSHPolicy }
+	}
+	if err := b.next(&n); err != nil {
+		return nil, err
+	}
+	switch {
+	case n.ErrMessage != nil:
+		return nil, errors.New(*n.ErrMessage)
+	case n.NetMap == nil:
+		return nil, errors.New("the Tailscale client sent no network map")
+	}
+	return n.NetMap.SSHPolicy, nil
+}
+
+// readSnapshot reads the Tailscale client's state. It fails with
 // ErrNotRunning unless the client is connected to a tailnet.
 //
-// The map comes from the client's notification bus, which every
-// version of the client hands to unprivileged local processes, rather
-// than from a dedicated endpoint that older clients lack.
+// The state is the client's status, which every version of the client
+// hands to unprivileged local processes.
 func readSnapshot(ctx context.Context, lc *local.Client) (snapshot, error) {
 	var err error
 	for attempt := range snapshotAttempts {
@@ -126,64 +255,58 @@ func readSnapshot(ctx context.Context, lc *local.Client) (snapshot, error) {
 			case <-time.After(snapshotRetryDelay):
 			}
 		}
-		var snap snapshot
-		var running bool
-		snap, running, err = readSnapshotOnce(ctx, lc)
-		if err == nil && !running {
-			return snapshot{}, ErrNotRunning
-		}
-		if err == nil {
-			return snap, nil
+		var st *ipnstate.Status
+		if st, err = lc.Status(ctx); err == nil {
+			return newSnapshot(st)
 		}
 	}
 	if ctx.Err() != nil {
 		return snapshot{}, ctx.Err()
 	}
-	return snapshot{}, fmt.Errorf("%w: %v", ErrNotRunning, err)
+	if op := (*net.OpError)(nil); errors.As(err, &op) && op.Op == "dial" {
+		return snapshot{}, fmt.Errorf("%w: %v", ErrNotRunning, err)
+	}
+	return snapshot{}, fmt.Errorf("read this machine's Tailscale state: %w", err)
 }
 
-func readSnapshotOnce(
-	ctx context.Context, lc *local.Client,
-) (snap snapshot, running bool, err error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	w, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialNetMap)
-	if err != nil {
-		return snapshot{}, false, err
+func newSnapshot(st *ipnstate.Status) (snapshot, error) {
+	if st.BackendState != ipn.Running.String() || st.Self == nil {
+		return snapshot{}, ErrNotRunning
 	}
-	defer w.Close()
-	n, err := w.Next()
-	if err != nil {
-		return snapshot{}, false, err
+	peers := make([]*ipnstate.PeerStatus, 0, len(st.Peer))
+	for _, p := range st.Peer {
+		peers = append(peers, p)
 	}
-	if n.ErrMessage != nil {
-		return snapshot{}, false, errors.New(*n.ErrMessage)
-	}
-	running = n.State != nil && *n.State == ipn.Running
-	if !running || n.NetMap == nil || !n.NetMap.SelfNode.Valid() {
-		return snapshot{}, false, nil
-	}
-	return snapshot{nm: n.NetMap}, true, nil
+	slices.SortFunc(peers, func(a, b *ipnstate.PeerStatus) int { return cmp.Compare(a.ID, b.ID) })
+	return snapshot{st: st, peers: peers}, nil
 }
 
-func (s snapshot) self() tailcfg.NodeView {
-	return s.nm.SelfNode
+func (s snapshot) self() *ipnstate.PeerStatus {
+	return s.st.Self
+}
+
+// version is the Tailscale client's, as it reports it.
+func (s snapshot) version() string {
+	return s.st.Version
 }
 
 // isSelfAddr reports whether addr is one of this machine's own tailnet
 // addresses.
 func (s snapshot) isSelfAddr(addr netip.Addr) bool {
-	for _, p := range s.self().Addresses().All() {
-		if p.Addr() == addr {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.self().TailscaleIPs, addr)
 }
 
 func (s snapshot) login(id tailcfg.UserID) string {
-	if p, ok := s.nm.UserProfiles[id]; ok {
-		return p.LoginName()
-	}
-	return ""
+	return s.st.User[id].LoginName
+}
+
+// isTagged reports whether p is a tagged machine.
+func isTagged(p *ipnstate.PeerStatus) bool {
+	return p.Tags != nil && p.Tags.Len() > 0
+}
+
+// shortVersion is the release a Tailscale client's long version names.
+func shortVersion(long string) string {
+	v, _, _ := strings.Cut(long, "-")
+	return v
 }

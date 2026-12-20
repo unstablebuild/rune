@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ import (
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/runenet"
@@ -76,9 +78,11 @@ const (
 )
 
 // watchOpts subscribes to the changes of the network map without the
-// map itself, which some clients would otherwise send whole on each.
+// map itself, which some clients would otherwise send whole on each;
+// clients before 1.100 still do. Older clients only hand the bus to an
+// unprivileged process that asks for no private keys.
 const watchOpts = ipn.NotifyInitialState | ipn.NotifyPeerChanges |
-	ipn.NotifyPeerPatches | ipn.NotifyNoNetMap
+	ipn.NotifyPeerPatches | ipn.NotifyNoNetMap | ipn.NotifyNoPrivateKeys
 
 // Config configures a [Client].
 type Config struct {
@@ -210,18 +214,18 @@ func (c *Client) start() {
 func (c *Client) watch() {
 	delay := watchRetryDelay
 	for c.ctx.Err() == nil {
-		if w, err := c.lc.WatchIPNBus(c.ctx, watchOpts); err == nil {
+		if b, err := watchBus(c.ctx, c.lc, watchOpts); err == nil {
 			delay = watchRetryDelay
 			for {
-				n, err := w.Next()
-				if err != nil {
+				var n busNotify
+				if err := b.next(&n); err != nil {
 					break
 				}
 				if changesNetMap(&n) {
 					c.changed()
 				}
 			}
-			_ = w.Close()
+			_ = b.close()
 			c.changed()
 		}
 		select {
@@ -235,8 +239,8 @@ func (c *Client) watch() {
 // changesNetMap reports whether n changes what Rune reads of the network
 // map: this machine's state and node, and which machines there are,
 // whether they are online, and how they are named and owned.
-func changesNetMap(n *ipn.Notify) bool {
-	if n.State != nil || n.SelfChange != nil || n.NetMap != nil ||
+func changesNetMap(n *busNotify) bool {
+	if n.State != nil || n.SelfChange != nil || bool(n.NetMap) ||
 		n.LoginFinished != nil || len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 {
 		return true
 	}
@@ -291,9 +295,7 @@ func (c *Client) prewarm() {
 		}
 		if snap, err := c.snaps.get(c.ctx); err == nil {
 			for _, p := range candidates(snap) {
-				if !isRune(p) {
-					c.probeUnknown(p)
-				}
+				c.probeUnknown(p)
 			}
 		}
 		select {
@@ -308,8 +310,7 @@ func (c *Client) prewarm() {
 // and could let this one in, sorted by name: each is named by its
 // MagicDNS label. A machine owned by another user never lets this one
 // in, so it is not even asked; see [Authorizer]. A machine is known to
-// serve workspaces when it runs Rune's own Tailscale node, or when it
-// accepts a connection on the workspace port.
+// serve workspaces when it accepts a connection on the workspace port.
 //
 // Peers answers from what is known, and asks again in the background
 // what is stale. It waits a moment for machines nothing is known about
@@ -333,7 +334,7 @@ func (c *Client) Peers(ctx context.Context) ([]runenet.Peer, error) {
 	}
 	var ret []runenet.Peer
 	for _, p := range found {
-		if isRune(p) || c.answer(p) == probeServes {
+		if c.answer(p.ID) == probeServes {
 			ret = append(ret, peerOf(p))
 		}
 	}
@@ -345,12 +346,11 @@ func (c *Client) Peers(ctx context.Context) ([]runenet.Peer, error) {
 
 // candidates are the online machines of snap that could let this one
 // in.
-func candidates(snap snapshot) []tailcfg.NodeView {
+func candidates(snap snapshot) []*ipnstate.PeerStatus {
 	self := snap.self()
-	var ret []tailcfg.NodeView
-	for _, p := range snap.nm.Peers {
-		online, _ := p.Online().GetOk()
-		if !online || p.Addresses().Len() == 0 || !mayAdmit(self, p) {
+	var ret []*ipnstate.PeerStatus
+	for _, p := range snap.peers {
+		if !p.Online || len(p.TailscaleIPs) == 0 || !mayAdmit(self, p) {
 			continue
 		}
 		ret = append(ret, p)
@@ -360,30 +360,21 @@ func candidates(snap snapshot) []tailcfg.NodeView {
 
 // mayAdmit reports whether peer could let self in at all: a machine
 // owned by a user only admits that user's other untagged machines.
-func mayAdmit(self, peer tailcfg.NodeView) bool {
-	if peer.Tags().Len() > 0 {
+func mayAdmit(self, peer *ipnstate.PeerStatus) bool {
+	if isTagged(peer) {
 		return true
 	}
-	return self.Tags().Len() == 0 && self.User() == peer.User()
-}
-
-// isRune reports whether p runs Rune's own Tailscale node, which always
-// serves workspaces.
-func isRune(p tailcfg.NodeView) bool {
-	return p.Hostinfo().App() == runenet.App
+	return !isTagged(self) && self.UserID == peer.UserID
 }
 
 // refresh probes p when what is known of it is missing or stale, and
 // returns the probe to wait on when p cannot be listed without its
 // answer. A machine known to serve stays listed while it is asked
 // again, and one that did not answer stays out.
-func (c *Client) refresh(p tailcfg.NodeView) <-chan struct{} {
-	if isRune(p) {
-		return nil
-	}
+func (c *Client) refresh(p *ipnstate.PeerStatus) <-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	known, ok := c.probes[p.StableID()]
+	known, ok := c.probes[p.ID]
 	age := time.Since(known.at)
 	switch {
 	case !ok, known.answer == probeRefused && age >= c.probeTTL:
@@ -416,18 +407,18 @@ func (c *Client) await(ctx context.Context, pending []<-chan struct{}) error {
 }
 
 // probeUnknown probes p unless something is known of it.
-func (c *Client) probeUnknown(p tailcfg.NodeView) {
+func (c *Client) probeUnknown(p *ipnstate.PeerStatus) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.probes[p.StableID()]; !ok {
+	if _, ok := c.probes[p.ID]; !ok {
 		c.probeLocked(p)
 	}
 }
 
-func (c *Client) answer(p tailcfg.NodeView) probeAnswer {
+func (c *Client) answer(id tailcfg.StableNodeID) probeAnswer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.probes[p.StableID()].answer
+	return c.probes[id].answer
 }
 
 // probeLocked probes p unless a probe of it is already under way, and
@@ -436,14 +427,14 @@ func (c *Client) answer(p tailcfg.NodeView) probeAnswer {
 //
 // c.mu must be held since what is known of p was read, or a probe that
 // ended in between would be started again.
-func (c *Client) probeLocked(p tailcfg.NodeView) <-chan struct{} {
-	id := p.StableID()
+func (c *Client) probeLocked(p *ipnstate.PeerStatus) <-chan struct{} {
+	id := p.ID
 	if done, ok := c.inflight[id]; ok {
 		return done
 	}
 	done := make(chan struct{})
 	c.inflight[id] = done
-	addr := c.addrPort(p.Addresses().At(0).Addr())
+	addr := c.addrPort(p.TailscaleIPs[0])
 	go debug.CapturePanicReport(func() {
 		defer close(done)
 		answer, ok := c.probe(addr)
@@ -482,16 +473,12 @@ func (c *Client) probe(addr string) (answer probeAnswer, ok bool) {
 	}
 }
 
-func peerOf(p tailcfg.NodeView) runenet.Peer {
-	addrs := make([]netip.Addr, 0, p.Addresses().Len())
-	for _, prefix := range p.Addresses().All() {
-		addrs = append(addrs, prefix.Addr())
-	}
+func peerOf(p *ipnstate.PeerStatus) runenet.Peer {
 	return runenet.Peer{
 		Hostname: label(p),
-		DNSName:  strings.TrimSuffix(p.Name(), "."),
-		Addrs:    addrs,
-		OS:       p.Hostinfo().OS(),
+		DNSName:  strings.TrimSuffix(p.DNSName, "."),
+		Addrs:    slices.Clone(p.TailscaleIPs),
+		OS:       p.OS,
 		Online:   true,
 	}
 }
@@ -499,11 +486,11 @@ func peerOf(p tailcfg.NodeView) runenet.Peer {
 // label is the name a tailscale:// URI names p by: the first label of
 // its MagicDNS name, which the coordination server made unique, or the
 // hostname it chose when it has none.
-func label(p tailcfg.NodeView) string {
-	if name, _, _ := strings.Cut(p.Name(), "."); name != "" {
+func label(p *ipnstate.PeerStatus) string {
+	if name, _, _ := strings.Cut(p.DNSName, "."); name != "" {
 		return name
 	}
-	return p.Hostinfo().Hostname()
+	return p.HostName
 }
 
 // Dial opens a connection to the workspace port of peer, a machine of
@@ -549,15 +536,15 @@ func (c *Client) resolve(ctx context.Context, peer string) (netip.Addr, error) {
 
 func lookup(snap snapshot, peer string) (netip.Addr, error) {
 	peer = strings.TrimSuffix(peer, ".")
-	for _, p := range snap.nm.Peers {
+	for _, p := range snap.peers {
 		if !strings.EqualFold(label(p), peer) &&
-			!strings.EqualFold(strings.TrimSuffix(p.Name(), "."), peer) {
+			!strings.EqualFold(strings.TrimSuffix(p.DNSName, "."), peer) {
 			continue
 		}
-		if p.Addresses().Len() == 0 {
+		if len(p.TailscaleIPs) == 0 {
 			return netip.Addr{}, fmt.Errorf("%q has no tailnet address", peer)
 		}
-		return p.Addresses().At(0).Addr(), nil
+		return p.TailscaleIPs[0], nil
 	}
 	return netip.Addr{}, fmt.Errorf("%q: %w", peer, runenet.ErrPeerNotFound)
 }
