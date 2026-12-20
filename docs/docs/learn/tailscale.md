@@ -39,6 +39,7 @@ that holds the code.
   tailnet. `tailscale status` lists the machines each one can see. A
   [headless server](#headless-servers) needs no Tailscale client: Rune
   brings its own.
+- Tailscale 1.80 or later. See [Tailscale versions](#tailscale-versions).
 - Rune running on the machine whose workspace you open. It serves only
   while it runs: on a machine you use, that is Rune's GUI or terminal
   UI; on a server nobody sits at, it is `rune --headless --control-url
@@ -84,7 +85,7 @@ and never lets in a machine Tailscale SSH would turn away:
 | The machine serving the workspace is | Who can open a workspace on it |
 | --- | --- |
 | owned by a user (untagged) | That user's other untagged machines, and no one else, whatever the policy says. |
-| [tagged](https://tailscale.com/docs/features/tags) | Machines the policy [grants](#granting-access-to-a-tagged-machine) `rune.build/cap/workspace` on it, and machines an `accept` rule in the policy's `ssh` section lets log in as the local user Rune runs as. |
+| [tagged](https://tailscale.com/docs/features/tags) | Machines the policy [grants](#granting-access-to-a-tagged-machine) `rune.build/cap/workspace` on it, and, while its Tailscale client is older than 1.104, machines an `accept` rule in the policy's `ssh` section lets log in as the local user Rune runs as. |
 
 So on a tailnet only you use, all your machines open workspaces on each
 other, and on a tailnet you share with others nobody gets into your
@@ -93,6 +94,11 @@ whom the policy names.
 
 A few more rules come from Tailscale SSH:
 
+- Rules in the `ssh` section count only on a machine whose Tailscale
+  client is older than 1.104. Tailscale 1.104 stopped handing the SSH
+  policy to other programs, so on a newer client Rune cannot read the
+  rules, and only a grant of `rune.build/cap/workspace` lets anyone in.
+  See [Tailscale versions](#tailscale-versions).
 - A rule in the `ssh` section applies as Tailscale SSH applies it: the
   first rule that matches the machine and maps the requested user to a
   local one decides. `autogroup:nonroot` never matches `root`.
@@ -125,8 +131,9 @@ a tagged one, and let them reach its ports 7473 and 7474:
 }
 ```
 
-Or let them log in as the user Rune runs as, here `rune`, as you would
-for Tailscale SSH. An `ssh` rule does not open the port by itself, so the
+Or, while the tagged machine's Tailscale client is older than 1.104, let
+them log in as the user Rune runs as, here `rune`, as you would for
+Tailscale SSH. An `ssh` rule does not open the port by itself, so the
 policy must still let them reach ports 7473 and 7474:
 
 ```json
@@ -142,6 +149,25 @@ and [policy file syntax](https://tailscale.com/docs/reference/syntax/policy-file
 references cover the rest, and [targets and
 selectors](https://tailscale.com/docs/reference/targets-and-selectors)
 lists what `src` and `dst` accept.
+
+## Tailscale versions
+
+Rune works with Tailscale 1.80 and later, and with any mix of versions
+across your machines: the machine you open a workspace from and the one
+serving it need not run the same one.
+
+One thing depends on the version of the serving machine: whether `ssh`
+rules let anyone into it. Tailscale 1.104 stopped handing the tailnet's
+SSH policy to other programs, so Rune reads the rules only from clients
+older than that. On a tagged machine running 1.104 or later, grant
+`rune.build/cap/workspace` to the machines that should get in, as in
+[Granting access to a tagged machine](#granting-access-to-a-tagged-machine).
+Untagged machines and grants work the same on every version.
+
+When Tailscale updates itself on a tagged machine from an older version
+to 1.104 or later, the machines that only an `ssh` rule let in are
+turned away within seconds, with a message that names the new
+version.
 
 ## What keeps machines apart
 
@@ -182,7 +208,8 @@ them to run Rune serves their own account to all your machines, as long
 as that Rune runs. Tag such a machine, and let people in with `ssh`
 rules that name their local users, as you would for Tailscale SSH: Rune
 then admits a machine only when a rule lets it log in as the user that
-particular Rune runs as.
+particular Rune runs as. This needs a Tailscale client older than 1.104
+on that machine; see [Tailscale versions](#tailscale-versions).
 
 ## Headless servers
 
@@ -222,10 +249,10 @@ under systemd, launchd, OpenRC or runit, and in Docker.
 ## How it works
 
 Rune reads the tailnet from the local Tailscale client: the machines on
-it, who owns each one, and the `ssh` rules of the policy that apply to
-this machine. Any local process may read these, and Rune changes
-nothing in the client. Headless Rune reads them from its own built-in
-node instead.
+it and who owns each one and, from clients older than 1.104, the `ssh`
+rules of the policy that apply to this machine. Any local process may
+read these, and Rune changes nothing in the client. Headless Rune reads
+them from its own built-in node instead.
 
 Each machine serves its workspaces on port 7473 of its tailnet addresses
 only, never on its other networks, and the [terminals of those
@@ -251,6 +278,11 @@ proved its identity to Tailscale.
 **"this machine is not connected to Tailscale."** Start Tailscale and
 sign it in. `tailscale status` should list your other machines.
 
+**"read this machine's Tailscale state: ..."** Rune reached the
+Tailscale client, but the client would not report the tailnet. The rest
+of the message is the client's reason. Make sure Tailscale is 1.80 or
+later.
+
 **"peer not found in network."** The name in the URL is not a machine of
 your tailnet. Use the name `tailscale status` shows.
 
@@ -268,6 +300,12 @@ machine owned by a user. Open them from one of your untagged machines.
 the policy neither grants your machine `rune.build/cap/workspace` on it
 nor lets it log in as the user Rune runs as there. See [Granting access
 to a tagged machine](#granting-access-to-a-tagged-machine).
+
+**"does not let Rune read the tailnet's SSH policy."** The serving
+machine is tagged, and its Tailscale client, whose version the message
+names, is 1.104 or later: `ssh` rules no longer let anyone in there.
+Grant your machine `rune.build/cap/workspace` on it, as in [Granting
+access to a tagged machine](#granting-access-to-a-tagged-machine).
 
 **"is a check rule"** or **"records sessions."** The `ssh` rule that
 matches can only be enforced by Tailscale SSH. Make it an `accept` rule

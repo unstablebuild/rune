@@ -18,6 +18,7 @@ package tailnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os/user"
@@ -62,6 +63,10 @@ const refreshTimeout = 10 * time.Second
 // Rune runs as. Check rules and rules that record sessions only
 // Tailscale SSH can enforce, so they admit no one.
 //
+// SSH rules are only read from Tailscale clients before 1.104: later
+// ones do not hand the SSH policy to other processes, so on a tagged
+// machine running one, only the capability admits a caller.
+//
 // Connections from this machine's own tailnet addresses are refused:
 // any local user can make them, and the tailnet would vouch for each
 // of them as this machine.
@@ -98,7 +103,7 @@ func NewAuthorizer(lc *local.Client) *Authorizer {
 	return newAuthorizer(lc, newSnapshots(lc))
 }
 
-// newAuthorizer builds an Authorizer that reads the network map from
+// newAuthorizer builds an Authorizer that reads the tailnet's state from
 // snaps, which a [Client] keeps up to date.
 func newAuthorizer(lc *local.Client, snaps *snapshots) *Authorizer {
 	var local localUser
@@ -157,8 +162,8 @@ func (a *Authorizer) cached(src netip.AddrPort) (decision, bool) {
 	return *d, true
 }
 
-// refresh decides about src's machine again, from the network map as it
-// is now: the tailnet's SSH policy changes without notice.
+// refresh decides about src's machine again, from the tailnet's state as
+// it is now: the tailnet's SSH policy changes without notice.
 func (a *Authorizer) refresh(src netip.AddrPort) {
 	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
 	defer cancel()
@@ -207,7 +212,7 @@ func (a *Authorizer) remember(ip netip.Addr, err error) {
 }
 
 // decide is whether src's machine may open workspaces here, as the
-// network map read says.
+// tailnet's state read says.
 func (a *Authorizer) decide(
 	ctx context.Context, src netip.AddrPort,
 	read func(context.Context) (snapshot, error),
@@ -230,50 +235,68 @@ func (a *Authorizer) decide(
 		return status.Errorf(codes.Unauthenticated,
 			"could not identify caller %s", src.Addr())
 	}
-	if reason := a.refusal(snap, who, src.Addr().Unmap()); reason != "" {
+	reason, err := a.refusal(ctx, snap, who, src.Addr().Unmap())
+	if err != nil {
+		return status.Errorf(codes.Unavailable,
+			"could not read the tailnet's SSH policy: %v", err)
+	}
+	if reason != "" {
 		return status.Error(codes.PermissionDenied, reason)
 	}
 	return nil
 }
 
 // refusal is why who, connecting from src, may not open workspaces on
-// this machine, or empty when it may.
+// this machine, or empty when it may. It fails when the SSH policy it
+// needed could not be read.
 func (a *Authorizer) refusal(
-	snap snapshot, who *apitype.WhoIsResponse, src netip.Addr,
-) string {
+	ctx context.Context, snap snapshot, who *apitype.WhoIsResponse, src netip.Addr,
+) (string, error) {
 	self := snap.self()
 	caller := callerName(who, src)
-	if self.Tags().Len() == 0 {
+	if !isTagged(self) {
 		switch {
 		case len(who.Node.Tags) > 0:
 			return fmt.Sprintf("%s is a tagged machine, and like Tailscale "+
 				"SSH, Rune never lets a tagged machine into one owned by a user",
-				caller)
-		case who.Node.User != self.User():
+				caller), nil
+		case who.Node.User != self.UserID:
 			return fmt.Sprintf("%s belongs to %s, not to %s, and like "+
 				"Tailscale SSH, Rune never lets one user into another's machine",
-				caller, who.UserProfile.LoginName, snap.login(self.User()))
+				caller, who.UserProfile.LoginName, snap.login(self.UserID)), nil
 		}
-		return ""
+		return "", nil
 	}
 	if who.CapMap.HasCapability(WorkspaceCapability) {
-		return ""
+		return "", nil
 	}
-	switch evalSSHPolicy(snap.nm.SSHPolicy, who, src, a.local, time.Now()) {
+	pol, err := a.snaps.sshPolicy(ctx, snap)
+	var unreadable *sshPolicyUnreadableError
+	if errors.As(err, &unreadable) {
+		return fmt.Sprintf("%s may not open workspaces here: grant it %s on "+
+			"this machine. This machine's Tailscale client (%s) does not let "+
+			"Rune read the tailnet's SSH policy, so SSH rules let no one in; "+
+			"clients before 1.104 do", caller, WorkspaceCapability,
+			shortVersion(unreadable.version)), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	switch evalSSHPolicy(pol, who, src, a.local, time.Now()) {
 	case sshAccept:
-		return ""
+		return "", nil
 	case sshCheck:
 		return fmt.Sprintf("the tailnet's SSH rule for %s is a check rule, "+
 			"which only Tailscale SSH can enforce: make it an accept rule, "+
-			"or grant %s %s", caller, caller, WorkspaceCapability)
+			"or grant %s %s", caller, caller, WorkspaceCapability), nil
 	case sshRecorded:
 		return fmt.Sprintf("the tailnet's SSH rule for %s records sessions, "+
 			"which only Tailscale SSH can do: grant %s %s instead",
-			caller, caller, WorkspaceCapability)
+			caller, caller, WorkspaceCapability), nil
 	}
 	return fmt.Sprintf("%s may not open workspaces here: grant it %s on "+
 		"this machine, or let it SSH in as %q in the tailnet's SSH policy",
-		caller, WorkspaceCapability, a.local.name)
+		caller, WorkspaceCapability, a.local.name), nil
 }
 
 func callerName(who *apitype.WhoIsResponse, src netip.Addr) string {

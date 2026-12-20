@@ -38,20 +38,32 @@
 //	    prints the workspace's terminals: id, attachments and liveness.
 //	tailscalesvc terminal delete -uri URI -id ID
 //	    ends the terminal ID on the peer.
+//	tailscalesvc bus-probe
+//	    subscribes to the Tailscale client's notification bus as Rune
+//	    does to read the tailnet's SSH policy, and prints a busPrefix
+//	    line with the HTTP status, and whether the first message
+//	    carried the network map, or why the client turned it down.
 //
 // open, peers and terminal report a failure on stdout as an errorPrefix
 // line with the gRPC code, so a test can tell a refusal from a broken
 // network.
+//
+// Every command but headless prints a localAPIPrefix line for each
+// request it makes of the Tailscale client: method, path and the HTTP
+// status of the answer.
 package main
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -64,6 +76,10 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/paths"
+	"tailscale.com/safesocket"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/runenet"
 	"unstable.build/rune/internal/tailnet"
@@ -81,11 +97,13 @@ const (
 	signInPrefix   = "tailscalesvc: sign in at "
 	errorPrefix    = "tailscalesvc: error "
 	terminalPrefix = "tailscalesvc: terminal "
+	localAPIPrefix = "tailscalesvc: localapi "
+	busPrefix      = "tailscalesvc: bus "
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fail(2, "usage: tailscalesvc serve|headless|open|peers|terminal [flags]")
+		fail(2, "usage: tailscalesvc serve|headless|open|peers|terminal|bus-probe [flags]")
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	switch cmd {
@@ -99,9 +117,33 @@ func main() {
 		peers(args)
 	case "terminal":
 		terminal(args)
+	case "bus-probe":
+		busProbe(args)
 	default:
 		fail(2, "unknown command %q", cmd)
 	}
+}
+
+// localClient reaches this machine's Tailscale client over its socket,
+// as Rune does on Linux, and logs each request.
+func localClient() *local.Client {
+	return &local.Client{Transport: loggingTransport{&http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return safesocket.ConnectContext(ctx, paths.DefaultTailscaledSocket())
+		},
+	}}}
+}
+
+type loggingTransport struct{ rt http.RoundTripper }
+
+func (t loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := t.rt.RoundTrip(req)
+	code := "error"
+	if err == nil {
+		code = strconv.Itoa(res.StatusCode)
+	}
+	fmt.Printf("%s%s %s -> %s\n", localAPIPrefix, req.Method, req.URL.RequestURI(), code)
+	return res, err
 }
 
 func serve(args []string) {
@@ -109,7 +151,7 @@ func serve(args []string) {
 	dataDir := fs.String("datadir", "", "Rune data directory")
 	_ = fs.Parse(args)
 	scheme := rootScheme(*dataDir)
-	server := tailnet.Serve(tailnet.New(tailnet.Config{}), scheme, *dataDir)
+	server := tailnet.Serve(tailnet.New(tailnet.Config{LocalClient: localClient()}), scheme, *dataDir)
 	defer server.Close()
 	fmt.Println(readyLine)
 	waitForSignal()
@@ -181,7 +223,7 @@ func openWorkspace(ctx context.Context, rawURI string) (schemeapi.Scheme, worksp
 	if err != nil {
 		fail(2, "%v", err)
 	}
-	client := tailnet.New(tailnet.Config{})
+	client := tailnet.New(tailnet.Config{LocalClient: localClient()})
 	scheme, err := workspacerune.New(workspace.TailscaleScheme, client)(
 		context.Background(), config.NopConfig(), uri)
 	if err != nil {
@@ -204,13 +246,50 @@ func readFile(scheme schemeapi.Scheme, name string) (string, error) {
 func peers(args []string) {
 	fs := flag.NewFlagSet("peers", flag.ExitOnError)
 	_ = fs.Parse(args)
-	found, err := tailnet.New(tailnet.Config{}).Peers(context.Background())
+	found, err := tailnet.New(tailnet.Config{LocalClient: localClient()}).Peers(context.Background())
 	if err != nil {
 		report(err)
 	}
 	for _, p := range found {
 		fmt.Println(p.Hostname)
 	}
+}
+
+// sshPolicyMask is the subscription Rune reads the tailnet's SSH policy
+// with: the client's state, the whole network map, and no private keys.
+const sshPolicyMask = 1<<1 | 1<<3 | 1<<4
+
+func busProbe(args []string) {
+	fs := flag.NewFlagSet("bus-probe", flag.ExitOnError)
+	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the first message")
+	_ = fs.Parse(args)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		"http://"+apitype.LocalAPIHost+"/localapi/v0/watch-ipn-bus?mask="+
+			strconv.Itoa(sshPolicyMask), nil)
+	if err != nil {
+		fail(4, "%v", err)
+	}
+	res, err := localClient().DoLocalRequest(req)
+	if err != nil {
+		fail(4, "%v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(res.Body)
+		fmt.Printf("%s%d %s\n", busPrefix, res.StatusCode, strings.TrimSpace(string(body)))
+		return
+	}
+	var first struct{ NetMap json.RawMessage }
+	if err := json.NewDecoder(res.Body).Decode(&first); err != nil {
+		fail(4, "read the bus: %v", err)
+	}
+	what := "no netmap"
+	if len(first.NetMap) > 0 && string(first.NetMap) != "null" {
+		what = "netmap"
+	}
+	fmt.Printf("%s%d %s\n", busPrefix, res.StatusCode, what)
 }
 
 func terminal(args []string) {
@@ -422,10 +501,7 @@ func rootScheme(dataDir string) schemeapi.Scheme {
 
 // report prints err as the harness reads it and exits.
 func report(err error) {
-	for next := errors.Unwrap(err); next != nil; next = errors.Unwrap(err) {
-		err = next
-	}
-	st := status.Convert(err)
+	st, _ := status.FromError(err)
 	fmt.Printf("%s%s: %s\n", errorPrefix, st.Code(), st.Message())
 	os.Exit(1)
 }
