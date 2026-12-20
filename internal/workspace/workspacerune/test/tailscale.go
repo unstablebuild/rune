@@ -61,7 +61,8 @@ const (
 	TailscaleLegacy TailscaleVersion = "1.102.5"
 	// TailscaleFirstModern is the oldest client that does not.
 	TailscaleFirstModern TailscaleVersion = "1.104.1"
-	// TailscaleModern is the newest client.
+	// TailscaleModern is the newest client, and the version Rune links:
+	// headless Rune's built-in node runs it.
 	TailscaleModern TailscaleVersion = "1.106.6"
 )
 

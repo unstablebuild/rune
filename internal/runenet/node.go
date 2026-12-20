@@ -816,7 +816,7 @@ func (n *Node) Ping(ctx context.Context, host string) (PingResult, error) {
 		PeerRelay: pr.PeerRelay,
 	}
 	if pr.DERPRegionID != 0 {
-		ret.DERPRegion = cmp.Or(pr.DERPRegionCode, strconv.Itoa(pr.DERPRegionID))
+		ret.DERPRegion = cmp.Or(pr.DERPRegionCode, strconv.FormatInt(int64(pr.DERPRegionID), 10))
 	}
 	return ret, nil
 }

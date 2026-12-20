@@ -234,18 +234,6 @@ func peerStatus(n *tailcfg.Node) *ipnstate.PeerStatus {
 	return p
 }
 
-// rejectMask turns a subscription down as clients from 1.104 on do.
-func rejectMask(mask ipn.NotifyWatchOpt) error {
-	switch {
-	case mask&(1<<8) != 0:
-		return errors.New("the NotifyRateLimit IPN bus subscription bit is no longer supported")
-	case mask&(1<<3) != 0:
-		return errors.New("the NotifyInitialNetMap IPN bus subscription bit is no longer " +
-			"supported; seed from NotifyInitialStatus instead")
-	}
-	return nil
-}
-
 // watch serves the notification bus: the current state, and the map
 // when asked for it and the client hands it out, then whatever the
 // test pushes, until the client restarts.
@@ -267,7 +255,7 @@ func (f *fakeLocalAPI) watch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !f.client.servesNetMap {
-		if err := rejectMask(ipn.NotifyWatchOpt(mask)); err != nil {
+		if err := ipn.ValidateNotifyWatchOpt(ipn.NotifyWatchOpt(mask)); err != nil {
 			f.mu.Unlock()
 			f.rejectedSubs.Add(1)
 			http.Error(w, err.Error(), http.StatusBadRequest)
