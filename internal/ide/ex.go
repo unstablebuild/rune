@@ -3025,9 +3025,11 @@ func (e *ex) completeTerminals(ctx context.Context, cmd textapi.Command) (
 	iterator.Iterator[string], string, error,
 ) {
 	if len(cmd.Args) > 1 {
-		return iterator.FromSlice[string](nil), "", nil
+		return withoutHistoryFallback(iterator.Empty[string]()), "", nil
 	}
-	return e.terminals.candidates(ctx), "", nil
+	// Past arguments name terminals that ended, or that are another
+	// workspace's.
+	return withoutHistoryFallback(e.terminals.candidates(ctx)), "", nil
 }
 
 // terminalattach shows a terminal of the workspace in a tab of the
