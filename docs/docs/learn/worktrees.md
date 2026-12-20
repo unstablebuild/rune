@@ -35,6 +35,13 @@ when the branch is merged.
 the originating repository, so worktrees from different repos never clash and
 nothing lands inside your project tree.
 
+[Reviewing a pull request](./diffview.md#reviewing-pull-requests) while your
+workspace is busy can create a worktree in the same place, named after what it
+reviews: `pr-12` for pull request 12 on GitHub, `mr-7` for merge request 7 on
+GitLab. It is checked out at the pull request's commit, on no branch, so it
+takes none of your branch names. `worktreeopen` and `worktreeremove` list it
+like any other worktree: run `worktreeremove pr-12` once you're done reviewing.
+
 ## Under the hood: just aliases
 
 The worktree commands are not built into Rune's core. They are ordinary

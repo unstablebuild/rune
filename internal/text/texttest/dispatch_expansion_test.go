@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/cmdenv"
 )
@@ -429,6 +430,74 @@ func TestDispatchCommandExpansion(t *testing.T) {
 			if tc.wantSinkCalls > 0 {
 				assert.Equal(t, tc.wantArgs, gotArgs)
 			}
+		})
+	}
+}
+
+// locatorTab shows a file it is not an editor of, at loc.
+type locatorTab struct{ loc text.FileLocation }
+
+func (locatorTab) Resize(int, int)                {}
+func (locatorTab) Draw(term.Writer)               {}
+func (locatorTab) Handle(term.Event) (bool, bool) { return false, false }
+func (locatorTab) Cursor() (term.Coordinates, term.CursorStyle, bool) {
+	return term.Coordinates{}, 0, false
+}
+func (locatorTab) Selection() (string, bool)     { return "", false }
+func (locatorTab) Close() error                  { return nil }
+func (v locatorTab) Location() text.FileLocation { return v.loc }
+
+func TestDispatchExpandsTheLocationOfALocator(t *testing.T) {
+	file, err := workspaceapi.ParseURI("file:///root/src/main.go")
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		view locatorTab
+		want []string
+	}{
+		{
+			name: "a line of a file",
+			view: locatorTab{loc: text.FileLocation{URI: file, Position: term.Coordinates{X: 4, Y: 41}}},
+			want: []string{"/root/src/main.go", "src/main.go", "42", "5", "go"},
+		},
+		{
+			name: "no file",
+			view: locatorTab{loc: text.FileLocation{Reason: "deleted line: not in the working tree"}},
+			want: []string{"", "", "", "", ""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := text.DefaultConfig()
+			cfg.ScheduleNextTick = func(fn func()) bool { fn(); return true }
+			cfg.EnvSource = func(name string) (string, bool) {
+				if name == "WORKSPACE_URI" {
+					return "file:///root", true
+				}
+				return "", false
+			}
+			c, _ := newTestComponentConfig(t, NopEditor(), cfg)
+			win, _ := c.Focus()
+			pane, err := workspaceapi.ParseURI("diffview:///root?pane=unified")
+			require.NoError(t, err)
+			tab, err := c.Tab(pane, 'd', "diff", tt.view)
+			require.NoError(t, err)
+			require.NoError(t, c.Browser().Focus().SetContent(tab))
+
+			var got []string
+			c.SubscribeCommand(testCommand("sink", "", ""),
+				text.FuncCommandHandler(func(_ context.Context, cmd textapi.Command) error {
+					got = cmd.Args
+					return nil
+				}, nil))
+			ok, err := dispatchWithAliases(context.Background(), c, textapi.Command{
+				Name:   "sink",
+				Args:   []string{"$FILE", "$FILE_REL", "$LINE", "$COLUMN", "$LANG"},
+				Window: win,
+			})
+			require.NoError(t, err)
+			assert.True(t, ok)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

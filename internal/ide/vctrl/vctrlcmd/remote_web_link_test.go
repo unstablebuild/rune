@@ -279,10 +279,9 @@ func TestParseRemoteURL(t *testing.T) {
 		},
 	}
 
-	c := copyRemoteURL{}
 	for _, tcase := range tsuite {
 		t.Run(tcase.name, func(t *testing.T) {
-			res, err := c.parseRemoteURL(tcase.input)
+			res, err := parseRemoteURL(tcase.input)
 			if tcase.mustError {
 				assert.Error(t, err)
 			} else {

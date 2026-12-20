@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"maps"
 	"net/http"
 	"net/url"
@@ -68,6 +69,8 @@ import (
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
 	"unstable.build/rune/internal/ide/idecmd"
+	"unstable.build/rune/internal/ide/idecursor"
+	"unstable.build/rune/internal/ide/idediff"
 	"unstable.build/rune/internal/ide/idetask"
 	"unstable.build/rune/internal/ide/keymeta"
 	"unstable.build/rune/internal/ide/plugin"
@@ -255,13 +258,24 @@ type ex struct {
 	fileExplorerWin     browser.Window
 	fileExplorerTarget  browser.Window
 	fileExplorerHandler *fileExplorerHandler
-	sched               func(func()) bool
-	flusher             *flusher
-	pendingTabs         *pendingTabOpener
-	debugCommands       bool
-	commandObserver     commandObserver
-	consoleCfg          consoleConfig
-	extReady            map[string]chan extReadyJob
+	// diffview opens the reviews of the workspace. It is nil until the
+	// workspace is built.
+	diffview *idediff.Diffview
+	// loading shows what the reviews wait for.
+	loading *loadingCard
+	// cursorHistory records the jumps between locations of the
+	// workspace. It is nil until the workspace is built.
+	cursorHistory *idecursor.History
+	// reloads gathers the notices of the files a checkout reloads, while
+	// a review checks one out.
+	reloads         *reloadBatch
+	sched           func(func()) bool
+	flusher         *flusher
+	pendingTabs     *pendingTabOpener
+	debugCommands   bool
+	commandObserver commandObserver
+	consoleCfg      consoleConfig
+	extReady        map[string]chan extReadyJob
 	// extensions are those of the workspace, whose commands a dispatch
 	// waits for while they start. Nil runs none.
 	extensions *extensionStartup
@@ -398,6 +412,7 @@ func (e *ex) init(
 		panic("ide.ex: emulatorConfig.ScheduleNextTick must not be nil")
 	}
 	e.sched = emulatorConfig.ScheduleNextTick
+	e.loading = newLoadingCard(e.loadingCardStyle, e, e.sched)
 	e.flusher = newFlusher(&e.comp, e.notifications, e.sched)
 	ed, err := edFactory(e.flusher, e.terminal)
 	if err != nil {
@@ -684,6 +699,10 @@ func (e *ex) Complete(ctx context.Context, args []string) (
 	if ok {
 		scmd.Cursor.Content = h.CursorAtScroll()
 		scmd.Cursor.Window, _, _ = h.Cursor()
+	} else {
+		// completing needs no location: a command left without a file
+		// completes as it would with no file open
+		_ = e.locateCommand(&scmd)
 	}
 	it, newArg, err := e.completeCommand(ctx, scmd)
 	if err != nil {
@@ -756,6 +775,29 @@ func (e *ex) handlerInFocus() (workspaceapi.URI, text.Handler, bool) {
 		return t.URI(), nil, false
 	}
 	return t.URI(), ret, true
+}
+
+// locateCommand aims cmd at the file and the position under the cursor
+// of the handler.Locator in focus, if any, and returns why it has none.
+// The command keeps no Resource, since no editor holds the file.
+func (e *ex) locateCommand(cmd *textapi.Command) error {
+	loc, ok := e.comp.FocusLocation()
+	if !ok {
+		return nil
+	}
+	if loc.URI == (workspaceapi.URI{}) {
+		cmd.URI = workspaceapi.URI{}
+		if loc.Reason == "" {
+			return errors.New("no file under the cursor")
+		}
+		return errors.New(loc.Reason)
+	}
+	cmd.URI = loc.URI
+	cmd.Cursor.Content = loc.Position
+	if t, ok := e.comp.Browser().FocusTab(); ok {
+		cmd.Cursor.Window, _, _ = t.Cursor()
+	}
+	return nil
 }
 
 // focusTab returns the focused tab (and its URI) for use with the
@@ -1060,6 +1102,9 @@ func (e *ex) flushCloseIgnoreNonFlushed(_ context.Context, args ...string) error
 	if h, ok := e.fileExplorerHandlerInFocus(); ok {
 		return h.forceFlush()
 	}
+	if e.comp.FlushContent(e.invokeWindow()) {
+		return nil
+	}
 	// :writeforcequit! — exit immediately and let any in-flight or
 	// newly-started saves complete in the background.
 	e.forceExit = true
@@ -1075,6 +1120,9 @@ func (e *ex) flushCloseIgnoreNonFlushed(_ context.Context, args ...string) error
 func (e *ex) flushClose(_ context.Context, args ...string) error {
 	if h, ok := e.fileExplorerHandlerInFocus(); ok {
 		return h.flush()
+	}
+	if e.comp.FlushContent(e.invokeWindow()) {
+		return nil
 	}
 	uri, t, ok := e.focusTab()
 	if !ok {
@@ -1094,6 +1142,9 @@ func (e *ex) flush(ctx context.Context, _ ...string) error {
 	if h, ok := e.fileExplorerHandlerInFocus(); ok {
 		return h.flush()
 	}
+	if e.comp.FlushContent(e.invokeWindow()) {
+		return nil
+	}
 	uri, t, ok := e.focusTab()
 	if !ok {
 		return textapi.ErrInvalidSave
@@ -1104,6 +1155,9 @@ func (e *ex) flush(ctx context.Context, _ ...string) error {
 func (e *ex) forceFlush(ctx context.Context, _ ...string) error {
 	if h, ok := e.fileExplorerHandlerInFocus(); ok {
 		return h.forceFlush()
+	}
+	if e.comp.FlushContent(e.invokeWindow()) {
+		return nil
 	}
 	uri, t, ok := e.focusTab()
 	if !ok {
@@ -1287,6 +1341,11 @@ func (e *ex) dispatchNow(
 	ctx context.Context, cmd string, args ...string,
 ) (err error) {
 	scmd, ok := e.focusCommand(cmd, args)
+	if !ok {
+		if lerr := e.locateCommand(&scmd); lerr != nil {
+			ctx = text.WithLocationError(ctx, lerr)
+		}
+	}
 	target, isAlias := e.aliasExpander.ResolveAlias(cmd)
 	if cmd == "!" || cmd == "!!" {
 		ctx = cmdenv.WithCommandSubstitution(ctx)
@@ -1415,12 +1474,7 @@ func (e *ex) openURL(u *url.URL) error {
 	web := u.Scheme == "http" || u.Scheme == "https"
 	switch {
 	case web && e.metaOpenURL.clipboard:
-		s := u.String()
-		if err := e.clip.Copy(clipboard.DefaultRegisterID, clipboard.Data{Text: s}); err != nil {
-			return fmt.Errorf("copy URL to clipboard: %w", err)
-		}
-		_, _ = e.notifications.Notify(browserapi.LevelSuccess, "copied URL %s to clipboard", s)
-		return nil
+		return e.copyURL(u)
 	case web && e.metaOpenURL.command != "":
 		return e.dispatchSerialized(context.Background(), func(ctx context.Context) error {
 			return e.dispatchURLCommand(ctx, u)
@@ -1429,6 +1483,16 @@ func (e *ex) openURL(u *url.URL) error {
 		return errors.New("no system browser configured")
 	}
 	return e.metaOpenURL.system(u)
+}
+
+// copyURL copies u to the clipboard and says so.
+func (e *ex) copyURL(u *url.URL) error {
+	s := u.String()
+	if err := e.clip.Copy(clipboard.DefaultRegisterID, clipboard.Data{Text: s}); err != nil {
+		return fmt.Errorf("copy URL to clipboard: %w", err)
+	}
+	_, _ = e.notifications.Notify(browserapi.LevelSuccess, "copied URL %s to clipboard", s)
+	return nil
 }
 
 // dispatchURLCommand runs the meta_open_url command as a one-step alias
@@ -3457,7 +3521,7 @@ func (e *ex) handleEvent(ev term.Event) (
 ) {
 	if ev.Type == term.EventMouse {
 		e.editorPrefix = term.KeyComb{}
-		_, handled = e.comp.Browser().Handle(ev)
+		_, handled = e.comp.Handle(ev)
 		return
 	}
 
@@ -3472,7 +3536,7 @@ func (e *ex) handleEvent(ev term.Event) (
 
 	if ev.Type != term.EventKey {
 		e.log(log.DebugLevel, "delegating non-key event: %+v", ev)
-		_, handled = e.comp.Browser().Handle(ev)
+		_, handled = e.comp.Handle(ev)
 		return
 	}
 
@@ -3497,7 +3561,7 @@ func (e *ex) handleEvent(ev term.Event) (
 		// but only do it when the previous event didn't match (i.e. vi `ma`
 		// should bind to creating bookmark 'a', so 'a' shouldn't be
 		// delegated to handler, otherwise it'll handle it and switch to insert mode.
-		_, handled = e.comp.Browser().Handle(ev)
+		_, handled = e.comp.Handle(ev)
 		if handled {
 			if e.sequencer.IsPrefix(keyComb) {
 				e.editorPrefix = keyComb
@@ -3575,7 +3639,7 @@ func (e *ex) handleEvent(ev term.Event) (
 			return
 		}
 		// this is a re-issue so process normally
-		_, handled = e.comp.Browser().Handle(ev)
+		_, handled = e.comp.Handle(ev)
 		if handled {
 			return
 		}
@@ -3592,9 +3656,9 @@ func (e *ex) handleEvent(ev term.Event) (
 			if err == nil && e.reissueEvent.KeyComb().Mod == 0 {
 				e.log(log.TraceLevel, "no sequence match: re-dispatching previous event %q",
 					e.reissueEvent.KeyComb())
-				_, _ = e.comp.Browser().Handle(e.reissueEvent)
+				_, _ = e.comp.Handle(e.reissueEvent)
 			}
-			_, handled = e.comp.Browser().Handle(ev)
+			_, handled = e.comp.Handle(ev)
 			if handled {
 				return
 			}
@@ -3797,7 +3861,11 @@ func (e *ex) Handle(ev term.Event) (exit, handled bool) {
 func (e *ex) Cursor() (
 	pos term.Coordinates, style term.CursorStyle, show bool,
 ) {
-	return e.focusHandler().Cursor()
+	pos, style, show = e.focusHandler().Cursor()
+	if show && e.cmd == nil && e.loading.covers(pos) {
+		show = false
+	}
+	return
 }
 
 // Selection satisfies tui.Handler.
@@ -3849,6 +3917,7 @@ func (e *ex) Draw(w term.Writer) {
 	switch {
 	case e.cmd == nil:
 		e.container.Draw(w)
+		e.loading.draw(w, e.loadingArea())
 	case e.promptShader != nil:
 		e.promptShader.Draw(w)
 	default:
@@ -3992,6 +4061,10 @@ func (e *ex) Close() (ret error) {
 	e.bgCancel()
 	e.sequencer.Reset()
 	e.stopTerminal()
+	if e.diffview != nil {
+		// before the browser closes: the review removes its tabs
+		_ = e.diffview.Close()
+	}
 	if err := e.comp.Close(); err != nil {
 		ret = multierror.Append(ret, err)
 	}
@@ -4022,6 +4095,7 @@ func (e *ex) Close() (ret error) {
 		ret = multierror.Append(ret, err)
 	}
 	e.stopPromptShader()
+	e.loading.close()
 	if e.graphics != nil {
 		if err := e.graphics.Close(); err != nil {
 			ret = multierror.Append(ret, err)
@@ -4047,6 +4121,39 @@ func (e *ex) frameGraphics() *tcomponent.FrameGraphics {
 	return e.graphics
 }
 
+// loadingArea returns the cells of the windows, in the middle of which
+// the card of what e waits for goes, or none while a prompt, which goes
+// there too, waits for the user.
+func (e *ex) loadingArea() image.Rectangle {
+	b := e.comp.Browser()
+	if b.Prompting() {
+		return image.Rectangle{}
+	}
+	pos := b.WindowManagerPosition()
+	width, height := b.WindowManagerSize()
+	return image.Rect(pos.X, pos.Y, pos.X+width, pos.Y+height)
+}
+
+// loadingCardStyle draws the card of what e waits for as its prompts are.
+func (e *ex) loadingCardStyle() loadingCardStyle {
+	s := loadingCardStyle{
+		frameAttr: e.config.FrameAttr, attr: e.config.PromptConfig.BackgroundAttr, defAttr: e.defAttr,
+	}
+	wm := e.config.WindowManagerConfig
+	if !wm.Frame {
+		return s
+	}
+	frame := e.config.FrameCharSet
+	if wm.FloatingFrameCharSet != nil {
+		frame = *wm.FloatingFrameCharSet
+	}
+	s.frame = &frame
+	if !frame.Graphics.Empty() {
+		s.graphics = e.frameGraphics()
+	}
+	return s
+}
+
 // promptFrameCharSets returns the charset the command prompt draws its frame
 // with, and the one whose runes its radar shades.
 func (e *ex) promptFrameCharSets() (frame, radar component.FrameCharSet) {
@@ -4068,6 +4175,7 @@ func (e *ex) restyle(s hudStyle) {
 	e.commandPromptCfg.frameCharSet = s.commandPromptFrame
 	e.commandPromptCfg.separator = s.commandPromptSeparator
 	e.commandPromptCfg.shader = s.commandPromptShader
+	e.loading.cfg = s.loadingDiffview
 	if e.emulatorConfig.BellSound != nil {
 		e.emulatorConfig.BellSound.Store(new(s.bellSound))
 	}

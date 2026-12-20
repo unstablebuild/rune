@@ -24,19 +24,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
-	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
-	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/audit"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
@@ -47,8 +44,6 @@ import (
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 	"unstable.build/rune/internal/component/markdown"
 	mdhandler "unstable.build/rune/internal/handler/markdown"
-	"unstable.build/rune/internal/ide/vctrl"
-	"unstable.build/rune/internal/text"
 )
 
 // commandAdapter wraps a repl.CommandHandler into a dialoguetui.CommandHandler
@@ -81,21 +76,8 @@ type commandAdapter struct {
 	// formatted skill content is returned as UserMessage.
 	skillRegistry *skills.SkillRegistry
 
-	// Conversation patch review (/diff). editor opens the aggregate diff
-	// in a floating window and attachFn hands the edited text back to the
-	// view last focused as a pending attachment.
-	editor      text.Editor
-	editorModal bool
-	parser      syntaxapi.Parser
-	fs          workspaceapi.FileSystem
-	cwd         workspaceapi.URI
-	// git backs /reviewall. It is nil when no version control is wired.
-	git vctrl.Service
-	// reviewContext is how many workspace lines are shown around each
-	// hunk (extensions.rune-agent.config.review_context_lines).
-	reviewContext int
-	attachFn      func(dialoguetui.Attachment)
-	reviewSeq     int
+	// cwd is the workspace whose chats /policy reflects on.
+	cwd workspaceapi.URI
 	// policies backs /policy. It is nil for a chat without turn
 	// policies.
 	policies *policies
@@ -119,13 +101,7 @@ type commandAdapterDeps struct {
 	currentModel  string
 	skillRegistry *skills.SkillRegistry
 	auditStore    *audit.Store
-	editor        text.Editor
-	editorModal   bool
-	parser        syntaxapi.Parser
-	fs            workspaceapi.FileSystem
 	cwd           workspaceapi.URI
-	git           vctrl.Service
-	reviewContext int
 	policies      *policies
 
 	// session is the chat the commands act on, whose views the
@@ -148,16 +124,9 @@ func newCommandAdapter(deps commandAdapterDeps) *commandAdapter {
 		currentModel:  deps.currentModel,
 		skillRegistry: deps.skillRegistry,
 		auditStore:    deps.auditStore,
-		editor:        deps.editor,
-		editorModal:   deps.editorModal,
-		parser:        deps.parser,
-		fs:            deps.fs,
 		cwd:           deps.cwd,
-		git:           deps.git,
-		reviewContext: deps.reviewContext,
 		policies:      deps.policies,
 		resetFn:       func() { deps.session.replace(nil) },
-		attachFn:      deps.session.attachToFocused,
 		statusBarFn:   deps.session.setStatusBarState,
 		compactFn:     deps.session.replace,
 		holdFn:        deps.session.hold,
@@ -221,16 +190,6 @@ func (a *commandAdapter) HandleCommand(
 		}
 		name = "chats"
 		args = []string{"fork", a.dialogueID}
-	case "reviewchanges":
-		if err := rejectPositionalID(name, args); err != nil {
-			return dialoguetui.CommandResult{}, err
-		}
-		return a.handleReviewChanges(ctx)
-	case "reviewall":
-		if err := rejectPositionalID(name, args); err != nil {
-			return dialoguetui.CommandResult{}, err
-		}
-		return a.handleReviewAll(ctx)
 	}
 	it, err := a.handler.HandleCommand(
 		ctx, repl.Command{Name: name, Args: args}, repl.NopProgressWriter(),
@@ -712,151 +671,14 @@ func (a *commandAdapter) handleCompact(
 const (
 	// The strip inserts a space after the icon; the icon itself occupies
 	// two columns in the SDK's width table.
-	chatReviewAttachmentIcon = '\uf4d2'
-	chatReviewAttachmentID   = "chatreviewchanges"
-	chatReviewAttachmentName = "changes review"
-	chatReviewHeading        = "Changes review from the user:"
-
-	chatReviewAllAttachmentID   = "chatreviewall"
-	chatReviewAllAttachmentName = " working tree"
-	chatReviewAllHeading        = "Working tree review from the user:"
+	reviewAttachmentIcon = '\uf4d2'
+	// reviewAttachmentID is the attachment of the code review the user
+	// sent the chat, which one sent later replaces.
+	reviewAttachmentID   = "review"
+	reviewAttachmentName = "code review"
+	// reviewHeading introduces the review to the model.
+	reviewHeading = "Code review from the user:"
 )
-
-// reviewAttachmentHeading introduces a review attachment to the model,
-// which otherwise cannot tell a conversation review from a working tree
-// one.
-func reviewAttachmentHeading(id string) string {
-	if id == chatReviewAllAttachmentID {
-		return chatReviewAllHeading
-	}
-	return chatReviewHeading
-}
-
-// handleReviewChanges opens every apply_patch invocation of this
-// conversation as a single editable diff in a centered floating window.
-// Whatever the user leaves behind, if it differs from what was opened,
-// becomes a pending attachment carried into the next message.
-func (a *commandAdapter) handleReviewChanges(
-	ctx context.Context,
-) (dialoguetui.CommandResult, error) {
-	if a.editor == nil || a.attachFn == nil {
-		return dialoguetui.CommandResult{},
-			errors.New("/reviewchanges requires a configured editor")
-	}
-	d, err := a.store.Get(ctx, a.dialogueID)
-	if err != nil {
-		return dialoguetui.CommandResult{},
-			fmt.Errorf("get conversation %q: %w", a.dialogueID, err)
-	}
-	review, err := reviewChanges(d.Messages, workspaceView{
-		src:     workspaceSource(a.fs, a.cwd),
-		context: a.reviewContext,
-	})
-	if err != nil {
-		return dialoguetui.CommandResult{}, err
-	}
-	return a.openReview(ctx, review,
-		chatReviewAttachmentID, chatReviewAttachmentName)
-}
-
-// handleReviewAll opens everything uncommitted in the workspace
-// repository as one editable diff, in the same window /reviewchanges
-// uses.
-func (a *commandAdapter) handleReviewAll(
-	ctx context.Context,
-) (dialoguetui.CommandResult, error) {
-	if a.editor == nil || a.attachFn == nil {
-		return dialoguetui.CommandResult{},
-			errors.New("/reviewall requires a configured editor")
-	}
-	if a.git == nil {
-		return dialoguetui.CommandResult{},
-			errors.New("/reviewall requires version control")
-	}
-	diffs, err := a.git.WorkingDiff(ctx, a.cwd, a.reviewContext)
-	if err != nil {
-		return dialoguetui.CommandResult{},
-			fmt.Errorf("diff working tree: %w", err)
-	}
-	review, err := reviewWorkingTree(diffs)
-	if err != nil {
-		return dialoguetui.CommandResult{}, err
-	}
-	return a.openReview(ctx, review,
-		chatReviewAllAttachmentID, chatReviewAllAttachmentName)
-}
-
-// openReview renders a review into a centered floating editor and, on
-// close, attaches whatever the user left behind when it differs from
-// what was opened.
-func (a *commandAdapter) openReview(
-	ctx context.Context, review changesReview, attachID, attachName string,
-) (dialoguetui.CommandResult, error) {
-	// Each invocation opens its own resource: the editor indexes open
-	// handlers by URI, and a reopened diff must not collide with one the
-	// user has not closed yet.
-	a.reviewSeq++
-	uri, err := workspaceapi.ParseURI(fmt.Sprintf(
-		"rune-agent-review://%s/%d", a.dialogueID, a.reviewSeq))
-	if err != nil {
-		return dialoguetui.CommandResult{},
-			fmt.Errorf("review resource URI: %w", err)
-	}
-
-	buf := reviewBuffer(ctx, review, a.parser)
-	baseline := buf.String()
-	edh, err := a.editor.Edit(ctx, uri, buf, false, false)
-	if err != nil {
-		return dialoguetui.CommandResult{},
-			fmt.Errorf("open review editor: %w", err)
-	}
-
-	var once sync.Once
-	bhandler := browserapi.FuncHandler(
-		a.reviewChangesKeyHandler(edh),
-		func() (err error) {
-			once.Do(func() {
-				if edited := buf.String(); edited != baseline {
-					a.attachFn(dialoguetui.Attachment{
-						ID:      attachID,
-						Name:    attachName,
-						Icon:    chatReviewAttachmentIcon,
-						Content: edited,
-					})
-				}
-				err = edh.Close()
-			})
-			return err
-		})
-	floating := browserapi.FuncFloating(bhandler, edh.Dimensions)
-
-	_, err = a.wm.Floating(floating, browserapi.FloatingConfig{
-		Alignment: component.AlignmentCentered,
-	})
-	if err != nil {
-		_ = edh.Close()
-		return dialoguetui.CommandResult{},
-			fmt.Errorf("open floating window: %w", err)
-	}
-	return dialoguetui.CommandResult{}, nil
-}
-
-// reviewChangesKeyHandler makes the review window closable. <c-w> always
-// closes it, mirroring Rune's tabclose binding. Esc closes it too, but
-// only for a modeless editor: a modal editor needs Esc to leave insert
-// mode.
-func (a *commandAdapter) reviewChangesKeyHandler(edh text.Handler) tui.Handler {
-	return handler.Wrap(edh, func(ev term.Event) (exit, handled bool) {
-		if ev.Type == term.EventKey && !edh.IsSearchMode() {
-			closing := ev.Ch == 'w' && ev.Mod == term.ModCtrl
-			closing = closing || (ev.Key == term.KeyEsc && !a.editorModal)
-			if closing {
-				return true, true
-			}
-		}
-		return edh.Handle(ev)
-	})
-}
 
 func (a *commandAdapter) openCommandFloating(items []component.Responsive) {
 	// When the single item is a markdown component, use the markdown handler

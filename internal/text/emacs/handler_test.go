@@ -2546,6 +2546,54 @@ func TestEmacsResizeRobustness(t *testing.T) {
 	})
 }
 
+func TestRegionBounds(t *testing.T) {
+	setMark := key2(term.KeySpace, term.ModCtrl)
+	down := key(term.KeyArrowDown)
+	tests := []struct {
+		name     string
+		events   []term.Event
+		from, to term.Coordinates
+		want     bool
+	}{
+		{name: "no mark", events: []term.Event{down}},
+		{name: "point after the mark", events: []term.Event{setMark, down}, to: term.Coordinates{Y: 1}, want: true},
+		{name: "point before the mark", events: []term.Event{down, setMark, key(term.KeyArrowUp)}, to: term.Coordinates{Y: 1}, want: true},
+		{name: "the last mark set", events: []term.Event{setMark, down, setMark, down},
+			from: term.Coordinates{Y: 1}, to: term.Coordinates{Y: 2}, want: true},
+		{name: "quit", events: []term.Event{setMark, down, ctrl('g')}},
+		{name: "an edit deactivates it", events: []term.Event{setMark, down, {Type: term.EventKey, Ch: 'x'}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := cell.NewBuffer()
+			_, err := buf.ReadFrom(strings.NewReader("a\nb\nc"))
+			require.NoError(t, err)
+			// As the hosts of an editor get it, behind its publisher.
+			h, err := Editor().Edit(context.Background(), emacsTestURI(t), buf, false, false)
+			require.NoError(t, err)
+			h.Resize(80, 20)
+			for _, ev := range tt.events {
+				h.Handle(ev)
+			}
+			region, ok := h.(interface {
+				RegionBounds() (from, to term.Coordinates, ok bool)
+				DeactivateRegion()
+			})
+			require.True(t, ok)
+			from, to, active := region.RegionBounds()
+			assert.Equal(t, tt.want, active)
+			assert.Equal(t, tt.from, from)
+			assert.Equal(t, tt.to, to)
+
+			marks := len(emacsMarks(h))
+			region.DeactivateRegion()
+			_, _, active = region.RegionBounds()
+			assert.False(t, active)
+			assert.Len(t, emacsMarks(h), marks, "the marks stay to go back to")
+		})
+	}
+}
+
 func TestEmacsMarkRobustness(t *testing.T) {
 	t.Run("C-g clears a pending mark", func(t *testing.T) {
 		h, _ := newEmacsHandler(t, "abcde")

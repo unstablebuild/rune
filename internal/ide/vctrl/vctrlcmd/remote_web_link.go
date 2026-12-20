@@ -125,7 +125,7 @@ func (c *copyRemoteURL) generate(
 		return "", errors.New("empty parsed remote url")
 	}
 
-	parts, err := c.parseRemoteURL(remoteURL)
+	parts, err := parseRemoteURL(remoteURL)
 	if err != nil {
 		return "", fmt.Errorf("git parse remote url: %w", err)
 	}
@@ -152,7 +152,7 @@ func (c *copyRemoteURL) generate(
 	return weblink, nil
 }
 
-func (c *copyRemoteURL) parseRemoteURL(remoteURL string) (remoteURLParts, error) {
+func parseRemoteURL(remoteURL string) (remoteURLParts, error) {
 	// Match HTTPS URLs as well as git SSH URLs like the ones below:
 	//
 	// - git@git.unstable.build:unstablebuild/go-tui.git

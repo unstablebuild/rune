@@ -57,6 +57,7 @@ func TestPermissionActionText(t *testing.T) {
 		{extensionapi.PermissionBrowserResourceOpener, "open files and links"},
 		{extensionapi.PermissionSearch, "search the workspace's files"},
 		{extensionapi.PermissionACP, "run your configured agents, which can run commands"},
+		{extensionapi.PermissionDiff, "read your code reviews and receive the ones you send it"},
 	} {
 		t.Run(string(tc.permission), func(t *testing.T) {
 			assert.Equal(t, tc.want, PermissionActionText(tc.permission))

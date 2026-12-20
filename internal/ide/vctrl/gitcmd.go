@@ -150,39 +150,9 @@ func (c *cmdGitService) WorkingDiff(
 		return nil, fmt.Errorf("git cmd: %w", err)
 	}
 
-	var ret []FileDiff
-	if strings.TrimSpace(out) != "" {
-		parsed, err := diff.ParseMultiFileDiff([]byte(out))
-		if err != nil {
-			return nil, fmt.Errorf("parse multi file diff: %w", err)
-		}
-		for _, d := range parsed {
-			if d == nil {
-				continue
-			}
-			fd := FileDiff{
-				OrigName: trimDiffPrefix(d.OrigName),
-				NewName:  trimDiffPrefix(d.NewName),
-			}
-			if len(d.Hunks) == 0 && fd.OrigName == fd.NewName {
-				// A mode-only change: no content moved and no path
-				// changed, and a patch review has no way to show a
-				// permission bit. A pure rename also has no hunks, but
-				// its two names are the reviewable part.
-				continue
-			}
-			for _, hunk := range d.Hunks {
-				fd.Hunks = append(fd.Hunks, Hunk{
-					OrigStartLine: hunk.OrigStartLine,
-					OrigLines:     hunk.OrigLines,
-					NewStartLine:  hunk.NewStartLine,
-					NewLines:      hunk.NewLines,
-					Section:       hunk.Section,
-					Body:          string(hunk.Body),
-				})
-			}
-			ret = append(ret, fd)
-		}
+	ret, err := ParseGitDiff(out)
+	if err != nil {
+		return nil, err
 	}
 
 	untracked, err := c.untrackedDiffs(ctx, repoPath)
@@ -190,6 +160,48 @@ func (c *cmdGitService) WorkingDiff(
 		return nil, err
 	}
 	return append(ret, untracked...), nil
+}
+
+// ParseGitDiff parses the output of "git diff" into one FileDiff per
+// file. Names lose git's a/ and b/ prefixes, a missing side is named
+// "/dev/null", and hunk numbering is kept as git prints it: an empty
+// side of a hunk names the line the change follows. Files whose only
+// change is their mode are left out, since no content or path moved.
+func ParseGitDiff(out string) ([]FileDiff, error) {
+	if strings.TrimSpace(out) == "" {
+		return nil, nil
+	}
+	parsed, err := diff.ParseMultiFileDiff([]byte(out))
+	if err != nil {
+		return nil, fmt.Errorf("parse multi file diff: %w", err)
+	}
+	var ret []FileDiff
+	for _, d := range parsed {
+		if d == nil {
+			continue
+		}
+		fd := FileDiff{
+			OrigName: trimDiffPrefix(d.OrigName),
+			NewName:  trimDiffPrefix(d.NewName),
+		}
+		if len(d.Hunks) == 0 && fd.OrigName == fd.NewName {
+			// A pure rename also has no hunks, but its two names are
+			// the reviewable part.
+			continue
+		}
+		for _, hunk := range d.Hunks {
+			fd.Hunks = append(fd.Hunks, Hunk{
+				OrigStartLine: hunk.OrigStartLine,
+				OrigLines:     hunk.OrigLines,
+				NewStartLine:  hunk.NewStartLine,
+				NewLines:      hunk.NewLines,
+				Section:       hunk.Section,
+				Body:          string(hunk.Body),
+			})
+		}
+		ret = append(ret, fd)
+	}
+	return ret, nil
 }
 
 // diffBase is HEAD, or the empty tree in a repository whose first

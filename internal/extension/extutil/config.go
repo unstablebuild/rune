@@ -122,6 +122,25 @@ func GetColorRGB(cfg config.Config, c term.Color) (term.Color, error) {
 	return c.TrueColor(), nil
 }
 
+// GetThemeBackground returns the background of the theme named by
+// gui.default_theme as an RGB value, for color arithmetic as
+// GetColorRGB. It returns term.ColorDefault when there is no theme or it
+// sets no background, since only the terminal knows it then.
+func GetThemeBackground(cfg config.Config) (term.Color, error) {
+	theme, err := colorTheme(cfg)
+	if err != nil || theme == nil {
+		return term.ColorDefault, err
+	}
+	value, err := theme.GetColor("background")
+	if err != nil {
+		if err == config.ErrNotFound {
+			err = nil
+		}
+		return term.ColorDefault, err
+	}
+	return value.TrueColor(), nil
+}
+
 // colorNames returns every W3C name for c, sorted. A palette slot can
 // carry several ("gray" and "grey", "aqua" and "cyan") and a theme only
 // has to name one of them, so the caller tries all of them in an order
@@ -255,6 +274,17 @@ func EditorModal(cfg config.Config) (bool, error) {
 	default:
 		return false, nil
 	}
+}
+
+// BuiltinEditorMode returns the configured editor mode: "vim", "helix",
+// "standard" or "emacs", or else the mode named by editor.mode unknown to
+// Rune. Under "exo" it is the Rune-native editor.exo.fallback.
+func BuiltinEditorMode(cfg config.Config) (string, error) {
+	mode, err := editorMode(cfg)
+	if err != nil || mode != "exo" {
+		return mode, err
+	}
+	return exoFallback(cfg)
 }
 
 // viEditor builds a vi editor with all chrome bars disabled so an

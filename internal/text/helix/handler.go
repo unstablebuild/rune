@@ -89,6 +89,7 @@ type helixHandler interface {
 	tui.Handler
 
 	mode() helixMode
+	awaitingKey() bool
 	extending() bool
 	moveToNextLocation(ID string) bool
 	moveToPrevLocation(ID string) bool
@@ -445,6 +446,13 @@ func (h *helixHandlerImpl) mode() helixMode {
 		return searchMode
 	}
 	return h.currMode
+}
+
+// awaitingKey reports whether a command started in normal mode waits for
+// its argument: the character of f, t, F or T, or the register of ". A
+// count does not, since the key after it is a command of its own.
+func (h *helixHandlerImpl) awaitingKey() bool {
+	return h.moveMode != moveNone || h.pendingRegister
 }
 
 func (h *helixHandlerImpl) extending() bool { return h.extend }

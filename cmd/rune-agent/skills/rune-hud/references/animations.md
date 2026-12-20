@@ -19,6 +19,7 @@ alpha; see [shaders](shaders.md) for premultiplication and image-slot states.
 |---|---|---|
 | `loading_workspace` | Live image 0, `duration`, then holds `Progress=1` | End on a calm hold. Disabling loading also disables opening. |
 | `open_workspace` | New workspace 0, previous screen as loading left it 1, `duration` | Start at 1's image, finish exactly on 0's image. No last-frame jump. |
+| `loading_diffview` | Live card 0, frame included, `loop`, `fps`, `frames` (ASCII, one or more lines) | Keep the message legible. Run `diffview` on a slow or huge diff; it shows after a moment. Off in `rune_gui` unless you turn it on. |
 | `command_prompt` | Live prompt 0, frame included, `loop` | Keep help, results and typing legible. Clip to the actual frame. |
 | `active_content_tab`, `active_workspace_tab` | Working tab and neighbouring cells 0, `loop`, `fps`, `outset` | Trigger a working program, not just a selected tab. Test both rows. |
 | `screensaver` | Live GUI 0, `shaders`, `duration`, `idle_timeout`, `fps`, `time_shader` | Different from empty-window wallpaper. Leave the user in control of their idle policy. |
@@ -56,7 +57,7 @@ These are independent examples, not defaults to install. A reveal can be as
 simple as `mix(imageSrc1At(srcPos), imageSrc0At(srcPos), smoothstep(0,1,Progress))`.
 For a moving boundary, move it completely off both sides before the endpoints.
 Use a supported terminal fallback or `false`. The prompt falls back to its
-radar sweep; tabs support `blaze`, `burn`, `inferno`, `pulse` and `shine`.
+radar sweep; tabs and `loading_diffview` support `blaze`, `burn`, `inferno`, `pulse` and `shine`.
 
 ### Working tab and prompt glint
 

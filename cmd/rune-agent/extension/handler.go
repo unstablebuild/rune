@@ -75,7 +75,6 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
-	"unstable.build/rune/internal/ide/vctrl"
 	"unstable.build/rune/internal/llm/turnpolicy"
 	"unstable.build/rune/internal/text"
 )
@@ -90,22 +89,20 @@ const (
 	// tab shows already, rather than show that tab.
 	newViewFlag = "--new"
 
-	commandEffort        = "chateffort"
-	commandSpeed         = "chatspeed"
-	commandMaxTokens     = "chatmaxtokens"
-	commandPolicy        = "chatpolicy"
-	commandSkill         = "chatskill"
-	commandModel         = "chatmodel"
-	commandClear         = "chatclear"
-	commandCompact       = "chatcompact"
-	commandFork          = "chatfork"
-	commandReviewChanges = "chatreviewchanges"
-	commandReviewAll     = "chatreviewall"
-	commandExport        = "chatexport"
-	commandLog           = "chatlog"
-	commandAddSymbol     = "chataddsymbol"
-	commandAttach        = "chatattach"
-	commandClose         = "chatclose"
+	commandEffort    = "chateffort"
+	commandSpeed     = "chatspeed"
+	commandMaxTokens = "chatmaxtokens"
+	commandPolicy    = "chatpolicy"
+	commandSkill     = "chatskill"
+	commandModel     = "chatmodel"
+	commandClear     = "chatclear"
+	commandCompact   = "chatcompact"
+	commandFork      = "chatfork"
+	commandExport    = "chatexport"
+	commandLog       = "chatlog"
+	commandAddSymbol = "chataddsymbol"
+	commandAttach    = "chatattach"
+	commandClose     = "chatclose"
 )
 
 // Floating windows opened by the agent are capped rather than sized to
@@ -344,8 +341,6 @@ func newCommandEventHandler(
 	}
 	ret.autoCompactRatio = autoCompactRatio
 	ret.defaultMaxTokens = resolveMaxTokens(pconfig)
-	ret.reviewContextLines = resolveReviewContextLines(pconfig)
-	ret.git = vctrl.NewGitCommand(cwd, executor, fs)
 	// The host-provided llmapi.Service (w.LLM(ctx)) owns provider auth,
 	// llama.cpp, codex login, and custom_provider routing; rune-agent
 	// no longer constructs its own registry.
@@ -394,6 +389,7 @@ func newCommandEventHandler(
 	ret.o = w.ResourceOpener(ctx)
 	ret.wm = w.WindowManager(ctx)
 	ret.planEditor = planEditor{events: ed, o: ret.o, wm: ret.wm}
+	registerReviewSink(ret.ctx, w.Diff(ctx), reviewSink{h: ret})
 	// Wrap Notifications so every Notify call fans out to configured
 	// Notification hooks. The wrapper is purely observational; the
 	// hook return value is ignored.
@@ -667,7 +663,6 @@ type aiEditorHandler struct {
 
 	maxToolOutputBytes int
 	autoCompactRatio   float64
-	reviewContextLines int
 
 	resources      map[string]string
 	clip           clipboard.Register
@@ -693,7 +688,6 @@ type aiEditorHandler struct {
 	cwd            workspaceapi.URI
 	fs             workspaceapi.FileSystem
 	executor       workspaceapi.Executor
-	git            vctrl.Service
 	gitID          gitIdentity
 	// hostConfig fetches the IDE's configuration, whose debugger block
 	// lists the languages with a debug adapter.
@@ -1179,8 +1173,7 @@ func (h *aiEditorHandler) HandleCommand(
 	case commandChat:
 		return h.handleChat(cmd)
 	case commandModel, commandEffort, commandSpeed, commandMaxTokens, commandSkill,
-		commandClear, commandCompact, commandFork, commandReviewChanges,
-		commandReviewAll, commandExport, commandLog, commandPolicy:
+		commandClear, commandCompact, commandFork, commandExport, commandLog, commandPolicy:
 		return h.routeChatCommand(cmd)
 	case commandAddSymbol:
 		return h.handleChatAddSymbol(cmd)
@@ -1390,16 +1383,6 @@ func (h *aiEditorHandler) routeChatCommand(cmd textapi.Command) error {
 			return err
 		}
 		name = "fork"
-	case commandReviewChanges:
-		if err := rejectPositionalID("reviewchanges", cmd.Args); err != nil {
-			return err
-		}
-		name = "reviewchanges"
-	case commandReviewAll:
-		if err := rejectPositionalID("reviewall", cmd.Args); err != nil {
-			return err
-		}
-		name = "reviewall"
 	case commandExport:
 		if err := rejectPositionalID("export", cmd.Args); err != nil {
 			return err
@@ -1744,13 +1727,7 @@ func (h *aiEditorHandler) startChat(
 		currentModel:  model,
 		skillRegistry: h.skillRegistry,
 		auditStore:    h.auditStore,
-		editor:        h.cfg.Editor,
-		editorModal:   h.cfg.EditorModal,
-		parser:        h.parser,
-		fs:            h.fs,
 		cwd:           h.cwd,
-		git:           h.git,
-		reviewContext: h.reviewContextLines,
 		policies:      h.policies,
 		session:       s,
 	})

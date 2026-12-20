@@ -308,7 +308,7 @@ func TestReferencesHandler(t *testing.T) {
 	tests := []struct {
 		name         string
 		locs         []semanticapi.Location
-		nilResource  bool
+		noFile       bool
 		wantErr      bool
 		wantFloat    bool
 		wantNavigate bool
@@ -349,7 +349,7 @@ func TestReferencesHandler(t *testing.T) {
 			wantEntries: 2,
 		},
 		{name: "zero references"},
-		{name: "nil resource", nilResource: true, wantErr: true},
+		{name: "no file", noFile: true, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -392,7 +392,9 @@ func TestReferencesHandler(t *testing.T) {
 
 			uri, _ := workspaceapi.ParseURI("file:///project/a.go")
 			cmd := textapi.Command{Name: "references", URI: uri}
-			if !tt.nilResource {
+			if tt.noFile {
+				cmd.URI = workspaceapi.URI{}
+			} else {
 				cmd.Resource = &mockHandler{uri: uri}
 			}
 			cmd.Cursor.Content = term.Coordinates{X: 5, Y: 10}

@@ -415,6 +415,9 @@ func (s *Server) Floating(srv browserrpc.WindowManager_FloatingServer) error {
 	// so send install response before stream starts exchanging
 	// messages.
 	streamHandler := &floatingStreamHandler{Floating: client}
+	if !s.syncMode {
+		streamHandler.publish = s.browser.PublishEvent
+	}
 
 	s.browser.Lock()
 	win, err := s.browser.Floating(streamHandler, cfg)
@@ -714,11 +717,8 @@ func (s *Server) scheduleOrRespond(
 	if client != nil {
 		client.ScheduleResponse(respMsg)
 		s.browser.Unlock()
-		if h, ok := handler.(*streamHandler); ok {
+		if h, ok := handler.(interface{ doneSetup() }); ok {
 			h.doneSetup()
-		}
-		if h, ok := handler.(*floatingStreamHandler); ok {
-			h.setup.Store(true)
 		}
 		return client.ReceiveMessages()
 	}
@@ -838,6 +838,17 @@ func (f *streamHandler) doneSetup() {
 type floatingStreamHandler struct {
 	browserapi.Floating
 	setup atomic.Bool
+	// publish, when set, has the browser draw once the window is set up:
+	// the stream answers the install with the first frame it is asked
+	// for, and nothing else may draw the browser soon.
+	publish func(term.Event) error
+}
+
+func (f *floatingStreamHandler) doneSetup() {
+	f.setup.Store(true)
+	if f.publish != nil {
+		_ = f.publish(term.Event{Type: term.EventInterrupt})
+	}
 }
 
 func (f *floatingStreamHandler) Dimensions() (width, height int) {

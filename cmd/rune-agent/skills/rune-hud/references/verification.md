@@ -85,8 +85,8 @@ Before each capture, Rune reads the instance's configuration again and applies
 these keys to every open workspace:
 
 - `animations`: `active_content_tab`, `active_workspace_tab`,
-  `command_prompt`, `loading_workspace`, `open_workspace`, `screensaver` and
-  `cursor`, every key, and the `.kage` files they name. Each plays its new
+  `command_prompt`, `loading_diffview`, `loading_workspace`, `open_workspace`,
+  `screensaver` and `cursor`, every key, and the `.kage` files they name. Each plays its new
   setup from the next time it starts; `intro` plays only at startup;
 - `browser.window_manager`: `frame_attr`, `focus_frame_attr`, `frame_charset`,
   `focus_frame_charset`, `floating_frame_charset`, `focus_floating_frame_charset`,

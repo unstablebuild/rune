@@ -3476,6 +3476,18 @@ func toolCallsResponse(calls ...llmapi.ToolCall) llmtest.Response {
 	return llmtest.Response{ToolCalls: calls, FinishReason: llmapi.FinishReasonToolCall}
 }
 
+func toolCall(id, name, args string) llmapi.ToolCall {
+	return llmapi.ToolCall{
+		ID:       id,
+		Type:     llmapi.ToolTypeFunction,
+		Function: llmapi.FunctionCall{Name: name, Arguments: args},
+	}
+}
+
+func assistant(calls ...llmapi.ToolCall) llmapi.Message {
+	return llmapi.Message{Role: llmapi.RoleAssistant, ToolCalls: calls}
+}
+
 // conversation returns msgs without their system messages.
 func conversation(msgs []llmapi.Message) []llmapi.Message {
 	var ret []llmapi.Message

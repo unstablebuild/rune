@@ -123,6 +123,7 @@ var HUDLivePaths = [][]string{
 	{"animations", "active_workspace_tab"},
 	{"animations", "command_prompt"},
 	{"animations", "cursor"},
+	{"animations", "loading_diffview"},
 	{"animations", "loading_workspace"},
 	{"animations", "open_workspace"},
 	{"animations", "screensaver"},

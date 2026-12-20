@@ -18,6 +18,7 @@ package lspcmd
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/handler/locationpicker"
+	"unstable.build/rune/internal/text"
 )
 
 var _ textapi.CommandHandler = (*definitionHandler)(nil)
@@ -47,6 +49,8 @@ func TestDefinitionHandler(t *testing.T) {
 		name          string
 		result        semanticapi.LocationResult
 		nilResource   bool
+		noURI         bool
+		locErr        error
 		args          []string
 		parser        *mockParser
 		wantErr       bool
@@ -80,7 +84,21 @@ func TestDefinitionHandler(t *testing.T) {
 			wantEntries: 2,
 		},
 		{name: "no definitions", wantNotifyErr: true},
-		{name: "nil resource", nilResource: true, wantErr: true},
+		{
+			// a view of file lines, as a diff, names the file under its
+			// cursor without an editor holding it
+			name:        "no editor but a file",
+			nilResource: true,
+			result: semanticapi.LocationResult{
+				Location: &semanticapi.Location{URI: "file:///project/a.go"},
+			},
+			wantNavigate: true,
+		},
+		{name: "no file", nilResource: true, noURI: true, wantErr: true},
+		{
+			name: "no file and why", nilResource: true, noURI: true,
+			locErr: errors.New("deleted line: not in the working tree"), wantErr: true,
+		},
 		{
 			name:        "definition via symbol name",
 			nilResource: true,
@@ -157,14 +175,24 @@ func TestDefinitionHandler(t *testing.T) {
 
 			uri, _ := workspaceapi.ParseURI("file:///project/a.go")
 			cmd := textapi.Command{Name: "definition", URI: uri, Args: tt.args}
+			if tt.noURI {
+				cmd.URI = workspaceapi.URI{}
+			}
 			if !tt.nilResource {
 				cmd.Resource = &mockHandler{uri: uri}
 			}
 			cmd.Cursor.Content = term.Coordinates{X: 5, Y: 50}
 
-			err := h.HandleCommand(context.Background(), cmd)
+			ctx := context.Background()
+			if tt.locErr != nil {
+				ctx = text.WithLocationError(ctx, tt.locErr)
+			}
+			err := h.HandleCommand(ctx, cmd)
 			if tt.wantErr {
 				require.Error(t, err)
+				if tt.locErr != nil {
+					assert.Equal(t, tt.locErr, err)
+				}
 				return
 			}
 			require.NoError(t, err)

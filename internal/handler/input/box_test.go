@@ -28,7 +28,11 @@ import (
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/handler/input"
+	"unstable.build/rune/internal/text"
+	"unstable.build/rune/internal/text/emacs"
+	"unstable.build/rune/internal/text/helix"
 	"unstable.build/rune/internal/text/standard"
+	"unstable.build/rune/internal/text/vi"
 )
 
 func TestBox(t *testing.T) {
@@ -154,11 +158,11 @@ hello world
 					b.Resize(20, 8)
 				}, `
 ┌──────────────────┐
+│hello world. Let's│
 │ test its responsi│
 │veness. Let's test│
 │ its responsivenes│
 │s                 │
-│                  │
 │                  │
 └──────────────────┘
                     `,
@@ -169,12 +173,12 @@ hello world
 					b.Resize(20, 9)
 				}, `
 ┌──────────────────┐
+│hello world. Let's│
 │ test its responsi│
 │veness. Let's test│
 │ its responsivenes│
 │s. Let's test its │
 │responsiveness    │
-│                  │
 │                  │
 └──────────────────┘`,
 			}, {
@@ -523,4 +527,106 @@ func TestBoxPointerLeaves(t *testing.T) {
 			assert.Equal(t, content, buf.String(), "the pointer does not edit the input")
 		}
 	}
+}
+
+func TestBoxResizeKeepsTheCursorOnItsText(t *testing.T) {
+	const line = "WithPages is not used, (only in tests) so how is this ever matching anything at all"
+	typed := line + "\n" + line + "\n\n" + line
+	editors := []struct {
+		name string
+		new  func() text.Editor
+		// insert are the keys that start inserting text.
+		insert string
+	}{
+		{name: "vi", new: func() text.Editor { return vi.Editor(vi.WithAutoCenter(true)) }, insert: "i"},
+		{name: "helix", new: func() text.Editor { return helix.Editor() }, insert: "i"},
+		{name: "standard", new: func() text.Editor { return standard.Editor() }},
+		{name: "emacs", new: func() text.Editor { return emacs.Editor() }},
+	}
+	sizes := []struct {
+		name string
+		// width is the width of the box once n characters are typed.
+		width func(n int) int
+	}{
+		{name: "fixed", width: func(int) int { return 72 }},
+		{name: "narrower midway", width: func(n int) int {
+			if n > 100 {
+				return 50
+			}
+			return 72
+		}},
+		{name: "wider midway", width: func(n int) int {
+			if n > 100 {
+				return 100
+			}
+			return 40
+		}},
+		{name: "hidden midway", width: func(n int) int {
+			switch {
+			case n == 100:
+				return 0
+			case n > 100:
+				return 50
+			}
+			return 72
+		}},
+		{name: "changing on every key", width: func(n int) int { return 40 + n%40 }},
+	}
+	for _, ed := range editors {
+		for _, frameless := range []bool{false, true} {
+			for _, size := range sizes {
+				name := ed.name + "/" + size.name
+				if frameless {
+					name += ", frameless"
+				}
+				t.Run(name, func(t *testing.T) {
+					buf := cell.NewBuffer()
+					b := input.NewBox(buf, ed.new(), input.BoxConfig{MinHeight: 5, MaxHeight: 6, Frameless: frameless})
+					resize := func(n int) {
+						w := size.width(n)
+						b.Resize(w, b.Height(w))
+						b.Draw(term.NoopWriter{})
+					}
+					resize(0)
+					for _, ch := range ed.insert {
+						b.Handle(term.Event{Type: term.EventKey, Ch: ch})
+					}
+					for n, ch := range []rune(typed) {
+						ev := term.Event{Type: term.EventKey, Ch: ch}
+						switch ch {
+						case ' ':
+							ev = term.Event{Type: term.EventKey, Key: term.KeySpace}
+						case '\n':
+							ev = term.Event{Type: term.EventKey, Key: term.KeyEnter}
+						}
+						b.Handle(ev)
+						resize(n + 1)
+					}
+					assert.Equal(t, typed, buf.String())
+					assert.Equal(t, term.Coordinates{X: len(line), Y: 3}, b.CursorAtScroll())
+					w := size.width(len(typed))
+					pos, _, show := b.Cursor()
+					assert.True(t, show)
+					assert.Less(t, pos.Y, b.Height(w), "the box scrolls to the cursor")
+					assert.GreaterOrEqual(t, pos.Y, 0)
+				})
+			}
+		}
+	}
+}
+
+func TestBoxFrameless(t *testing.T) {
+	buf := cell.NewBuffer()
+	b := input.NewBox(buf, standard.Editor(), input.BoxConfig{
+		MinHeight: 2, MaxHeight: 3, Placeholder: "Why?", Frameless: true,
+	})
+	b.Resize(5, 2)
+	handlertest.RunHandlerSequence(t, b, 5, 3, []handlertest.SequenceTestCase{
+		{Expected: "▐hy? \n     \n     "},
+		{InputSequence: "abc", Expected: "abc▐ \n     \n     "},
+		{InputSequence: "de", Expected: "abcde\n▐    \n     "},
+	})
+	assert.Equal(t, 2, b.Height(5), "a full row leaves another for the cursor")
+	assert.False(t, b.IsSearchMode())
+	require.NoError(t, b.Close())
 }

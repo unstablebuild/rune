@@ -301,10 +301,11 @@ func TestClientServerIntegration(t *testing.T) {
 		handler := subs[textapi.EventTypeOpen][0]
 
 		// proceed to trigger, should not deadlock
+		editor := texttest.NewTestHandler()
 		mu.Lock() // try to deadlock
 		for i := range 10000 {
 			tpe := textapi.EventType(i % 9)
-			handler.Handle(context.Background(), textapi.Event{URI: uri, Type: tpe})
+			handler.Handle(context.Background(), textapi.Event{URI: uri, Type: tpe, Resource: editor})
 		}
 
 		mu.Unlock()

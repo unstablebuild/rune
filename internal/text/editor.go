@@ -122,10 +122,13 @@ type Handler interface {
 	IsSearchMode() bool
 
 	// IsNormalMode reports whether the handler is in a modal editor's
-	// normal mode, where keystrokes are commands rather than text.
-	// Modeless editors are never in it. Outer handlers that repurpose
-	// <Enter> may only do so while this is true; in every other mode
-	// the key keeps its editor meaning, such as inserting a newline.
+	// normal mode, where keystrokes are commands rather than text, with
+	// no command waiting for its argument, such as the character a find
+	// looks for. A count typed so far does not wait: the key after it is
+	// a command of its own. Modeless editors are never in it. Outer
+	// handlers that repurpose a key, such as <Enter>, may only do so
+	// while this is true; otherwise the key keeps its editor meaning,
+	// such as inserting a newline.
 	IsNormalMode() bool
 }
 

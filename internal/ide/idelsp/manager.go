@@ -810,10 +810,12 @@ func (m *Manager) readFileContent(path string) (string, error) {
 // open in the editor (present in m.files) we run fn directly.
 // Otherwise we transiently didOpen the file, run fn, then didClose,
 // without caching the document in m.files.
+// A server of the language of uri that is still starting is waited
+// for, so a request made while it comes up gets its answer.
 func (m *Manager) withEnsuredOpen(
 	ctx context.Context, uri string, fn func(srv server) error,
 ) error {
-	srv, err := m.serverForURI(uri)
+	srv, err := m.awaitServer(ctx, uri)
 	if err != nil {
 		return err
 	}
@@ -854,6 +856,46 @@ func (m *Manager) withEnsuredOpen(
 		}
 	}()
 	return fn(srv)
+}
+
+// serverPoll is how often awaitServer looks for the server it waits for.
+const serverPoll = 50 * time.Millisecond
+
+// awaitServer returns the server of uri as serverForURI does, waiting
+// while a server of its language is starting. It returns ctx's error
+// if ctx ends first.
+func (m *Manager) awaitServer(ctx context.Context, uri string) (server, error) {
+	ticker := time.NewTicker(serverPoll)
+	defer ticker.Stop()
+	for {
+		starting := m.starting(uri)
+		srv, err := m.serverForURI(uri)
+		if err == nil || !starting || !errors.Is(err, ErrNoServer) {
+			return srv, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// starting reports whether a server of the language of uri is being
+// spawned and initialized.
+func (m *Manager) starting(uri string) bool {
+	cfg, err := languageForFilename(uri)
+	if err != nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, st := range m.statuses {
+		if id.key.languageID == cfg.id && st.State == ServerStarting {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) ensureFile(

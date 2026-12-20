@@ -450,7 +450,11 @@ func TestHighlightHandler_AppliesHighlightsCorrectly(t *testing.T) {
 
 	ctx := context.Background()
 	h.Handle(ctx, cursorEvent(uri, 5, 10))
-	time.Sleep(100 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return gotList != nil
+	}, 5*time.Second, 5*time.Millisecond)
 
 	mu.Lock()
 	defer mu.Unlock()

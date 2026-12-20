@@ -214,6 +214,9 @@ func startReloadAndNotify(
 	ex *ex, uri workspaceapi.URI, t browserapi.Handler, reason string,
 ) {
 	err := ex.flusher.reloadAsync(uri, t, func() {
+		if ex.batchedReload() {
+			return
+		}
 		_, _ = ex.comp.Notify(browserapi.LevelInfo,
 			"File '%s' %s and does not have unflushed changes "+
 				"so it was reloaded", uri.Name(), reason)
@@ -228,4 +231,61 @@ func startReloadAndNotify(
 		_, _ = ex.comp.Notify(browserapi.LevelError,
 			"Failed to reload file %s: %v", uri.Name(), err)
 	})
+}
+
+// reloadBatch gathers the notices of the files that a checkout Rune made
+// reloads into one. It is used on the UI goroutine.
+type reloadBatch struct {
+	label string
+	// until is when the batch stops gathering, zero while the checkout
+	// runs.
+	until time.Time
+	n     int
+}
+
+// reloadSettle is how long after a checkout the reloads it causes still
+// gather.
+const reloadSettle = 2 * time.Second
+
+// batchReloads gathers the notices of the files reloaded from now until
+// endReloads, into one that names label.
+func (e *ex) batchReloads(label string) {
+	e.reloads = &reloadBatch{label: label}
+}
+
+// endReloads ends the batch of batchReloads once the reloads it caused
+// settle, and tells how many files reloaded.
+func (e *ex) endReloads() {
+	b := e.reloads
+	if b == nil {
+		return
+	}
+	b.until = time.Now().Add(reloadSettle)
+	time.AfterFunc(reloadSettle, func() {
+		e.sched(func() {
+			if e.reloads != b {
+				return
+			}
+			e.reloads = nil
+			if b.n == 0 {
+				return
+			}
+			files := "files"
+			if b.n == 1 {
+				files = "file"
+			}
+			_, _ = e.comp.Notify(browserapi.LevelInfo, "Reloaded %d open %s for %s.", b.n, files, b.label)
+		})
+	})
+}
+
+// batchedReload reports whether a batch gathers the notice of a reload
+// now, and counts it.
+func (e *ex) batchedReload() bool {
+	b := e.reloads
+	if b == nil || (!b.until.IsZero() && time.Now().After(b.until)) {
+		return false
+	}
+	b.n++
+	return true
 }

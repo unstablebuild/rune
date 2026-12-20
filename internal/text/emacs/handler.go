@@ -1428,6 +1428,25 @@ func (h *emacsHandler) SelectionBounds() (from, to term.Coordinates, ok bool) {
 	return h.cursor.SelectionRange()
 }
 
+// RegionBounds returns the active region, from the mark set last to
+// point, sorted. ok is false when no mark was set, or C-g, M-w or an edit
+// deactivated it since. Unlike a selection, the region is not highlighted
+// and SelectionBounds leaves it out.
+func (h *emacsHandler) RegionBounds() (from, to term.Coordinates, ok bool) {
+	loc, marked := h.markLocation()
+	if !h.markActive || !marked {
+		return from, to, false
+	}
+	from, to = term.CoordinatesSort(h.clampPoint(loc.From), h.clampPoint(h.cursor.CursorAtScroll()))
+	return from, to, true
+}
+
+// DeactivateRegion deactivates the region as a command that acts on it
+// does, keeping its mark to go back to.
+func (h *emacsHandler) DeactivateRegion() {
+	h.markActive = false
+}
+
 // Close satisfies editor.Handler.
 func (h *emacsHandler) Close() error {
 	return nil

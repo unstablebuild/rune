@@ -388,6 +388,7 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 		"animations.active_content_tab":                       {value: false},
 		"animations.active_workspace_tab":                     {value: false},
 		"animations.command_prompt":                           {value: false},
+		"animations.loading_diffview":                         {value: map[string]any{"frames": "|/-"}},
 		"animations.loading_workspace":                        {value: map[string]any{"shader": "rain"}},
 		"animations.open_workspace":                           {value: map[string]any{"shader": "burn"}},
 		"animations.screensaver":                              {value: false},

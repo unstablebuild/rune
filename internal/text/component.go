@@ -330,23 +330,63 @@ func (c *Component) Init(
 }
 
 func (c *Component) tryDispatchEventFocus(win thandler.Window) {
-	content := win.Content()
-	t, ok := content.(*browser.Tab)
+	t, ok := win.Content().(*browser.Tab)
 	if !ok {
 		return
 	}
-	res, ok := t.Handler().(Handler)
-	if !ok {
-		return
+	c.DispatchEvent(c.focusEvent(t, c.getContentDimensions(win)))
+}
+
+// focusEvent is the EventTypeFocus of t, whose content is dimensions
+// large. The Resource of a tab that is no editor is nil.
+func (c *Component) focusEvent(t *browser.Tab, dimensions term.Coordinates) textapi.Event {
+	ev := textapi.Event{Type: textapi.EventTypeFocus, URI: t.URI(), Start: dimensions}
+	if h, ok := t.Handler().(Handler); ok {
+		ev.Resource = h
+		ev.From = h.CursorAtScroll()
 	}
-	cursor := res.CursorAtScroll()
-	(*Component)(c).DispatchEvent(textapi.Event{
-		Type:     textapi.EventTypeFocus,
-		URI:      t.URI(),
-		Resource: res,
-		Start:    c.getContentDimensions(win),
-		From:     cursor,
-	})
+	return ev
+}
+
+// unfocusEvent is the EventTypeUnfocus of t.
+func unfocusEvent(t *browser.Tab) textapi.Event {
+	ev := textapi.Event{Type: textapi.EventTypeUnfocus, URI: t.URI()}
+	if res, ok := t.Handler().(Handler); ok {
+		ev.Resource = res
+	}
+	return ev
+}
+
+// TabLocation returns the file location of the cursor of the tab of uri:
+// that of the Locator it shows, or the file and the cursor of its
+// editor. ok is false for a tab that is neither, or no tab.
+func (c *Component) TabLocation(uri workspaceapi.URI) (loc FileLocation, ok bool) {
+	t, ok := c.comp.Tab(uri)
+	if !ok {
+		return FileLocation{}, false
+	}
+	switch h := t.Handler().(type) {
+	case Locator:
+		return h.Location(), true
+	case Handler:
+		return FileLocation{URI: t.URI(), Position: h.CursorAtScroll()}, true
+	}
+	return FileLocation{}, false
+}
+
+// FocusLocation returns the file location of the cursor of the tab in
+// focus when it shows a Locator, which shows lines of files
+// without being their editor.
+func (c *Component) FocusLocation() (FileLocation, bool) {
+	t, ok := c.comp.FocusTab()
+	if !ok {
+		return FileLocation{}, false
+	}
+	l, ok := t.Handler().(Locator)
+	if !ok {
+		return FileLocation{}, false
+	}
+	return l.Location(), true
 }
 
 func (c *Component) getContentDimensions(win thandler.Window) term.Coordinates {
@@ -359,21 +399,12 @@ func (c *Component) getContentDimensions(win thandler.Window) term.Coordinates {
 	return term.Coordinates{X: width, Y: height}
 }
 
-func (c *Component) tryDispatchEvent(win thandler.Window, evType textapi.EventType) {
-	content := win.Content()
-	t, ok := content.(*browser.Tab)
+func (c *Component) tryDispatchEventUnfocus(win thandler.Window) {
+	t, ok := win.Content().(*browser.Tab)
 	if !ok {
 		return
 	}
-	res, ok := t.Handler().(Handler)
-	if !ok {
-		return
-	}
-	(*Component)(c).DispatchEvent(textapi.Event{
-		Type:     evType,
-		URI:      t.URI(),
-		Resource: res,
-	})
+	c.DispatchEvent(unfocusEvent(t))
 }
 
 type compTabSubscriber struct {
@@ -382,10 +413,6 @@ type compTabSubscriber struct {
 }
 
 func (s *compTabSubscriber) OnFocus(t *browser.Tab) {
-	res, ok := t.Handler().(Handler)
-	if !ok {
-		return
-	}
 	w, ok := t.Window()
 	if !ok {
 		// this should never happen, given that we just received OnFocus
@@ -397,22 +424,10 @@ func (s *compTabSubscriber) OnFocus(t *browser.Tab) {
 		// is not main window
 		return
 	}
-	dimensions := s.parent.getContentDimensions(s.parent.focus)
-	cursor := res.CursorAtScroll()
-	s.parent.DispatchEvent(textapi.Event{
-		Type:     textapi.EventTypeFocus,
-		URI:      t.URI(),
-		Resource: res,
-		Start:    dimensions,
-		From:     cursor,
-	})
+	s.parent.DispatchEvent(s.parent.focusEvent(t, s.parent.getContentDimensions(s.parent.focus)))
 }
 
 func (s *compTabSubscriber) OnFree(t *browser.Tab) {
-	res, ok := t.Handler().(Handler)
-	if !ok {
-		return
-	}
 	if s.window == nil {
 		// should not happen, if OnFree is called
 		// OnFocus should have been called before
@@ -421,11 +436,7 @@ func (s *compTabSubscriber) OnFree(t *browser.Tab) {
 	if ok, err := s.window.Focus(); err != nil || !ok {
 		return
 	}
-	s.parent.DispatchEvent(textapi.Event{
-		Type:     textapi.EventTypeUnfocus,
-		URI:      t.URI(),
-		Resource: res,
-	})
+	s.parent.DispatchEvent(unfocusEvent(t))
 }
 
 // OpenFileTab opens the file at filename path, as a new browser tab.
@@ -1014,6 +1025,9 @@ func (c *Component) captureExpansionContext() expansionContext {
 	if !ok {
 		return expansionContext{}
 	}
+	if l, ok := tab.Handler().(Locator); ok {
+		return locatedExpansionContext(tab, l.Location())
+	}
 	ctx := expansionContext{file: tab.URI()}
 	if lang, err := languages.LanguageForFile(filepath.Base(ctx.file.Path())); err == nil {
 		ctx.lang = lang
@@ -1029,6 +1043,27 @@ func (c *Component) captureExpansionContext() expansionContext {
 	ctx.line = pos.Y + 1
 	ctx.column = pos.X + 1
 	ctx.word = wordAtCursor(h.CellView(), pos)
+	return ctx
+}
+
+// locatedExpansionContext resolves $FILE and its position to loc, the
+// file line under the cursor of a Locator, leaving them empty
+// where it has none.
+func locatedExpansionContext(tab *browser.Tab, loc FileLocation) expansionContext {
+	var ctx expansionContext
+	if sel, ok := tab.Selection(); ok {
+		ctx.selection = sel
+	}
+	if loc.URI == (workspaceapi.URI{}) {
+		return ctx
+	}
+	file := loc.URI
+	ctx.file = file
+	ctx.line = loc.Position.Y + 1
+	ctx.column = loc.Position.X + 1
+	if lang, err := languages.LanguageForFile(filepath.Base(file.Path())); err == nil {
+		ctx.lang = lang
+	}
 	return ctx
 }
 
@@ -1355,6 +1390,17 @@ func (c *Component) SetWindowDefaultWidth(win browser.Window, width int) bool {
 	return c.comp.SetWindowDefaultWidth(win, width)
 }
 
+// CloseTab closes the tab of uri, whoever opened it. It fails when uri
+// is no tab.
+func (c *Component) CloseTab(uri workspaceapi.URI) error {
+	t, ok := c.comp.Tab(uri)
+	if !ok {
+		return fmt.Errorf("no tab of %s", uri)
+	}
+	c.comp.RemoveTab(t)
+	return nil
+}
+
 // Edit edits the resource with name and buffer
 // with the underlying Editor in a new browser buffer.
 //
@@ -1395,6 +1441,25 @@ func (c *Component) ForceFlush(ctx context.Context, win browser.Window) (<-chan 
 		return nil, fmt.Errorf("get window content: %w", err)
 	}
 	return c.ForceFlushTab(ctx, content)
+}
+
+// FlushContent dispatches the EventTypeFlush of what win shows when that
+// is Flushable, in a tab or not, and reports whether it is.
+func (c *Component) FlushContent(win browser.Window) bool {
+	content, err := win.Content()
+	if err != nil {
+		return false
+	}
+	var h tui.Handler = content
+	if t, ok := content.(*browser.Tab); ok {
+		h = t.Handler()
+	}
+	f, ok := h.(Flushable)
+	if !ok {
+		return false
+	}
+	c.DispatchEvent(textapi.Event{Type: textapi.EventTypeFlush, URI: f.FlushURI()})
+	return true
 }
 
 // FlushTab flushes the contents of the given handler, if it is a
@@ -1499,21 +1564,10 @@ func (c *Component) dispatchFocusUponSubscribe(h EventHandler) bool {
 	defer cancel()
 
 	t, ok := c.comp.FocusTab()
-	if ok {
-		dimensions := c.getContentDimensions(c.focus)
-		resHandler, ok := t.Handler().(Handler)
-		if ok {
-			ev := textapi.Event{
-				Type:     textapi.EventTypeFocus,
-				URI:      t.URI(),
-				Resource: resHandler,
-				Start:    dimensions,
-				From:     resHandler.CursorAtScroll(),
-			}
-			return h.Handle(ctx, ev)
-		}
+	if !ok {
+		return false
 	}
-	return false
+	return h.Handle(ctx, c.focusEvent(t, c.getContentDimensions(c.focus)))
 }
 
 // SubscribeEvents subscribes h to editor events of type ev.
@@ -2077,7 +2131,7 @@ type handlerWindowSubscriber = Component
 
 func (c *handlerWindowSubscriber) OnFocus(old, focus thandler.Window) {
 	if old != (thandler.Window{}) {
-		c.tryDispatchEvent(old, textapi.EventTypeUnfocus)
+		c.tryDispatchEventUnfocus(old)
 	}
 	c.tryDispatchEventFocus(focus)
 	(*Component)(c).focus = focus

@@ -1325,6 +1325,211 @@ func TestComponentRestoreTileLayout(t *testing.T) {
 	require.NotNil(t, content)
 }
 
+// layoutShape is a Layout with the windows named, to compare.
+type layoutShape struct {
+	Width, Height int
+	Focus         string
+	Tiles         nodeShape
+	Floating      []windowShape
+}
+
+type nodeShape struct {
+	Split    browserapi.Orientation
+	Children []nodeShape
+	Window   windowShape
+}
+
+type windowShape struct {
+	Name, Content, URI    string
+	Position              term.Coordinates
+	Width, Height         int
+	FrameTop, FrameBottom int
+}
+
+func shapeOf(l Layout, names map[uint64]string) layoutShape {
+	win := func(w WindowLayout) windowShape {
+		if w.Window == nil {
+			return windowShape{}
+		}
+		ret := windowShape{
+			Name: names[w.Window.WindowID()], Position: w.Position,
+			Width: w.Width, Height: w.Height, FrameTop: w.FrameTop, FrameBottom: w.FrameBottom,
+		}
+		if t, ok := w.Content.(*Tab); ok {
+			ret.Content = t.URI().String()
+		}
+		if w.URI != (workspaceapi.URI{}) {
+			ret.URI = w.URI.String()
+		}
+		return ret
+	}
+	var node func(LayoutNode) nodeShape
+	node = func(n LayoutNode) nodeShape {
+		ret := nodeShape{Split: n.Split, Window: win(n.Window)}
+		for _, c := range n.Children {
+			ret.Children = append(ret.Children, node(c))
+		}
+		return ret
+	}
+	ret := layoutShape{Width: l.Width, Height: l.Height, Focus: names[l.Focus], Tiles: node(l.Tiles)}
+	for _, f := range l.Floating {
+		ret.Floating = append(ret.Floating, win(f))
+	}
+	return ret
+}
+
+type reopenerHandler struct {
+	nopHandler
+	uri workspaceapi.URI
+}
+
+func (r *reopenerHandler) ReopenURI() workspaceapi.URI { return r.uri }
+
+func TestComponentLayout(t *testing.T) {
+	fileURI, err := workspaceapi.ParseURI("file:///a.go")
+	require.NoError(t, err)
+	rootURI, err := workspaceapi.ParseURI("file:///")
+	require.NoError(t, err)
+	leaf := func(w windowShape) nodeShape { return nodeShape{Window: w} }
+
+	suite := []struct {
+		name  string
+		frame bool
+		// build lays the windows out from root, the only window, and
+		// names them.
+		build func(t *testing.T, b *Component, root Window) map[uint64]string
+		want  layoutShape
+	}{
+		{
+			name: "one window",
+			build: func(_ *testing.T, _ *Component, root Window) map[uint64]string {
+				return map[uint64]string{root.WindowID(): "root"}
+			},
+			want: layoutShape{
+				Width: 40, Height: 10, Focus: "root",
+				Tiles: leaf(windowShape{Name: "root", Width: 40, Height: 10}),
+			},
+		},
+		{
+			name: "nested splits",
+			build: func(t *testing.T, b *Component, root Window) map[uint64]string {
+				right, ok := b.Split(browserapi.OrientationRight, root, newTestHandler())
+				require.True(t, ok)
+				bottom, ok := b.Split(browserapi.OrientationBottom, right, newTestHandler())
+				require.True(t, ok)
+				return map[uint64]string{root.WindowID(): "root", right.WindowID(): "right", bottom.WindowID(): "bottom"}
+			},
+			want: layoutShape{
+				Width: 40, Height: 10, Focus: "bottom",
+				Tiles: nodeShape{Split: browserapi.OrientationRight, Children: []nodeShape{
+					leaf(windowShape{Name: "root", Width: 20, Height: 10}),
+					{Split: browserapi.OrientationBottom, Children: []nodeShape{
+						leaf(windowShape{Name: "right", Position: term.Coordinates{X: 20}, Width: 20, Height: 5}),
+						leaf(windowShape{Name: "bottom", Position: term.Coordinates{X: 20, Y: 5}, Width: 20, Height: 5}),
+					}},
+				}},
+			},
+		},
+		{
+			name:  "frames",
+			frame: true,
+			build: func(t *testing.T, b *Component, root Window) map[uint64]string {
+				left, ok := b.Split(browserapi.OrientationLeft, root, newTestHandler())
+				require.True(t, ok)
+				return map[uint64]string{root.WindowID(): "root", left.WindowID(): "left"}
+			},
+			// the tab bar takes three rows in a frame
+			want: layoutShape{
+				Width: 40, Height: 8, Focus: "left",
+				Tiles: nodeShape{Split: browserapi.OrientationRight, Children: []nodeShape{
+					leaf(windowShape{Name: "left", Width: 20, Height: 8, FrameTop: 1, FrameBottom: 1}),
+					leaf(windowShape{Name: "root", Position: term.Coordinates{X: 20}, Width: 20, Height: 8, FrameTop: 1, FrameBottom: 1}),
+				}},
+			},
+		},
+		{
+			name: "a tab and a window that reopens",
+			build: func(t *testing.T, b *Component, root Window) map[uint64]string {
+				h := newTestHandlerURI(fileURI)
+				require.NoError(t, root.SetContent(b.NewTab(fileURI, 'f', "a.go", h, h)))
+				explorer, ok := b.Split(browserapi.OrientationTop, root, &reopenerHandler{uri: rootURI})
+				require.True(t, ok)
+				b.SetFocus(root)
+				return map[uint64]string{root.WindowID(): "root", explorer.WindowID(): "explorer"}
+			},
+			want: layoutShape{
+				Width: 40, Height: 10, Focus: "root",
+				Tiles: nodeShape{Split: browserapi.OrientationBottom, Children: []nodeShape{
+					leaf(windowShape{Name: "explorer", URI: "file:///", Width: 40, Height: 5}),
+					leaf(windowShape{
+						Name: "root", Content: "file:///a.go", URI: "file:///a.go",
+						Position: term.Coordinates{Y: 5}, Width: 40, Height: 5,
+					}),
+				}},
+			},
+		},
+		{
+			name: "floating window",
+			build: func(_ *testing.T, b *Component, root Window) map[uint64]string {
+				f := b.Floating(newTestHandler(), browserapi.FloatingConfig{
+					Alignment: component.AlignmentLeft | component.AlignmentTop,
+					Offset:    term.Coordinates{X: 2, Y: 1}, NoWindowBar: true,
+				})
+				return map[uint64]string{root.WindowID(): "root", f.WindowID(): "float"}
+			},
+			want: layoutShape{
+				Width: 40, Height: 10, Focus: "float",
+				Tiles: leaf(windowShape{Name: "root", Width: 40, Height: 10}),
+				Floating: []windowShape{
+					{Name: "float", Position: term.Coordinates{X: 2, Y: 1}, Width: 12, Height: 8},
+				},
+			},
+		},
+		{
+			name: "window sizes",
+			build: func(t *testing.T, b *Component, root Window) map[uint64]string {
+				right, ok := b.Split(browserapi.OrientationRight, root, newTestHandler())
+				require.True(t, ok)
+				bottom, ok := b.Split(browserapi.OrientationBottom, right, newTestHandler())
+				require.True(t, ok)
+				require.True(t, b.SetWindowSize(root, 12, 0))
+				require.True(t, b.SetWindowSize(bottom, 0, 3))
+				return map[uint64]string{root.WindowID(): "root", right.WindowID(): "right", bottom.WindowID(): "bottom"}
+			},
+			want: layoutShape{
+				Width: 40, Height: 10, Focus: "bottom",
+				Tiles: nodeShape{Split: browserapi.OrientationRight, Children: []nodeShape{
+					leaf(windowShape{Name: "root", Width: 12, Height: 10}),
+					{Split: browserapi.OrientationBottom, Children: []nodeShape{
+						leaf(windowShape{Name: "right", Position: term.Coordinates{X: 12}, Width: 28, Height: 7}),
+						leaf(windowShape{Name: "bottom", Position: term.Coordinates{X: 12, Y: 7}, Width: 28, Height: 3}),
+					}},
+				}},
+			},
+		},
+	}
+	for _, tt := range suite {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Frame = tt.frame
+			cfg.FrameUnion = false
+			b := NewComponent(cfg)
+			// the tab bar takes a row
+			b.Resize(40, 11)
+			names := tt.build(t, b, b.Focus())
+			b.Resize(40, 11)
+			assert.Equal(t, tt.want, shapeOf(b.Layout(), names))
+		})
+	}
+}
+
+func TestComponentSetWindowSizeRefusesFloatingWindows(t *testing.T) {
+	b := NewComponent(DefaultConfig())
+	b.Resize(40, 10)
+	f := b.Floating(newTestHandler(), browserapi.FloatingConfig{})
+	assert.False(t, b.SetWindowSize(f, 10, 4))
+}
+
 func TestComponentRestoreTileLayoutFreesDisplayedTabs(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Frame = false
@@ -1420,6 +1625,89 @@ func TestWindowManagerCloseDropsWindow(t *testing.T) {
 			runtime.KeepAlive(b)
 		})
 	}
+}
+
+func TestSubscribeWindowClose(t *testing.T) {
+	esc := term.Event{Type: term.EventKey, Key: term.KeyEsc}
+	uri, err := workspaceapi.ParseURI("file:///repo/a.go")
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		// open opens the window and returns what it shows.
+		open  func(t *testing.T, b *Component) (Window, browserapi.Handler)
+		close func(t *testing.T, b *Component, win Window)
+	}{
+		{
+			name: "a tab, closed",
+			open: func(t *testing.T, b *Component) (Window, browserapi.Handler) {
+				tab := b.NewTab(uri, 'o', "a.go", newTestHandler(), nil)
+				win, ok := b.Split(browserapi.OrientationRight, b.Focus(), tab)
+				require.True(t, ok)
+				return win, tab
+			},
+			close: func(t *testing.T, _ *Component, win Window) { require.NoError(t, win.Close()) },
+		},
+		{
+			name: "a tab, by the close icon of its bar",
+			open: func(t *testing.T, b *Component) (Window, browserapi.Handler) {
+				tab := b.NewTab(uri, 'o', "a.go", newTestHandler(), nil)
+				win, ok := b.Split(browserapi.OrientationRight, b.Focus(), tab)
+				require.True(t, ok)
+				return win, tab
+			},
+			close: func(t *testing.T, b *Component, win Window) {
+				require.True(t, b.OnBarClose(win.(*browserWindow).win))
+			},
+		},
+		{
+			name: "content, closed",
+			open: func(t *testing.T, b *Component) (Window, browserapi.Handler) {
+				h := newTestHandler()
+				win, ok := b.Split(browserapi.OrientationRight, b.Focus(), h)
+				require.True(t, ok)
+				return win, h
+			},
+			close: func(t *testing.T, _ *Component, win Window) { require.NoError(t, win.Close()) },
+		},
+		{
+			name: "content that exits",
+			open: func(t *testing.T, b *Component) (Window, browserapi.Handler) {
+				h := newTestHandler()
+				h.Exit = true
+				win, ok := b.Split(browserapi.OrientationRight, b.Focus(), h)
+				require.True(t, ok)
+				return win, h
+			},
+			close: func(t *testing.T, b *Component, _ Window) { b.Handle(esc) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := NewComponent(DefaultConfig())
+			b.Resize(60, 20)
+			win, want := tt.open(t, b)
+			var got []browserapi.Handler
+			cancel := b.SubscribeWindowClose(func(h browserapi.Handler) { got = append(got, h) })
+			b.SetFocus(win)
+			tt.close(t, b, win)
+			require.Len(t, got, 1)
+			assert.Same(t, want, got[0], "the subscriber hears what the window showed")
+
+			cancel()
+			other, ok := b.Split(browserapi.OrientationRight, b.Focus(), newTestHandler())
+			require.True(t, ok)
+			require.NoError(t, other.Close())
+			assert.Len(t, got, 1, "a subscriber that canceled hears no more")
+		})
+	}
+	t.Run("a window that shows something else", func(t *testing.T) {
+		b := NewComponent(DefaultConfig())
+		b.Resize(60, 20)
+		var got []browserapi.Handler
+		b.SubscribeWindowClose(func(h browserapi.Handler) { got = append(got, h) })
+		require.NoError(t, b.Focus().SetContent(newTestHandler()))
+		assert.Empty(t, got)
+	})
 }
 
 func TestBrowserScrollable(t *testing.T) {
@@ -4444,6 +4732,59 @@ func TestWindowDefaultWidth(t *testing.T) {
 			tt.reset(b, win)
 			b.Draw(term.NewStringWriter(60, 20))
 			assert.Equal(t, 12, win.Width())
+		})
+	}
+}
+
+func TestWindowContentHeight(t *testing.T) {
+	tests := []struct {
+		name    string
+		frame   bool
+		padding component.Padding
+		rows    int
+		// wantHeight is the height of the window, frame included.
+		wantHeight int
+		// wantAbove and wantBelow are the rows of the frame above and below
+		// the content.
+		wantAbove, wantBelow int
+	}{
+		{name: "one row without frames", rows: 1, wantHeight: 1},
+		{name: "one row inside a frame", frame: true, rows: 1, wantHeight: 3, wantAbove: 1, wantBelow: 1},
+		{name: "three rows inside a frame", frame: true, rows: 3, wantHeight: 5, wantAbove: 1, wantBelow: 1},
+		{
+			name: "inside the padding of the frame", frame: true,
+			padding: component.Padding{Top: 1, Bottom: 2}, rows: 3, wantHeight: 8,
+			wantAbove: 2, wantBelow: 3,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := dragConfig()
+			cfg.Frame = tt.frame
+			cfg.WindowManagerConfig.FrameCharSet.Padding = tt.padding
+			cfg.WindowManagerConfig.FocusFrameCharSet.Padding = tt.padding
+			b := NewComponent(cfg)
+			require.NoError(t, b.Focus().SetContent(newTestHandler()))
+			win, ok := b.SplitRoot(component.AlignmentTop, newTestHandler())
+			require.True(t, ok)
+			b.Resize(60, 20)
+			above, below := b.WindowFrameRows(win)
+			assert.Equal(t, tt.wantAbove, above, "frame rows above")
+			assert.Equal(t, tt.wantBelow, below, "frame rows below")
+			require.True(t, b.SetWindowContentHeight(win, tt.rows))
+			b.Draw(term.NewStringWriter(60, 20))
+			assert.Equal(t, tt.wantHeight, win.Height())
+			_, rows := b.ContentSize(win)
+			assert.Equal(t, tt.rows, rows)
+
+			require.True(t, b.SetWindowContentHeight(win, 0), "reset")
+			b.Draw(term.NewStringWriter(60, 20))
+			assert.Greater(t, win.Height(), tt.wantHeight, "a share of the height")
+
+			require.NoError(t, win.Close())
+			assert.False(t, b.SetWindowContentHeight(win, tt.rows), "closed window")
+			above, below = b.WindowFrameRows(win)
+			assert.Zero(t, above+below, "closed window")
 		})
 	}
 }

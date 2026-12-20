@@ -19,6 +19,7 @@ package workspace
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 
@@ -67,9 +68,12 @@ func (t loggingScheme) trace(msg string, args ...any) {
 func (t loggingScheme) StartCommand(ctx context.Context, cmd workspaceapi.Cmd) (
 	p workspaceapi.Pid, err error,
 ) {
-	t.trace("StartCommand(%v)", cmd)
+	// The streams belong to the process once it starts, and the
+	// environment can hold credentials, so neither is logged.
+	name := fmt.Sprintf("%s %q in %q", cmd.Path, cmd.Args, cmd.Dir)
+	t.trace("StartCommand(%s)", name)
 	p, err = t.other.StartCommand(ctx, cmd)
-	t.trace("StartCommand(%v): %d, %v", cmd, p, err)
+	t.trace("StartCommand(%s): %d, %v", name, p, err)
 	return
 }
 

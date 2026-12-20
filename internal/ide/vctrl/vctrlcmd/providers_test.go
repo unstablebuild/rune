@@ -77,6 +77,121 @@ func TestDomainNameProviderResolver(t *testing.T) {
 	}
 }
 
+func TestCompareURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		remote  string
+		base    string
+		head    string
+		want    string
+		wantErr bool
+	}{
+		{
+			name:   "github over ssh",
+			remote: "git@github.com:unstablebuild/rune.git",
+			base:   "main", head: "feature/diffview",
+			want: "https://github.com/unstablebuild/rune/compare/main...feature/diffview",
+		},
+		{
+			name:   "gitlab over https",
+			remote: "https://gitlab.com/gnachman/iterm2.git",
+			base:   "v1.0", head: "master",
+			want: "https://gitlab.com/gnachman/iterm2/-/compare/v1.0...master",
+		},
+		{
+			name:   "bitbucket names head first",
+			remote: "git@bitbucket.org:ftrack/ftrack-connect.git",
+			base:   "main", head: "topic",
+			want: "https://bitbucket.org/ftrack/ftrack-connect/branches/compare/topic%0Dmain#diff",
+		},
+		{
+			name:   "gitea",
+			remote: "git@git.unstable.build:unstablebuild/rune.git",
+			base:   "0a1b2c", head: "main",
+			want: "https://git.unstable.build/unstablebuild/rune/compare/0a1b2c...main",
+		},
+		{
+			name:   "revisions are escaped",
+			remote: "git@github.com:o/r.git",
+			base:   "a#b", head: "c?d",
+			want: "https://github.com/o/r/compare/a%23b...c%3Fd",
+		},
+		{name: "unknown host", remote: "git@example.com:o/r.git", base: "a", head: "b", wantErr: true},
+		{name: "not a remote", remote: "/tmp/repo", base: "a", head: "b", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CompareURL(tc.remote, tc.base, tc.head)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestParseRemote(t *testing.T) {
+	tests := []struct {
+		name    string
+		remote  string
+		want    Remote
+		wantErr bool
+	}{
+		{
+			name:   "github over ssh",
+			remote: "git@github.com:unstablebuild/rune.git",
+			want:   Remote{Provider: ProviderGitHub, Host: "github.com", Owner: "unstablebuild", Repo: "rune"},
+		},
+		{
+			name:   "github enterprise over https",
+			remote: "https://github.example.com/acme/api",
+			want:   Remote{Provider: ProviderGitHub, Host: "github.example.com", Owner: "acme", Repo: "api"},
+		},
+		{
+			name:   "gitlab",
+			remote: "https://gitlab.com/gnachman/iterm2.git",
+			want:   Remote{Provider: ProviderGitLab, Host: "gitlab.com", Owner: "gnachman", Repo: "iterm2"},
+		},
+		{
+			name:   "an unknown host",
+			remote: "git@example.com:o/r.git",
+			want:   Remote{Provider: ProviderUnknown, Host: "example.com", Owner: "o", Repo: "r"},
+		},
+		{
+			name:   "nested groups",
+			remote: "git@gitlab.com:a/b/c.git",
+			want:   Remote{Provider: ProviderGitLab, Host: "gitlab.com", Owner: "a/b", Repo: "c"},
+		},
+		{
+			name:   "ssh with a port",
+			remote: "ssh://git@GitHub.com:22/acme/widget.js.git",
+			want:   Remote{Provider: ProviderGitHub, Host: "github.com", Owner: "acme", Repo: "widget.js"},
+		},
+		{
+			name:   "http with a trailing slash",
+			remote: "http://gitlab.example.com/g/p/",
+			want:   Remote{Provider: ProviderGitLab, Host: "gitlab.example.com", Owner: "g", Repo: "p"},
+		},
+		{name: "not a remote", remote: "/tmp/repo", wantErr: true},
+		{name: "a file URL", remote: "file:///tmp/repo.git", wantErr: true},
+		{name: "no owner", remote: "https://github.com/rune", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseRemote(tc.remote)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want.Owner+"/"+tc.want.Repo, got.Slug())
+		})
+	}
+}
+
 func TestBuildWeblink(t *testing.T) {
 	tsuite := []struct {
 		name      string

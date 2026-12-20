@@ -45,12 +45,16 @@ type BoxConfig struct {
 	PlaceholderConfig component.StringConfig
 	DefaultFrameAttr  term.Attributes
 	ContentConfig     term.Attributes
+	// Frameless leaves out the frame, so that the input takes the whole
+	// size of the Box.
+	Frameless bool
 }
 
 // Box is an input box that essentially collects user input.
 type Box struct {
 	buf         *cell.Buffer
 	cfg         BoxConfig
+	content     *content
 	frame       *handler.Frame
 	placeholder *handler.Frame
 	// used to assist in calculate height
@@ -59,6 +63,42 @@ type Box struct {
 	handler        text.Handler
 	// used just for Height calculation support
 	scroll tcomponent.Scroll
+}
+
+// content is the editor of a Box, resized as the text the box holds
+// grows. An editor keeps its cursor as a position in its window, which
+// is over other text once the lines wrap at another width.
+type content struct {
+	text.Handler
+	width, height int
+}
+
+// Resize satisfies tui.Component, keeping the cursor on its text and as
+// much of the text in sight as fits. An editor without room can't tell
+// which text its cursor is on, so it keeps the size it had, and Draw
+// draws nothing.
+func (c *content) Resize(width, height int) {
+	if width == c.width && height == c.height {
+		return
+	}
+	c.width, c.height = width, height
+	if width <= 0 || height <= 0 {
+		return
+	}
+	cursor := c.CursorAtScroll()
+	c.Handler.Resize(width, height)
+	// The editor finds out how lines wrap as it draws them.
+	c.Handler.Draw(term.NoopWriter{})
+	for c.SeekOffset() > c.MaxSeekOffset() && c.SeekUp() {
+	}
+	c.SetCursorAtScroll(cursor)
+}
+
+// Draw satisfies tui.Component.
+func (c *content) Draw(w term.Writer) {
+	if c.width > 0 && c.height > 0 {
+		c.Handler.Draw(w)
+	}
 }
 
 // NewBox allocates storage for a new Box and
@@ -77,7 +117,8 @@ func (i *Box) Init(buf *cell.Buffer, ed text.Editor, cfg BoxConfig) {
 	}
 
 	uri := workspaceapi.RandomURI("memory")
-	edh, err := ed.Edit(context.Background(), uri, buf, false, false)
+	// Centering the cursor scrolls text out of a box that fits all of it.
+	edh, err := ed.Edit(text.WithoutAutoCenter(context.Background()), uri, buf, false, false)
 	if err != nil {
 		// this should not really happen, as editor implementations
 		// passed to an input box should all be internal, and so
@@ -92,9 +133,12 @@ func (i *Box) Init(buf *cell.Buffer, ed text.Editor, cfg BoxConfig) {
 	// command bar
 	edh.ShowCommandBar(false)
 
-	edh.SetDefaultAttributes(cfg.ContentConfig)
+	if cfg.ContentConfig != (term.Attributes{}) {
+		edh.SetDefaultAttributes(cfg.ContentConfig)
+	}
 
-	frame := handler.NewFrame(edh)
+	content := &content{Handler: edh}
+	frame := handler.NewFrame(content)
 	frame.Attributes = cfg.DefaultFrameAttr
 
 	// do not expose StringResponsiveConfig in BoxConfig because editor handlers are
@@ -107,6 +151,7 @@ func (i *Box) Init(buf *cell.Buffer, ed text.Editor, cfg BoxConfig) {
 
 	i.buf = buf
 	i.cfg = cfg
+	i.content = content
 	i.frame = frame
 	i.placeholderStr = placeholderStr
 	i.placeholder = placeholder
@@ -156,10 +201,14 @@ func (r *Box) Reset() {
 
 // Height satisfies component.Responsive.
 func (i *Box) Height(width int) (ret int) {
-	if width < 2 {
+	border := 2
+	if i.cfg.Frameless {
+		border = 0
+	}
+	if width < border || width <= 0 {
 		return 0
 	}
-	width -= 2 // frame
+	width -= border
 	if i.buf.Size() == 0 {
 		ret = i.placeholderStr.Height(width)
 	} else {
@@ -171,12 +220,12 @@ func (i *Box) Height(width int) (ret int) {
 		// to allow for cursor to fall in an empty row but within bounds.
 		if rows > 0 {
 			lastRowCols := i.buf.View().Columns(rows - 1)
-			if lastRowCols != 0 && lastRowCols%width == 0 {
+			if width > 0 && lastRowCols != 0 && lastRowCols%width == 0 {
 				ret++
 			}
 		}
 	}
-	ret += 2 // always leave one more for the cursor upon newline
+	ret += border
 	if ret > i.cfg.MaxHeight && i.cfg.MaxHeight != 0 {
 		ret = i.cfg.MaxHeight
 	}
@@ -188,30 +237,63 @@ func (i *Box) Height(width int) (ret int) {
 
 // Resize satisfies tui.Component.
 func (i *Box) Resize(width, height int) {
+	if i.cfg.Frameless {
+		i.content.Resize(width, height)
+		i.placeholderStr.Resize(width, height)
+		return
+	}
 	i.frame.Resize(width, height)
 	i.placeholder.Resize(width, height)
 }
 
 // Draw satisfies tui.Component.
 func (i *Box) Draw(w term.Writer) {
-	if i.buf.Size() == 0 {
+	switch empty := i.buf.Size() == 0; {
+	case empty && i.cfg.Frameless:
+		i.placeholderStr.Draw(w)
+	case empty:
 		i.placeholder.Draw(w)
-	} else {
+	case i.cfg.Frameless:
+		i.content.Draw(w)
+	default:
 		i.frame.Draw(w)
 	}
 }
 
 // Handle satisfies tui.Handler.
 func (i *Box) Handle(ev term.Event) (exit, handled bool) {
+	if i.cfg.Frameless {
+		return i.content.Handle(ev)
+	}
 	return i.frame.Handle(ev)
 }
 
 // Cursor satisfies tui.Handler.
 func (i *Box) Cursor() (pos term.Coordinates, style term.CursorStyle, show bool) {
+	if i.cfg.Frameless {
+		return i.content.Cursor()
+	}
 	return i.frame.Cursor()
 }
 
 // Selection satisfies tui.Handler.
 func (i *Box) Selection() (string, bool) {
 	return i.frame.Selection()
+}
+
+// IsSearchMode reports whether the editor is reading what to search for,
+// so that the keys that end an input, such as Esc, belong to the search.
+func (i *Box) IsSearchMode() bool {
+	return i.handler.IsSearchMode()
+}
+
+// IsNormalMode reports whether the editor has modes and is ready for a
+// command, as text.Handler does.
+func (i *Box) IsNormalMode() bool {
+	return i.handler.IsNormalMode()
+}
+
+// Close closes the editor. The text stays in Buffer.
+func (i *Box) Close() error {
+	return i.handler.Close()
 }

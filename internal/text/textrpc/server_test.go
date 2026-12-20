@@ -42,6 +42,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/debug"
 	thandlerrpc "unstable.build/rune/internal/handler/handlerrpc"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/texttest"
@@ -769,6 +770,60 @@ func TestServerSubscribeEventCleansUpOnUnsubscribeEOFAndClose(t *testing.T) {
 		}
 		assert.Empty(t, ed.Subscribers()[textapi.EventTypeOpen])
 	})
+}
+
+func TestServerSubscribeEventLeavesOutTheFocusAndSavesOfWhatIsNoEditor(t *testing.T) {
+	file, err := workspaceapi.ParseURI("file:///a.go")
+	require.NoError(t, err)
+	terminal, err := workspaceapi.ParseURI("term:///1")
+	require.NoError(t, err)
+	editor := texttest.NewTestHandler()
+
+	subscribed := make(chan struct{})
+	ed := texttest.NopEditorWithCallback(func() { close(subscribed) })
+	s := NewServer(nopNotifications{}, ed, nopLocker{}, thandlerrpc.GraphicsConfig{})
+	stream := newBlockingTestSubscribeEventServer(&textrpc.SubscribeEventRequest{Type: []textrpc.EditorEvent_Type{
+		textrpc.EditorEvent_TypeFocus, textrpc.EditorEvent_TypeUnfocus, textrpc.EditorEvent_TypeOpen,
+		textrpc.EditorEvent_TypeFlush,
+	}})
+	defer stream.cancel()
+	go debug.CapturePanicReport(func() { _ = s.SubscribeEvent(stream) })
+	select {
+	case <-subscribed:
+	case <-time.After(time.Second):
+		t.Fatal("SubscribeEvent did not register event handler")
+	}
+	h := ed.Subscribers()[textapi.EventTypeFocus][0]
+
+	for _, ev := range []textapi.Event{
+		{Type: textapi.EventTypeUnfocus, URI: file, Resource: editor},
+		{Type: textapi.EventTypeFocus, URI: terminal},
+		{Type: textapi.EventTypeUnfocus, URI: terminal},
+		{Type: textapi.EventTypeFocus, URI: file, Resource: editor},
+		{Type: textapi.EventTypeFlush, URI: terminal},
+		{Type: textapi.EventTypeFlush, URI: file, Resource: editor},
+		// Other events of a URI without an editor are of files, which
+		// extensions have always been sent.
+		{Type: textapi.EventTypeOpen, URI: terminal},
+	} {
+		h.Handle(context.Background(), ev)
+	}
+
+	var got []string
+	for range 4 {
+		select {
+		case ev := <-stream.sent:
+			got = append(got, fmt.Sprintf("%s %s", ev.GetType(), ev.GetResourceName().GetUri()))
+		case <-time.After(time.Second):
+			t.Fatalf("got only %q", got)
+		}
+	}
+	assert.Equal(t, []string{
+		"TypeUnfocus file:///a.go",
+		"TypeFocus file:///a.go",
+		"TypeFlush file:///a.go",
+		"TypeOpen term:///1",
+	}, got)
 }
 
 func TestServerCursor(t *testing.T) {

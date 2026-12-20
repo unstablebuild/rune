@@ -783,6 +783,80 @@ func TestAnimationsActiveTabOutset(t *testing.T) {
 	}
 }
 
+func TestAnimationsLoadingDiffview(t *testing.T) {
+	tests := []struct {
+		name    string
+		src     string
+		enabled bool
+		frames  []string
+		shader  string
+		fps     int
+		errors  []string
+	}{
+		{
+			name: "on by default", src: `config = {}`,
+			enabled: true, frames: defaultLoadingFrames, shader: "pulse", fps: shaderloop.DefaultFPS,
+		},
+		{
+			name: "off", src: `config = {"animations": {"loading_diffview": False}}`,
+			frames: defaultLoadingFrames, fps: shaderloop.DefaultFPS,
+		},
+		{
+			name:    "a string of frames",
+			src:     `config = {"animations": {"loading_diffview": {"frames": "|/-", "shader": "shine", "fps": 8}}}`,
+			enabled: true, frames: []string{"|", "/", "-"}, shader: "shine", fps: 8,
+		},
+		{
+			name:    "a list of frames",
+			src:     `config = {"animations": {"loading_diffview": {"frames": ["o\n|", "O\n|"]}}}`,
+			enabled: true, frames: []string{"o\n|", "O\n|"}, shader: "pulse", fps: shaderloop.DefaultFPS,
+		},
+		{
+			name:    "no frames",
+			src:     `config = {"animations": {"loading_diffview": {"frames": ""}}}`,
+			enabled: true, frames: []string{}, shader: "pulse", fps: shaderloop.DefaultFPS,
+		},
+		{
+			name:    "frames of the wrong type",
+			src:     `config = {"animations": {"loading_diffview": {"frames": 3}}}`,
+			enabled: true, frames: defaultLoadingFrames, shader: "pulse", fps: shaderloop.DefaultFPS,
+			errors: []string{"animations.loading_diffview.frames"},
+		},
+		{
+			name:    "a list with a frame of the wrong type",
+			src:     `config = {"animations": {"loading_diffview": {"frames": ["o", 3]}}}`,
+			enabled: true, frames: defaultLoadingFrames, shader: "pulse", fps: shaderloop.DefaultFPS,
+			errors: []string{"animations.loading_diffview.frames"},
+		},
+		{
+			name:    "an unknown shader",
+			src:     `config = {"animations": {"loading_diffview": {"shader": "nope"}}}`,
+			enabled: true, frames: defaultLoadingFrames, shader: "pulse", fps: shaderloop.DefaultFPS,
+			errors: []string{"animations.loading_diffview.shader"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newAnimConfig(t, tt.src)
+			got := c.loadingDiffview()
+			assert.Equal(t, tt.enabled, got.enabled)
+			assert.Equal(t, tt.frames, got.frames)
+			assert.Equal(t, tt.shader, got.effect.Shader)
+			assert.Equal(t, tt.fps, got.effect.FPS)
+			assert.ElementsMatch(t, tt.errors, slices.Collect(maps.Keys(c.errors)))
+		})
+	}
+	t.Run("a Kage shader", func(t *testing.T) {
+		c := newAnimConfig(t, `config = {"animations": {"loading_diffview": {
+			"shader": "testdata/animation_reveal.kage", "fallback": "blaze",
+		}}}`)
+		got := c.loadingDiffview()
+		assert.NotNil(t, got.effect.Kage)
+		assert.Equal(t, "blaze", got.effect.Shader, "where it cannot run")
+		assert.Empty(t, c.errors)
+	})
+}
+
 func TestAnimationsScreensaver(t *testing.T) {
 	defaults := screensaverConfig{
 		idleTimeout: defaultScreensaverIdleTimeout,

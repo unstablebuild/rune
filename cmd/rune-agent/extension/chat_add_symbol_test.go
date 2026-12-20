@@ -114,15 +114,25 @@ type cursorTestView struct{ rows [][]term.Cell }
 
 func (v cursorTestView) RawCells() ([][]term.Cell, error) { return v.rows, nil }
 
+// cursorTestEditor holds h, or no file when err is set.
 type cursorTestEditor struct {
 	h    textapi.Handler
 	view textapi.CellView
+	err  error
 }
 
-func (e cursorTestEditor) Editor(workspaceapi.URI) (textapi.Handler, error) { return e.h, nil }
+func (e cursorTestEditor) Editor(workspaceapi.URI) (textapi.Handler, error) { return e.h, e.err }
 func (e cursorTestEditor) CellView(textapi.Handler) textapi.CellView        { return e.view }
 func (e cursorTestEditor) SetCursor(textapi.Handler, term.Coordinates) error {
 	return errors.New("unexpected SetCursor")
+}
+
+// aimed is the command chataddsymbol run at content of uri, window in its
+// window.
+func aimed(uri workspaceapi.URI, window, content term.Coordinates) textapi.Command {
+	cmd := textapi.Command{Name: commandAddSymbol, URI: uri}
+	cmd.Cursor.Window, cmd.Cursor.Content = window, content
+	return cmd
 }
 
 func TestHandleChatAddSymbolDeliversExactCursorContext(t *testing.T) {
@@ -133,6 +143,10 @@ func TestHandleChatAddSymbolDeliversExactCursorContext(t *testing.T) {
 	uri, err := workspaceapi.ParseURI("file://" + path)
 	require.NoError(t, err)
 	rootURI, err := workspaceapi.ParseURI("file://" + root)
+	require.NoError(t, err)
+	chat, err := workspaceapi.ParseURI("rune-agent://claude/rolling-fox")
+	require.NoError(t, err)
+	other, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "other.go"))
 	require.NoError(t, err)
 	windowPos := term.Coordinates{X: 6, Y: 0}
 	contentPos := term.Coordinates{X: 6, Y: 3}
@@ -165,39 +179,68 @@ func TestHandleChatAddSymbolDeliversExactCursorContext(t *testing.T) {
 		},
 	}
 	th := cursorTestHandler{TestHandler: browsertest.NewTestHandler(), uri: uri}
-	ch := make(chan dialoguetui.MessageEvent, 1)
-	h := &aiEditorHandler{
-		ctx: t.Context(), fs: testLocalFS{root: root}, cwd: rootURI,
-		lsp: lsp, n: stubNotifications{},
-		ed: cursorTestEditor{h: th, view: cursorTestView{
-			rows: cellRows(strings.Split(source, "\n")...),
-		}},
+	view := cursorTestView{rows: cellRows(strings.Split(source, "\n")...)}
+	tests := []struct {
+		name string
+		ed   cursorTestEditor
+		// recorded is the cursor event of the editor focused last.
+		recorded textapi.Event
+		cmd      textapi.Command
+	}{
+		{
+			name:     "from the editor in focus",
+			ed:       cursorTestEditor{h: th, view: view},
+			recorded: textapi.Event{URI: other},
+			cmd:      aimed(uri, windowPos, contentPos),
+		},
+		{
+			name:     "from a diff, on a line of a file no editor holds",
+			ed:       cursorTestEditor{err: errors.New("resource not found")},
+			recorded: textapi.Event{URI: other},
+			cmd:      aimed(uri, windowPos, contentPos),
+		},
+		{
+			name:     "from a chat, at the cursor of the editor focused last",
+			ed:       cursorTestEditor{h: th, view: view},
+			recorded: textapi.Event{URI: uri, Start: windowPos, From: contentPos},
+			cmd:      textapi.Command{URI: chat},
+		},
 	}
-	h.focusedViews.Store("rolling-fox", channelSender(ch))
-	h.recordFocusedChat("rolling-fox")
-	h.recordCursor(textapi.Event{URI: uri, Start: windowPos, From: contentPos})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ch := make(chan dialoguetui.MessageEvent, 1)
+			h := &aiEditorHandler{
+				ctx: t.Context(), fs: testLocalFS{root: root}, cwd: rootURI,
+				lsp: lsp, n: stubNotifications{}, ed: tt.ed,
+			}
+			h.focusedViews.Store("rolling-fox", channelSender(ch))
+			h.recordFocusedChat("rolling-fox")
+			h.recordCursor(tt.recorded)
+			tt.cmd.Name = commandAddSymbol
 
-	require.NoError(t, h.handleChatAddSymbol(textapi.Command{Name: commandAddSymbol}))
+			require.NoError(t, h.handleChatAddSymbol(tt.cmd))
 
-	select {
-	case ev := <-ch:
-		assert.Equal(t, dialoguetui.MessageEventAttachment, ev.Type)
-		assert.Equal(t, dialoguetui.AttachmentSymbol, ev.Attachment.Kind)
-		assert.Equal(t, "value", ev.Attachment.Symbol)
-		assert.Equal(t, strings.Join([]string{
-			"## Definition",
-			"- `scope.go:3`",
-			"",
-			"## References",
-			"- `scope.go:4:\t_ = value`",
-			"",
-			"## Documentation",
-			"```go",
-			"var value int",
-			"```",
-		}, "\n"), ev.Attachment.Content)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for the symbol attachment event")
+			select {
+			case ev := <-ch:
+				assert.Equal(t, dialoguetui.MessageEventAttachment, ev.Type)
+				assert.Equal(t, dialoguetui.AttachmentSymbol, ev.Attachment.Kind)
+				assert.Equal(t, "value", ev.Attachment.Symbol)
+				assert.Equal(t, strings.Join([]string{
+					"## Definition",
+					"- `scope.go:3`",
+					"",
+					"## References",
+					"- `scope.go:4:\t_ = value`",
+					"",
+					"## Documentation",
+					"```go",
+					"var value int",
+					"```",
+				}, "\n"), ev.Attachment.Content)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for the symbol attachment event")
+			}
+		})
 	}
 }
 
@@ -231,7 +274,12 @@ func TestHandleChatAddSymbolErrors(t *testing.T) {
 
 	// A cursor is required before chat lookup or semantic resolution.
 	h.focusedViews.Store("rolling-fox", channelSender(make(chan dialoguetui.MessageEvent, 1)))
-	require.Error(t, h.handleChatAddSymbol(textapi.Command{Name: commandAddSymbol}))
+	chat, err := workspaceapi.ParseURI("rune-agent://claude/rolling-fox")
+	require.NoError(t, err)
+	require.EqualError(t, h.handleChatAddSymbol(textapi.Command{Name: commandAddSymbol, URI: chat}),
+		"no cursor position recorded yet")
+	require.EqualError(t, h.handleChatAddSymbol(textapi.Command{Name: commandAddSymbol}),
+		"no file under the cursor")
 }
 
 func TestHandleChatAddSymbolRejectsWhitespaceAtCursor(t *testing.T) {
@@ -245,8 +293,6 @@ func TestHandleChatAddSymbolRejectsWhitespaceAtCursor(t *testing.T) {
 			rows: cellRows("value other"),
 		}},
 	}
-	h.recordCursor(textapi.Event{URI: uri, From: pos})
-
-	err = h.handleChatAddSymbol(textapi.Command{Name: commandAddSymbol})
+	err = h.handleChatAddSymbol(aimed(uri, term.Coordinates{}, pos))
 	require.ErrorContains(t, err, "no symbol under the cursor")
 }

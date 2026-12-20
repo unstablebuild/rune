@@ -138,7 +138,6 @@ conversation:
 | `chatclear` | Clear the focused chat and archive its previous contents. |
 | `chatcompact` | Compact the focused chat into a summarized copy. |
 | `chatfork` | Fork the focused chat at a selected message. |
-| `chatreviewchanges` | Review everything the focused chat changed as one editable diff. |
 | `chatexport [--audit]` | Export the focused chat or its audit log. |
 | `chatlog` | Show the focused chat's LLM token audit log. |
 | `chataddsymbol [<symbol>]` | Attach a named symbol, or the symbol under the editor cursor, to the last focused chat. |
@@ -177,6 +176,8 @@ The command resolves that exact file position, which distinguishes local
 variables and other same-named symbols, then attaches a snapshot of its
 definition, references, and documentation to the last chat that had focus. You
 can open the command prompt from the editor without switching back to the chat.
+In a [review](../learn/diffview.md), it resolves the line of the file under the
+cursor of the diff.
 
 Pass a name when there is no useful cursor position:
 
@@ -191,40 +192,21 @@ through `#`.
 ## Reviewing changes
 
 A long session can touch a lot of files, and reading the transcript back one
-`apply_patch` call at a time is a poor way to judge the result.
-`chatreviewchanges` collects the focused chat's surviving net changes into a
-single diff and opens it in a floating window.
+`apply_patch` call at a time is a poor way to judge the result. Review the
+changes in the [diff view](../learn/diffview.md) instead: `diffview` shows
+everything uncommitted in your working tree, and you comment on the lines and
+files you want the agent to revisit. See
+[Commenting](../learn/diffview.md#commenting).
 
-The diff is syntax highlighted and carries a few lines of surrounding code
-around each hunk, read from the file as it stands now, so you can judge a change
-against the code it lives in. Patches that failed are left out, because they
-never reached your files. Use
-[`review_context_lines`](./config.md#behavior) to widen or narrow how much
-surrounding code you see.
+When you are done, submit the review or close it, and choose **Send to agent**
+in the prompt. The review is attached to the composer of the chat you focused
+last and travels with your next message, so you can add instructions before
+you send it. The agent reads each comment with the lines it quotes. Sending
+another review replaces the attachment, and clicking the attachment drops it.
 
-Inverse edits made later in the chat cancel each other before the review is
-shown. Every remaining change is checked against the file it touched, and
-anything the workspace no longer shows is left out. Work the agent undid later,
-or that you reverted yourself, stays out of the way of the changes that still
-hold. Take that as corroboration rather than a verdict: a change is equally
-invisible when later work rewrote the same lines, so a heavily reworked file can
-drop out of a review even though the agent did change it. Nothing here consults
-version control, and the review never folds the current state of your files into
-the diff. When none of a conversation's changes survive, the review says so
-instead of opening.
-
-The window is a real editor buffer, so you can move through it with the motions
-you use everywhere else and type straight into it. That is the point: write your
-comments where the code they refer to is.
-
-Close the window with `<ctrl-w>`. If your editor is not a
-[vim editor](../learn/vim-editor.md), `<esc>` closes it too.
-
-If you edited the diff, the result is attached to the composer as a **changes
-review** and travels with your next message, so the agent reads your comments
-next to the code that prompted them. Leave the diff untouched and nothing is
-attached. Only the most recent review is kept, so reopening and editing again
-replaces it, and clicking the attachment drops it.
+Keep that chat open in a tab while you review. Once it closes, sending fails
+and the review stays open with your comments: focus another chat and send
+again.
 
 ## Models
 

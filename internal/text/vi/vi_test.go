@@ -593,6 +593,9 @@ func (h *mockHandler) Handle(ev term.Event) (bool, bool) {
 func (h *mockHandler) mode() viMode {
 	return h.h.mode()
 }
+func (h *mockHandler) awaitingKey() bool {
+	return h.h.awaitingKey()
+}
 func (h *mockHandler) moveToNextLocation(ID string) bool {
 	return false
 }
@@ -829,6 +832,67 @@ func TestNormalCtrlDotDoesNotRepeat(t *testing.T) {
 
 	handleRunes(t, vi, ".")
 	assert.Equal(t, "pha\nbravo\ncharlie", buf.String())
+}
+
+func TestIsNormalModeWaitsForTheCommandToFinish(t *testing.T) {
+	tests := []struct {
+		name string
+		keys string
+		want bool
+	}{
+		{name: "at rest", want: true},
+		{name: "a find waits for its character", keys: "f"},
+		{name: "a find found", keys: "fb", want: true},
+		{name: "a till waits for its character", keys: "t"},
+		{name: "a register waits for its name", keys: `"`},
+		{name: "a register named", keys: `"a`, want: true},
+		{name: "a count is the start of the next command", keys: "2", want: true},
+		{name: "a recording waits for its register", keys: "q"},
+		{name: "a recording started", keys: "qa", want: true},
+		{name: "a playback waits for its register", keys: "@"},
+		{name: "a playback ran", keys: "@a", want: true},
+		{name: "z waits for its command", keys: "z"},
+		{name: "g waits for its command", keys: "g"},
+		{name: "an operator waits for its motion", keys: "d"},
+		{name: "visual mode", keys: "v"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := cell.NewBuffer()
+			buf.ReadFrom(strings.NewReader("alpha bravo\ncharlie"))
+			vi := New(buf, uri, WithMacroRecorder(new(testMacroRecorder)), WithMacroPlayer(new(testMacroPlayer)))
+			vi.Resize(20, 10)
+			handleRunes(t, vi, tt.keys)
+			assert.Equal(t, tt.want, vi.IsNormalMode())
+		})
+	}
+}
+
+func TestIsInsertMode(t *testing.T) {
+	tests := []struct {
+		name string
+		keys string
+		want bool
+	}{
+		{name: "at rest"},
+		{name: "inserting", keys: "i", want: true},
+		{name: "opening a line", keys: "o", want: true},
+		{name: "replacing", keys: "R", want: true},
+		{name: "an operator waits for its motion", keys: "d"},
+		{name: "a change waits for its motion", keys: "c"},
+		{name: "a change of a word", keys: "cw", want: true},
+		{name: "visual mode", keys: "v"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := cell.NewBuffer()
+			buf.ReadFrom(strings.NewReader("alpha bravo\ncharlie"))
+			vi := New(buf, uri)
+			vi.Resize(20, 10)
+			handleRunes(t, vi, tt.keys)
+			assert.Equal(t, tt.want, vi.IsInsertMode())
+		})
+	}
 }
 
 func TestUndo100(t *testing.T) {

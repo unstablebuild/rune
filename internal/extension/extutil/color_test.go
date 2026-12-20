@@ -139,3 +139,29 @@ func TestGetColorRGBLeavesThePaletteAlone(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, before, term.ColorGreen.Hex())
 }
+
+func TestGetThemeBackground(t *testing.T) {
+	themed := func(theme map[string]any) map[string]any {
+		return map[string]any{"gui": map[string]any{
+			"default_theme": "test",
+			"themes":        map[string]any{"test": theme},
+		}}
+	}
+	tests := []struct {
+		name string
+		cfg  map[string]any
+		want term.Color
+	}{
+		{name: "a hex background", cfg: themed(map[string]any{"background": "#1a1b26"}), want: term.NewHexColor(0x1a1b26)},
+		{name: "a named background", cfg: themed(map[string]any{"background": "navy"}), want: term.ColorNavy.TrueColor()},
+		{name: "a theme with no background", cfg: themed(map[string]any{"green": "#98be65"}), want: term.ColorDefault},
+		{name: "no theme", cfg: map[string]any{}, want: term.ColorDefault},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := GetThemeBackground(config.MapConfig(tc.cfg))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

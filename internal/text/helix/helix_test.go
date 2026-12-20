@@ -232,6 +232,30 @@ func TestHandlerSatisfiesTextHandler(t *testing.T) {
 	assert.NotNil(t, hx.CellEditor())
 }
 
+func TestIsNormalModeWaitsForTheCommandToFinish(t *testing.T) {
+	tests := []struct {
+		name string
+		keys string
+		want bool
+	}{
+		{name: "at rest", want: true},
+		{name: "a find waits for its character", keys: "f"},
+		{name: "a find found", keys: "fb", want: true},
+		{name: "a till waits for its character", keys: "t"},
+		{name: "a register waits for its name", keys: `"`},
+		{name: "a register named", keys: `"a`, want: true},
+		{name: "a count is the start of the next command", keys: "2", want: true},
+		{name: "g waits for its command", keys: "g"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hx, _, _ := newHelix(t, "alpha bravo\ncharlie", term.Coordinates{})
+			send(t, hx, keys(tt.keys)...)
+			assert.Equal(t, tt.want, hx.IsNormalMode())
+		})
+	}
+}
+
 func TestSetCursorAtScroll(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

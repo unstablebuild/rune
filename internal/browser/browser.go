@@ -142,6 +142,63 @@ type WindowManager interface {
 	IterateWindows(fn func(Window))
 }
 
+// Layout is what a Component shows.
+type Layout struct {
+	// Width and Height are of the window manager, in cells.
+	Width, Height int
+	// Focus is the ID of the window in focus, 0 for none.
+	Focus uint64
+	// Tiles is the tree of tiled windows.
+	Tiles LayoutNode
+	// Floating are the floating windows, from the back to the front.
+	Floating []WindowLayout
+}
+
+// LayoutNode is a node of the tree of tiled windows: a split of
+// Children, or a leaf that shows Window.
+type LayoutNode struct {
+	// Split is OrientationRight for children side by side, from left to
+	// right, and OrientationBottom for children stacked, from top to
+	// bottom. It is OrientationDefault for a leaf.
+	Split    browserapi.Orientation
+	Children []LayoutNode
+	// Window is the window of a leaf.
+	Window WindowLayout
+}
+
+// Leaves returns the windows of the leaves under n, from the top left.
+func (n LayoutNode) Leaves() []WindowLayout {
+	if len(n.Children) == 0 {
+		if n.Window.Window == nil {
+			return nil
+		}
+		return []WindowLayout{n.Window}
+	}
+	var ret []WindowLayout
+	for _, c := range n.Children {
+		ret = append(ret, c.Leaves()...)
+	}
+	return ret
+}
+
+// WindowLayout is a window of a Layout.
+type WindowLayout struct {
+	Window browserapi.Window
+	// Content is the tab the window shows, nil when it shows no tab.
+	Content browserapi.Handler
+	// URI is that of its tab, or what Show reopens it from, as the file
+	// explorer reopens from the workspace root; zero for neither.
+	URI workspaceapi.URI
+	// Position is the top left corner of the window, frame included,
+	// relative to that of the window manager.
+	Position term.Coordinates
+	// Width and Height are the outer size of the window, frame included.
+	Width, Height int
+	// FrameTop and FrameBottom are the rows the frame takes above and
+	// below the content, its padding included; 0 without a frame.
+	FrameTop, FrameBottom int
+}
+
 // TabManager is the interface that groups tab management methods.
 type TabManager interface {
 	// Tab creates a new tab with h and returns a handle that can be

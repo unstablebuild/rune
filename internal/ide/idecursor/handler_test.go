@@ -36,9 +36,27 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/localstorage/writeasync"
+	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/texttest"
 	"unstable.build/rune/internal/workspace"
 )
+
+// focusOn is the EventTypeFocus of an editor of uri.
+func focusOn(uri workspaceapi.URI) textapi.Event {
+	return textapi.Event{Type: textapi.EventTypeFocus, URI: uri, Resource: texttest.NewTestHandler()}
+}
+
+// cursorAt is the EventTypeCursor of an editor of uri at line.
+func cursorAt(uri workspaceapi.URI, line int) textapi.Event {
+	return textapi.Event{
+		Type: textapi.EventTypeCursor, URI: uri, Resource: texttest.NewTestHandler(),
+		From: term.Coordinates{Y: line},
+	}
+}
+
+func noLocation(workspaceapi.URI) (text.FileLocation, bool) {
+	return text.FileLocation{}, false
+}
 
 type stubWorkspaceManager struct{}
 
@@ -108,7 +126,7 @@ func TestWithHistorySubscribes(t *testing.T) {
 	ed := texttest.NopEditorWithCallback(func() { subscribed = true })
 	ws, err := workspaceapi.ParseURI("file:///workspace")
 	require.NoError(t, err)
-	closer, err := WithHistory(ed, storagestub.NewInMemoryService(), &stubOpener{}, &stubWM{}, stubFS{}, nil, stubWorkspaceManager{}, ws, func(fn func()) bool { fn(); return true })
+	closer, err := WithHistory(ed, storagestub.NewInMemoryService(), &stubOpener{}, &stubWM{}, noLocation, stubFS{}, nil, stubWorkspaceManager{}, ws, func(fn func()) bool { fn(); return true })
 	require.NoError(t, err)
 	require.NoError(t, closer.Close())
 	assert.True(t, subscribed)
@@ -173,7 +191,7 @@ func TestWithHistoryToleratesAlreadyExistsOnCreate(t *testing.T) {
 	ed := texttest.NopEditorWithCallback(func() {})
 	ws, err := workspaceapi.ParseURI("file:///workspace")
 	require.NoError(t, err)
-	closer, err := WithHistory(ed, store, &stubOpener{}, &stubWM{}, stubFS{},
+	closer, err := WithHistory(ed, store, &stubOpener{}, &stubWM{}, noLocation, stubFS{},
 		nil, stubWorkspaceManager{}, ws,
 		func(fn func()) bool { fn(); return true })
 	require.NoError(t, err, "ErrAlreadyExists on retried Create must "+
@@ -207,13 +225,9 @@ func TestHandleSkipsSkipListedURI(t *testing.T) {
 
 	// Seed the history with a real file so a subsequent jump would be
 	// recorded if the pseudo-URI were not skipped.
-	h.Handle(context.Background(), textapi.Event{Type: textapi.EventTypeOpen, URI: fileURI})
+	h.Handle(context.Background(), focusOn(fileURI))
 	// A cursor event on the file explorer pseudo-URI must be dropped.
-	h.Handle(context.Background(), textapi.Event{
-		Type: textapi.EventTypeCursor,
-		URI:  skipURI,
-		From: term.Coordinates{Y: 40},
-	})
+	h.Handle(context.Background(), cursorAt(skipURI, 40))
 
 	for _, e := range h.doc.Entries {
 		assert.NotEqual(t, skipURI.String(), e.URI,
@@ -239,17 +253,40 @@ func TestHandleSkipsURIsUnderSkippedPrefix(t *testing.T) {
 		skip:         []workspaceapi.URI{prefix},
 	}
 
-	h.Handle(context.Background(), textapi.Event{Type: textapi.EventTypeOpen, URI: fileURI})
-	h.Handle(context.Background(), textapi.Event{
-		Type: textapi.EventTypeCursor,
-		URI:  popup,
-		From: term.Coordinates{Y: 40},
-	})
+	h.Handle(context.Background(), focusOn(fileURI))
+	h.Handle(context.Background(), cursorAt(popup, 40))
 
 	for _, e := range h.doc.Entries {
 		assert.NotEqual(t, popup.String(), e.URI,
 			"a resource under a skipped namespace must not enter cursor history")
 	}
+}
+
+func TestQuietRecordsNothing(t *testing.T) {
+	ws, err := workspaceapi.ParseURI("file:///workspace")
+	require.NoError(t, err)
+	a, err := workspaceapi.ParseURI("file:///workspace/a.go")
+	require.NoError(t, err)
+	b, err := workspaceapi.ParseURI("file:///workspace/b.go")
+	require.NoError(t, err)
+	h := &handler{
+		store:        storagestub.NewInMemoryService(),
+		workspaceURI: ws,
+		docID:        documentID(ws),
+		doc:          newHistoryDocument(ws),
+	}
+	history := &History{h: h}
+
+	h.Handle(context.Background(), focusOn(a))
+	history.Quiet(func() {
+		h.Handle(context.Background(), focusOn(b))
+	})
+	h.Handle(context.Background(), cursorAt(a, 1))
+
+	for _, e := range h.doc.Entries {
+		assert.NotEqual(t, b.String(), e.URI, "what Quiet opens is not a jump")
+	}
+	assert.False(t, h.suppress, "recording resumes after Quiet")
 }
 
 // heldStorage holds every update made to it while held is set, until
@@ -289,19 +326,14 @@ func TestHandlerPersistsBehindTheCaller(t *testing.T) {
 	require.NoError(t, err)
 	b, err := workspaceapi.ParseURI("file:///workspace/b.go")
 	require.NoError(t, err)
-	open := func(uri workspaceapi.URI) textapi.Event {
-		return textapi.Event{Type: textapi.EventTypeOpen, URI: uri}
-	}
 	tests := []struct {
 		name   string
 		events []textapi.Event
 	}{
-		{name: "a jump", events: []textapi.Event{open(a), open(b)}},
+		{name: "a jump", events: []textapi.Event{focusOn(a), focusOn(b)}},
 		{
-			name: "a jump amended by moving in the file it opened",
-			events: []textapi.Event{open(a), open(b), {
-				Type: textapi.EventTypeCursor, URI: b, From: term.Coordinates{Y: 30},
-			}},
+			name:   "a jump amended by moving in the file it focused",
+			events: []textapi.Event{focusOn(a), focusOn(b), cursorAt(b, 30)},
 		},
 	}
 	for _, tt := range tests {
@@ -361,6 +393,92 @@ func TestHandlerPersistsBehindTheCaller(t *testing.T) {
 			<-loaded
 			require.NoError(t, err)
 			assert.Equal(t, places(h.doc), places(reopened.doc))
+		})
+	}
+}
+
+func TestHandleRecordsFileLocations(t *testing.T) {
+	ws, err := workspaceapi.ParseURI("file:///workspace")
+	require.NoError(t, err)
+	a, err := workspaceapi.ParseURI("file:///workspace/a.go")
+	require.NoError(t, err)
+	b, err := workspaceapi.ParseURI("file:///workspace/b.go")
+	require.NoError(t, err)
+	pane, err := workspaceapi.ParseURI("memory:///diffview/pane/workspace?base=abc&head=worktree&pane=unified")
+	require.NoError(t, err)
+	terminal, err := workspaceapi.ParseURI("term:///1")
+	require.NoError(t, err)
+	paneFocus := textapi.Event{Type: textapi.EventTypeFocus, URI: pane}
+	paneUnfocus := textapi.Event{Type: textapi.EventTypeUnfocus, URI: pane}
+	tests := []struct {
+		name   string
+		events []textapi.Event
+		// pane is where the cursor of the pane is each time it is asked.
+		pane []text.FileLocation
+		want []string
+	}{
+		{
+			name:   "a jump between files",
+			events: []textapi.Event{focusOn(a), focusOn(b)},
+			want:   []string{"file:///workspace/a.go:0:0", "*file:///workspace/b.go:0:0"},
+		},
+		{
+			name:   "moving in the file it focused amends the jump",
+			events: []textapi.Event{focusOn(a), focusOn(b), cursorAt(b, 30)},
+			want:   []string{"file:///workspace/a.go:0:0", "*file:///workspace/b.go:30:0"},
+		},
+		{
+			name:   "a jump from a pane lands in the file",
+			events: []textapi.Event{paneFocus, paneUnfocus, focusOn(b)},
+			pane: []text.FileLocation{
+				{URI: a, Position: term.Coordinates{Y: 3}},
+				{URI: a, Position: term.Coordinates{X: 2, Y: 40}},
+			},
+			want: []string{"file:///workspace/a.go:40:2", "*file:///workspace/b.go:0:0"},
+		},
+		{
+			name:   "a line of a pane on no file records nothing",
+			events: []textapi.Event{focusOn(a), paneFocus, paneUnfocus},
+			pane:   []text.FileLocation{{Reason: "removed line"}, {Reason: "removed line"}},
+		},
+		{
+			name:   "an editor losing the focus records nothing",
+			events: []textapi.Event{focusOn(a), {Type: textapi.EventTypeUnfocus, URI: a, Resource: texttest.NewTestHandler()}},
+		},
+		{
+			name: "opening a tab out of sight records nothing",
+			events: []textapi.Event{
+				focusOn(a), {Type: textapi.EventTypeOpen, URI: b, Resource: texttest.NewTestHandler()},
+			},
+		},
+		{
+			name:   "a tab on no file records nothing",
+			events: []textapi.Event{focusOn(a), {Type: textapi.EventTypeFocus, URI: terminal}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			located := tt.pane
+			h := &handler{
+				store:        storagestub.NewInMemoryService(),
+				workspaceURI: ws,
+				docID:        documentID(ws),
+				doc:          newHistoryDocument(ws),
+				locate: func(uri workspaceapi.URI) (text.FileLocation, bool) {
+					if uri.String() != pane.String() {
+						return text.FileLocation{}, false
+					}
+					require.NotEmpty(t, located, "the pane is asked once more than expected")
+					loc := located[0]
+					located = located[1:]
+					return loc, true
+				},
+			}
+			for _, ev := range tt.events {
+				h.Handle(context.Background(), ev)
+			}
+			assert.Equal(t, tt.want, places(h.doc))
+			assert.Empty(t, located, "the pane is asked where its cursor is as it takes and loses the focus")
 		})
 	}
 }

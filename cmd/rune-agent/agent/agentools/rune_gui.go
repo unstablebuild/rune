@@ -77,7 +77,7 @@ const (
 // it turns off the animations that make a screenshot depend on when it is
 // taken, and logs what log shows, as Rune logs nothing by default.
 func runeGUIDefaults(logPath string) string {
-	return "animations:\n  intro: false\n  loading_workspace: false\n  open_workspace: false\n" +
+	return "animations:\n  intro: false\n  loading_diffview: false\n  loading_workspace: false\n  open_workspace: false\n" +
 		"log_level: info\nlog_path: " + strconv.Quote(logPath) + "\n"
 }
 

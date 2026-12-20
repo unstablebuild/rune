@@ -87,6 +87,7 @@ import (
 	"unstable.build/rune/internal/ide/ideauthorizer"
 	"unstable.build/rune/internal/ide/idecursor"
 	"unstable.build/rune/internal/ide/idedebug"
+	"unstable.build/rune/internal/ide/idediff"
 	"unstable.build/rune/internal/ide/idehistory"
 	"unstable.build/rune/internal/ide/idelsp"
 	"unstable.build/rune/internal/ide/idelsp/lspcmd"
@@ -106,6 +107,7 @@ import (
 	"unstable.build/rune/internal/ide/syntax/treesitter"
 	"unstable.build/rune/internal/ide/vctrl"
 	"unstable.build/rune/internal/ide/vctrl/gogit"
+	"unstable.build/rune/internal/ide/vctrl/hostcli"
 	"unstable.build/rune/internal/llm/llamacpp"
 	"unstable.build/rune/internal/llm/llamaserver"
 	"unstable.build/rune/internal/llm/llmrouter"
@@ -154,6 +156,13 @@ type workspaceManagerHandler struct {
 	// git remote URLs. Production leaves it nil (clone from the host in
 	// the id); tests point it at a local fixture git server.
 	gitRemoteURL func(pkgID string) string
+	// hostRunner, when non-nil, runs the command line tools of code
+	// hosts, such as gh, in place of the workspace's executor. Tests
+	// script it.
+	hostRunner hostcli.Runner
+	// reviews opens the reviews of what the workspaces haven't checked
+	// out.
+	reviews *reviewCheckouts
 	// localExecutor runs the llama-servers of local models on this
 	// machine. The IDE owns it, as the servers outlive every workspace:
 	// a workspace's executor is closed with the workspace.
@@ -416,13 +425,13 @@ func (h *workspaceManagerHandler) newEditor(
 ) (text.Editor, error) {
 	switch cfg.editorMode() {
 	case editorModeVim:
-		return h.newBuiltinModalEditor(cwd, cfg, svc, statusBars), nil
+		return h.newBuiltinModalEditor(cwd, cfg, svc, statusBars, h), nil
 	case editorModeHelix:
-		return h.newBuiltinHelixEditor(cwd, cfg, svc, statusBars), nil
+		return h.newBuiltinHelixEditor(cwd, cfg, svc, statusBars, h), nil
 	case editorModeStandard:
-		return h.newBuiltinStandardEditor(cwd, cfg, svc, statusBars), nil
+		return h.newBuiltinStandardEditor(cwd, cfg, svc, statusBars, h), nil
 	case editorModeEmacs:
-		return h.newBuiltinEmacsEditor(cwd, cfg, svc, statusBars), nil
+		return h.newBuiltinEmacsEditor(cwd, cfg, svc, statusBars, h), nil
 	case editorModeExo:
 		return h.newExoFallbackEditor(
 			reloader, cwd, ws, tm, terminal, cfg, svc, statusBars), nil
@@ -431,9 +440,27 @@ func (h *workspaceManagerHandler) newEditor(
 	}
 }
 
-func (h *workspaceManagerHandler) newBuiltinModalEditor(
+// newReviewEditor returns the built-in editor the user configured, the
+// fallback under exo, for the panes of reviews. It registers no commands
+// with the workspace, whose editor registers them for every file.
+func (h *workspaceManagerHandler) newReviewEditor(
 	cwd workspaceapi.URI, cfg ideConfig, svc vctrl.Service,
 	statusBars *text.StatusBarStyles,
+) text.Editor {
+	switch cfg.pkgEditorMode() {
+	case editorModeHelix:
+		return h.newBuiltinHelixEditor(cwd, cfg, svc, statusBars, nil)
+	case editorModeStandard:
+		return h.newBuiltinStandardEditor(cwd, cfg, svc, statusBars, nil)
+	case editorModeEmacs:
+		return h.newBuiltinEmacsEditor(cwd, cfg, svc, statusBars, nil)
+	}
+	return h.newBuiltinModalEditor(cwd, cfg, svc, statusBars, nil)
+}
+
+func (h *workspaceManagerHandler) newBuiltinModalEditor(
+	cwd workspaceapi.URI, cfg ideConfig, svc vctrl.Service,
+	statusBars *text.StatusBarStyles, registry text.WorkspaceCommandRegistry,
 ) text.Editor {
 	auxBarConfig := cfg.auxiliaryBarConfig(h, svc)
 	iconsBarConfig := cfg.iconsBarConfig(h)
@@ -459,7 +486,7 @@ func (h *workspaceManagerHandler) newBuiltinModalEditor(
 		vi.WithClipboard(h.clip),
 		vi.WithMacroRecorder(h.macro),
 		vi.WithMacroPlayer(h.macroPlayer),
-		vi.WithWorkspaceCommandRegistry(cwd, h),
+		vi.WithWorkspaceCommandRegistry(cwd, registry),
 		vi.WithAutoCenter(true),
 		vi.WithWindowManager(currentWorkspaceWindowManager{root: h}),
 		vi.WithNotifications(h.notifications.current()),
@@ -469,7 +496,7 @@ func (h *workspaceManagerHandler) newBuiltinModalEditor(
 
 func (h *workspaceManagerHandler) newBuiltinHelixEditor(
 	cwd workspaceapi.URI, cfg ideConfig, svc vctrl.Service,
-	statusBars *text.StatusBarStyles,
+	statusBars *text.StatusBarStyles, registry text.WorkspaceCommandRegistry,
 ) text.Editor {
 	auxBarConfig := cfg.auxiliaryBarConfig(h, svc)
 	iconsBarConfig := cfg.iconsBarConfig(h)
@@ -495,7 +522,7 @@ func (h *workspaceManagerHandler) newBuiltinHelixEditor(
 		helix.WithClipboard(h.clip),
 		helix.WithMacroRecorder(h.macro),
 		helix.WithMacroPlayer(h.macroPlayer),
-		helix.WithWorkspaceCommandRegistry(cwd, h),
+		helix.WithWorkspaceCommandRegistry(cwd, registry),
 		helix.WithAutoCenter(true),
 		// See newBuiltinModalEditor for why we route notifications.
 		helix.WithNotifications(h.notifications.current()),
@@ -504,7 +531,7 @@ func (h *workspaceManagerHandler) newBuiltinHelixEditor(
 
 func (h *workspaceManagerHandler) newBuiltinStandardEditor(
 	cwd workspaceapi.URI, cfg ideConfig, svc vctrl.Service,
-	statusBars *text.StatusBarStyles,
+	statusBars *text.StatusBarStyles, registry text.WorkspaceCommandRegistry,
 ) text.Editor {
 	auxBarConfig := cfg.auxiliaryBarConfig(h, svc)
 	iconsBarConfig := cfg.iconsBarConfig(h)
@@ -532,7 +559,7 @@ func (h *workspaceManagerHandler) newBuiltinStandardEditor(
 		standard.WithMacroRecorder(h.macro),
 		standard.WithMacroPlayer(h.macroPlayer),
 		standard.WithStatusBarConfig(cfg.statusBarEnabled(), statusBarConfig),
-		standard.WithWorkspaceCommandRegistry(cwd, h),
+		standard.WithWorkspaceCommandRegistry(cwd, registry),
 		standard.WithAutoCenter(true),
 		// See newBuiltinModalEditor for why we route notifications.
 		standard.WithNotifications(h.notifications.current()),
@@ -541,7 +568,7 @@ func (h *workspaceManagerHandler) newBuiltinStandardEditor(
 
 func (h *workspaceManagerHandler) newBuiltinEmacsEditor(
 	cwd workspaceapi.URI, cfg ideConfig, svc vctrl.Service,
-	statusBars *text.StatusBarStyles,
+	statusBars *text.StatusBarStyles, registry text.WorkspaceCommandRegistry,
 ) text.Editor {
 	auxBarConfig := cfg.auxiliaryBarConfig(h, svc)
 	iconsBarConfig := cfg.iconsBarConfig(h)
@@ -568,7 +595,7 @@ func (h *workspaceManagerHandler) newBuiltinEmacsEditor(
 		emacs.WithMacroRecorder(h.macro),
 		emacs.WithMacroPlayer(h.macroPlayer),
 		emacs.WithStatusBarConfig(cfg.statusBarEnabled(), statusBarConfig),
-		emacs.WithWorkspaceCommandRegistry(cwd, h),
+		emacs.WithWorkspaceCommandRegistry(cwd, registry),
 		emacs.WithAutoCenter(true),
 		// See newBuiltinModalEditor for why we route notifications.
 		emacs.WithNotifications(h.notifications.current()),
@@ -584,13 +611,13 @@ func (h *workspaceManagerHandler) newExoFallbackEditor(
 	var fallback text.Editor
 	switch cfg.exoFallback() {
 	case editorFallbackHelix:
-		fallback = h.newBuiltinHelixEditor(cwd, cfg, svc, statusBars)
+		fallback = h.newBuiltinHelixEditor(cwd, cfg, svc, statusBars, h)
 	case editorFallbackStandard:
-		fallback = h.newBuiltinStandardEditor(cwd, cfg, svc, statusBars)
+		fallback = h.newBuiltinStandardEditor(cwd, cfg, svc, statusBars, h)
 	case editorFallbackEmacs:
-		fallback = h.newBuiltinEmacsEditor(cwd, cfg, svc, statusBars)
+		fallback = h.newBuiltinEmacsEditor(cwd, cfg, svc, statusBars, h)
 	default:
-		fallback = h.newBuiltinModalEditor(cwd, cfg, svc, statusBars)
+		fallback = h.newBuiltinModalEditor(cwd, cfg, svc, statusBars, h)
 	}
 	return exofallback.New(
 		cfg.exoCommand(),
@@ -826,6 +853,7 @@ func (h *workspaceManagerHandler) init(
 	h.streamingOpen = streamingOpen
 	h.commandObserver = commandObserver
 	h.pending = make(map[string]*pendingWorkspace)
+	h.reviews = newReviewCheckouts(h)
 	h.closing = make(map[string]chan struct{})
 	h.extReadyWait = extensionReadyWait
 	h.extCommandWait = extensionCommandWait
@@ -922,6 +950,7 @@ func (h *workspaceManagerHandler) init(
 		return fmt.Errorf("new ex: %w", err)
 	}
 	h.empty.sponsorsURL = h.sponsorsURL
+	h.empty.loading.cfg = cfg.loadingDiffview()
 	h.empty.statusBars = homeStatusBars
 	tm.tm = h.empty.Browser()
 	if err = h.subscribeAllCommands(h.empty); err != nil {
@@ -929,6 +958,9 @@ func (h *workspaceManagerHandler) init(
 	}
 	if err = h.subscribeAllEvents(cfg, h.empty); err != nil {
 		return err
+	}
+	if err = h.reviews.subscribeEmpty(h.empty, cfg.diffview()); err != nil {
+		return fmt.Errorf("install diffview: %w", err)
 	}
 	h.empty.markHome()
 
@@ -1369,6 +1401,12 @@ func (h *workspaceManagerHandler) windowTitle() string {
 	if w == nil {
 		return ""
 	}
+	return h.workspaceTitle(w)
+}
+
+// workspaceTitle names w in a sentence or a title: the name
+// workspacerename gave it, or else the last element of its path.
+func (h *workspaceManagerHandler) workspaceTitle(w *workspaceHandler) string {
 	if w.tabname != "" {
 		return w.tabname
 	}
@@ -2568,6 +2606,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		return nil, fmt.Errorf("new ex: %w", err)
 	}
 	ex.sponsorsURL = h.sponsorsURL
+	ex.loading.cfg = cfg.loadingDiffview()
 	ex.statusBars = statusBars
 	if indexedSymbols {
 		if serr := ex.comp.SubscribeEvents(
@@ -2579,8 +2618,35 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 	}
 	apibrowser := newBrowserAdapter(ex.Browser())
 	fexURI, _ := workspaceapi.ParseURI(fileExplorerURI)
+	diffviewCfg := cfg.diffview()
+	diffviewExec := workspaceExecutorAdapter{e: ex.executor}
+	// The editors of reviews are their own, so that the workspace sees
+	// the panes as the files they show rather than as buffers.
+	reviewEditor := h.newReviewEditor(uri, cfg, vctrlService, statusBars)
+	ex.diffview, err = idediff.WithDiffview(
+		ex.Editor(), newDiffviewHost(ex, reviewEditor, diffviewCfg), uri, diffviewExec, ex.workspace,
+	)
+	if err != nil {
+		_ = symbolDBCloser.Close()
+		return nil, fmt.Errorf("install diffview: %w", err)
+	}
+	hostRun := h.reviews.lazyRunner(diffviewExec, uri.Path())
+	reviews := ex.diffview
+	providers := pullProviders(hostRun)
+	reviews.SetSinks(reviewSinks(providers, diffviewCfg.Remote,
+		func() { h.scheduleNextTick(reviews.RefreshCopy) }))
+	revs := vctrl.NewGitRevisions(uri, diffviewExec, ex.workspace)
+	targets := idediff.MultiSource{
+		Providers: providers, RemoteName: diffviewCfg.Remote,
+		RemoteURL: func(ctx context.Context, name string) (string, error) {
+			return revs.RemoteURL(ctx, uri, name)
+		},
+	}
+	reviews.SetCheckouts(targets,
+		h.reviews.forWorkspace(ex, reviews, uri, diffviewExec, ex.workspace, revs, targets, diffviewCfg))
 	cursorHistoryCloser, err := idecursor.WithHistory(
-		ex.Editor(), h.asyncStorage, apibrowser, apibrowser, ex.workspace,
+		ex.Editor(), h.asyncStorage, apibrowser,
+		apibrowser, ex.comp.TabLocation, ex.workspace,
 		wsParser, visibleManager, uri,
 		h.scheduleNextTick, fexURI, gitshowBaseURI(),
 	)
@@ -2588,6 +2654,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		_ = symbolDBCloser.Close()
 		return nil, fmt.Errorf("install cursor history: %w", err)
 	}
+	ex.cursorHistory = cursorHistoryCloser
 	tm.tm = ex.Browser()
 	searchIndexCloser := h.openSearchIndex(cfg, ex, uri, cwd, indexDelay())
 	regexIndex := h.openRegexIndex(cfg, ex, uri, cwd, indexDelay())
@@ -3083,6 +3150,9 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 		h.runReadyJob(ex, job)
 	}
 	pending.onReady = nil
+	if ex.diffview != nil && (uri.Scheme() == "file" || uri.Scheme() == "ssh") {
+		h.reviews.checkLeftover(ex, uri)
+	}
 
 	h.logNonFatalErrs(wh.Browser(), built.configErr, built.cfg.errors)
 
@@ -3385,6 +3455,10 @@ func (h *workspaceManagerHandler) buildExtensions(
 	res = extension.MergeResourceMap(res, extension.SearchResources(searcher))
 	res = extension.MergeResourceMap(res,
 		extension.PackagesResources(extensionPackages{pkgs: pkgs}))
+	if ex.diffview != nil {
+		res = extension.MergeResourceMap(res,
+			extension.DiffResources(diffviewReviews{d: ex.diffview, sched: ex.sched}))
+	}
 
 	// Register the top-level `models` REPL command. The llmconsole
 	// reads the local llama.cpp registry directly off the router.

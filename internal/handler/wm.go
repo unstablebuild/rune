@@ -971,6 +971,7 @@ func (wm *WindowManager) RestoreTileLayout(
 	wm.prevMouseScrollBarDrag = false
 	wm.prevMouseLeftChild = component.Window{}
 	wm.styled = component.Window{}
+	wm.pointerWin = component.Window{}
 	wm.resetWindowDrag()
 	ret := make(map[uint64]Window, len(components))
 	for id, win := range components {

@@ -147,6 +147,79 @@ func DiffString(diffs []diffmatchpatch.Diff) string {
 	return DiffBuffer(diffs).String()
 }
 
+// LineDiff returns the lines that changed from old to new as hunks
+// without context, as git diff -U0 reports them: a side a hunk has no
+// line of starts at the line it follows. A missing newline at the end of
+// either side is no change.
+func LineDiff(old, new []byte) FileDiff {
+	var ret FileDiff
+	var (
+		cur              *Hunk
+		oldStart         int
+		newStart         int
+		oldLine, newLine int
+		dels, adds       strings.Builder
+	)
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		cur.OrigStartLine, cur.NewStartLine = int32(oldStart), int32(newStart)
+		if cur.OrigLines > 0 {
+			cur.OrigStartLine++
+		}
+		if cur.NewLines > 0 {
+			cur.NewStartLine++
+		}
+		cur.Body = dels.String() + adds.String()
+		ret.Hunks = append(ret.Hunks, *cur)
+		cur = nil
+		dels.Reset()
+		adds.Reset()
+	}
+	open := func() {
+		if cur == nil {
+			cur, oldStart, newStart = &Hunk{}, oldLine, newLine
+		}
+	}
+	for _, df := range DiffWithTimeout(withNewline(old), withNewline(new), 10*time.Second) {
+		lines := strings.SplitAfter(df.Text, "\n")
+		if lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		switch df.Type {
+		case diffmatchpatch.DiffEqual:
+			flush()
+			oldLine += len(lines)
+			newLine += len(lines)
+		case diffmatchpatch.DiffDelete:
+			open()
+			for _, l := range lines {
+				dels.WriteString("-" + l)
+			}
+			cur.OrigLines += int32(len(lines))
+			oldLine += len(lines)
+		case diffmatchpatch.DiffInsert:
+			open()
+			for _, l := range lines {
+				adds.WriteString("+" + l)
+			}
+			cur.NewLines += int32(len(lines))
+			newLine += len(lines)
+		}
+	}
+	flush()
+	return ret
+}
+
+func withNewline(content []byte) string {
+	s := string(content)
+	if s != "" && !strings.HasSuffix(s, "\n") {
+		s += "\n"
+	}
+	return s
+}
+
 // DiffComponent converts the given changes into a string
 // component with background and foreground attributes set.
 func DiffComponent(diffs []diffmatchpatch.Diff) tui.Component {

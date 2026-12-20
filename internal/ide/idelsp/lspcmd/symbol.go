@@ -31,6 +31,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/locationpicker"
+	"unstable.build/rune/internal/text"
 )
 
 // matchPosition converts a resolved symbol's term coordinates into an LSP
@@ -134,7 +135,7 @@ func executeAtCursor(
 // no args, resolveCommandSymbol reports (true, nil) and the caller executes
 // its cursor-position path instead.
 func resolveCommandSymbol(
-	_ context.Context, cmd *textapi.Command,
+	ctx context.Context, cmd *textapi.Command,
 	rootURI workspaceapi.URI,
 	wm browserapi.WindowManager,
 	fs workspaceapi.FileSystem,
@@ -144,7 +145,12 @@ func resolveCommandSymbol(
 	onResolve func(m syntaxapi.Match, done func()),
 ) (proceed bool, err error) {
 	if len(cmd.Args) == 0 {
-		if cmd.Resource == nil {
+		// A command from a view of file lines, such as a diff, names
+		// the file under its cursor without an editor holding it.
+		if cmd.URI == (workspaceapi.URI{}) {
+			if err := text.LocationError(ctx); err != nil {
+				return false, err
+			}
 			return false, fmt.Errorf("no file open; pass a symbol name or open a file first")
 		}
 		return true, nil

@@ -72,6 +72,7 @@ import (
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp"
 	"unstable.build/rune/internal/ide/idedebug"
+	"unstable.build/rune/internal/ide/idediff"
 	"unstable.build/rune/internal/ide/idelsp"
 	"unstable.build/rune/internal/ide/idestatus"
 	"unstable.build/rune/internal/ide/keymeta"
@@ -2000,6 +2001,8 @@ const (
 	// animActiveWorkspaceTab configures the effect run over the
 	// workspace tabs that own such content tabs.
 	animActiveWorkspaceTab = "active_workspace_tab"
+	// animLoadingDiffview configures the card shown while a review loads.
+	animLoadingDiffview = "loading_diffview"
 	// defaultActiveTabShader is the effect run over active tabs when
 	// animations.<key>.shader is absent.
 	defaultActiveTabShader = "pulse"
@@ -2061,6 +2064,51 @@ func (c ideConfig) activeTabEffect(key string) handler.TabEffect {
 		FPS:     c.animationsActiveTabFPS(key),
 		Loop:    c.animationsLoop(key),
 		Params:  c.animationsActiveTabParams(key),
+	}
+}
+
+// defaultLoadingFrames is the ASCII animation next to what loads unless
+// the config sets another.
+var defaultLoadingFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+// loadingDiffview reads animations.loading_diffview, the animation shown
+// while a review loads: that of a working tab, played over a card with
+// an ASCII animation.
+func (c ideConfig) loadingDiffview() loadingCardConfig {
+	return loadingCardConfig{
+		enabled: c.animationsBool(animLoadingDiffview),
+		frames:  c.animationFrames(animLoadingDiffview, defaultLoadingFrames),
+		effect:  c.activeTabEffect(animLoadingDiffview),
+	}
+}
+
+// animationFrames returns the frames of the ASCII animation that
+// animations.<key>.frames sets, def unless it does: a string of
+// characters, a frame each, or a list of frames, of a line or more each.
+func (c ideConfig) animationFrames(key string, def []string) []string {
+	d, ok := c.animationsDict(key)
+	if !ok {
+		return def
+	}
+	switch v := d["frames"].(type) {
+	case nil:
+		return def
+	case string:
+		return strings.Split(v, "")
+	case []any:
+		frames := make([]string, 0, len(v))
+		for _, f := range v {
+			s, ok := f.(string)
+			if !ok {
+				c.errors["animations."+key+".frames"] = fmt.Errorf("expected a list of strings, got %T in it", f)
+				return def
+			}
+			frames = append(frames, s)
+		}
+		return frames
+	default:
+		c.errors["animations."+key+".frames"] = fmt.Errorf("expected a string or a list of strings, got %T", v)
+		return def
 	}
 }
 
@@ -2620,6 +2668,7 @@ func (c ideConfig) hudStyle() hudStyle {
 		commandPromptFrame:     frame,
 		commandPromptSeparator: separator,
 		commandPromptShader:    c.commandPromptShaderCfg(),
+		loadingDiffview:        c.loadingDiffview(),
 		commandOverlay:         c.commandOverlayConfig(),
 		statusBar:              c.statusBarStyle(),
 		bellSound:              c.terminalBellSound(),
@@ -4698,6 +4747,14 @@ func (c ideConfig) fileExplorerHintAttr() term.Attributes {
 	return attrs
 }
 
+// diffview returns the configuration of the diffview command, as
+// idediff.ParseConfig reads it, and reports its invalid settings.
+func (c ideConfig) diffview() idediff.Config {
+	ret, errs := idediff.ParseConfig(config.MapConfig(c.cfg))
+	maps.Copy(c.errors, errs)
+	return ret
+}
+
 // eofHatch returns the stripes editors draw over the rows past the end of
 // a file, from editor.eof_hatch: color takes named or hex colors, and
 // period is the distance between stripes in line heights. A setting left
@@ -6018,7 +6075,7 @@ func (c ideConfig) shaderFiles() []shaderFile {
 		}
 	}
 	for _, key := range []string{
-		animActiveContentTab, animActiveWorkspaceTab, "loading_workspace",
+		animActiveContentTab, animActiveWorkspaceTab, animLoadingDiffview, "loading_workspace",
 		"open_workspace", "command_prompt", "cursor",
 	} {
 		d, ok := c.animationsDict(key)

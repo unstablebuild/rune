@@ -147,13 +147,116 @@ func (s exSnapshotter) Programs() []idehistory.Program {
 	return s.status.Programs(s.wh.uri)
 }
 
+// Layout leaves out the windows nothing comes back into, which a
+// restart would show empty. ok is false when that leaves none.
 func (s exSnapshotter) Layout() (tcomponent.TileLayout, bool) {
 	layout := s.ex.comp.Browser().TileLayout()
-	return layout, true
+	if s.ex.diffview != nil {
+		// a review can't be restored, so the layout it replaced is saved
+		if saved, ok := s.ex.diffview.SavedLayout(); ok {
+			layout = tileLayout(saved.Tiles)
+		}
+	}
+	return withWindows(layout, s.restoredWindows())
+}
+
+// restoredWindows are the windows that come back as they are: the ones
+// the session restores something into, those FileWindowIDs, Terminals,
+// Tasks and ExtensionTabs report, and the ones that show nothing. It
+// reads the terminals' windows without snapshotting them, as Layout is
+// read on every editor event.
+func (s exSnapshotter) restoredWindows() map[uint64]bool {
+	ret := make(map[uint64]bool)
+	b := s.ex.comp.Browser()
+	b.IterateWindows(func(win browser.Window) {
+		if b.ShowsWallpaper(win) {
+			ret[win.WindowID()] = true
+		}
+	})
+	for _, id := range s.FileWindowIDs() {
+		ret[id] = true
+	}
+	for _, task := range s.Tasks() {
+		if task.WindowID != 0 {
+			ret[task.WindowID] = true
+		}
+	}
+	tabs, terminals := openTerminalSessionWindowsForState(s.ex)
+	for _, win := range tabs {
+		ret[win.windowID] = true
+	}
+	for _, win := range terminals {
+		ret[win.window.windowID] = true
+	}
+	for _, tab := range s.ExtensionTabs() {
+		if tab.WindowID != 0 {
+			ret[tab.WindowID] = true
+		}
+	}
+	return ret
+}
+
+// tileLayout returns the tiles of n as the browser restores them.
+func tileLayout(n browser.LayoutNode) tcomponent.TileLayout {
+	if len(n.Children) == 0 {
+		if n.Window.Window == nil {
+			return tcomponent.TileLayout{}
+		}
+		return tcomponent.TileLayout{WindowID: n.Window.Window.WindowID()}
+	}
+	ret := tcomponent.TileLayout{Split: tcomponent.SplitOrientationVertical}
+	if n.Split == browserapi.OrientationBottom {
+		ret.Split = tcomponent.SplitOrientationHorizontal
+	}
+	for _, c := range n.Children {
+		ret.Children = append(ret.Children, tileLayout(c))
+	}
+	return ret
+}
+
+// withWindows keeps the leaves of l whose window is in keep, merging a
+// split left with one child into that child. ok is false when it keeps
+// no leaf.
+func withWindows(l tcomponent.TileLayout, keep map[uint64]bool) (tcomponent.TileLayout, bool) {
+	if len(l.Children) == 0 {
+		if !keep[l.WindowID] {
+			return tcomponent.TileLayout{}, false
+		}
+		return l, true
+	}
+	children := make([]tcomponent.TileLayout, 0, len(l.Children))
+	for _, c := range l.Children {
+		if c, ok := withWindows(c, keep); ok {
+			children = append(children, c)
+		}
+	}
+	switch len(children) {
+	case 0:
+		return tcomponent.TileLayout{}, false
+	case 1:
+		children[0].Floating = l.Floating
+		return children[0], true
+	}
+	l.Children = children
+	return l, true
 }
 
 func (s exSnapshotter) FileWindowIDs() map[string]uint64 {
 	ret := make(map[string]uint64)
+	if s.ex.diffview != nil {
+		if saved, ok := s.ex.diffview.SavedLayout(); ok {
+			for _, wl := range saved.Tiles.Leaves() {
+				tab, ok := wl.Content.(*browser.Tab)
+				if !ok {
+					continue
+				}
+				if _, ok := tab.Closer().(workspace.FlusherCloser); ok {
+					ret[tab.URI().String()] = wl.Window.WindowID()
+				}
+			}
+			return ret
+		}
+	}
 	s.ex.comp.Browser().IterateWindows(func(win browser.Window) {
 		content, err := win.Content()
 		if err != nil {

@@ -116,6 +116,9 @@ type Component struct {
 	// is the only way to change a member's width: the union appends
 	// members and never resizes or removes them.
 	bars []barEntry
+	// closeSubs hear of the windows that close, in the order they
+	// subscribed.
+	closeSubs []*windowCloseSub
 }
 
 type barEntry struct {
@@ -1479,6 +1482,125 @@ func (c *Component) SetWindowDefaultWidth(win Window, width int) bool {
 	return c.wm.SetDefaultWidth(bwin.win, width)
 }
 
+// SetWindowContentHeight fixes the height of win so that its content gets rows rows,
+// past the frame and the frame's padding the theme gives win, and returns false if
+// win is closed or the height cannot be set. A rows of 0 resets win to its share of
+// the height.
+func (c *Component) SetWindowContentHeight(win Window, rows int) bool {
+	bwin := win.(*browserWindow)
+	if bwin.parent == nil {
+		return false
+	}
+	height := rows
+	if rows > 0 {
+		above, below := c.WindowFrameRows(win)
+		height += above + below
+	}
+	return c.wm.SetHeight(bwin.win, height)
+}
+
+// WindowFrameRows returns the rows the frame of win takes above and below its
+// content, the padding the theme gives the frame included, or zero when win has
+// no frame or is closed.
+func (c *Component) WindowFrameRows(win Window) (above, below int) {
+	bwin := win.(*browserWindow)
+	if bwin.parent == nil {
+		return 0, 0
+	}
+	f, ok := bwin.win.Frame()
+	if !ok {
+		return 0, 0
+	}
+	pad := f.EffectivePadding()
+	return 1 + pad.Top, 1 + pad.Bottom
+}
+
+// Reopener is the content of a window that is no tab but that Show
+// reopens from a URI, as the file explorer reopens from the directory
+// it shows.
+type Reopener interface {
+	ReopenURI() workspaceapi.URI
+}
+
+// Layout returns what c shows.
+// The Window of every WindowLayout is a Window of c, and the Content of
+// one that shows a tab is the *Tab.
+func (c *Component) Layout() Layout {
+	ret := Layout{}
+	ret.Width, ret.Height = c.WindowManagerSize()
+	windows := make(map[uint64]WindowLayout)
+	c.wm.Iterate(func(w thandler.Window) {
+		bw, ok := c.findWindow(w.ID())
+		if !ok {
+			return
+		}
+		wl := c.windowLayout(bw)
+		if w.IsFloating() {
+			ret.Floating = append(ret.Floating, wl)
+			return
+		}
+		windows[w.ID()] = wl
+	})
+	if f := c.wm.Focus(); f != (thandler.Window{}) {
+		ret.Focus = f.ID()
+	}
+	ret.Tiles = layoutNode(c.wm.TileLayout(), windows)
+	return ret
+}
+
+func (c *Component) windowLayout(bw *browserWindow) WindowLayout {
+	ret := WindowLayout{
+		Window:   bw,
+		Position: bw.Position(),
+		Width:    bw.Width(),
+		Height:   bw.Height(),
+	}
+	ret.FrameTop, ret.FrameBottom = c.WindowFrameRows(bw)
+	content, err := bw.Content()
+	if err != nil {
+		return ret
+	}
+	switch h := content.(type) {
+	case *Tab:
+		ret.Content, ret.URI = h, h.URI()
+	case Reopener:
+		ret.URI = h.ReopenURI()
+	}
+	return ret
+}
+
+func layoutNode(l tcomponent.TileLayout, windows map[uint64]WindowLayout) LayoutNode {
+	if len(l.Children) == 0 {
+		return LayoutNode{Window: windows[l.WindowID]}
+	}
+	ret := LayoutNode{Split: browserapi.OrientationRight}
+	if l.Split == tcomponent.SplitOrientationHorizontal {
+		ret.Split = browserapi.OrientationBottom
+	}
+	for _, child := range l.Children {
+		ret.Children = append(ret.Children, layoutNode(child, windows))
+	}
+	return ret
+}
+
+// SetWindowSize sets the outer size of tiled win, frame included, and
+// makes the width the one win resets to; 0 leaves a dimension as it
+// is. It returns false when win is closed, floating or of another
+// Component, or a size cannot be set.
+func (c *Component) SetWindowSize(win Window, width, height int) bool {
+	if !c.Owns(win) || win.IsFloating() {
+		return false
+	}
+	ok := true
+	if width > 0 {
+		ok = c.SetWindowDefaultWidth(win, width)
+	}
+	if height > 0 {
+		ok = c.wm.SetHeight(win.(*browserWindow).win, height) && ok
+	}
+	return ok
+}
+
 // SetFocus sets the underlying WindowManager's focus to win.
 func (c *Component) SetFocus(win Window) Window {
 	bwin := win.(*browserWindow)
@@ -1754,6 +1876,12 @@ func (f *maxWidthFloating) Dimensions() (width, height int) {
 // WindowManagerConfig.FrameGraphicsImages or Interrupter.
 func (c *Component) ButtonImages() *component.ButtonImages {
 	return c.config.PromptConfig.Images.ButtonImages(c.wm.FrameGraphics())
+}
+
+// PromptStyle returns how the prompts this Component opens look, for
+// buttons drawn elsewhere to match them as ButtonImages does.
+func (c *Component) PromptStyle() PromptConfig {
+	return c.config.PromptConfig
 }
 
 // Subscribe subscribes sub to window focus events.
@@ -2368,6 +2496,12 @@ func isWallpaper(h browserapi.Handler) bool {
 	return ok && bc.wallpaper
 }
 
+// ShowsWallpaper reports whether win shows nothing but the wallpaper.
+func (c *Component) ShowsWallpaper(win Window) bool {
+	bw, ok := c.findWindow(win.WindowID())
+	return ok && bw.parent != nil && isWallpaper(bw.win.Content().(browserapi.Handler))
+}
+
 func (c *Component) newBrowserContent(content browserapi.Handler) browserapi.Handler {
 	bc := browserContent{c: c, Handler: content}
 	_, fok := content.(component.Floating)
@@ -2579,9 +2713,29 @@ func (s *wmSubscriber) OnWindowClose(win thandler.Window) {
 	if !ok {
 		return
 	}
+	if content, err := bw.Content(); err == nil {
+		for _, sub := range slices.Clone(c.closeSubs) {
+			sub.fn(content)
+		}
+	}
 	delete(c.windows, win.ID())
 	// Holders of the closed window must not be able to fill or close it.
 	bw.parent = nil
+}
+
+type windowCloseSub struct{ fn func(browserapi.Handler) }
+
+// SubscribeWindowClose has fn called with what each window showed, as
+// Window.Content returns it, once the window leaves the layout, whoever
+// closed it, until cancel is called. A window that shows something else
+// instead does not close. fn runs as the window closes, and must leave
+// the layout alone.
+func (c *Component) SubscribeWindowClose(fn func(content browserapi.Handler)) (cancel func()) {
+	sub := &windowCloseSub{fn: fn}
+	c.closeSubs = append(c.closeSubs, sub)
+	return func() {
+		c.closeSubs = slices.DeleteFunc(c.closeSubs, func(s *windowCloseSub) bool { return s == sub })
+	}
 }
 
 // OnBarClose routes window-bar close icon clicks through closeWindow so

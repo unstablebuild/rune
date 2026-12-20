@@ -322,6 +322,8 @@ func PermissionActionText(permission extensionapi.Permission) string {
 		return "search the workspace's files"
 	case extensionapi.PermissionACP:
 		return "run your configured agents, which can run commands"
+	case extensionapi.PermissionDiff:
+		return "read your code reviews and receive the ones you send it"
 	default:
 		return fmt.Sprintf("access permission %s", permission)
 	}

@@ -847,8 +847,12 @@ func TestWindowManagerRestoreTileLayout(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testWindowManagerConfig()
 			cfg.Frame = tt.frame
-			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'O'}, cfg)
+			wm, first := NewWindowManager(&component.TestComponent{Ch: 'O'}, cfg)
 			wm.Resize(20, 8)
+			second, ok := wm.SplitVertical(first, &component.TestComponent{Ch: 'P'})
+			require.True(t, ok)
+			third, ok := wm.SplitHorizontal(second, &component.TestComponent{Ch: 'Q'})
+			require.True(t, ok)
 			for i := 0; i < tt.wantFloats; i++ {
 				wm.FloatingWindow(component.StaticFloating(&component.TestComponent{Ch: 'F'}, 4, 4),
 					FloatingConfig{Alignment: component.AlignmentCentered})
@@ -871,6 +875,9 @@ func TestWindowManagerRestoreTileLayout(t *testing.T) {
 				}
 			}
 			assertWindowManagerLayoutShape(t, tt.layout, wm.TileLayout(), restored)
+			for _, discarded := range []Window{first, second, third} {
+				assert.True(t, discarded.Closed(), "a discarded tile reports closed")
+			}
 			if tt.assertExtra != nil {
 				tt.assertExtra(t, wm, restored)
 			}

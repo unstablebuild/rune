@@ -386,3 +386,46 @@ func TestDiffBuffer(t *testing.T) {
 		})
 	}
 }
+
+func TestLineDiff(t *testing.T) {
+	tests := []struct {
+		name     string
+		old, new string
+		want     []Hunk
+	}{
+		{name: "no change", old: "a\nb\n", new: "a\nb\n"},
+		{name: "no newline at the end is no change", old: "a\nb", new: "a\nb\n"},
+		{
+			name: "a line replaced", old: "x\nold\ny\n", new: "x\nnew\ny\n",
+			want: []Hunk{{OrigStartLine: 2, OrigLines: 1, NewStartLine: 2, NewLines: 1, Body: "-old\n+new\n"}},
+		},
+		{
+			name: "lines inserted at the top", old: "a\n", new: "y\nz\na\n",
+			want: []Hunk{{OrigStartLine: 0, OrigLines: 0, NewStartLine: 1, NewLines: 2, Body: "+y\n+z\n"}},
+		},
+		{
+			name: "a line deleted at the end", old: "a\nb\n", new: "a\n",
+			want: []Hunk{{OrigStartLine: 2, OrigLines: 1, NewStartLine: 1, NewLines: 0, Body: "-b\n"}},
+		},
+		{
+			name: "a new file", old: "", new: "a\nb\n",
+			want: []Hunk{{OrigStartLine: 0, OrigLines: 0, NewStartLine: 1, NewLines: 2, Body: "+a\n+b\n"}},
+		},
+		{
+			name: "a deleted file", old: "a\n", new: "",
+			want: []Hunk{{OrigStartLine: 1, OrigLines: 1, NewStartLine: 0, NewLines: 0, Body: "-a\n"}},
+		},
+		{
+			name: "two changes", old: "a\nb\nc\nd\ne\n", new: "A\nb\nc\nd\nE\nf\n",
+			want: []Hunk{
+				{OrigStartLine: 1, OrigLines: 1, NewStartLine: 1, NewLines: 1, Body: "-a\n+A\n"},
+				{OrigStartLine: 5, OrigLines: 1, NewStartLine: 5, NewLines: 2, Body: "-e\n+E\n+f\n"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, LineDiff([]byte(tt.old), []byte(tt.new)).Hunks)
+		})
+	}
+}

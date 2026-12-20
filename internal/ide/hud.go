@@ -46,6 +46,8 @@ type hudStyle struct {
 	// commandPromptShader plays over the command prompts opened from
 	// then on.
 	commandPromptShader commandPromptShaderConfig
+	// loadingDiffview plays while the reviews load from then on.
+	loadingDiffview loadingCardConfig
 	// commandOverlay colours the command prompts opened from then on,
 	// and whether they show the manual and progress hints.
 	commandOverlay text.CommandOverlayConfig

@@ -171,11 +171,10 @@ func (h *aiEditorHandler) attachmentContentParts(
 	for _, a := range attachments {
 		meta := attachmentPartMeta{ID: a.id, Name: a.Label}
 		if a.ID != "" {
-			// Virtual attachments (e.g. the /chatreviewchanges comments)
-			// carry inline content directly and are never replayed as a
-			// chip from persisted content, so they skip the v1 envelope.
-			parts = append(parts, textPart(fmt.Sprintf("%s\n%s",
-				reviewAttachmentHeading(a.ID), a.Content)))
+			// Virtual attachments (the code review the user sent) carry
+			// inline content directly and are never replayed as a chip
+			// from persisted content, so they skip the v1 envelope.
+			parts = append(parts, textPart(fmt.Sprintf("%s\n%s", reviewHeading, a.Content)))
 			continue
 		}
 		if a.Kind == dialoguetui.AttachmentSymbol {

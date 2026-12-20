@@ -463,6 +463,46 @@ func TestClientServerIntegrationSetTabStatus(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid id")
 }
 
+func TestClientServerIntegrationFloatingIsDrawnToOpen(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mock := browsertest.NewMockBrowser(ctrl)
+	server, client, cleanup := newClientServerIntegrationWith(t, mock, thandlerrpc.GraphicsConfig{})
+	defer cleanup()
+
+	installed := make(chan browser.Floating, 1)
+	mock.EXPECT().Floating(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(h browser.Floating, _ browserapi.FloatingConfig) (browser.Window, error) {
+			installed <- h
+			return browsertest.NopWindow(), nil
+		})
+	// Nothing else draws the browser: it draws what it shows when it is
+	// interrupted, as the UI does.
+	mock.EXPECT().PublishEvent(gomock.Any()).DoAndReturn(func(ev term.Event) error {
+		if ev.Type == term.EventInterrupt {
+			go debug.CapturePanicReport(func() {
+				h := <-installed
+				server.browser.Lock()
+				defer server.browser.Unlock()
+				h.Resize(4, 2)
+				h.Draw(term.NewStringWriter(4, 2))
+			})
+		}
+		return nil
+	}).AnyTimes()
+
+	done := make(chan error, 1)
+	go debug.CapturePanicReport(func() {
+		_, err := client.Floating(floatingRaster{handlerrpctest.NewRasterHandler()}, browserapi.FloatingConfig{})
+		done <- err
+	})
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the floating window did not open")
+	}
+}
+
 func TestClientServerIntegrationImages(t *testing.T) {
 	tabURI, err := workspaceapi.ParseURI("rune-agent://browser/1")
 	require.NoError(t, err)

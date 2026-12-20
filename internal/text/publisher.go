@@ -44,6 +44,32 @@ func (p *cursorPublisher) SelectionBounds() (from, to term.Coordinates, ok bool)
 	return p.cursor.SelectionBounds()
 }
 
+// RegionBounds returns the active region of an editor whose region is
+// apart from its selection, as that of Emacs is. ok is false for others.
+func (p *cursorPublisher) RegionBounds() (from, to term.Coordinates, ok bool) {
+	r, ok := p.Handler.(interface {
+		RegionBounds() (from, to term.Coordinates, ok bool)
+	})
+	if !ok {
+		return from, to, false
+	}
+	return r.RegionBounds()
+}
+
+// DeactivateRegion deactivates the region RegionBounds returns, if any.
+func (p *cursorPublisher) DeactivateRegion() {
+	if r, ok := p.Handler.(interface{ DeactivateRegion() }); ok {
+		r.DeactivateRegion()
+	}
+}
+
+// IsInsertMode reports whether the editor is in a mode of a modal editor
+// where keystrokes are text. Editors without modes are never in one.
+func (p *cursorPublisher) IsInsertMode() bool {
+	m, ok := p.Handler.(interface{ IsInsertMode() bool })
+	return ok && m.IsInsertMode()
+}
+
 // NewPublisher allocates storage for a new Publisher and initializes it.
 func NewPublisher() *Publisher {
 	ret := new(Publisher)

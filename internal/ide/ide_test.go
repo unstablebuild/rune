@@ -84,6 +84,23 @@ import (
 	"unstable.build/rune/internal/workspace"
 )
 
+// TestMain keeps the git configuration of the machine out of the git
+// that workspaces run, which takes the environment of the process, and
+// gives the commits it makes an author, so that tests can run in
+// parallel without t.Setenv.
+func TestMain(m *testing.M) {
+	for k, v := range map[string]string{
+		"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+		"GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@test.com",
+		"GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@test.com",
+	} {
+		if err := os.Setenv(k, v); err != nil {
+			panic(err)
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func TestIDEInitializationIntegration(t *testing.T) {
 	t.Run("does not panic with sample config", func(t *testing.T) {
 		configFile, _ := makeTestFiles(t)

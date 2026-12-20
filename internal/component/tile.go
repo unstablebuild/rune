@@ -142,6 +142,12 @@ func (t *TileTree) RestoreLayout(
 	content func(windowID uint64) tui.Component,
 ) map[uint64]*TileNode {
 	ret := make(map[uint64]*TileNode)
+	// Handles to the discarded tiles outlive the restore, and the top-level
+	// ones point at the root, which is reused in place. Detach them so they
+	// report Closed instead of looking attached to a tree without them.
+	for _, child := range t.root.children {
+		child.C.detach()
+	}
 	t.root = TileNode{tree: t, childSplit: splitDirFromLayout(layout.Split)}
 	if len(layout.Children) == 0 {
 		child := t.restoreLayoutNode(layout, &t.root, content, ret)
@@ -155,6 +161,15 @@ func (t *TileTree) RestoreLayout(
 		t.root.children = append(t.root.children, &component.Virtual[*TileNode]{C: child})
 	}
 	return ret
+}
+
+func (t *TileNode) detach() {
+	for _, child := range t.children {
+		child.C.detach()
+	}
+	t.parent = nil
+	t.tree = nil
+	t.children = nil
 }
 
 func (t *TileTree) restoreLayoutNode(

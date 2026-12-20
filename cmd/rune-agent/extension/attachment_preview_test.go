@@ -658,6 +658,20 @@ func TestAttachmentContentPartsV1Failures(t *testing.T) {
 	assert.NotEmpty(t, meta.Error)
 }
 
+func TestAttachmentContentPartsOfAReview(t *testing.T) {
+	h := &aiEditorHandler{fs: testLocalFS{root: t.TempDir()}, n: stubNotifications{}}
+	review := dialoguetui.Attachment{
+		ID: reviewAttachmentID, Name: reviewAttachmentName, Icon: reviewAttachmentIcon,
+		Content: "## main → working tree\n\n### a.go\n\nSplit it.\n",
+	}
+	parts := h.attachmentContentParts(context.Background(),
+		[]finalizedAttachment{{id: "attachment-1", Attachment: review}})
+	assert.Equal(t, []llmapi.ContentPart{{
+		Type: llmapi.ContentPartTypeText,
+		Text: "Code review from the user:\n## main → working tree\n\n### a.go\n\nSplit it.\n",
+	}}, parts)
+}
+
 func TestParseAttachmentPart(t *testing.T) {
 	tests := []struct {
 		name   string

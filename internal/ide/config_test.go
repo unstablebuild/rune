@@ -56,9 +56,11 @@ import (
 	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
+	"unstable.build/rune/internal/handler/diffview"
 	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/ide/ideacp"
 	"unstable.build/rune/internal/ide/idedebug"
+	"unstable.build/rune/internal/ide/idediff"
 	"unstable.build/rune/internal/ide/idelsp"
 	"unstable.build/rune/internal/ide/idestatus"
 	"unstable.build/rune/internal/ide/plugin"
@@ -5532,6 +5534,140 @@ func TestFileExplorerEditKeyInvalid(t *testing.T) {
 	}
 }
 
+func TestDiffviewConfig(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		src        string
+		want       func(*idediff.Config)
+		wantErrors []string
+	}{
+		{name: "defaults without a block", src: `config = {}`},
+		{
+			name: "settings",
+			src: `config = {"diffview": {
+    "tree_width": 40, "view": "split", "context_lines": 0, "backgrounds": False,
+    "line_numbers": False, "word_wrap": True, "indicator": "signs",
+    "collapse_threshold": 10, "max_file_bytes": 100, "max_highlight_bytes": 0,
+    "remote": "upstream", "auto_refresh": False, "host_link": "open", "clone_dir": "~/src",
+    "add_attr": {"bg": "green"}, "header_attr": {"fg": "red", "flags": "underline"},
+    "comment_attr": {"bg": "navy"}, "comment_border_attr": {"fg": "aqua"},
+    "comment_header_attr": {"fg": "aqua", "flags": "bold"}, "comment_outdated_attr": {"fg": "gray"},
+    "comment_badge_attr": {"fg": "aqua"},
+}}`,
+			want: func(c *idediff.Config) {
+				c.TreeWidth = 40
+				c.Options.View = diffview.ViewSplit
+				c.Options.ContextLines = 0
+				c.Options.Backgrounds = false
+				c.Options.LineNumbers = false
+				c.Options.WordWrap = true
+				c.Options.Indicator = diffview.IndicatorSigns
+				c.CollapseThreshold = 10
+				c.MaxFileBytes = 100
+				c.MaxHighlightBytes = 0
+				c.Remote = "upstream"
+				c.CloneDir = "~/src"
+				c.AutoRefresh = false
+				c.HostLink = idediff.HostLinkOpen
+				c.Styles.AddLine = term.Attributes{Bg: term.ColorGreen}
+				c.Styles.Header = term.Attributes{Fg: term.ColorRed, Attrs: term.AttrUnderline}
+				c.Styles.Comment = term.Attributes{Bg: term.ColorNavy}
+				c.Styles.CommentBorder = term.Attributes{Fg: term.ColorAqua}
+				c.Styles.CommentHeader = term.Attributes{Fg: term.ColorAqua, Attrs: term.AttrBold}
+				c.Styles.CommentOutdated = term.Attributes{Fg: term.ColorGray}
+				c.Styles.CommentBadge = term.Attributes{Fg: term.ColorAqua}
+			},
+		},
+		{
+			name: "key bindings replace the defaults",
+			src:  `config = {"diffview": {"key_bindings": {"n": "next hunk", "<c-q>": "close", "gh": "host", "x": ""}}}`,
+			want: func(c *idediff.Config) {
+				c.KeyBindings = []idediff.KeyBinding{
+					{Keys: []term.KeyComb{{Ch: 'q', Mod: term.ModCtrl}}, Subcommand: "close"},
+					{Keys: []term.KeyComb{{Ch: 'g'}, {Ch: 'h'}}, Subcommand: "host"},
+					{Keys: []term.KeyComb{{Ch: 'n'}}, Subcommand: "next hunk"},
+				}
+			},
+		},
+		{
+			name: "invalid settings keep their defaults",
+			src: `config = {"diffview": {
+    "tree_width": 0, "view": "sideways", "context_lines": -1, "indicator": 3,
+    "word_wrap": "yes", "gap_attr": "blue", "host_link": "browser", "comment_attr": 1,
+    "clone_dir": 2,
+}}`,
+			wantErrors: []string{
+				"diffview.tree_width", "diffview.view", "diffview.context_lines",
+				"diffview.indicator", "diffview.word_wrap", "diffview.gap_attr", "diffview.host_link",
+				"diffview.comment_attr", "diffview.clone_dir",
+			},
+		},
+		{
+			name: "invalid key bindings are dropped",
+			src:  `config = {"diffview": {"key_bindings": {"n": "next hunk", "m": "launch", "a b": "close", "z": 1}}}`,
+			want: func(c *idediff.Config) {
+				c.KeyBindings = []idediff.KeyBinding{{Keys: []term.KeyComb{{Ch: 'n'}}, Subcommand: "next hunk"}}
+			},
+			wantErrors: []string{
+				"diffview.key_bindings.m", "diffview.key_bindings.a b", "diffview.key_bindings.z",
+			},
+		},
+		{
+			name:       "a block that is not a dict",
+			src:        `config = {"diffview": "split"}`,
+			wantErrors: []string{"diffview"},
+		},
+		{
+			name: "an editor without modes",
+			src:  `config = {"editor": {"mode": "emacs"}}`,
+			want: func(c *idediff.Config) { c.Modal = false },
+		},
+		{
+			name: "helix, an editor with modes",
+			src:  `config = {"editor": {"mode": "helix"}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c := newAnimConfig(t, tt.src)
+			want := idediff.DefaultConfig()
+			want.Icons = diffview.Icons{
+				Extensions:    c.icons().Extensions,
+				Directory:     c.icons().Directory,
+				OpenDirectory: c.icons().OpenDirectory,
+				Default:       c.icons().Default,
+			}
+			want.TabIcon = '\uf4d2'
+			want.Options.TabWidth = c.editorTabspaces()
+			want.Hatch = c.eofHatch()
+			want.Modal = true
+			if tt.want != nil {
+				tt.want(&want)
+			}
+			assert.Equal(t, want, c.diffview())
+			var keys []string
+			for k := range c.errors {
+				keys = append(keys, k)
+			}
+			assert.ElementsMatch(t, tt.wantErrors, keys)
+		})
+	}
+}
+
+func TestRuneStarDiffviewIsTheDefault(t *testing.T) {
+	raw, err := decodeDefaultConfig(DefaultConfig{src: string(readRuneStar(t)), modal: true})
+	require.NoError(t, err)
+	shipped := ideConfig{cfg: raw, errors: map[string]error{}}
+	bare := ideConfig{cfg: map[string]any{
+		"editor": raw["editor"], "browser": raw["browser"], "gui": raw["gui"],
+	}, errors: map[string]error{}}
+	assert.Equal(t, bare.diffview(), shipped.diffview(),
+		"rune.star spells out the defaults of diffview")
+	assert.Empty(t, shipped.errors)
+}
+
 func TestMetaOpenURLConfig(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -6475,6 +6611,7 @@ func TestConfigShaderFiles(t *testing.T) {
 			name:      "the other animations",
 			workspace: map[string]any{},
 			animations: map[string]any{
+				"loading_diffview":  map[string]any{"shader": "/etc/diffview.kage"},
 				"loading_workspace": map[string]any{"shader": "/etc/loading.kage"},
 				"open_workspace":    map[string]any{"shader": "burn"},
 				"command_prompt":    map[string]any{"shader": "/etc/prompt.kage"},
@@ -6484,6 +6621,7 @@ func TestConfigShaderFiles(t *testing.T) {
 				}},
 			},
 			want: []shaderFile{
+				{key: []string{"animations", "loading_diffview", "shader"}, path: "/etc/diffview.kage"},
 				{key: []string{"animations", "loading_workspace", "shader"}, path: "/etc/loading.kage"},
 				{key: []string{"animations", "command_prompt", "shader"}, path: "/etc/prompt.kage"},
 				{key: []string{"animations", "cursor", "shader"}, path: "/etc/cursor.kage"},

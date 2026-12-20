@@ -1502,6 +1502,159 @@ func TestComponentEditorSubscriber(t *testing.T) {
 	})
 }
 
+// movingLocator is a text.Locator on line of file, which each key
+// moves down a line.
+type movingLocator struct {
+	browserapi.Handler
+	file workspaceapi.URI
+	line int
+}
+
+func (l *movingLocator) Handle(term.Event) (bool, bool) {
+	l.line++
+	return false, true
+}
+
+func (l *movingLocator) Location() text.FileLocation {
+	return text.FileLocation{URI: l.file, Position: term.Coordinates{Y: l.line}}
+}
+
+// tabEventRecorder records the events of the focus and the cursor it
+// handles.
+type tabEventRecorder struct{ events []string }
+
+func (r *tabEventRecorder) Handle(_ context.Context, ev textapi.Event) bool {
+	r.events = append(r.events, fmt.Sprintf("%s %s editor=%t", ev.Type, ev.URI, ev.Resource != nil))
+	return false
+}
+
+func TestComponentDispatchesTheEventsOfEveryTab(t *testing.T) {
+	file, err := workspaceapi.ParseURI("file:///a.go")
+	require.NoError(t, err)
+	other, err := workspaceapi.ParseURI("file:///b.go")
+	require.NoError(t, err)
+	terminal, err := workspaceapi.ParseURI("term:///1")
+	require.NoError(t, err)
+	pane, err := workspaceapi.ParseURI("memory:///diffview/pane")
+	require.NoError(t, err)
+	plain := func() browserapi.Handler { return browserapi.NopHandler(handler.Nop()) }
+
+	tests := []struct {
+		name string
+		// run acts on c, whose focused window shows other.
+		run  func(t *testing.T, c *text.Component, show func(uri workspaceapi.URI, h browserapi.Handler))
+		want []string
+	}{
+		{
+			name: "a tab that is no editor",
+			run: func(_ *testing.T, _ *text.Component, show func(workspaceapi.URI, browserapi.Handler)) {
+				show(terminal, plain())
+				show(other, nil)
+			},
+			want: []string{
+				"unfocus file:///b.go editor=true",
+				"focus term:///1 editor=false",
+				"unfocus term:///1 editor=false",
+				"focus file:///b.go editor=true",
+			},
+		},
+		{
+			// The tab is not the file the cursor is on, which a cursor
+			// event of the tab would have the session reopen.
+			name: "a locator moved by a key",
+			run: func(_ *testing.T, c *text.Component, show func(workspaceapi.URI, browserapi.Handler)) {
+				show(pane, &movingLocator{Handler: plain(), file: file, line: 3})
+				c.Handle(term.Event{Type: term.EventKey, Ch: 'j'})
+				c.Draw(term.NewStringWriter(40, 10))
+			},
+			want: []string{
+				"unfocus file:///b.go editor=true",
+				"focus memory:///diffview/pane editor=false",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newTestComponent(t, &TestEditor{})
+			c.Resize(40, 10)
+			tabs := map[string]browserapi.Handler{}
+			show := func(uri workspaceapi.URI, h browserapi.Handler) {
+				t.Helper()
+				tab, ok := tabs[uri.String()]
+				if !ok {
+					tab, err = c.Tab(uri, 'x', uri.String(), h)
+					require.NoError(t, err)
+					tabs[uri.String()] = tab
+				}
+				require.NoError(t, c.Browser().Focus().SetContent(tab))
+			}
+			h, err := c.OpenFileTab(other, false)
+			require.NoError(t, err)
+			tabs[other.String()] = h
+			require.NoError(t, c.Browser().Focus().SetContent(h))
+
+			rec := &tabEventRecorder{}
+			require.NoError(t, c.SubscribeEvents([]textapi.EventType{
+				textapi.EventTypeFocus, textapi.EventTypeUnfocus, textapi.EventTypeCursor,
+			}, rec))
+			rec.events = nil
+			tt.run(t, c, show)
+			assert.Equal(t, tt.want, rec.events)
+		})
+	}
+}
+
+// flushable is content of a window the user can save.
+type flushable struct {
+	browserapi.Floating
+	uri workspaceapi.URI
+}
+
+func (f flushable) FlushURI() workspaceapi.URI { return f.uri }
+
+func TestFlushContent(t *testing.T) {
+	uri, err := workspaceapi.ParseURI("memory:///diffview/comment")
+	require.NoError(t, err)
+	plain := func() browserapi.Floating {
+		return browser.StaticFloating(browserapi.NopHandler(handler.Nop()), 4, 2)
+	}
+	tab := func(h browserapi.Handler) func(*testing.T, *text.Component) {
+		return func(t *testing.T, c *text.Component) {
+			tab, err := c.Tab(uri, 'x', "review", h)
+			require.NoError(t, err)
+			require.NoError(t, c.Browser().Focus().SetContent(tab))
+		}
+	}
+	float := func(h browserapi.Floating) func(*testing.T, *text.Component) {
+		return func(t *testing.T, c *text.Component) {
+			_, err := c.Floating(h, browserapi.FloatingConfig{})
+			require.NoError(t, err)
+		}
+	}
+	saved := []string{"flush memory:///diffview/comment editor=false"}
+	tests := []struct {
+		name string
+		show func(*testing.T, *text.Component)
+		want []string
+	}{
+		{name: "a tab", show: tab(flushable{plain(), uri}), want: saved},
+		{name: "a floating window", show: float(flushable{plain(), uri}), want: saved},
+		{name: "a tab with nothing to save", show: tab(plain())},
+		{name: "a floating window with nothing to save", show: float(plain())},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newTestComponent(t, &TestEditor{})
+			c.Resize(40, 10)
+			tt.show(t, c)
+			rec := &tabEventRecorder{}
+			require.NoError(t, c.SubscribeEvents([]textapi.EventType{textapi.EventTypeFlush}, rec))
+			assert.Equal(t, tt.want != nil, c.FlushContent(c.Browser().Focus()))
+			assert.Equal(t, tt.want, rec.events)
+		})
+	}
+}
+
 func TestEventTypeFocusIntegration(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	c, _ := newTestComponent(t, &TestEditor{})
@@ -1602,10 +1755,18 @@ func TestEventTypeFocusIntegration(t *testing.T) {
 		c.Resize(8, 8)
 	})
 
-	t.Run("dispatch focus event upon subscribe, non handler doesn't panic", func(t *testing.T) {
+	t.Run("dispatch focus event upon subscribe of a tab that is no editor", func(t *testing.T) {
 		win, err := c.Focus()
 		require.NoError(t, err)
-		mock.EXPECT().Handle(gomock.Any(), gomock.Any()).Return(false).Times(1)
+		gomock.InOrder(
+			mock.EXPECT().Handle(gomock.Any(), gomock.Any()).Return(false),
+			mock.EXPECT().Handle(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, ev textapi.Event) bool {
+					assert.Equal(t, textapi.EventTypeFocus, ev.Type)
+					assert.Nil(t, ev.Resource, "a tab that is no editor has no Resource")
+					return false
+				}),
+		)
 		win.SetContent(browserapi.NopHandler(handler.Nop()))
 		_, ok := c.Browser().NewTabFromContent('a', "bla", win)
 		require.True(t, ok)

@@ -48,6 +48,10 @@ var errChatClosed = errors.New("the agent chat is closed")
 // with while a turn, or other such work, runs.
 var errChatBusy = errors.New("the agent chat is busy, try again once it is idle")
 
+// errChatShownNowhere is what a chat session no view shows answers an
+// attachment with.
+var errChatShownNowhere = errors.New("no tab shows the agent chat")
+
 // chatSession is a rune-agent chat: its agent, the turn it runs and the
 // log of what it shows, which every view of the chat replays and then
 // follows. Closing its last view ends an idle session, and leaves a busy
@@ -439,6 +443,9 @@ func (s *chatSession) attach(uri workspaceapi.URI) (*chat, error) {
 	s.views = append(s.views, v)
 	s.mu.Unlock()
 	s.h.focusedViews.Store(s.id, v)
+	// A view opens in focus, so its chat takes the workspace commands
+	// and the reviews sent to the agent until another chat takes input.
+	s.h.recordFocusedChat(s.id)
 	return &chat{content: v.content(), id: s.id, uri: uri}, nil
 }
 
@@ -574,19 +581,25 @@ func (s *chatSession) detach(v *chatView) {
 }
 
 // attachToFocused adds a to the pending attachments of the view last
-// focused.
-func (s *chatSession) attachToFocused(a dialoguetui.Attachment) {
+// focused, replacing the one with its ID. It fails with errChatClosed
+// once the session ended, and with errChatShownNowhere when no view
+// shows the chat.
+func (s *chatSession) attachToFocused(a dialoguetui.Attachment) error {
 	s.mu.Lock()
+	ended, n := s.ended, len(s.views)
 	var v *chatView
-	if n := len(s.views); n > 0 {
+	if n > 0 {
 		v = s.views[n-1]
 	}
 	s.mu.Unlock()
-	if v == nil {
-		slog.Warn("drop attachment for a chat shown nowhere", "id", s.id, "attachment", a.ID)
-		return
+	switch {
+	case ended:
+		return errChatClosed
+	case v == nil:
+		return errChatShownNowhere
 	}
 	v.upsertAttachment(a)
+	return nil
 }
 
 // restyle draws every view with the status bar, compose box frame,

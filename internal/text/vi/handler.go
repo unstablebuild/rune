@@ -74,6 +74,7 @@ type viHandler interface {
 	tui.Handler
 
 	mode() viMode
+	awaitingKey() bool
 	moveToNextLocation(ID string) bool
 	moveToPrevLocation(ID string) bool
 	setLocationList(pri textapi.LocationPriority, ID string, l text.LocationList)
@@ -3884,6 +3885,13 @@ func (vi *viHandlerImpl) mode() viMode {
 		return searchMode
 	}
 	return vi.currMode
+}
+
+// awaitingKey reports whether a command started in normal mode waits for
+// its argument: the character of f, t, F or T, or the register of ", q or
+// @. A count does not, since the key after it is a command of its own.
+func (vi *viHandlerImpl) awaitingKey() bool {
+	return vi.moveMode != moveNone || vi.pendingRegister || vi.pendingMacro || vi.pendingPlayback
 }
 
 func (vi *viHandlerImpl) unselect() bool {

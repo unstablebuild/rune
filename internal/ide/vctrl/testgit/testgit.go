@@ -21,13 +21,20 @@
 package testgit
 
 import (
+	"context"
 	"net/http"
 	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+
+	"unstable.build/rune/internal/debug"
 )
 
 // Env returns a hardened environment for invoking git in a test temp
@@ -103,4 +110,127 @@ func HTTPBackend(t *testing.T, root string) http.Handler {
 		Dir:  root,
 		Env:  append(Env(root), "GIT_PROJECT_ROOT="+root, "GIT_HTTP_EXPORT_ALL=1"),
 	}
+}
+
+// PullFixture is a repository on a code host, served over smart HTTP,
+// with pull requests:
+//   - main is at Main, a commit after Base;
+//   - refs/pull/12/head, and refs/merge-requests/7/head, are at Head, a
+//     commit off Base that changes alpha.txt and adds feature.txt;
+//   - refs/pull/13/head is at Collide, a commit off Main that adds
+//     collide.txt;
+//   - refs/pull/14/head is at ForkHead, a commit off Main pushed to the
+//     fork, which the host copies into the repository as GitHub does.
+type PullFixture struct {
+	// URL is the address of the repository, and ForkURL of its fork.
+	URL, ForkURL string
+	// Bare is the path of the repository.
+	Bare                                string
+	Base, Main, Head, Collide, ForkHead string
+}
+
+// NewPullFixture builds a PullFixture served until the test ends.
+func NewPullFixture(t *testing.T) *PullFixture {
+	t.Helper()
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	Run(t, root, "init", "-q", "-b", "main", work)
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(work, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(msg string) string {
+		t.Helper()
+		Run(t, work, "add", "-A")
+		Run(t, work, "commit", "-q", "-m", msg)
+		return strings.TrimSpace(string(Run(t, work, "rev-parse", "HEAD")))
+	}
+	f := &PullFixture{}
+	write("README.md", "# widget\n")
+	write("alpha.txt", "a1\na2\na3\n")
+	f.Base = commit("base")
+	write("beta.txt", "b1\n")
+	f.Main = commit("main moves on")
+	Run(t, work, "checkout", "-q", "-b", "fix", f.Base)
+	write("alpha.txt", "a1\nA2\na3\n")
+	write("feature.txt", "f1\n")
+	f.Head = commit("Fix argv quoting")
+	Run(t, work, "checkout", "-q", "-b", "collide", f.Main)
+	write("collide.txt", "from the pull request\n")
+	f.Collide = commit("Add collide.txt")
+	Run(t, work, "checkout", "-q", "-b", "topic", f.Main)
+	write("fork.txt", "from the fork\n")
+	f.ForkHead = commit("Add fork.txt")
+	Run(t, work, "checkout", "-q", "main")
+
+	f.Bare = filepath.Join(root, "acme", "widget.git")
+	fork := filepath.Join(root, "mallory", "widget.git")
+	for _, bare := range []string{f.Bare, fork} {
+		Run(t, root, "init", "-q", "--bare", "-b", "main", bare)
+		Run(t, bare, "config", "uploadpack.allowFilter", "true")
+		Run(t, bare, "config", "uploadpack.allowAnySHA1InWant", "true")
+		Run(t, bare, "config", "http.uploadpack", "true")
+	}
+	Run(t, work, "push", "-q", f.Bare, "main:refs/heads/main", "fix:refs/pull/12/head",
+		"fix:refs/merge-requests/7/head", "collide:refs/pull/13/head", "topic:refs/pull/14/head")
+	Run(t, work, "push", "-q", fork, "main:refs/heads/main", "topic:refs/heads/topic")
+
+	srv := httptest.NewServer(HTTPBackend(t, root))
+	t.Cleanup(srv.Close)
+	f.URL = srv.URL + "/acme/widget.git"
+	f.ForkURL = srv.URL + "/mallory/widget.git"
+	return f
+}
+
+// Clone clones the repository into dir, with main checked out and the
+// remote origin pointing at it.
+func (f *PullFixture) Clone(t *testing.T, dir string) {
+	t.Helper()
+	Run(t, filepath.Dir(dir), "clone", "-q", f.URL, dir)
+}
+
+// Executor runs commands as a workspace runs them, but with the hardened
+// env of a test temp directory Home, so the configuration of the
+// machine, such as its hooks and credential helpers, stays out. It skips
+// the test when git is not on PATH.
+type Executor struct {
+	Home string
+}
+
+// NewExecutor returns an Executor whose home is a temp directory of t.
+func NewExecutor(t *testing.T) Executor {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available on PATH")
+	}
+	return Executor{Home: t.TempDir()}
+}
+
+// Start satisfies workspaceapi.Executor.
+func (e Executor) Start(ctx context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+	c := exec.CommandContext(ctx, cmd.Path, cmd.Args...)
+	c.Dir, c.Stdin, c.Stdout, c.Stderr = cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr
+	c.Env = append(Env(e.Home), cmd.Env...)
+	if err := c.Start(); err != nil {
+		return 0, err
+	}
+	go debug.CapturePanicReport(func() { cmd.Watcher.WatchProcess() <- c.Wait() })
+	return workspaceapi.Pid(c.Process.Pid), nil
+}
+
+// Signal satisfies workspaceapi.Executor.
+func (Executor) Signal(workspaceapi.Pid, syscall.Signal) error { return nil }
+
+// Close satisfies workspaceapi.Executor.
+func (Executor) Close() error { return nil }
+
+// LookPath satisfies workspaceapi.Executor.
+func (Executor) LookPath(_ context.Context, name, _ string) (string, error) {
+	return exec.LookPath(name)
 }

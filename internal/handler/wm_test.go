@@ -2072,6 +2072,27 @@ func TestWindowManagerPointerLeaves(t *testing.T) {
 				require.NotPanics(t, func() { s.mouse(hover(2, 2)) })
 				assert.Equal(t, []string{"L"}, owners(*s.got))
 			})
+			t.Run("not to a window a layout restore discarded", func(t *testing.T) {
+				for _, layout := range []component.TileLayout{
+					{WindowID: 1},
+					{
+						Split:    component.SplitOrientationVertical,
+						Children: []component.TileLayout{{WindowID: 1}, {WindowID: 2}},
+					},
+				} {
+					s := newSetup(t, frame)
+					require.NoError(t, s.windows["F"].Close())
+					s.mouse(hover(15, 2))
+					s.wm.RestoreTileLayout(layout, func(uint64) tui.Handler {
+						return handler.NewTestHandler()
+					})
+					assert.True(t, s.windows["R"].Closed(), "the discarded window reports closed")
+					*s.got = nil
+					require.NotPanics(t, func() { s.mouse(hover(2, 2)) })
+					require.NotPanics(t, func() { s.mouse(hover(width+3, 2)) })
+					assert.Empty(t, *s.got, "the discarded handlers see nothing")
+				}
+			})
 		})
 	}
 }

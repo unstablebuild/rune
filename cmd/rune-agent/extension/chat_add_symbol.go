@@ -32,10 +32,7 @@ import (
 	"unstable.build/rune/internal/debug"
 )
 
-// cursorLocation is the last known caret position in an editable
-// resource. chataddsymbol runs from the command prompt, by which point
-// the prompt owns the caret, so the position has to be mirrored from
-// cursor events as they happen.
+// cursorLocation is a caret position in a file.
 type cursorLocation struct {
 	uri workspaceapi.URI
 	pos term.Coordinates
@@ -51,6 +48,25 @@ type cursorEditor interface {
 // resources, so every event here comes from an editable buffer.
 func (h *aiEditorHandler) recordCursor(ev textapi.Event) {
 	h.lastCursor.Store(&cursorLocation{uri: ev.URI, pos: ev.From})
+}
+
+// commandCursor returns the caret cmd acts on: that of the editor in
+// focus, or the line of a file the cursor of a diff in focus is on, which
+// the host aims the command at. A chat in focus has no caret in a file,
+// so it is that of the editor that had one last.
+func (h *aiEditorHandler) commandCursor(cmd textapi.Command) (cursorLocation, error) {
+	switch {
+	case cmd.URI.Scheme() == chatScheme:
+		loc, _ := h.lastCursor.Load().(*cursorLocation)
+		if loc == nil {
+			return cursorLocation{}, fmt.Errorf("no cursor position recorded yet")
+		}
+		return *loc, nil
+	case cmd.URI == (workspaceapi.URI{}):
+		// as on the line of a diff that is in no file
+		return cursorLocation{}, fmt.Errorf("no file under the cursor")
+	}
+	return cursorLocation{uri: cmd.URI, pos: cmd.Cursor.Content}, nil
 }
 
 // recordFocusedChat remembers which chat should receive workspace
@@ -94,11 +110,11 @@ func (h *aiEditorHandler) handleChatAddSymbol(cmd textapi.Command) error {
 		})
 		return nil
 	}
-	loc, _ := h.lastCursor.Load().(*cursorLocation)
-	if loc == nil {
-		return fmt.Errorf("no cursor position recorded yet")
+	loc, err := h.commandCursor(cmd)
+	if err != nil {
+		return err
 	}
-	symbol, pos, err := h.symbolAtCursor(*loc)
+	symbol, pos, err := h.symbolAtCursor(loc)
 	if err != nil {
 		return err
 	}
@@ -146,11 +162,7 @@ func (h *aiEditorHandler) resolveSymbolAttachment(
 func (h *aiEditorHandler) symbolAtCursor(
 	loc cursorLocation,
 ) (string, term.Coordinates, error) {
-	eh, err := h.ed.Editor(loc.uri)
-	if err != nil {
-		return "", term.Coordinates{}, fmt.Errorf("editor for %s: %v", loc.uri, err)
-	}
-	rows, err := h.ed.CellView(eh).RawCells()
+	rows, err := h.fileRows(loc.uri)
 	if err != nil {
 		return "", term.Coordinates{}, fmt.Errorf("read %s: %v", loc.uri, err)
 	}
@@ -159,6 +171,27 @@ func (h *aiEditorHandler) symbolAtCursor(
 		return "", term.Coordinates{}, fmt.Errorf("no symbol under the cursor")
 	}
 	return word, loc.pos, nil
+}
+
+// fileRows returns the lines of the file of uri as its editor has them,
+// or as the workspace does when no editor holds it, as none does for the
+// file a diff shows.
+func (h *aiEditorHandler) fileRows(uri workspaceapi.URI) ([][]term.Cell, error) {
+	if eh, err := h.ed.Editor(uri); err == nil {
+		return h.ed.CellView(eh).RawCells()
+	}
+	data, err := readWorkspaceFile(h.fs, uri.Path())
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(data), "\n")
+	rows := make([][]term.Cell, len(lines))
+	for i, line := range lines {
+		for _, r := range line {
+			rows[i] = append(rows[i], term.Cell{Ch: r})
+		}
+	}
+	return rows, nil
 }
 
 // wordAt returns the qualified name at pos: the identifier under the

@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
@@ -43,6 +44,25 @@ import (
 	"unstable.build/rune/internal/llm/gemini"
 )
 
+// floatingWindowManager records the floating windows commands open.
+type floatingWindowManager struct {
+	recordingWindowManager
+	floatings []browserapi.Floating
+	closes    int
+}
+
+func (m *floatingWindowManager) Floating(
+	f browserapi.Floating, _ browserapi.FloatingConfig,
+) (browserapi.Window, error) {
+	m.floatings = append(m.floatings, f)
+	return nil, nil
+}
+
+func (m *floatingWindowManager) CloseWindow(browserapi.Window) error {
+	m.closes++
+	return nil
+}
+
 func TestCommandFloatingCloseLeavesItsWindow(t *testing.T) {
 	md, err := markdown.New("# hello")
 	require.NoError(t, err)
@@ -54,7 +74,7 @@ func TestCommandFloatingCloseLeavesItsWindow(t *testing.T) {
 		{"list", []component.Responsive{component.NewResponsiveString("a", component.StringResponsiveConfig{}), md}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wm := &reviewWindowManager{}
+			wm := &floatingWindowManager{}
 			a := &commandAdapter{wm: wm}
 			a.openCommandFloating(tc.items)
 			require.Len(t, wm.floatings, 1)
@@ -311,7 +331,7 @@ func TestCommandAdapterCompactScopesToOpenChat(t *testing.T) {
 
 func TestCommandAdapterRejectsPositionalID(t *testing.T) {
 	for _, name := range []string{
-		"clear", "history", "export", "log", "fork", "reviewchanges",
+		"clear", "history", "export", "log", "fork",
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := &captureCommandHandler{}

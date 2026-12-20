@@ -110,6 +110,7 @@ returns a typed client into the host:
 | `llmapi` | LLM access (models, token counting, messages) | `LLM` |
 | `debugapi` | Debug-adapter control | `Debugger` |
 | `syntaxapi` | Tree-sitter structural search and queries | `Parser` |
+| `diffapi` | The open code review, its events, and destinations for submitted reviews | `Diff` |
 | `config` | Merged host configuration | `Config` |
 
 Every accessor is gated on the matching permission declared in `Metadata`.
@@ -143,6 +144,46 @@ A resource opener is not a command: it never appears in the command prompt.
 If your extension restarts and registers the scheme again, the new
 registration replaces the old one. Rune versions that predate resource
 openers fail the registration with a `codes.Unimplemented` status.
+
+## Read and receive code reviews
+
+`Workspace.Diff` gives you the reviews the user writes in
+[`diffview`](../../learn/diffview.md). Only the user opens and closes
+them; your extension reads them and can become one of the places a
+review goes. Declare `extensionapi.PermissionDiff` to use it.
+
+`Current` returns the open review with the summary and comments written so
+far, or `ok` false when no review is open. Reading changes nothing, so
+call it as often as you like. `Subscribe` hands an `EventHandler` an
+`EventOpen` when a review opens, an `EventChange` when its summary or
+comments change, and an `EventClose` when it closes, until its context
+ends. Each event carries the review as it stands.
+
+`RegisterSink` adds a destination to the prompts that submit and close a
+review, after the review's own, until its context ends or your extension
+disconnects:
+
+```go
+type ticketSink struct{}
+
+func (ticketSink) Submit(ctx context.Context, r diffapi.Review) (diffapi.Result, error) {
+	url, err := fileTicket(ctx, r.Title, r.Markdown(r.Title))
+	if err != nil {
+		return diffapi.Result{}, err
+	}
+	return diffapi.Result{Message: "Ticket filed.", URL: url}, nil
+}
+
+err := ws.Diff(ctx).RegisterSink(ctx, diffapi.SinkConfig{Label: "File a ticket"}, ticketSink{})
+```
+
+When the user picks your label, Rune closes the review once `Submit`
+returns, shows `Message`, and copies or opens `URL` the way it does a
+posted pull request review. An error is shown instead and keeps the
+review open with its comments, so the user can try again. If your
+extension disconnects while a review is on its way, the submission fails
+the same way. `Review.Markdown` renders the review the way **Copy review**
+does.
 
 ## Reloading configuration
 

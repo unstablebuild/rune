@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -42,23 +41,30 @@ import (
 var retryStrategy = retry.DefaultStrategy
 
 // WithHistory installs persisted cursor history on the given editor.
+// The events of the editor record the jumps between the file locations
+// the user goes to, except those History.Quiet runs. An editor's cursor is
+// on its own file; locate tells the line of a file the cursor of another
+// tab is on, such as a diff's, which is recorded as the tab takes and
+// loses the focus. A tab opened out of sight records nothing.
 func WithHistory(
 	ed text.Editor,
 	storage storageapi.Service,
 	opener browserapi.ResourceOpener,
 	wm browserapi.WindowManager,
+	locate func(tab workspaceapi.URI) (text.FileLocation, bool),
 	fs workspaceapi.FileSystem,
 	parser syntaxapi.Parser,
 	workspaceManager workspace.WorkspaceManager,
 	workspaceURI workspaceapi.URI,
 	scheduleNextTick func(func()) bool,
 	skip ...workspaceapi.URI,
-) (io.Closer, error) {
+) (*History, error) {
 	h := &handler{
 		editor:           ed,
 		store:            storage,
 		opener:           opener,
 		wm:               wm,
+		locate:           locate,
 		fs:               fs,
 		parser:           parser,
 		workspaceManager: workspaceManager,
@@ -71,19 +77,32 @@ func WithHistory(
 	if err := h.load(context.Background()); err != nil {
 		return nil, err
 	}
-	if err := ed.SubscribeEvents([]textapi.EventType{textapi.EventTypeOpen, textapi.EventTypeCursor}, h); err != nil {
+	evs := []textapi.EventType{textapi.EventTypeFocus, textapi.EventTypeUnfocus, textapi.EventTypeCursor}
+	if err := ed.SubscribeEvents(evs, h); err != nil {
 		return nil, err
 	}
 	if err := ed.SubscribeCommand(manual(), h); err != nil {
 		_, _ = ed.UnsubscribeEvents(h)
 		return nil, err
 	}
-	return historyCloser{}, nil
+	return &History{h: h}, nil
 }
 
-type historyCloser struct{}
+// History is the cursor history WithHistory installs.
+type History struct{ h *handler }
 
-func (h historyCloser) Close() error {
+// Quiet runs fn, which must run on the goroutine the editor dispatches
+// its events on, recording none of the locations its events report:
+// what fn opens is not where the user went.
+func (h *History) Quiet(fn func()) {
+	prev := h.h.suppress
+	h.h.suppress = true
+	defer func() { h.h.suppress = prev }()
+	fn()
+}
+
+// Close satisfies io.Closer.
+func (h *History) Close() error {
 	return nil
 }
 
@@ -92,18 +111,22 @@ type handler struct {
 	store            storageapi.Service
 	opener           browserapi.ResourceOpener
 	wm               browserapi.WindowManager
+	locate           func(workspaceapi.URI) (text.FileLocation, bool)
 	fs               workspaceapi.FileSystem
 	parser           syntaxapi.Parser
 	workspaceManager workspace.WorkspaceManager
 	workspaceURI     workspaceapi.URI
 	scheduleNextTick func(func()) bool
 
-	docID       string
-	doc         historyDocument
-	suppress    bool
-	lastCursor  location
-	hasLast     bool
-	lastWasOpen bool
+	docID      string
+	doc        historyDocument
+	suppress   bool
+	lastCursor location
+	hasLast    bool
+	// lastWasFocus is whether lastCursor is where a tab gained the focus,
+	// which the cursor event that moves it, as a jump into the file does,
+	// replaces.
+	lastWasFocus bool
 	// skip lists pseudo-buffer namespaces whose events are ignored,
 	// matched by path prefix.
 	skip []workspaceapi.URI
@@ -126,9 +149,8 @@ func (h *handler) Handle(ctx context.Context, ev textapi.Event) bool {
 	if h.suppress {
 		return false
 	}
-	switch ev.Type {
-	case textapi.EventTypeOpen, textapi.EventTypeCursor:
-	default:
+	file, focus, ok := h.located(ev)
+	if !ok {
 		return false
 	}
 	// Pseudo-resources such as the file explorer are not navigable
@@ -136,40 +158,42 @@ func (h *handler) Handle(ctx context.Context, ev textapi.Event) bool {
 	// navigation re-open the pseudo-URI, re-registering per-file
 	// commands and re-locking the swap file.
 	for _, s := range h.skip {
-		if workspace.URIUnderPrefix(ev.URI, s) {
+		if workspace.URIUnderPrefix(file.URI, s) {
 			return false
 		}
 	}
 	next := location{
-		URI:          ev.URI.String(),
-		Cursor:       ev.From,
-		WindowCursor: ev.Start,
-		Timestamp:    time.Now(),
+		URI:       file.URI.String(),
+		Cursor:    file.Position,
+		Timestamp: time.Now(),
+	}
+	if ev.Type == textapi.EventTypeCursor {
+		next.WindowCursor = ev.Start
 	}
 	if !h.hasLast {
 		h.lastCursor = next
 		h.hasLast = true
-		h.lastWasOpen = ev.Type == textapi.EventTypeOpen
+		h.lastWasFocus = focus
 		return false
 	}
-	if ev.Type == textapi.EventTypeOpen && h.lastCursor.URI == next.URI {
+	if focus && h.lastCursor.URI == next.URI {
 		if sameLocation(h.lastCursor, next) {
-			h.lastWasOpen = true
+			h.lastWasFocus = true
 		}
 		return false
 	}
-	if ev.Type == textapi.EventTypeCursor && h.lastWasOpen && h.lastCursor.URI == next.URI {
-		h.amendLastOpen(ctx, next)
+	if !focus && h.lastWasFocus && h.lastCursor.URI == next.URI {
+		h.amendLastFocus(ctx, next)
 		return false
 	}
 	if !shouldRecord(h.lastCursor, next) {
 		h.lastCursor = next
-		h.lastWasOpen = ev.Type == textapi.EventTypeOpen
+		h.lastWasFocus = focus
 		return false
 	}
 	from := h.lastCursor
 	h.lastCursor = next
-	h.lastWasOpen = ev.Type == textapi.EventTypeOpen
+	h.lastWasFocus = focus
 	if !h.doc.recordJump(from, next) {
 		return false
 	}
@@ -180,14 +204,34 @@ func (h *handler) Handle(ctx context.Context, ev textapi.Event) bool {
 	return false
 }
 
-func (h *handler) amendLastOpen(ctx context.Context, loc location) {
+// located returns the line of a file ev puts the cursor on, and whether
+// that is where a tab took the focus. ok is false for an event that puts
+// it on none, as an editor losing the focus or a tab on no file does.
+func (h *handler) located(ev textapi.Event) (file text.FileLocation, focus, ok bool) {
+	focus = ev.Type == textapi.EventTypeFocus
+	switch {
+	case ev.Resource != nil && (focus || ev.Type == textapi.EventTypeCursor):
+		file = text.FileLocation{URI: ev.URI, Position: ev.From}
+	case ev.Resource == nil && (focus || ev.Type == textapi.EventTypeUnfocus):
+		// The cursor of a tab that is no editor moves without events, so
+		// where it went is known as the tab loses the focus.
+		if file, ok = h.locate(ev.URI); !ok {
+			return file, focus, false
+		}
+	default:
+		return file, focus, false
+	}
+	return file, focus, file.URI != (workspaceapi.URI{})
+}
+
+func (h *handler) amendLastFocus(ctx context.Context, loc location) {
 	amended := false
 	if current, ok := h.doc.current(); ok && sameLocation(current, h.lastCursor) {
 		h.doc.Entries[h.doc.Index] = loc
 		amended = true
 	}
 	h.lastCursor = loc
-	h.lastWasOpen = false
+	h.lastWasFocus = false
 	if !amended {
 		return
 	}

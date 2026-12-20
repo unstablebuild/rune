@@ -1633,3 +1633,61 @@ func TestPullDiagnosticsBridge_CloseCancelsPending(t *testing.T) {
 	assert.Zero(t, pullCount(srv),
 		"closing the document must cancel the pending pull")
 }
+
+func TestWithEnsuredOpenWaitsForAStartingServer(t *testing.T) {
+	tests := []struct {
+		name string
+		// starting records a server of the language as starting.
+		starting bool
+		// then is what becomes of it while the request waits.
+		then    ServerState
+		wantErr error
+	}{
+		{name: "a server that comes up answers", starting: true, then: ServerRunning},
+		{name: "a server that fails to start ends the wait", starting: true, then: ServerFailed, wantErr: ErrNoServer},
+		{name: "no server starting fails at once", wantErr: ErrNoServer},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			rootURI := "file://" + dir
+			path := filepath.Join(dir, "main.lua")
+			require.NoError(t, os.WriteFile(path, []byte("require(\"util\")\n"), 0o644))
+			m := New(makeURI(t, rootURI), newTestScheme(), nil, nil, nil, nil,
+				Config{NoInitializeServer: true, Callback: &testCallback{}})
+			t.Cleanup(func() { _ = m.Close() })
+			key := serverKey{languageID: "lua", rootURI: rootURI}
+			id := serverID{key: key, name: "lua"}
+			srv := &fakeChild{childName: "lua", rootURI: rootURI,
+				callResult: json.RawMessage(`[{"uri":"` + rootURI + `/util.lua","range":{}}]`)}
+			if tt.starting {
+				m.mu.Lock()
+				m.statuses[id] = ServerStatus{State: ServerStarting}
+				m.mu.Unlock()
+				go debug.CapturePanicReport(func() {
+					time.Sleep(3 * serverPoll)
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					m.statuses[id] = ServerStatus{State: tt.then}
+					if tt.then == ServerRunning {
+						m.servers[key] = srv
+					}
+				})
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			res, err := m.Definition(ctx, semanticapi.DefinitionParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: "file://" + path},
+			})
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, res.Locations, 1)
+			assert.Equal(t, rootURI+"/util.lua", res.Locations[0].URI)
+			assert.Contains(t, srv.calls, "textDocument/definition")
+		})
+	}
+}

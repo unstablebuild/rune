@@ -84,7 +84,6 @@ func TestRouteChatCommandDelivers(t *testing.T) {
 		{"compact", commandCompact, nil, "compact", nil},
 		{"compact model", commandCompact, []string{"openai/gpt-5"}, "compact", []string{"openai/gpt-5"}},
 		{"fork", commandFork, nil, "fork", nil},
-		{"reviewchanges", commandReviewChanges, nil, "reviewchanges", nil},
 		{"export", commandExport, []string{"--audit"}, "export", []string{"--audit"}},
 		{"log", commandLog, nil, "log", nil},
 		{"policy", commandPolicy, []string{"load", "strict"}, "policy", []string{"load", "strict"}},
@@ -143,8 +142,7 @@ func TestRouteChatCommandErrors(t *testing.T) {
 	// Store commands reject a positional dialogue id; they act on the
 	// focused chat only.
 	for _, name := range []string{
-		commandClear, commandFork, commandReviewChanges,
-		commandExport, commandLog,
+		commandClear, commandFork, commandExport, commandLog,
 	} {
 		err = h.routeChatCommand(textapi.Command{
 			Name: name,
@@ -210,8 +208,7 @@ func TestCompleteChatPromptCommandsDialogues(t *testing.T) {
 	ctx := context.Background()
 
 	for _, name := range []string{
-		commandClear, commandFork, commandReviewChanges,
-		commandExport, commandLog,
+		commandClear, commandFork, commandExport, commandLog,
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := completeToSlice(t, ctx, h, name)

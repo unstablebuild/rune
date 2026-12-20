@@ -333,7 +333,8 @@ func (v *chatView) setStatusBarState(state dialoguetui.StatusBarState) {
 	v.comp.SetStatusBarState(func(s *dialoguetui.StatusBarState) { *s = state })
 }
 
-// upsertAttachment adds a to the view's pending attachments.
+// upsertAttachment adds a to the view's pending attachments, replacing
+// the one with its ID.
 func (v *chatView) upsertAttachment(a dialoguetui.Attachment) {
 	v.mu.Lock()
 	v.comp.UpsertAttachment(a)

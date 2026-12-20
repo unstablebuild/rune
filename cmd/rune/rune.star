@@ -303,6 +303,27 @@ config = {
         # (addWorkspace). The default gray-fade desaturates the
         # screen to signal the IDE is busy.
         "loading_workspace": True,
+        # Plays over a small card in the middle of the window while
+        # diffview fetches a pull request or reads a large diff. "frames"
+        # is an ASCII animation next to the message: a string of
+        # characters, a frame each, or a list of frames, which can have
+        # several lines. "shader" is one of blaze, burn, inferno, pulse or
+        # shine, or the path of a .kage file, and takes the settings of
+        # active_content_tab below. See "While a review loads" in the
+        # Animations guide.
+        "loading_diffview": {
+            "enabled": True,
+            "frames":  "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏",
+            "shader":  "shine",
+            "fps":     15,
+            "loop":    "1600ms",
+            "shine": {
+                "color":      "#ffffff",
+                "intensity":  0.6,
+                "band_width": 0.5,
+                "direction":  "left_to_right",
+            },
+        },
         # Plays the intro of the built-in logo when Rune starts. Your own
         # wallpapers have no intro.
         "intro": True,
@@ -848,6 +869,109 @@ config = {
             # Distance between stripes, in line heights.
             "period": 0.5,
         },
+    },
+    # diffview configures the code review layout that `diffview` opens: a
+    # toolbar, a tree of the changed files and one diff pane (unified) or
+    # two (split).
+    "diffview": {
+        # Width of the tree of changed files.
+        "tree_width":          32,
+        # Layout the review opens with: unified | split.
+        "view":                "unified",
+        # Unmodified lines shown around each change; the rest fold into an
+        # "N unmodified lines" row that expands on click or <enter>.
+        "context_lines":       3,
+        # Tint added and deleted lines.
+        "backgrounds":         True,
+        "line_numbers":        True,
+        "word_wrap":           False,
+        # Gutter mark of changed lines: bars | signs | none.
+        "indicator":           "bars",
+        # Changed lines above which every file starts collapsed.
+        "collapse_threshold":  5000,
+        # Files larger than this many bytes show a notice instead of a diff.
+        "max_file_bytes":      2097152,
+        # Files larger than this many bytes are not syntax highlighted.
+        "max_highlight_bytes": 524288,
+        # Git remote whose code host the toolbar's code host button opens,
+        # and whose pull requests `diffview #12` and `diffview !12` review.
+        "remote":              "origin",
+        # Where pull requests of repositories that no workspace holds are
+        # cloned, as host/owner/repo under it.
+        "clone_dir":           "$RUNE_DATADIR/repos",
+        # What the code host button does with the address of the
+        # comparison: copy | open. open follows meta_open_url.
+        "host_link":           "copy",
+        # Reload a review of the working tree when a file is saved.
+        "auto_refresh":        True,
+        # Keys pressed in a diff pane or in the tree, bound to diffview
+        # subcommands. The panes are read-only editors of your editor
+        # mode, so every other key keeps its meaning: motions such as gg
+        # and G move, and commands such as `lsp definition` run on the
+        # file and line under the cursor. With vim or helix, a binding
+        # only takes a key while the editor is ready for a command, so
+        # the keys a command waits for, such as the o of fo, reach it.
+        "key_bindings": {
+            "]c": "next hunk",
+            "[c": "prev hunk",
+            "]f": "next file",
+            "[f": "prev file",
+            "]m": "next comment",
+            "[m": "prev comment",
+            # Comment on the line under the cursor, or on the lines the
+            # selection covers; on a comment, edit it. While a visual
+            # selection of vim is active, this is the only binding that
+            # takes its keys. The standard and emacs editors show it in
+            # the tree; in vim and helix, insert mode comments too.
+            "c":  "comment",
+            "C":  "comment file",
+            "o":  "toggle",
+            "s":  "view toggle",
+            "q":  "close",
+            # The fold keys of vim, each file being a fold.
+            "zo": "expand",
+            "zc": "collapse",
+            "za": "toggle",
+            "zO": "expand all",
+            "zR": "expand all",
+            "zC": "collapse all",
+            "zM": "collapse all",
+        },
+        # Colors default to the named colors, so the color theme sets
+        # them. The toolbar and the settings panel draw their buttons as
+        # the prompts do (browser.prompt), and the rows after the last
+        # line of a pane carry the editor's eof hatch.
+        "text_attr":          attr(),
+        "header_attr":        attr(bg = "gray", flags = "bold"),
+        "gap_attr":           attr(fg = "silver", bg = "navy"),
+        "notice_attr":        attr(fg = "silver", flags = "italic"),
+        "number_attr":        attr(fg = "gray"),
+        # Backgrounds of added and deleted lines, under the syntax colors.
+        # A named color keeps 40% of the theme's value and takes the rest
+        # from the theme's background; a hex color is used as it is.
+        "add_attr":           attr(bg = "green"),
+        "del_attr":           attr(bg = "maroon"),
+        # The changed words within a line.
+        "add_emphasis_attr":  attr(fg = "black", bg = "lime"),
+        "del_emphasis_attr":  attr(fg = "white", bg = "red"),
+        # Gutter mark and line number of added and deleted lines.
+        "add_marker_attr":    attr(fg = "green"),
+        "del_marker_attr":    attr(fg = "red"),
+        # File names by status, in the tree and the file headers.
+        "added_attr":         attr(fg = "green"),
+        "deleted_attr":       attr(fg = "red"),
+        "modified_attr":      attr(fg = "yellow"),
+        "renamed_attr":       attr(fg = "blue"),
+        # Secondary text, such as the labels of the tree's totals.
+        "muted_attr":         attr(fg = "silver"),
+        # Review comments: the rows of a comment, the bar left of them,
+        # its first row ("You · line 41"), the label of a comment whose
+        # lines changed since, and the count of comments in the tree.
+        "comment_attr":          attr(bg = "black"),
+        "comment_border_attr":   attr(fg = "yellow"),
+        "comment_header_attr":   attr(fg = "yellow", flags = "bold"),
+        "comment_outdated_attr": attr(fg = "silver", flags = "italic"),
+        "comment_badge_attr":    attr(fg = "yellow"),
     },
     # This maps extension ID to extension configuration.
     # New extensions are added when installed via the shell's

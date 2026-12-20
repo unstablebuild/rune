@@ -497,14 +497,23 @@ func (vi *Vi) IsEditMode() bool {
 	return isEditMode(vi.handler.mode())
 }
 
+// IsInsertMode returns whether keystrokes are text: the insert and the
+// replace modes. IsEditMode is also true while an operator, such as d,
+// waits for its motion.
+func (vi *Vi) IsInsertMode() bool {
+	mode := vi.handler.mode()
+	return mode == insertMode || mode == replaceMode
+}
+
 // IsSearchMode returns whether the current mode is the search mode.
 func (vi *Vi) IsSearchMode() bool {
 	return vi.handler.mode() == searchMode
 }
 
-// IsNormalMode returns whether the current mode is normal mode.
+// IsNormalMode returns whether the current mode is normal mode and no
+// command waits for another key, such as the character of f.
 func (vi *Vi) IsNormalMode() bool {
-	return vi.handler.mode() == normalMode
+	return vi.handler.mode() == normalMode && !vi.handler.awaitingKey()
 }
 
 // Search runs a text search on the underlying scroll content.

@@ -183,6 +183,14 @@ func (h *fileExplorerHandler) SetTargetWindow(win browser.Window) {
 	h.target = win
 }
 
+var _ browser.Reopener = (*fileExplorerHandler)(nil)
+
+// ReopenURI satisfies browser.Reopener: the explorer opens again by
+// showing the directory it shows.
+func (h *fileExplorerHandler) ReopenURI() workspaceapi.URI {
+	return h.comp.Root()
+}
+
 func (h *fileExplorerHandler) Handle(ev term.Event) (exit, handled bool) {
 	if ev.Type == term.EventMouse {
 		// After any forwarding, so the editor's text pointer never shows:

@@ -11447,3 +11447,69 @@ func TestOpenMarkdownFloatingReleaseLeavesItsWindow(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, next, got)
 }
+
+// fileView shows a file it is not an editor of, as a diff pane does.
+type fileView struct {
+	browserapi.Handler
+	loc text.FileLocation
+}
+
+func (v fileView) Location() text.FileLocation { return v.loc }
+
+func TestDispatchAimsCommandsAtTheFileOfALocator(t *testing.T) {
+	file, err := workspaceapi.ParseURI("file:///repo/main.go")
+	require.NoError(t, err)
+	const deleted = "deleted line: not in the working tree"
+	tests := []struct {
+		name    string
+		view    fileView
+		wantURI workspaceapi.URI
+		wantPos term.Coordinates
+		wantErr string
+	}{
+		{
+			name:    "a line of a file",
+			view:    fileView{loc: text.FileLocation{URI: file, Position: term.Coordinates{X: 3, Y: 41}}},
+			wantURI: file,
+			wantPos: term.Coordinates{X: 3, Y: 41},
+		},
+		{
+			name:    "no file",
+			view:    fileView{loc: text.FileLocation{Reason: deleted}},
+			wantErr: deleted,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newExForTesting(t, texttest.NopEditor())
+			t.Cleanup(func() { _ = e.Close() })
+			var (
+				got    textapi.Command
+				gotErr error
+				ran    bool
+			)
+			require.NoError(t, e.comp.SubscribeCommand(textapi.CommandManual{Name: "probe"},
+				text.FuncCommandHandler(func(ctx context.Context, cmd textapi.Command) error {
+					got, gotErr, ran = cmd, text.LocationError(ctx), true
+					return nil
+				}, nil)))
+			pane, err := workspaceapi.ParseURI("diffview:///repo?pane=unified")
+			require.NoError(t, err)
+			tt.view.Handler = browserapi.NopHandler(handler.NewTestHandler())
+			tab, err := e.comp.Tab(pane, 'd', "diff", tt.view)
+			require.NoError(t, err)
+			require.NoError(t, e.comp.Browser().Focus().SetContent(tab))
+
+			require.NoError(t, e.dispatchCommand("probe"))
+			require.True(t, ran)
+			assert.Equal(t, tt.wantURI.String(), got.URI.String())
+			assert.Equal(t, tt.wantPos, got.Cursor.Content)
+			assert.Nil(t, got.Resource, "no editor holds the file")
+			if tt.wantErr == "" {
+				assert.NoError(t, gotErr)
+			} else {
+				assert.EqualError(t, gotErr, tt.wantErr)
+			}
+		})
+	}
+}

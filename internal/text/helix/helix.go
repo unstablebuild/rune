@@ -420,6 +420,12 @@ func (hx *Helix) IsEditMode() bool {
 	return hx.handler.mode() == insertMode
 }
 
+// IsInsertMode reports what IsEditMode does, under the name vi tells it
+// apart from its operators with.
+func (hx *Helix) IsInsertMode() bool {
+	return hx.IsEditMode()
+}
+
 // IsSearchMode satisfies text.Handler.
 func (hx *Helix) IsSearchMode() bool {
 	return hx.handler.mode() == searchMode
@@ -428,7 +434,7 @@ func (hx *Helix) IsSearchMode() bool {
 // IsNormalMode satisfies text.Handler. Helix's select mode is reported
 // as normal mode: keystrokes there are commands, not text.
 func (hx *Helix) IsNormalMode() bool {
-	return hx.handler.mode() == normalMode
+	return hx.handler.mode() == normalMode && !hx.handler.awaitingKey()
 }
 
 // IsSelectMode reports whether Helix's sticky extend mode is active.

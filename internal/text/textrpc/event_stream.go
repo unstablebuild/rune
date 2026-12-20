@@ -78,6 +78,16 @@ func (e *eventStreamClient) sendMessages(ctx context.Context) {
 
 func (e *eventStreamClient) Handle(ctx context.Context, ev textapi.Event) bool {
 	e.log(log.TraceLevel, "handle %v", ev.Type)
+	// The focus moves to tabs that are no editor too, such as terminals
+	// and diffs, and the user can save some, such as a comment on a diff.
+	// Those events reach only the subscribers in the host: extensions are
+	// handed a Token of an editor for every event.
+	switch ev.Type {
+	case textapi.EventTypeFocus, textapi.EventTypeUnfocus, textapi.EventTypeFlush:
+		if ev.Resource == nil {
+			return false
+		}
+	}
 	protoEv := toProto(ev)
 
 	// do not unlock I/O mutex here, as it might introduce

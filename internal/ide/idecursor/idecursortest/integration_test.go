@@ -36,6 +36,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	sdkhandler "github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
@@ -147,6 +148,31 @@ func TestWithHistoryIntegration(t *testing.T) {
 				assert.Equal(t, []string{"callback.go:38:25"}, f.complete(t, "prev"))
 				f.dispatch(t, "prev")
 				f.assertCursor(t, workspaceFile, term.Coordinates{Y: 37, X: 24})
+			},
+		},
+		{
+			name: "records the line of a pane a definition jump leaves",
+			run: func(t *testing.T, f *fixture) {
+				a := f.writeFile(t, "pane-a.txt", lines(60))
+				b := f.writeFile(t, "pane-b.txt", lines(30))
+				pane, err := workspaceapi.ParseURI("memory:///diffview/pane")
+				require.NoError(t, err)
+
+				diff := &paneLocator{
+					Handler: browserapi.NopHandler(sdkhandler.Nop()),
+					loc:     text.FileLocation{URI: a, Position: term.Coordinates{Y: 2}},
+				}
+				tab, err := f.component.Tab(pane, 'd', "diff", diff)
+				require.NoError(t, err)
+				require.NoError(t, f.component.Browser().Focus().SetContent(tab))
+				diff.loc.Position = term.Coordinates{Y: 40, X: 3}
+
+				definition := f.open(t, b)
+				require.True(t, definition.SetCursorAtScroll(term.Coordinates{Y: 12}))
+
+				assert.Equal(t, []string{"pane-a.txt:41:4"}, f.complete(t, "prev"))
+				f.dispatch(t, "prev")
+				f.assertCursor(t, a, term.Coordinates{Y: 40, X: 3})
 			},
 		},
 		{
@@ -300,7 +326,7 @@ func newFixture(t *testing.T, dir string, store storageapi.Service) *fixture {
 	adapter := testBrowserAdapter{component: c}
 	manager := testWorkspaceManager{workspaceURI: workspaceURI, workspace: ws}
 	closer, err := idecursor.WithHistory(
-		c, store, adapter, adapter, ws, testParser{}, manager, workspaceURI,
+		c, store, adapter, adapter, c.TabLocation, ws, testParser{}, manager, workspaceURI,
 		func(fn func()) bool {
 			go fn()
 			return true
@@ -433,6 +459,15 @@ func longLines(n int) string {
 	}
 	return b.String()
 }
+
+// paneLocator is a tab whose cursor is on loc, as a diff's is on a line
+// of a file.
+type paneLocator struct {
+	browserapi.Handler
+	loc text.FileLocation
+}
+
+func (p *paneLocator) Location() text.FileLocation { return p.loc }
 
 type testBrowserAdapter struct {
 	component *text.Component

@@ -4,17 +4,18 @@ sidebar_position: 4
 
 # Animations
 
-Rune plays short animations when it starts, while a workspace opens, over the
-command prompt, over tabs whose program is working, while you are away, and
-when the cursor jumps. They come in three kinds:
+Rune plays short animations when it starts, while a workspace opens, while a
+review loads, over the command prompt, over tabs whose program is working,
+while you are away, and when the cursor jumps. They come in three kinds:
 
 - **Cell shaders** animate the characters and colors of the cells on screen.
   They are built into Rune, and play in the GUI and when Rune runs in a
   terminal.
 - **[Kage shaders](#kage-shaders)** draw over the pixels of the window. You
   write or install them as `.kage` files, and give the path of one wherever a
-  workspace loads or opens, over the command prompt or working tabs, or in
-  the screensaver, in place of a cell shader's name. They play in the GUI,
+  workspace loads or opens, a review loads, over the command prompt or
+  working tabs, or in the screensaver, in place of a cell shader's name. They
+  play in the GUI,
   and a cell shader plays in their place in a terminal.
 - **The cursor effect** is a shader that draws over the pixels of the window
   when the cursor jumps. It plays in the GUI only, and you can install more
@@ -132,6 +133,44 @@ animations:
 ```python tab
 config["animations"]["open_workspace"]["shader"] = "matrix"
 config["animations"]["open_workspace"]["duration"] = "1500ms"
+```
+
+### While a review loads
+
+`animations.loading_diffview` plays over a small card in the middle of the
+window while [`diffview`](../learn/diffview.md) looks up, fetches or checks out
+a pull request, reads a large diff, or refreshes a review because you asked it
+to. The card says what it's waiting for. It shows up only when that takes more
+than a moment, takes neither the focus nor any keys, so you can go on working,
+and steps aside while Rune asks you something.
+
+- `frames`: the ASCII animation next to the message: a string of characters,
+  a frame each, or a list of frames. Frames of several lines go above the
+  message. An empty string shows the message alone.
+- `shader`: one of `blaze`, `burn`, `inferno`, `pulse` or `shine`, or the path
+  of a [Kage shader](#kage-shaders), to play over the card, frame and all, a
+  loop at a time. `pulse` plays in its place in a terminal, unless `fallback`
+  names another of them, or is `false`.
+- `fps`: how many frames of either it plays per second.
+- `loop`: how long one loop of the shader lasts, such as `"1600ms"`.
+
+The shaders take the same settings as they do
+[over working tabs](#over-working-tabs), under a key named after each.
+
+```yaml tab
+animations:
+  loading_diffview:
+    frames: ["[=   ]", "[ =  ]", "[  = ]", "[   =]", "[  = ]", "[ =  ]"]
+    fps: 8
+    shader: pulse
+```
+
+```python tab
+config["animations"]["loading_diffview"]["frames"] = [
+    "[=   ]", "[ =  ]", "[  = ]", "[   =]", "[  = ]", "[ =  ]",
+]
+config["animations"]["loading_diffview"]["fps"] = 8
+config["animations"]["loading_diffview"]["shader"] = "pulse"
 ```
 
 ### Over the command prompt
@@ -284,16 +323,16 @@ config["animations"]["screensaver"]["time_shader"] = "ping_pong"
 A Kage shader is a `.kage` file written in
 [Kage](https://ebitengine.org/en/documents/shader.html), the Go-like shading
 language of Ebitengine, which draws Rune's window. Give its path as the
-`shader` of `loading_workspace`, `open_workspace`, `command_prompt`,
-`active_content_tab` or `active_workspace_tab`, or as one of the screensaver's
-`shaders`. `$VARS` and `~` in the path are expanded. The section that sets it
+`shader` of `loading_workspace`, `open_workspace`, `loading_diffview`,
+`command_prompt`, `active_content_tab` or `active_workspace_tab`, or as one of
+the screensaver's `shaders`. `$VARS` and `~` in the path are expanded. The section that sets it
 can also set:
 
 | Key | Value |
 | --- | --- |
 | `uniforms` | Values for the uniforms the shader declares: a number for a `float` or an `int`, a list of numbers for a vector, a matrix or an array, and a color, such as `"blue"` or `"#D34728"`, for a `vec4`. Colors follow the theme. |
 | `images` | The paths of PNGs for the inputs that the animation leaves to you, which the shader reads at their own size, as a [wallpaper shader](./wallpaper.md#use-images-in-a-shader) reads its images. |
-| `fallback` | The cell shader to play in its place in a terminal, or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, working tabs to `pulse` or another of [their effects](#over-working-tabs), the command prompt to its radar sweep alone, and the screensaver to none, which leaves the screen as it is. |
+| `fallback` | The cell shader to play in its place in a terminal, or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, working tabs and a review that loads to `pulse` or another of [their effects](#over-working-tabs), the command prompt to its radar sweep alone, and the screensaver to none, which leaves the screen as it is. |
 
 ```yaml tab
 animations:
@@ -330,13 +369,14 @@ config["animations"]["screensaver"]["shaders"] = ["matrix", "~/.rune/aurora.kage
 
 The shader draws every pixel of what it plays over while it plays: the
 window, each working tab and the cells its `outset` adds, or the command
-prompt, frame and all. It reads what it plays over from the inputs below,
+prompt or the card of a review that loads, frame and all. It reads what it plays over from the inputs below,
 at `srcPos`. The inputs that follow them are the `images` you set:
 
 | Animation | `imageSrc0` | `imageSrc1` | `images` |
 | --- | --- | --- | --- |
 | `loading_workspace` | The screen, as it changes. | | From `imageSrc1`. |
 | `open_workspace` | The workspace that opened, as it changes. | The screen it takes over, as loading left it. | From `imageSrc2`. |
+| `loading_diffview` | The card, as its `frames` play. | | From `imageSrc1`. |
 | `command_prompt` | The command prompt, as it changes. | | From `imageSrc1`. |
 | `active_content_tab`, `active_workspace_tab` | The tab and the cells around it, as they change. | | From `imageSrc1`. |
 | Screensaver | The screen, as it changes. | | From `imageSrc1`. |
@@ -347,9 +387,9 @@ you declare only if you use them:
 
 | Uniform | Type | Value |
 | --- | --- | --- |
-| `Progress` | `float` | How far the animation is, from 0 at its start. It reaches 1 when a loading shader holds its last frame, and just under 1 on the last frame of the others. Over the command prompt and tabs, it runs from 0 again every `loop`. |
+| `Progress` | `float` | How far the animation is, from 0 at its start. It reaches 1 when a loading shader holds its last frame, and just under 1 on the last frame of the others. Over the command prompt, tabs and the card of a review that loads, it runs from 0 again every `loop`. |
 | `Frame` | `float` | The frame of the animation, from 0. |
-| `Total` | `float` | The number of frames the animation lasts, or a loop of it over the command prompt and tabs. |
+| `Total` | `float` | The number of frames the animation lasts, or a loop of it over the command prompt, tabs and the card of a review that loads. |
 | `Resolution` | `vec2` | The size in pixels of what the shader plays over. |
 | `CellSize` | `vec2` | The size of a cell in pixels. |
 | `Background` | `vec4` | The theme's background color, as the window paints it. |
