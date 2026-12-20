@@ -168,16 +168,32 @@ func newConfiguredBootstrapForEnvTest(
 	t *testing.T, filename, configBody, installBackupDir string,
 ) *bootstrapHandler {
 	t.Helper()
-	b := newBootstrapForTest(t, filename, configBody, installBackupDir, http.NotFoundHandler())
+	return newConfiguredBootstrapPublishingForEnvTest(t, filename, configBody,
+		installBackupDir, nil)
+}
+
+// newConfiguredBootstrapPublishingForEnvTest is newConfiguredBootstrapForEnvTest
+// whose handler publishes through wrapPublish(publish) when wrapPublish is
+// not nil. The IDE hands publishEvent to goroutines while it is built, so
+// the handler's publisher cannot be replaced once it has been.
+func newConfiguredBootstrapPublishingForEnvTest(
+	t *testing.T, filename, configBody, installBackupDir string,
+	wrapPublish func(func(term.Event) bool) func(term.Event) bool,
+) *bootstrapHandler {
+	t.Helper()
+	b := newBootstrapForTest(t, filename, configBody, installBackupDir,
+		http.NotFoundHandler(), wrapPublish)
 	require.NotNil(t, b.realIDE, "config.yaml in dataDir must build the configured IDE directly")
 	return b
 }
 
 // newBootstrapForTest builds a real bootstrapHandler whose API server is
 // api. An empty configBody writes no config, so the handler starts the
-// first-run flow on the pre-config IDE instead of the configured one.
+// first-run flow on the pre-config IDE instead of the configured one. A
+// non-nil wrapPublish wraps the handler's publisher.
 func newBootstrapForTest(
 	t *testing.T, filename, configBody, installBackupDir string, api http.Handler,
+	wrapPublish func(func(term.Event) bool) func(term.Event) bool,
 ) *bootstrapHandler {
 	t.Helper()
 
@@ -210,6 +226,9 @@ func newBootstrapForTest(
 			b.Handle(ev)
 		}
 	})
+	if wrapPublish != nil {
+		publishEvent = wrapPublish(publishEvent)
+	}
 	rootCfg, err := rootConfig(configPath)
 	require.NoError(t, err)
 

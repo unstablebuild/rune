@@ -56,7 +56,6 @@ import (
 type execHarness struct {
 	b         *bootstrapHandler
 	recorded  []string
-	exits     chan struct{}
 	shotCalls []bool
 	// loadingChecks counts the checks files stay loading for.
 	loadingChecks int
@@ -67,16 +66,12 @@ type execHarness struct {
 
 func newExecHarness(t *testing.T) *execHarness {
 	t.Helper()
-	h := &execHarness{
-		b: newConfiguredBootstrapForEnvTest(t, configFilename,
-			"editor:\n  mode: modal\n", t.TempDir()),
-		exits: make(chan struct{}, 1),
-	}
-	h.b.publishEvent = tickPublisher(t, h.b.publishEvent, func(ev term.Event) {
-		if ev.Type == term.EventNone {
-			h.exits <- struct{}{}
-		}
-	})
+	h := &execHarness{}
+	h.b = newConfiguredBootstrapPublishingForEnvTest(t, configFilename,
+		"editor:\n  mode: modal\n", t.TempDir(),
+		func(publish func(term.Event) bool) func(term.Event) bool {
+			return tickPublisher(t, publish)
+		})
 	commands := map[string]func(context.Context, textapi.Command) error{
 		"xrecord": func(_ context.Context, cmd textapi.Command) error {
 			h.recorded = append(h.recorded, strings.Join(cmd.Args, "|"))
@@ -125,10 +120,11 @@ func newExecHarness(t *testing.T) *execHarness {
 }
 
 // tickPublisher publishes to publish in ticks, as the GUI runs events:
-// what is published while a tick runs waits for the next one. It shows
-// every event to observe as it is published.
+// what is published while a tick runs waits for the next one. Events
+// without a UserFunc, such as the keys echo sends, go to publish straight
+// away.
 func tickPublisher(
-	t *testing.T, publish func(term.Event) bool, observe func(term.Event),
+	t *testing.T, publish func(term.Event) bool,
 ) func(term.Event) bool {
 	var mu sync.Mutex
 	var pending []term.Event
@@ -164,7 +160,9 @@ func tickPublisher(
 		<-stopped
 	})
 	return func(ev term.Event) bool {
-		observe(ev)
+		if ev.UserFunc == nil {
+			return publish(ev)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		pending = append(pending, ev)
@@ -196,26 +194,24 @@ func (h *execHarness) runner(lines []string, stdin io.Reader, out io.Writer) *ex
 }
 
 // exitsOnNextEvent reports whether the IDE exits on the next event it
-// handles, once the runner's exit request had time to run.
+// handles, once the runner's exit request had time to run. The exit
+// request is not told apart from the events the IDE publishes itself, so
+// a requested exit is polled for.
 func (h *execHarness) exitsOnNextEvent(t *testing.T, requested bool) bool {
 	t.Helper()
-	if requested {
-		select {
-		case <-h.exits:
-		case <-time.After(5 * time.Second):
-			t.Fatal("the runner did not ask Rune to exit")
-		}
-	} else {
-		// Lets a wrongly queued exit request run first.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		// Lets a queued exit request run first.
 		done := make(chan struct{})
 		require.True(t, h.b.scheduleNextTick(func() { close(done) }))
 		<-done
-		require.Empty(t, h.exits, "the runner must not ask Rune to exit")
+		h.b.mu.Lock()
+		exit, _ := h.b.Handle(term.Event{Type: term.EventNone})
+		h.b.mu.Unlock()
+		if exit || !requested || time.Now().After(deadline) {
+			return exit
+		}
 	}
-	h.b.mu.Lock()
-	defer h.b.mu.Unlock()
-	exit, _ := h.b.Handle(term.Event{Type: term.EventNone})
-	return exit
 }
 
 func TestExecRunner(t *testing.T) {

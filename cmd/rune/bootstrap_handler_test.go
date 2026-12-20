@@ -620,7 +620,7 @@ func TestBootstrapIDEsFetchSponsorsFromAPI(t *testing.T) {
 				}
 				_, _ = w.Write([]byte(`{"sponsor_url":"https://example.com/sponsor","tiers":[]}`))
 			})
-			b := newBootstrapForTest(t, configFilename, tc.configBody, t.TempDir(), api)
+			b := newBootstrapForTest(t, configFilename, tc.configBody, t.TempDir(), api, nil)
 			i := tc.ide(b)
 			require.NotNil(t, i)
 
