@@ -17,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -134,6 +135,11 @@ type bootstrapHandler struct {
 	// picked since.
 	soundVolume  float64
 	defaultTheme string
+	// cursorEffect and cursorEffectDuration are the animations.cursor
+	// shader and duration handed the GUI last, which a HUD reload hands
+	// it again only when they change, so that a jump playing plays on.
+	cursorEffect         []byte
+	cursorEffectDuration time.Duration
 	// afterFunc runs f after d, off the event loop.
 	afterFunc func(d time.Duration, f func())
 	// windowTitle is the title setWindowTitle handed the GUI last.
@@ -558,10 +564,7 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 	}
 	b.g.SetKeyMapping(getGUIKeyMapping(i.Browser(), guiCfg))
 	b.g.SetAltModifier(getGUIAltModifier(i.Browser(), guiCfg))
-	if err := b.g.SetCursorEffect(getCursorEffect(i.Browser(), i.Config())); err != nil {
-		_, _ = i.Browser().Notify(browserapi.LevelError,
-			"Could not compile 'animations.cursor.shader': %v", err)
-	}
+	b.applyCursorEffect(i.Browser(), i.Config())
 
 	if err := subscribeCommands(b.g, b.soundOutput, client, i,
 		b.transparentWindow, b.configPath, b.launchCmd); err != nil {
@@ -820,10 +823,10 @@ func (b *bootstrapHandler) applyHUD(i *ide.IDE, hud *ide.HUD, assets guiAssets) 
 	return signalled
 }
 
-// applyGUIConfig applies the quick menu, sound volume, app icon and color
-// themes of cfg, with the assets read from it already. The volume and
-// default theme are applied only when they differ from the ones read
-// last. It must run on the event loop.
+// applyGUIConfig applies the quick menu, sound volume, app icon, cursor
+// effect and color themes of cfg, with the assets read from it already.
+// The volume, cursor effect and default theme are applied only when they
+// differ from the ones read last. It must run on the event loop.
 func (b *bootstrapHandler) applyGUIConfig(cfg config.Config, assets guiAssets) {
 	menu, menuSounds := quickMenuConfig(cfg)
 	b.setQuickMenu(menu, menuSounds)
@@ -847,6 +850,7 @@ func (b *bootstrapHandler) applyGUIConfig(cfg config.Config, assets guiAssets) {
 	}
 	notifyGUIAppIconErr(browser, assets.appIconErr)
 	b.g.SetAppIcon(assets.appIcon)
+	b.applyCursorEffect(browser, cfg)
 	b.applyGUIThemes(guiCfg)
 	name := getGUIDefaultColorTheme(browser, guiCfg)
 	if name == b.defaultTheme {
@@ -860,6 +864,21 @@ func (b *bootstrapHandler) applyGUIConfig(cfg config.Config, assets guiAssets) {
 		return
 	}
 	b.currentIDE().SetThemeColors(themeColors(theme))
+}
+
+// applyCursorEffect hands the GUI the cursor effect of animations.cursor
+// in cfg, unless it is the one handed it last. It must run on the event
+// loop, with a GUI.
+func (b *bootstrapHandler) applyCursorEffect(browser browser.Browser, cfg config.Config) {
+	src, duration := getCursorEffect(browser, cfg)
+	if bytes.Equal(src, b.cursorEffect) && duration == b.cursorEffectDuration {
+		return
+	}
+	b.cursorEffect, b.cursorEffectDuration = src, duration
+	if err := b.g.SetCursorEffect(src, duration); err != nil {
+		_, _ = browser.Notify(browserapi.LevelError,
+			"Could not compile 'animations.cursor.shader': %v", err)
+	}
 }
 
 // screenshot captures the last frame the GUI drew and reports its path, or

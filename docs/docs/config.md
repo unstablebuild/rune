@@ -158,9 +158,12 @@ Saving the config, `configreload` and [`runectl
 screenshot`](./develop/runectl.md#screenshots) apply these keys to every open
 workspace without reopening it, and read again every image they name:
 
-- `animations.active_content_tab` and `animations.active_workspace_tab`,
-  every key, and the `.kage` file their `shader` names, which Rune also
-  watches;
+- `animations`: `active_content_tab`, `active_workspace_tab`,
+  `command_prompt`, `loading_workspace`, `open_workspace`, `screensaver` and
+  `cursor`, every key, and the `.kage` files they name, which Rune also
+  watches. Each plays its new setup the next time it starts: the next
+  prompt, workspace or jump, or the next idle timeout. One playing already
+  finishes as it was;
 - `browser.window_manager`: `frame_attr`, `focus_frame_attr`,
   `frame_charset`, `focus_frame_charset`, `floating_frame_charset`,
   `focus_floating_frame_charset`, `focus_window_bar_charset`, `scroll_bar_attr`,

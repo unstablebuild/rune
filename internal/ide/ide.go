@@ -834,7 +834,7 @@ func (i *IDE) init(
 	// alongside other config decode errors.
 	tutorials := buildTutorials(i)
 	intro := i.ideConfig.intro()
-	screensaver := i.ideConfig.screensaver()
+	animations := i.ideConfig.ideAnimations()
 	i.playIntro = i.ideConfig.animationsIntro()
 	i.workspaceHandler.logNonFatalErrs(i.workspaceHandler.focusBrowser(),
 		configErr, i.ideConfig.errors)
@@ -863,30 +863,6 @@ func (i *IDE) init(
 			onError: i.ideConfig.shaderErrors("animations.open_workspace"),
 		}
 	}
-	// Suppress the loading/open workspace animations when the
-	// rune.star config explicitly disables them. Defaults are
-	// enabled. The open shader has no effect without a loading
-	// shader, so disabling loading effectively disables both.
-	fc := i.ideConfig.windowFrameCharset()
-	if !i.ideConfig.animationsLoadingWorkspace() {
-		loadingShaderCfg.shader = nil
-	} else if spec, ok := i.ideConfig.animationsLoadingWorkspaceShader(); ok {
-		run, ok := i.ideConfig.animationsDuration("loading_workspace")
-		if !ok || run <= 0 {
-			run = defaultLoadingShaderRun
-		}
-		loadingShaderCfg = loadingShaderCfg.withShader(spec, run, fc)
-	}
-	if !i.ideConfig.animationsOpenWorkspace() {
-		openShaderCfg.shader, openShaderCfg.kage = nil, nil
-	} else {
-		if spec, ok := i.ideConfig.animationsOpenWorkspaceShader(); ok {
-			openShaderCfg = openShaderCfg.withShader(spec, fc)
-		}
-		if dur, ok := i.ideConfig.animationsDuration("open_workspace"); ok {
-			openShaderCfg.duration = dur
-		}
-	}
 	i.tutorial.init(i.workspaceHandler, tutorials, newTutorialTileStyle(i),
 		i.workspaceHandler.rightInset, i.workspaceHandler.setRightInset,
 		i.onTutorialCompleted)
@@ -905,9 +881,12 @@ func (i *IDE) init(
 		tutorialEventObserver(i.options.scheduleFn, i.tutorial.observeEvent),
 	)
 	i.root.init(&i.tutorial, i, i.ideConfig.defaultAttr(), shutdownShaderCfg,
-		loadingShaderCfg, openShaderCfg, fc)
+		loadingShaderCfg, openShaderCfg, animations.fc)
+	// The host's shaders play as the config sets them, which a HUD reload
+	// sets again.
+	i.root.setAnimations(animations)
 	i.root.notifyError = i.notifyError
-	// loadingShaderCfg has no shader when animations.loading_workspace is
+	// The loading shader has none when animations.loading_workspace is
 	// off, which plays no cover.
 	if op.startupCover {
 		i.root.waitForImages(i.startupImages)
@@ -915,7 +894,6 @@ func (i *IDE) init(
 	// The screen Rune starts on is the home workspace's, whose wallpaper
 	// comes from this config.
 	i.root.initShaderCfg = intro
-	i.root.screensaverCfg = screensaver
 	i.locker.Unlock()
 	if op.nagPrompt.State != nil {
 		i.nag = idenag.New(idenag.Config{

@@ -43,6 +43,9 @@ type hudStyle struct {
 	// which draws the command prompt with the window frame charset.
 	commandPromptFrame     *component.FrameCharSet
 	commandPromptSeparator tcomponent.SeparatorCharSet
+	// commandPromptShader plays over the command prompts opened from
+	// then on.
+	commandPromptShader commandPromptShaderConfig
 	// commandOverlay colours the command prompts opened from then on,
 	// and whether they show the manual and progress hints.
 	commandOverlay text.CommandOverlayConfig
@@ -238,15 +241,18 @@ func prefetchImages(
 
 // HUD holds what IDE.LoadHUD read from the config file for ApplyHUD to
 // install: the keys of window frames, scroll bars, floating window bars,
-// frame unions, the command prompt frame, separator and manual, prompt
-// buttons, the tab bars and the effects over their working tabs, the
-// editor status bar, the wallpaper, the terminal bell, notifications, the
-// program status notifications and inbox, and the images they name, and
-// the config extensions fetch.
+// frame unions, the command prompt frame, separator, colours, manual and
+// animation, prompt buttons, the tab bars and the effects over their
+// working tabs, the editor status bar, the wallpaper, the terminal bell,
+// notifications, the program status notifications and inbox, the loading
+// and open workspace animations and the screensaver, and the images they
+// name, and the config extensions fetch.
 type HUD struct {
 	// load orders HUDs by when their load started.
 	load uint64
 	base hudStyle
+	// animations are the IDE's, from the user's config alone.
+	animations ideAnimations
 	// workspaces holds, by URI, the style of the workspaces whose own
 	// config overlays the user's.
 	workspaces map[string]hudStyle

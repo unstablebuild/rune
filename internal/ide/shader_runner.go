@@ -184,6 +184,57 @@ func (c openShaderConfig) plays() bool {
 	return c.shader != nil || c.kage != nil
 }
 
+// workspaceAnimation is how the config sets the animation that plays
+// while a workspace loads, or as it opens, over the host's shader.
+type workspaceAnimation struct {
+	// off is set when the config turns the animation off.
+	off bool
+	// spec, when set, plays in place of the host's shader.
+	spec *animationShaderSpec
+	// duration, when set, is how long it plays.
+	duration *time.Duration
+}
+
+// ideAnimations are the animations of the IDE as a whole, which a HUD
+// reload replaces, from the user's config alone: those that play while a
+// workspace loads and as it opens, and the screensaver.
+type ideAnimations struct {
+	loading, open workspaceAnimation
+	screensaver   screensaverConfig
+	// fc is the frame of windows, which some cell shaders draw over.
+	fc component.FrameCharSet
+}
+
+// loadingShader returns builtIn, the host's loading shader, as a sets it.
+func (a ideAnimations) loadingShader(builtIn loadingShaderConfig) loadingShaderConfig {
+	switch {
+	case a.loading.off:
+		builtIn.shader, builtIn.kage = nil, nil
+	case a.loading.spec != nil:
+		run := defaultLoadingShaderRun
+		if d := a.loading.duration; d != nil && *d > 0 {
+			run = *d
+		}
+		builtIn = builtIn.withShader(*a.loading.spec, run, a.fc)
+	}
+	return builtIn
+}
+
+// openShader returns builtIn, the host's open shader, as a sets it.
+func (a ideAnimations) openShader(builtIn openShaderConfig) openShaderConfig {
+	if a.open.off {
+		builtIn.shader, builtIn.kage = nil, nil
+		return builtIn
+	}
+	if a.open.spec != nil {
+		builtIn = builtIn.withShader(*a.open.spec, a.fc)
+	}
+	if d := a.open.duration; d != nil {
+		builtIn.duration = *d
+	}
+	return builtIn
+}
+
 // animationShaderSpec is a shader an animation plays, as configured: a
 // cell shader by name, or a Kage program, which plays in the GUI, with a
 // cell shader to play in its place elsewhere.
@@ -353,8 +404,12 @@ type shaderRunner struct {
 	shutdownShaderCfg shutdownShaderConfig
 	loadingShaderCfg  loadingShaderConfig
 	openShaderCfg     openShaderConfig
-	openShaderCells   [][]term.Cell
-	openShaderImages  []term.Image
+	// builtInLoadingShaderCfg and builtInOpenShaderCfg are the host's
+	// shaders, which setAnimations plays as the config sets them.
+	builtInLoadingShaderCfg loadingShaderConfig
+	builtInOpenShaderCfg    openShaderConfig
+	openShaderCells         [][]term.Cell
+	openShaderImages        []term.Image
 	// loadingShaderInst is the cell shader that started to play when
 	// loading started, nil for a Kage program.
 	loadingShaderInst shader.Shader
@@ -676,6 +731,8 @@ func (r *shaderRunner) init(
 	r.shutdownShaderCfg = shutdownShaderCfg
 	r.loadingShaderCfg = loadingShaderCfg
 	r.openShaderCfg = openShaderCfg
+	r.builtInLoadingShaderCfg = loadingShaderCfg
+	r.builtInOpenShaderCfg = openShaderCfg
 	r.fc = fc
 	r.now = time.Now
 
@@ -688,19 +745,48 @@ func (r *shaderRunner) init(
 	r.shader = shader.New(r.Handler, shader.Nop(), r.interrupter, defaultShaderFPS, 100*time.Millisecond)
 }
 
+// setAnimations plays the loading and open shaders of a, over the host's
+// that init was given, from the next workspace that loads on, and a's
+// screensaver from the next idle timeout on. What plays already plays on
+// as it was.
+func (r *shaderRunner) setAnimations(a ideAnimations) {
+	r.loadingShaderCfg = a.loadingShader(r.builtInLoadingShaderCfg)
+	r.openShaderCfg = a.openShader(r.builtInOpenShaderCfg)
+	r.fc = a.fc
+	r.setScreensaver(a.screensaver)
+}
+
+// setScreensaver plays cfg's shaders as the screensaver once the idle
+// timeout of cfg has passed since the last input, from its first shader.
+// A screensaver that plays already plays on until input stops it.
+func (r *shaderRunner) setScreensaver(cfg screensaverConfig) {
+	r.screensaverCfg = cfg
+	r.screensaverNext = 0
+	if !r.screensaverEnabled() || r.closed {
+		return
+	}
+	// A timer that fired already has scheduled checkIdle, which reads
+	// cfg.
+	if r.idleArmed && r.idleTimer != nil && r.idleTimer.Stop() {
+		r.idleArmed = false
+	}
+	if !r.idleArmed && len(cfg.shaders) > 0 {
+		r.armIdle(max(0, cfg.idleTimeout-r.now().Sub(r.lastInput)))
+	}
+}
+
 // enableScreensaver starts counting idle time toward the screensaver of
-// screensaverCfg, if it has shaders. afterFunc runs a function after a
-// duration, and scheduleFn runs one on the event loop.
+// screensaverCfg, which plays once it has shaders. afterFunc runs a
+// function after a duration, and scheduleFn runs one on the event loop.
 func (r *shaderRunner) enableScreensaver(
 	afterFunc func(time.Duration, func()) *time.Timer, scheduleFn func(func()) bool,
 ) {
-	if len(r.screensaverCfg.shaders) == 0 {
-		return
-	}
 	r.afterFunc = afterFunc
 	r.scheduleFn = scheduleFn
 	r.lastInput = r.now()
-	r.armIdle(r.screensaverCfg.idleTimeout)
+	if len(r.screensaverCfg.shaders) > 0 {
+		r.armIdle(r.screensaverCfg.idleTimeout)
+	}
 }
 
 func (r *shaderRunner) screensaverEnabled() bool {
@@ -719,10 +805,10 @@ func (r *shaderRunner) armIdle(d time.Duration) {
 // later. It runs on the event loop.
 func (r *shaderRunner) checkIdle() {
 	r.idleArmed = false
-	if r.closed {
+	cfg := r.screensaverCfg
+	if r.closed || len(cfg.shaders) == 0 {
 		return
 	}
-	cfg := r.screensaverCfg
 	if idle := r.now().Sub(r.lastInput); idle < cfg.idleTimeout {
 		r.armIdle(cfg.idleTimeout - idle)
 		return
@@ -771,7 +857,7 @@ func (r *shaderRunner) Handle(ev term.Event) (exit, handled bool) {
 			r.cancel()
 		}
 		r.screensaver = nil
-		if !r.idleArmed {
+		if !r.idleArmed && len(r.screensaverCfg.shaders) > 0 {
 			r.armIdle(r.screensaverCfg.idleTimeout)
 		}
 	}

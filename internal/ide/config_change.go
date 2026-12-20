@@ -115,12 +115,17 @@ type ConfigChangeResult struct {
 
 // HUDLivePaths are the config paths a HUD reload puts into effect, for a
 // config change hook that reloads the HUD to report live: those
-// IDE.LoadHUD then IDE.ApplyHUD apply, and the gui keys of HUD.Config the
-// host applies. The other keys of their sections take workspacereload or
-// a restart.
+// IDE.LoadHUD then IDE.ApplyHUD apply, and the gui keys and
+// animations.cursor of HUD.Config the host applies. The other keys of
+// their sections take workspacereload or a restart.
 var HUDLivePaths = [][]string{
 	{"animations", "active_content_tab"},
 	{"animations", "active_workspace_tab"},
+	{"animations", "command_prompt"},
+	{"animations", "cursor"},
+	{"animations", "loading_workspace"},
+	{"animations", "open_workspace"},
+	{"animations", "screensaver"},
 	{"browser", "focus_tab_attr"},
 	{"browser", "focus_tab_highlight_attr"},
 	{"browser", "focus_tab_highlight_char"},

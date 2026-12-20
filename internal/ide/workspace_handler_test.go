@@ -15002,7 +15002,9 @@ func TestApplyHUD(t *testing.T) {
 	base.commandOverlay.ShowManual, overlaid.commandOverlay.ShowManual = true, true
 	base.commandOverlay.ElementAttr.Bg = term.ColorNavy
 	overlaid.commandOverlay.ElementAttr.Bg = term.ColorTeal
+	base.commandPromptShader.cycles, overlaid.commandPromptShader.cycles = 7, 9
 	untouchedElement := skipped.ex.config.CommandOverlay.ElementAttr
+	untouchedCycles := skipped.ex.commandPromptCfg.shader.cycles
 	base.notifyStatus = idestatus.NotifyConfig{
 		Sounds: map[programstatus.State]string{programstatus.Working: "tick"},
 	}
@@ -15035,6 +15037,11 @@ func TestApplyHUD(t *testing.T) {
 	assert.Equal(t, term.ColorTeal, focused.ex.config.CommandOverlay.ElementAttr.Bg,
 		"a workspace's command prompt takes its overlay's colours")
 	assert.Equal(t, untouchedElement, skipped.ex.config.CommandOverlay.ElementAttr)
+	assert.Equal(t, 7, m.empty.commandPromptCfg.shader.cycles,
+		"the home workspace's command prompt takes the base animation")
+	assert.Equal(t, 9, focused.ex.commandPromptCfg.shader.cycles,
+		"a workspace's command prompt takes its overlay's animation")
+	assert.Equal(t, untouchedCycles, skipped.ex.commandPromptCfg.shader.cycles)
 	assert.Equal(t, base.browser.WindowManager.FocusBackground, m.empty.config.FocusBackground,
 		"the home workspace's focused window takes the focus background")
 	assert.Nil(t, focused.ex.config.FocusBackground, "an overlay without one draws none")
@@ -15067,6 +15074,57 @@ func TestApplyHUD(t *testing.T) {
 	assert.Equal(t, '╔', topLeft(focused.ex))
 	assert.Equal(t, untouched, topLeft(skipped.ex),
 		"a workspace whose overlay the HUD did not read keeps its style")
+}
+
+func TestApplyHUDReplacesTheIDEAnimations(t *testing.T) {
+	m, _ := newActivityTestManager(t, defaultConfigWithWrap(false))
+	t.Cleanup(func() { _ = m.Close() })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.shaderRunner
+	opened := 0
+	r.builtInOpenShaderCfg = openShaderConfig{
+		shader: func(term.Attributes, shader.Snapshot) shader.Shader {
+			opened++
+			return shader.Nop()
+		},
+		duration: time.Second,
+	}
+	r.builtInLoadingShaderCfg = loadingShaderConfig{
+		shader: func(term.Attributes) shader.Shader { return shader.Nop() },
+	}
+	load := uint64(1)
+	apply := func(animations map[string]any) {
+		t.Helper()
+		c := ideConfig{cfg: map[string]any{"animations": animations}, errors: map[string]error{}}
+		hud := &HUD{load: load, base: hudTestStyle("╭", "┳"), animations: c.ideAnimations()}
+		require.Empty(t, c.errors)
+		load++
+		applied, _ := m.applyHUD(hud)
+		require.True(t, applied)
+	}
+
+	apply(map[string]any{
+		"open_workspace": map[string]any{"shader": "burn", "duration": "3s"},
+		"screensaver":    map[string]any{"shaders": []any{"rain"}},
+	})
+	require.True(t, r.openShaderCfg.plays())
+	_ = r.openShaderCfg.shader(term.Attributes{}, shader.Snapshot{})
+	assert.Zero(t, opened, "the config's open shader replaces the host's")
+	assert.Equal(t, 3*time.Second, r.openShaderCfg.duration)
+	assert.True(t, r.loadingShaderCfg.plays())
+	assert.Equal(t, []animationShaderSpec{{name: "rain"}}, r.screensaverCfg.shaders)
+
+	apply(map[string]any{"loading_workspace": false, "open_workspace": false})
+	assert.False(t, r.loadingShaderCfg.plays())
+	assert.False(t, r.openShaderCfg.plays())
+
+	apply(map[string]any{})
+	require.True(t, r.openShaderCfg.plays())
+	_ = r.openShaderCfg.shader(term.Attributes{}, shader.Snapshot{})
+	assert.Equal(t, 1, opened, "without a shader of its own, the host's plays again")
+	assert.Equal(t, time.Second, r.openShaderCfg.duration)
+	assert.True(t, r.loadingShaderCfg.plays())
 }
 
 func TestApplyHUDRestylesTheEffectsOverWorkingTabs(t *testing.T) {

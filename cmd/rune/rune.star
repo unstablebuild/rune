@@ -326,7 +326,7 @@ config = {
             "cycles": 1,
         },
         # Plays over the window for "duration" each time the cursor jumps
-        # (GUI only, needs a restart). Off unlike the others. "shader" is
+        # (GUI only). Off unlike the others. "shader" is
         # the path of a .kage file written in Kage, Ebitengine's shading
         # language ($VARS are expanded); empty plays the built-in flame
         # trail. The shader reads the window, returns its final colors and

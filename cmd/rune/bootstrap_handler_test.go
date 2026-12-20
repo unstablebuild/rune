@@ -1139,6 +1139,44 @@ func TestReloadHUDAppliesAppIcon(t *testing.T) {
 	}
 }
 
+func TestReloadHUDAppliesCursorEffect(t *testing.T) {
+	dir := t.TempDir()
+	shaderPath := filepath.Join(dir, "cursor.kage")
+	require.NoError(t, os.WriteFile(shaderPath, gui.CursorTrailShader, 0o644))
+	const base = "editor:\n  mode: modal\n"
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, base, t.TempDir())
+	g, err := gui.New(b)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+
+	steps := []struct {
+		name         string
+		config       string
+		wantSrc      []byte
+		wantDuration time.Duration
+	}{
+		{name: "turned on, the built-in trail plays",
+			config:  base + "animations:\n  cursor: {enabled: true, duration: 400ms}\n",
+			wantSrc: gui.CursorTrailShader, wantDuration: 400 * time.Millisecond},
+		{name: "a shader file plays in its place",
+			config:  base + "animations:\n  cursor: {enabled: true, shader: " + shaderPath + "}\n",
+			wantSrc: gui.CursorTrailShader, wantDuration: defaultCursorEffectDuration},
+		{name: "turned off, nothing plays", config: base + "animations:\n  cursor: false\n"},
+	}
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(b.configPath, []byte(step.config), 0o644))
+			reloadHUD(t, b)
+
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			assert.Equal(t, step.wantSrc, b.cursorEffect)
+			assert.Equal(t, step.wantDuration, b.cursorEffectDuration)
+		})
+	}
+}
+
 func TestSetWindowTitle(t *testing.T) {
 	var ticks []func()
 	publish := func(ev term.Event) bool {

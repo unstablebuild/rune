@@ -159,10 +159,13 @@ sessions. An empty `shaders` list plays nothing.
   No restart for this preview. A baseline example is `:shaderrun thunderstorm 10s`.
 - A preview doesn't prove the hook fires, or supply custom images, uniforms,
   cursor jumps or tab bounds. Test the actual hook. For idle, override only
-  `animations.screensaver.idle_timeout` to `2s` in **private** config. Stop,
-  start, wait for the workspace and pause input. Capture twice and check wake
-  with a harmless key (the input also reaches Rune). Remove test overrides.
-- A changed `animations.*` setup loads at startup. Restart the private instance
-  for it; tell the user when a fresh process is needed for automatic playback.
-  Never restart their session. Distinguish parse errors at startup from GPU
-  errors on first play and check that you didn't just see the fallback.
+  `animations.screensaver.idle_timeout` to `2s` in **private** config, take a
+  screenshot to apply it and pause input. Capture twice and check wake with a
+  harmless key (the input also reaches Rune). Remove test overrides.
+- A changed `animations.*` setup, or a `.kage` file it names, applies on the
+  next screenshot, from the next time the animation starts: open a workspace,
+  open the prompt, jump the cursor or wait out the idle timeout to see it.
+  One already playing finishes as it was. Only `animations.intro` needs the
+  private instance stopped and started. Never restart the user's session.
+  Distinguish parse errors, reported on load, from GPU errors on first play
+  and check that you didn't just see the fallback.

@@ -3889,6 +3889,7 @@ func (h *workspaceManagerHandler) loadHUD(ctx context.Context, progress Progress
 	hud := &HUD{
 		load:          load,
 		base:          cfg.hudStyle(),
+		animations:    cfg.ideAnimations(),
 		workspaces:    make(map[string]hudStyle, len(overlays)),
 		skip:          make(map[string]struct{}),
 		configErrs:    cfg.errors,
@@ -3943,6 +3944,7 @@ func (h *workspaceManagerHandler) applyHUD(hud *HUD) (applied bool, signalled in
 	h.decorateWorkspaceBar()
 	h.status.SetStyle(hud.base.statusInbox)
 	h.styleWorkspaceUnion(wm.FrameAttr, hud.base.browser.FrameUnionCharSet)
+	h.shaderRunner.setAnimations(hud.animations)
 	h.empty.restyle(hud.base)
 	h.empty.restyleChats(hud.cfg)
 	for _, w := range h.workspaces {

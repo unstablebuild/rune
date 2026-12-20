@@ -1114,6 +1114,52 @@ func TestShaderRunnerScreensaversTakeTurns(t *testing.T) {
 	assert.Equal(t, []int{0, 1, 2, 0}, played)
 }
 
+func TestShaderRunnerSetScreensaver(t *testing.T) {
+	key := term.Event{Type: term.EventKey, Ch: 'a'}
+	t.Run("shaders set later arm the rest of the idle timeout", func(t *testing.T) {
+		ir := newIdleRunner(t)
+		require.Empty(t, ir.timers)
+		ir.clock = ir.clock.Add(4 * time.Minute)
+		cfg := ir.screensaverCfg
+		cfg.shaders = []animationShaderSpec{{name: "nop"}}
+
+		ir.setScreensaver(cfg)
+
+		assert.Equal(t, []time.Duration{testIdleTimeout - 4*time.Minute}, ir.timers)
+		ir.startScreensaver(t)
+	})
+	t.Run("without shaders, the armed timer plays nothing", func(t *testing.T) {
+		ir := newIdleRunner(t, "nop", "grayFade")
+		ir.screensaverNext = 1
+		cfg := ir.screensaverCfg
+		cfg.shaders = nil
+
+		ir.setScreensaver(cfg)
+
+		assert.Zero(t, ir.screensaverNext, "the next shaders play from the first")
+		ir.settle(t)
+		initial := ir.shader
+		ir.clock = ir.clock.Add(testIdleTimeout)
+		assert.NotPanics(t, ir.fire)
+		assert.Same(t, initial, ir.shader)
+		assert.Nil(t, ir.screensaver)
+		ir.Handle(key)
+		assert.Len(t, ir.timers, 1, "input arms no timer")
+	})
+	t.Run("input stops a screensaver turned off while it plays", func(t *testing.T) {
+		ir := newIdleRunner(t, "nop")
+		ir.startScreensaver(t)
+		screensaver := ir.shader
+		ir.setScreensaver(screensaverConfig{})
+
+		ir.Handle(key)
+
+		assert.Nil(t, ir.screensaver)
+		assert.NotSame(t, screensaver, ir.shader)
+		assert.Eventually(t, screensaver.Done, time.Second, time.Millisecond)
+	})
+}
+
 func TestScreensaverConfigPlaysPassesThroughTheTimeShader(t *testing.T) {
 	const fps = 10
 	total := int(shaderloop.Duration / (time.Second / fps))

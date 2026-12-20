@@ -6471,6 +6471,34 @@ func TestConfigShaderFiles(t *testing.T) {
 			workspace:  map[string]any{},
 			animations: map[string]any{"active_content_tab": false, "active_workspace_tab": map[string]any{"shader": 42}},
 		},
+		{
+			name:      "the other animations",
+			workspace: map[string]any{},
+			animations: map[string]any{
+				"loading_workspace": map[string]any{"shader": "/etc/loading.kage"},
+				"open_workspace":    map[string]any{"shader": "burn"},
+				"command_prompt":    map[string]any{"shader": "/etc/prompt.kage"},
+				"cursor":            map[string]any{"shader": "/etc/cursor.kage"},
+				"screensaver": map[string]any{"shaders": []any{
+					"rain", "/etc/tide.kage", map[string]any{"shader": "/etc/storm.kage"}, 42,
+				}},
+			},
+			want: []shaderFile{
+				{key: []string{"animations", "loading_workspace", "shader"}, path: "/etc/loading.kage"},
+				{key: []string{"animations", "command_prompt", "shader"}, path: "/etc/prompt.kage"},
+				{key: []string{"animations", "cursor", "shader"}, path: "/etc/cursor.kage"},
+				{key: []string{"animations", "screensaver", "shaders"}, path: "/etc/tide.kage"},
+				{key: []string{"animations", "screensaver", "shaders"}, path: "/etc/storm.kage"},
+			},
+		},
+		{
+			name:       "a single screensaver shader",
+			workspace:  map[string]any{},
+			animations: map[string]any{"screensaver": map[string]any{"shaders": "/etc/tide.kage"}},
+			want: []shaderFile{
+				{key: []string{"animations", "screensaver", "shaders"}, path: "/etc/tide.kage"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

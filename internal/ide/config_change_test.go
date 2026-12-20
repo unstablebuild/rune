@@ -376,8 +376,8 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 	}
 
 	// samples holds, by HUDLivePaths entry, a value that styles the HUD
-	// differently from the default config with base. The gui keys are
-	// applied by the host, which tests them.
+	// differently from the default config with base. The gui keys and
+	// animations.cursor are applied by the host, which tests them.
 	type sample struct {
 		value any
 		// base holds, by dotted path, keys set with and without value,
@@ -387,6 +387,10 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 	samples := map[string]sample{
 		"animations.active_content_tab":                       {value: false},
 		"animations.active_workspace_tab":                     {value: false},
+		"animations.command_prompt":                           {value: false},
+		"animations.loading_workspace":                        {value: map[string]any{"shader": "rain"}},
+		"animations.open_workspace":                           {value: map[string]any{"shader": "burn"}},
+		"animations.screensaver":                              {value: false},
 		"browser.focus_tab_attr":                              {value: attr},
 		"browser.focus_tab_highlight_attr":                    {value: attr},
 		"browser.focus_tab_highlight_char":                    {value: "X"},
@@ -484,16 +488,17 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 	require.NoError(t, err)
 	style := func(t *testing.T, cfg map[string]any) drawnHUDStyle {
 		c := ideConfig{cfg: cfg, errors: map[string]error{}}
-		s := c.hudStyle()
+		s := drawHUDStyle(c.hudStyle())
+		s.animations = c.ideAnimations()
 		require.Empty(t, c.errors)
-		return drawHUDStyle(s)
+		return s
 	}
 	require.Equal(t, style(t, defaults), style(t, defaults),
 		"the default style must compare equal to itself")
 
 	for _, path := range HUDLivePaths {
 		name := strings.Join(path, ".")
-		if path[0] == "gui" {
+		if path[0] == "gui" || name == "animations.cursor" {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {
@@ -512,11 +517,12 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 
 // drawnHUDStyle is what a hudStyle applies: of its browser style, what
 // Restyled copies, and its wallpapers drawn, as the funcs that make them
-// never compare equal.
+// never compare equal, with the IDE's animations of the same config.
 type drawnHUDStyle struct {
 	hudStyle
 	browser                   browser.Config
 	wallpaper, focusWallpaper string
+	animations                ideAnimations
 }
 
 func drawHUDStyle(s hudStyle) drawnHUDStyle {

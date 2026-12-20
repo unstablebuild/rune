@@ -84,6 +84,10 @@ the user the error and leave their config as it is.
 Before each capture, Rune reads the instance's configuration again and applies
 these keys to every open workspace:
 
+- `animations`: `active_content_tab`, `active_workspace_tab`,
+  `command_prompt`, `loading_workspace`, `open_workspace`, `screensaver` and
+  `cursor`, every key, and the `.kage` files they name. Each plays its new
+  setup from the next time it starts; `intro` plays only at startup;
 - `browser.window_manager`: `frame_attr`, `focus_frame_attr`, `frame_charset`,
   `focus_frame_charset`, `floating_frame_charset`, `focus_floating_frame_charset`,
   `focus_window_bar_charset`, `scroll_bar_attr`, `scroll_bar_charset`,
@@ -160,7 +164,7 @@ square corner or lighter rectangle in any crop means the work isn't done.
 |---|---|
 | A key listed under Checking your work, or an image it names, even overwritten at the same path | The next screenshot, in every open workspace |
 | Any other `browser.*`, `command.*` or `extensions.*` key | `workspacereload` in the focused workspace, or `rune_gui` `stop` and `start` |
-| Any other `gui.*` key, `animations.*` | `rune_gui` `stop` and `start`. Once included, the user's Rune needs a restart, or `:guiwindownew` for a fresh process |
+| Any other `gui.*` key, `animations.intro` | `rune_gui` `stop` and `start`. Once included, the user's Rune needs a restart, or `:guiwindownew` for a fresh process |
 | A sound file overwritten at the same path | The next time it plays |
 | The wallpaper image or shader file overwritten at the same path | The next screenshot or `workspacereload` |
 | Any other image overwritten at the same URI | Never: give it a new URI |

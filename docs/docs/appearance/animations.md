@@ -20,10 +20,11 @@ when the cursor jumps. They come in three kinds:
   when the cursor jumps. It plays in the GUI only, and you can install more
   cursor shaders or write your own.
 
-Animations are set under `animations` in your [config](../config.md). Rune
-reads them when it starts, so restart it after changing them. The effects
-[over working tabs](#over-working-tabs) are the exception: they change as soon
-as you save the config, or the `.kage` file of their shader.
+Animations are set under `animations` in your [config](../config.md). They
+change as soon as you save the config, or the `.kage` file of their shader:
+each plays its new setup the next time it starts, such as the next workspace
+you open or the next command prompt. One that is playing finishes as it was.
+The intro plays only when Rune starts.
 
 ## Cell shaders
 
@@ -380,11 +381,11 @@ func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
 ```
 
 A shader that cannot be read, or that declares one of these uniforms with
-another type, shows the error when Rune starts, and the animation plays as if
-it had no `shader`. One that fails to compile shows the error when it first
-plays, and its `fallback` plays in its place. Rune reads the shader when it
-starts, so restart it to see your changes, or try them with `shaderrun`. The
-shaders over working tabs are read again each time you save them.
+another type, shows the error when Rune starts or you save the config, and the
+animation plays as if it had no `shader`. One that fails to compile shows the
+error when it first plays, and its `fallback` plays in its place. Rune reads
+the shader again each time you save it. To try your changes right away, play
+it with `shaderrun`.
 
 ## Cursor effect
 
@@ -426,7 +427,7 @@ that strikes the cursor,
 [fire](https://assets.rune.build/images/docs-rune/styling/cursor-fire.webp) and
 [a smear](https://assets.rune.build/images/docs-rune/styling/cursor-smear.webp).
 To install it, run this in the
-[console](../learn/console.md), then restart Rune:
+[console](../learn/console.md):
 
 ```text
 pkg install github.com/unstablebuild/rune-cursor-pack
@@ -477,8 +478,9 @@ keep a shader that is already playing going: `Cursor` follows them, while
 A shader that fails to compile, that declares one of the uniforms with another
 type, or that sets one of the constants to anything but a whole number of at
 least 1, turns the effect off and shows the error. Rune reads the shader when
-it starts, so restart it to see your changes. This shader sends a ripple
-through the text around the cursor on every keystroke, tinted with the cursor
+you save it, or the config, so your changes play from the next jump. This
+shader sends a ripple through the text around the cursor on every keystroke,
+tinted with the cursor
 color:
 
 ```go

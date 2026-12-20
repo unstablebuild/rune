@@ -1713,6 +1713,36 @@ func (c ideConfig) animationsLoadingWorkspaceShader() (animationShaderSpec, bool
 	return c.animationShader(config.MapConfig(d), "animations.loading_workspace", loadingWorkspaceInputs, namedShaderNames())
 }
 
+// ideAnimations reads the animations of the IDE as a whole:
+// animations.loading_workspace, animations.open_workspace and
+// animations.screensaver. The open shader plays only at the end of a
+// loading one, so turning loading off turns both off.
+func (c ideConfig) ideAnimations() ideAnimations {
+	a := ideAnimations{
+		loading:     workspaceAnimation{off: !c.animationsLoadingWorkspace()},
+		open:        workspaceAnimation{off: !c.animationsOpenWorkspace()},
+		screensaver: c.screensaver(),
+		fc:          c.windowFrameCharset(),
+	}
+	if !a.loading.off {
+		if spec, ok := c.animationsLoadingWorkspaceShader(); ok {
+			a.loading.spec = &spec
+			if run, ok := c.animationsDuration("loading_workspace"); ok {
+				a.loading.duration = &run
+			}
+		}
+	}
+	if !a.open.off {
+		if spec, ok := c.animationsOpenWorkspaceShader(); ok {
+			a.open.spec = &spec
+		}
+		if dur, ok := c.animationsDuration("open_workspace"); ok {
+			a.open.duration = &dur
+		}
+	}
+	return a
+}
+
 // animationsCommandPromptShader returns the Kage program that
 // animations.command_prompt sets under shader, if any, which reads the
 // prompt as imageSrc0, and whether its fallback is false, for no radar.
@@ -2589,6 +2619,7 @@ func (c ideConfig) hudStyle() hudStyle {
 		},
 		commandPromptFrame:     frame,
 		commandPromptSeparator: separator,
+		commandPromptShader:    c.commandPromptShaderCfg(),
 		commandOverlay:         c.commandOverlayConfig(),
 		statusBar:              c.statusBarStyle(),
 		bellSound:              c.terminalBellSound(),
@@ -5966,9 +5997,9 @@ type shaderFile struct {
 }
 
 // shaderFiles lists the .kage files workspace.wallpaper_shader,
-// workspace.focus_wallpaper_shader and the shaders over working tabs
-// name, which the HUD reads each time it loads. It leaves the errors of
-// those keys to the HUD to report.
+// workspace.focus_wallpaper_shader and the animations name, which the HUD
+// reads each time it loads. It leaves the errors of those keys to the HUD
+// to report.
 func (c ideConfig) shaderFiles() []shaderFile {
 	cfg := c.workspace()
 	var files []shaderFile
@@ -5981,7 +6012,15 @@ func (c ideConfig) shaderFiles() []shaderFile {
 			files = append(files, shaderFile{key: []string{"workspace", key}, path: path})
 		}
 	}
-	for _, key := range []string{animActiveContentTab, animActiveWorkspaceTab} {
+	add := func(key []string, name string) {
+		if path, isFile, err := wallpaperShaderFile(name); err == nil && isFile {
+			files = append(files, shaderFile{key: key, path: path})
+		}
+	}
+	for _, key := range []string{
+		animActiveContentTab, animActiveWorkspaceTab, "loading_workspace",
+		"open_workspace", "command_prompt", "cursor",
+	} {
 		d, ok := c.animationsDict(key)
 		if !ok {
 			continue
@@ -5990,8 +6029,20 @@ func (c ideConfig) shaderFiles() []shaderFile {
 		if err != nil || name == "" {
 			continue
 		}
-		if path, isFile, err := wallpaperShaderFile(name); err == nil && isFile {
-			files = append(files, shaderFile{key: []string{"animations", key, "shader"}, path: path})
+		add([]string{"animations", key, "shader"}, name)
+	}
+	if d, ok := c.animationsDict("screensaver"); ok {
+		shaders, ok := d["shaders"].([]any)
+		if !ok {
+			shaders = []any{d["shaders"]}
+		}
+		for _, v := range shaders {
+			if section, ok := v.(map[string]any); ok {
+				v = section["shader"]
+			}
+			if name, ok := v.(string); ok && name != "" {
+				add([]string{"animations", "screensaver", "shaders"}, name)
+			}
 		}
 	}
 	return files

@@ -4055,16 +4055,17 @@ func (e *ex) promptFrameCharSets() (frame, radar component.FrameCharSet) {
 }
 
 // restyle draws e with s from the next Draw on, as browser.Component.Restyle
-// does, and the command prompts it opens later, with their colours, and
-// its notifications, open and later, and its editor status bars, open and
-// later. Its frames, prompt buttons and notifications take their images
-// from the HUD's cache again, and its terminals, open and later, ring the
-// bell with s's sound.
+// does, and the command prompts it opens later, with their colours and
+// animation, and its notifications, open and later, and its editor status
+// bars, open and later. Its frames, prompt buttons and notifications take
+// their images from the HUD's cache again, and its terminals, open and
+// later, ring the bell with s's sound.
 func (e *ex) restyle(s hudStyle) {
 	e.config.Config = e.config.Config.Restyled(s.browser)
 	e.config.CommandOverlay = s.commandOverlay
 	e.commandPromptCfg.frameCharSet = s.commandPromptFrame
 	e.commandPromptCfg.separator = s.commandPromptSeparator
+	e.commandPromptCfg.shader = s.commandPromptShader
 	if e.emulatorConfig.BellSound != nil {
 		e.emulatorConfig.BellSound.Store(new(s.bellSound))
 	}

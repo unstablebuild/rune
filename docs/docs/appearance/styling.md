@@ -1376,9 +1376,9 @@ how a change applies depends on the key:
 
 | Keys | How they apply |
 | --- | --- |
-| Window frames, the scroll bar and window bar, tab bar colors and images, the effects over working tabs, the command prompt frame, dialogs, the editor status bar, notifications, the program status inbox, the quick menu, the wallpaper, themes and sounds. Rune Agent's status bar and composer. | Save the config, or run `configreload`, which also reads again an image you overwrote at the same path. Either updates every open workspace in place. See [Appearance keys](../config.md#appearance-keys). |
-| Code colors, the gutter, the end-of-file hatch, search matches, diagnostic highlights, the command prompt list, dirty-tab colors, tab icons, dimming, `frame`, the terminal program bar, and Rune Agent's messages. | Run `workspacereload`. |
-| Fonts and cell spacing, the workspace bar, `notifications.auto_close`, and every other animation. | Restart Rune, or open a fresh process with `guiwindownew`. |
+| Window frames, the scroll bar and window bar, tab bar colors and images, the command prompt frame and colors, dialogs, the editor status bar, notifications, the program status inbox, the quick menu, the wallpaper, themes, sounds and animations. Rune Agent's status bar and composer. | Save the config, or run `configreload`, which also reads again an image you overwrote at the same path. Either updates every open workspace in place. See [Appearance keys](../config.md#appearance-keys). |
+| Code colors, the gutter, the end-of-file hatch, search matches, diagnostic highlights, dirty-tab colors, tab icons, dimming, `frame`, the terminal program bar, and Rune Agent's messages. | Run `workspacereload`. |
+| Fonts and cell spacing, the workspace bar and `notifications.auto_close`. | Restart Rune, or open a fresh process with `guiwindownew`. |
 
 Some GUI settings also have commands that change them for the current
 session only, which is handy while you experiment. Write the value you settle
@@ -2679,10 +2679,9 @@ Rune animates two things:
 - **The cursor effect** draws over the pixels of the window when the cursor
   jumps. It plays in the GUI only.
 
-Both are set under `animations`, and Rune reads them when it starts, so
-restart it after changing them, but for the effects over working tabs, which
-change as soon as you save. [Animations](./animations.md) has every key and
-shader in detail.
+Both are set under `animations`, and change as soon as you save: each plays
+its new setup the next time it starts. [Animations](./animations.md) has every
+key and shader in detail.
 
 ### Cell shaders
 
@@ -2855,8 +2854,7 @@ config["animations"]["cursor"] = True
 <Shot name="cursor-fire-trail" alt="A flame stretching from where the cursor was to where it jumped, its tail burning down into the cursor">The built-in flame trail.</Shot>
 
 The [cursor pack](https://github.com/unstablebuild/rune-cursor-pack) adds
-four more. To install it, run this in the [console](../learn/console.md), then
-restart Rune:
+four more. To install it, run this in the [console](../learn/console.md):
 
 ```text
 pkg install github.com/unstablebuild/rune-cursor-pack
@@ -2864,7 +2862,7 @@ pkg install github.com/unstablebuild/rune-cursor-pack
 
 The install turns the effect on with the lightning color shader, unless your
 config already sets `animations.cursor`. To switch, set `shader` to a path
-below and `duration` to its suggested value, then restart Rune:
+below and `duration` to its suggested value:
 
 ```yaml tab
 animations:
