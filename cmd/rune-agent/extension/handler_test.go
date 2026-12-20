@@ -1098,8 +1098,7 @@ func TestAgentCommandCompactFallsBackToTheChatModel(t *testing.T) {
 			assert.True(t, containsText(attempts[3].req, "so test/test-model summarized it."),
 				"the model is told of the fallback")
 
-			d, err := store.Get(t.Context(), id)
-			require.NoError(t, err)
+			d := awaitPersistedAnswer(t, store, id, answer)
 			i := slices.IndexFunc(d.Messages, func(m llmapi.Message) bool {
 				return strings.HasPrefix(m.Content, agent.CompactSummaryPrefix)
 			})
@@ -1107,10 +1106,28 @@ func TestAgentCommandCompactFallsBackToTheChatModel(t *testing.T) {
 			assert.Contains(t, d.Messages[i].Content, summary)
 			assert.True(t, strings.HasSuffix(d.Messages[i].Content, "so test/test-model summarized it."),
 				d.Messages[i].Content)
-			_, err = store.Get(t.Context(), agent.ArchivedID(id))
+			_, err := store.Get(t.Context(), agent.ArchivedID(id))
 			assert.NoError(t, err)
 		})
 	}
+}
+
+// awaitPersistedAnswer returns dialogue id once the turn persisted answer
+// as its last message: the answer is shown before the turn persists it.
+func awaitPersistedAnswer(
+	t *testing.T, store dialoguemanager.Store, id, answer string,
+) dialoguemanager.Dialogue {
+	t.Helper()
+	var d dialoguemanager.Dialogue
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		got, err := store.Get(t.Context(), id)
+		if !assert.NoError(ct, err) || !assert.NotEmpty(ct, got.Messages) {
+			return
+		}
+		assert.Equal(ct, answer, got.Messages[len(got.Messages)-1].Content)
+		d = got
+	}, 5*time.Second, 10*time.Millisecond)
+	return d
 }
 
 // masksToFitSteps are over a 20,000-token window by themselves. c3 is the
@@ -1187,9 +1204,7 @@ func TestAgentCommandCompactMasksToFit(t *testing.T) {
 			assert.True(t, containsText(attempts[len(attempts)-1].req, placeholder),
 				"the model sees the masked step")
 
-			d, err := store.Get(t.Context(), id)
-			require.NoError(t, err)
-			got := conversation(d.Messages)
+			got := conversation(awaitPersistedAnswer(t, store, id, answer).Messages)
 			require.Len(t, got, 5)
 			assert.True(t, strings.HasPrefix(got[0].Content, agent.CompactSummaryPrefix), got[0].Content)
 			assert.True(t, strings.HasSuffix(got[0].Content, "read_output reads masked outputs back."), got[0].Content)
