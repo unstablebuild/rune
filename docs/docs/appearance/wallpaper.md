@@ -53,16 +53,18 @@ images, to lay them out, recolor them or animate them (see
 
 ## The built-in logo
 
-The glow around the Rune logo blends your theme's blue, fuchsia, red and
-yellow into the background of each empty window. To keep the logo and its
-intro on a solid background, set `workspace.wallpaper_background_attr.bg`
-to a color such as `"#000000"`.
+In the GUI, three bands in your theme's yellow, red and green weave together
+to form the Rune knot against a faint mist. To show just the knot on a solid
+background, set `workspace.wallpaper_background_attr.bg`
+to a color such as `"#000000"`. In the terminal, Rune displays its name in
+ASCII art.
 
 ### The intro
 
-When Rune starts, a band of light reveals the logo along its folds and fades
-smoothly into the still wallpaper. Set `animations.intro` to `false` to skip
-the intro at startup. You can replay it at any time with `shaderrun intro`.
+When Rune starts, three comets curl through the mist and draw the knot,
+leaving a band of color behind each one. The mist settles around the finished
+logo. Set `animations.intro` to `false` to skip the intro at startup.
+You can replay it at any time with `shaderrun intro`.
 
 ```yaml tab
 animations:

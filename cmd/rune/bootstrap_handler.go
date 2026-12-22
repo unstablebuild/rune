@@ -266,7 +266,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 ) (*ide.IDE, error) {
 	opts := []ide.Option{
 		ide.WithExtensionsRunner(b.runner),
-		ide.WithLogo(makeRuneLogo(b.wallpaperTheme, b.cellPixelSize)),
+		ide.WithLogo(makeRuneLogo()),
 		ide.WithShutdownShader(shutdownShader, shutdownShaderFPS, shutdownShaderDuration),
 		ide.WithLoadingShader(loadingShader, loadingShaderFPS, loadingShaderDuration),
 		ide.WithOpenShader(openShader, openShaderFPS, openShaderDuration),
@@ -343,15 +343,6 @@ func (b *bootstrapHandler) setupPreIDE() error {
 		b.subscribeQuickMenuCommand(b.preIDE),
 		b.subscribeScreenshotCommand(b.preIDE),
 	)
-}
-
-// wallpaperTheme reports the live GUI theme name for the themed wallpaper.
-// It returns "" before the GUI is attached, which selects the default logo.
-func (b *bootstrapHandler) wallpaperTheme() string {
-	if b.g == nil {
-		return ""
-	}
-	return b.g.Theme()
 }
 
 // previewTheme shows the theme the guithemecolors command cmd names while

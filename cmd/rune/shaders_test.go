@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"image"
+	"image/color"
 	"slices"
 	"testing"
 	"time"
@@ -32,13 +33,17 @@ import (
 
 func TestOpenShaderBurnsThePicturesOfTheLoadingScreenIntoTheNewOnes(t *testing.T) {
 	const cols, rows = 120, 40
-	cellSize := func() (int, int) { return 9, 20 }
 	ctx := cell.ContextWithPixelSize(context.Background(), cell.PixelSize{Width: 9, Height: 20})
-	draw := func(theme string) ([][]term.Cell, []term.Image) {
-		wallpaper := makeRuneLogo(func() string { return theme }, cellSize).Wallpaper.NewComponent()
-		wallpaper.Resize(cols, rows)
+	draw := func(fill color.RGBA) ([][]term.Cell, []term.Image) {
+		picture := image.NewRGBA(image.Rect(0, 0, 360, 300))
+		for i := 0; i < len(picture.Pix); i += 4 {
+			picture.Pix[i], picture.Pix[i+1], picture.Pix[i+2], picture.Pix[i+3] = fill.R, fill.G, fill.B, fill.A
+		}
 		buf := cell.NewBufferWriter(ctx, cols, rows)
-		wallpaper.Draw(buf)
+		buf.DrawImage(term.Image{
+			Src: picture, ID: term.NewImageID(), Version: 1,
+			Pos: term.Coordinates{X: 40, Y: 12}, Width: 40, Height: 15, Fit: term.ImageFitFill,
+		})
 		return buf.RawCells(), buf.Images()
 	}
 	pixels := func(images []term.Image) [][]uint8 {
@@ -49,8 +54,8 @@ func TestOpenShaderBurnsThePicturesOfTheLoadingScreenIntoTheNewOnes(t *testing.T
 		return out
 	}
 	defAttr := term.Attributes{Fg: term.NewRGBColor(220, 220, 220), Bg: term.NewRGBColor(12, 12, 20)}
-	oldCells, oldImages := draw("default")
-	newCells, newImages := draw("hopper")
+	oldCells, oldImages := draw(color.RGBA{R: 0xe5, A: 0xff})
+	newCells, newImages := draw(color.RGBA{G: 0xbe, B: 0x65, A: 0xff})
 	require.Len(t, oldImages, 1)
 	require.Len(t, newImages, 1)
 

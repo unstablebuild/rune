@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024" role="img">
+  <title>Rune</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#504f56"/>
+      <stop offset=".45" stop-color="#2b2a31"/>
+      <stop offset="1" stop-color="#1d1c22"/>
+    </linearGradient>
+    <path id="loop" d="M38.03653 -21.96040
+      C42.14484 -20.47094 46.09116 -18.74583 49.82627 -16.81444
+      C53.56138 -14.88304 57.08518 -12.74542 60.35452 -10.43811
+      C63.62386 -8.13080 66.63868 -5.65388 69.36313 -3.04991
+      C72.08758 -0.44593 74.52162 2.28500 76.63773 5.09566
+      C78.75385 7.90631 80.55200 10.79658 82.01380 13.71600
+      C83.47559 16.63543 84.60100 19.58389 85.38122 22.50932
+      C86.16143 25.43475 86.59644 28.33702 86.68723 31.16407
+      C86.77802 33.99111 86.52461 36.74282 85.93766 39.36876
+      C85.35072 41.99469 84.43030 44.49476 83.19639 46.82179
+      C81.96249 49.14882 80.41516 51.30270 78.58309 53.24103
+      C76.75103 55.17936 74.63429 56.90205 72.26934 58.37280
+      C69.90438 59.84354 67.29129 61.06228 64.47313 62.00000
+      C61.65497 62.93772 58.63184 63.59438 55.45209 63.94923
+      C52.27234 64.30409 48.93608 64.35710 45.49547 64.09650
+      C42.05485 63.83590 38.50999 63.26168 34.91523 62.37148
+      C31.32048 61.48128 27.67595 60.27511 24.03654 58.76018
+      C20.39713 57.24524 16.76295 55.42158 13.18779 53.30583
+      C9.61263 51.19008 6.09659 48.78229 2.69071 46.10812
+      C-0.71517 43.43396 -4.01079 40.49348 -7.14939 37.32066
+      C-10.28800 34.14784 -13.26950 30.74276 -16.05281 27.14677
+      C-18.83612 23.55077 -21.42116 19.76395 -23.77374 15.83383
+      C-26.12633 11.90372 -28.24639 7.83040 -30.10763 3.66624
+      C-31.96888 -0.49792 -33.57125 -4.75282 -34.89711 -9.04281
+      C-36.22297 -13.33280 -37.27228 -17.65777 -38.03653 -21.96040"/>
+    <path id="crossing" d="M28.12243 60.33125
+      C24.92314 59.20231 21.71198 57.83146 18.52606 56.22727
+      C15.34014 54.62309 12.17952 52.78559 9.08017 50.72891
+      C5.98081 48.67223 2.94277 46.39639 0.00000 43.92080
+      C-2.94277 41.44521 -5.79024 38.76990 -8.51123 35.91912
+      C-11.23223 33.06834 -13.82672 30.04213 -16.26707 26.86907
+      C-18.70741 23.69600 -20.99358 20.37614 -23.10209 16.94173"/>
+    <!-- Each gradient spans adjacent centerline tips in the loop's local
+         coordinates: (±R√3/2, R/2), where R = 31 × (2 + 1.08) = 95.48. -->
+    <linearGradient id="axis" gradientUnits="userSpaceOnUse" x1="82.68811" y1="47.74" x2="-82.68811" y2="47.74"/>
+    <linearGradient id="crown" xlink:href="#axis">
+      <stop offset="0" stop-color="#ecbe7b"/>
+      <stop offset="0.1058663" stop-color="#edba78"/>
+      <stop offset="0.1522734" stop-color="#edb675"/>
+      <stop offset="0.1890973" stop-color="#edb272"/>
+      <stop offset="0.2210627" stop-color="#eeae6f"/>
+      <stop offset="0.25" stop-color="#eea96b"/>
+      <stop offset="0.2768509" stop-color="#eea568"/>
+      <stop offset="0.302178" stop-color="#efa165"/>
+      <stop offset="0.3263518" stop-color="#ef9d62"/>
+      <stop offset="0.3496336" stop-color="#ef995f"/>
+      <stop offset="0.3722181" stop-color="#ef945c"/>
+      <stop offset="0.3942568" stop-color="#ef9058"/>
+      <stop offset="0.4158728" stop-color="#ef8c55"/>
+      <stop offset="0.4371693" stop-color="#ef8752"/>
+      <stop offset="0.4582362" stop-color="#ef834f"/>
+      <stop offset="0.4791546" stop-color="#ee7e4c"/>
+      <stop offset="0.5" stop-color="#ee7a48"/>
+      <stop offset="0.5208454" stop-color="#ee7545"/>
+      <stop offset="0.5417638" stop-color="#ee7042"/>
+      <stop offset="0.5628307" stop-color="#ed6c3e"/>
+      <stop offset="0.5841272" stop-color="#ed673b"/>
+      <stop offset="0.6057432" stop-color="#ec6237"/>
+      <stop offset="0.6277819" stop-color="#ec5c34"/>
+      <stop offset="0.6503664" stop-color="#eb5730"/>
+      <stop offset="0.6736482" stop-color="#eb512c"/>
+      <stop offset="0.697822" stop-color="#ea4b29"/>
+      <stop offset="0.7231491" stop-color="#ea4524"/>
+      <stop offset="0.75" stop-color="#e93e20"/>
+      <stop offset="0.7789373" stop-color="#e8371b"/>
+      <stop offset="0.8109027" stop-color="#e72f16"/>
+      <stop offset="0.8477266" stop-color="#e72510"/>
+      <stop offset="0.8941337" stop-color="#e61808"/>
+      <stop offset="1" stop-color="#e50000"/>
+    </linearGradient>
+    <linearGradient id="right" xlink:href="#axis">
+      <stop offset="0" stop-color="#e50000"/>
+      <stop offset="0.1058663" stop-color="#e41b07"/>
+      <stop offset="0.1522734" stop-color="#e3290d"/>
+      <stop offset="0.1890973" stop-color="#e23312"/>
+      <stop offset="0.2210627" stop-color="#e03c17"/>
+      <stop offset="0.25" stop-color="#df441b"/>
+      <stop offset="0.2768509" stop-color="#de4b1f"/>
+      <stop offset="0.302178" stop-color="#dc5122"/>
+      <stop offset="0.3263518" stop-color="#db5726"/>
+      <stop offset="0.3496336" stop-color="#d95d29"/>
+      <stop offset="0.3722181" stop-color="#d8622c"/>
+      <stop offset="0.3942568" stop-color="#d6672f"/>
+      <stop offset="0.4158728" stop-color="#d46c32"/>
+      <stop offset="0.4371693" stop-color="#d27135"/>
+      <stop offset="0.4582362" stop-color="#d07637"/>
+      <stop offset="0.4791546" stop-color="#ce7b3a"/>
+      <stop offset="0.5" stop-color="#cc7f3d"/>
+      <stop offset="0.5208454" stop-color="#ca833f"/>
+      <stop offset="0.5417638" stop-color="#c88842"/>
+      <stop offset="0.5628307" stop-color="#c58c45"/>
+      <stop offset="0.5841272" stop-color="#c39047"/>
+      <stop offset="0.6057432" stop-color="#c0944a"/>
+      <stop offset="0.6277819" stop-color="#bd984c"/>
+      <stop offset="0.6503664" stop-color="#ba9c4f"/>
+      <stop offset="0.6736482" stop-color="#b7a051"/>
+      <stop offset="0.697822" stop-color="#b4a454"/>
+      <stop offset="0.7231491" stop-color="#b1a856"/>
+      <stop offset="0.75" stop-color="#adab59"/>
+      <stop offset="0.7789373" stop-color="#a9af5b"/>
+      <stop offset="0.8109027" stop-color="#a5b35e"/>
+      <stop offset="0.8477266" stop-color="#a1b760"/>
+      <stop offset="0.8941337" stop-color="#9dba63"/>
+      <stop offset="1" stop-color="#98be65"/>
+    </linearGradient>
+    <linearGradient id="left" xlink:href="#axis">
+      <stop offset="0" stop-color="#98be65"/>
+      <stop offset="0.1058663" stop-color="#9bbe66"/>
+      <stop offset="0.1522734" stop-color="#9ebe66"/>
+      <stop offset="0.1890973" stop-color="#a1be67"/>
+      <stop offset="0.2210627" stop-color="#a4be68"/>
+      <stop offset="0.25" stop-color="#a6be68"/>
+      <stop offset="0.2768509" stop-color="#a9be69"/>
+      <stop offset="0.302178" stop-color="#acbe6a"/>
+      <stop offset="0.3263518" stop-color="#afbf6b"/>
+      <stop offset="0.3496336" stop-color="#b1bf6b"/>
+      <stop offset="0.3722181" stop-color="#b4bf6c"/>
+      <stop offset="0.3942568" stop-color="#b7bf6d"/>
+      <stop offset="0.4158728" stop-color="#b9bf6d"/>
+      <stop offset="0.4371693" stop-color="#bcbf6e"/>
+      <stop offset="0.4582362" stop-color="#bfbf6f"/>
+      <stop offset="0.4791546" stop-color="#c1bf6f"/>
+      <stop offset="0.5" stop-color="#c4bf70"/>
+      <stop offset="0.5208454" stop-color="#c7bf71"/>
+      <stop offset="0.5417638" stop-color="#c9bf71"/>
+      <stop offset="0.5628307" stop-color="#ccbf72"/>
+      <stop offset="0.5841272" stop-color="#cebf73"/>
+      <stop offset="0.6057432" stop-color="#d1bf73"/>
+      <stop offset="0.6277819" stop-color="#d3bf74"/>
+      <stop offset="0.6503664" stop-color="#d6bf75"/>
+      <stop offset="0.6736482" stop-color="#d8bf75"/>
+      <stop offset="0.697822" stop-color="#dbbf76"/>
+      <stop offset="0.7231491" stop-color="#ddbe77"/>
+      <stop offset="0.75" stop-color="#e0be78"/>
+      <stop offset="0.7789373" stop-color="#e2be78"/>
+      <stop offset="0.8109027" stop-color="#e5be79"/>
+      <stop offset="0.8477266" stop-color="#e7be7a"/>
+      <stop offset="0.8941337" stop-color="#eabe7a"/>
+      <stop offset="1" stop-color="#ecbe7b"/>
+    </linearGradient>
+    <!-- Neutral shade at each hidden endpoint fades over 1.5 band widths. -->
+    <radialGradient id="entry" gradientUnits="userSpaceOnUse" cx="38.03653" cy="-21.9604" r="51">
+      <stop offset="0" stop-opacity=".75"/>
+      <stop offset="1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="exit" xlink:href="#entry" cx="-38.03653"/>
+    <g id="loop-shaded">
+      <use xlink:href="#loop"/>
+      <use xlink:href="#loop" stroke="url(#entry)"/>
+      <use xlink:href="#loop" stroke="url(#exit)"/>
+    </g>
+    <g id="crossing-shaded">
+      <use xlink:href="#crossing"/>
+      <use xlink:href="#crossing" stroke="url(#entry)"/>
+      <use xlink:href="#crossing" stroke="url(#exit)"/>
+    </g>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185.4" fill="url(#rim)"/>
+  <rect x="104" y="104" width="816" height="816" rx="181.4" fill="#111015"/>
+  <!-- Center the Romero mark by its visible bounds, not its rotation center. -->
+  <g transform="translate(512 524.32) scale(2.73)">
+    <g transform="translate(0 11) scale(.994)" fill="none" stroke-width="34">
+      <use xlink:href="#loop-shaded" transform="rotate(240)" stroke="url(#crown)"/>
+      <use xlink:href="#loop-shaded" transform="rotate(0)" stroke="url(#right)"/>
+      <use xlink:href="#loop-shaded" transform="rotate(120)" stroke="url(#left)"/>
+      <use xlink:href="#crossing-shaded" transform="rotate(240)" stroke="url(#crown)"/>
+      <use xlink:href="#crossing-shaded" transform="rotate(0)" stroke="url(#right)"/>
+      <use xlink:href="#crossing-shaded" transform="rotate(120)" stroke="url(#left)"/>
+    </g>
+  </g>
+</svg>

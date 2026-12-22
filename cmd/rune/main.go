@@ -744,9 +744,7 @@ func runTUI(
 ) int {
 	opts := []ide.Option{
 		ide.WithExtensionsRunner(runner),
-		// The Rune logo is drawn for the font and pictures of the GUI, so a
-		// terminal shows the Unstable Build logo instead.
-		ide.WithLogo(makeUnstableBuildLogo()),
+		ide.WithLogo(makeTerminalLogo()),
 		ide.WithShutdownShader(
 			func(defaultAttr term.Attributes) shader.Shader {
 				return shutdownShader(defaultAttr)

@@ -19,107 +19,311 @@
 package main
 
 var Resolution vec2
-var Background vec4
-var Foreground vec4
-var Blue, Fuchsia, Red, Yellow vec4
-var LogoScale float
-var Frame, Total, Fog float
+var Background, Foreground vec4
+var Yellow, Red, Green vec4
+var LogoScale, Fog, Frame, Total float
 
-func tint(uv vec2) vec3 {
-	x := smoothstep(0.1, 0.9, uv.x)
-	upper := mix(Blue.rgb, Fuchsia.rgb, x)
-	lower := mix(Red.rgb, Yellow.rgb, x)
-	return mix(upper, lower, smoothstep(0.2, 0.7, uv.y))
+const (
+	halfWidth = 17.0
+	third = 2.09439510239
+	start = 0.25020574413 // 2π/3 - acos(-1.08/4), a joint hidden under the next band
+	tipX = 82.68811       // 31(2+1.08) sin(π/3)
+	stagger = 0.042
+	contact = 0.18
+	landing = 0.255 // Arc at (-23.2, -85.2) in the approaching comet's frame.
+	wispEnd = 0.59
+)
+
+func hash(p vec2) float {
+	h := fract(p.xyx * vec3(0.1031, 0.1030, 0.0973))
+	h += dot(h, h.yzx + 33.33)
+	return fract((h.x + h.y)*h.z)
 }
 
-// Anchor the noise to the logo so the clouds don't jump when the intro ends.
-func mist(p vec2) float {
-	n := dot(floor(p), vec2(1, 57))
-	h := fract((n + vec4(0, 1, 57, 58)) * 0.1031)
-	h *= h + 33.33
-	h = fract(2*h*h)
+func noise(p vec2) float {
+	i := floor(p)
 	f := fract(p)
-	u := f*f*(3 - 2*f)
-	return mix(mix(h.x, h.y, u.x), mix(h.z, h.w, u.x), u.y)
-}
-
-func fogDensity(p vec2) float {
-	// Keep a diffuse base between the two banks so the mist never breaks
-	// into narrow, high-contrast trails.
-	p.y += 0.25 * (mist(p + 3.1) - 0.5)
-	d := (p - vec2(0.32, 0.08)) * vec2(0.70, 1.08)
-	broad := mist(p*vec2(1.25, 1.75) + vec2(7.3, 5.1))
-	soft := mist(mat2(2.1, 1.3, -1.3, 2.1)*p + 3.7)
-	return exp(-dot(d, d)) * (0.20 + 0.55*broad + 0.25*soft)
-}
-
-// The blurred silhouette occupies the middle half of the texture. Blend
-// neighboring samples so it stays smooth when enlarged on a dense display.
-func glow(uv vec2) vec2 {
-	if uv.x < -0.5 || uv.x > 1.5 || uv.y < -0.5 || uv.y > 1.5 {
-		return vec2(0)
-	}
-	p := (0.25 + 0.5*uv) * imageSrc0Size() - 0.5
-	f := fract(p)
-	p = floor(p) + 0.5
-	a := mix(imageSrc0At(p).rg, imageSrc0At(p+vec2(1, 0)).rg, f.x)
-	b := mix(imageSrc0At(p+vec2(0, 1)).rg, imageSrc0At(p+vec2(1, 1)).rg, f.x)
+	f *= f*(3-2*f)
+	a := mix(hash(i), hash(i+vec2(1, 0)), f.x)
+	b := mix(hash(i+vec2(0, 1)), hash(i+1), f.x)
 	return mix(a, b, f.y)
 }
 
-func logo(uv vec2) vec4 {
-	if uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 {
+func bell(x float) float {
+	return exp(-x*x)
+}
+
+// The last step from cube-root LMS to Oklab is linear, so it and its
+// inverse cancel on either side of the interpolation.
+func pigment(c vec3) vec3 {
+	c = mix(c/12.92, pow((c+0.055)/1.055, vec3(2.4)), step(0.04045, c))
+	return pow(vec3(
+		dot(c, vec3(0.41222147, 0.53633254, 0.05144599)),
+		dot(c, vec3(0.21190350, 0.68069955, 0.10739696)),
+		dot(c, vec3(0.08830246, 0.28171884, 0.62997870)),
+	), vec3(1.0/3))
+}
+
+func srgb(c vec3) vec3 {
+	c = c*c*c
+	c = max(vec3(
+		dot(c, vec3(4.07674166, -3.30771159, 0.23096993)),
+		dot(c, vec3(-1.26843800, 2.60975740, -0.34131940)),
+		dot(c, vec3(-0.00419609, -0.70341861, 1.70761470)),
+	), 0)
+	return mix(c*12.92, 1.055*pow(c, vec3(1/2.4))-0.055, step(0.0031308, c))
+}
+
+// C(t) = 31(1.08 sin t + 2 sin 2t, 1.08 cos t - 2 cos 2t).
+// Keeping the two terms separate gives the tangent and curvature for free.
+func harmonics(cs vec2) (vec2, vec2) {
+	return 33.48*cs.yx, 62*vec2(2*cs.x*cs.y, cs.y*cs.y-cs.x*cs.x)
+}
+
+// Keep the nearest parameter for the reveal and the distance for coverage.
+func project(p vec2) vec2 {
+	cs := vec2(cos(start), sin(start))
+	step15 := mat2(0.965925826, 0.258819045, -0.258819045, 0.965925826)
+	t := start
+	best := 1e6
+	for i := 0; i <= 8; i++ {
+		a, b := harmonics(cs)
+		d := a+b-p
+		if dot(d, d) < best {
+			best = dot(d, d)
+			t = start + float(i)*(third/8)
+		}
+		cs = step15*cs
+	}
+	// Bound the Newton step inside tight turns, where the second derivative
+	// of the squared distance changes sign.
+	for j := 0; j < 3; j++ {
+		a, b := harmonics(vec2(cos(t), sin(t)))
+		d := a+b-p
+		v := (a-2*b).yx * vec2(1, -1)
+		k := max(0.25*dot(v, v), dot(v, v)-dot(d, a+4*b))
+		t = clamp(t-clamp(dot(d, v)/k, -0.14, 0.14), start, start+third)
+	}
+	a, b := harmonics(vec2(cos(t), sin(t)))
+	return vec2(t, length(p-a-b))
+}
+
+// Approximate arc length in thirds of a revolution so the highlight
+// doesn't accelerate on the straights or pause at a crossing.
+func along(t float) float {
+	return (t+0.0875*sin(3*t)-0.0029*sin(6*t)-0.3070)/third
+}
+
+// One unit of travel takes a comet from its landing to the next comet's.
+// The extra distance lets the trailing edge of the brush clear the join.
+func travel(age float) float {
+	x := clamp((age-contact)/0.43, 0, 1)
+	return x*(1.22-0.12*x)
+}
+
+// Nearest-point coordinates jump across the empty middle of a loop, so
+// light the mist from the comet's actual position on the curve instead.
+func comet(p vec2, progress float, dye vec3) vec3 {
+	arc := landing+progress
+	s := start+third*arc
+	for i := 0; i < 3; i++ {
+		s -= (along(s)-arc)*third
+	}
+	a, b := harmonics(vec2(cos(s), sin(s)))
+	d := p-a-b
+	r2 := dot(d, d)
+	core := exp(-r2/10)+0.55*exp(-r2/100)
+	light := mix(dye, vec3(1), 0.82)*core+dye*0.37*exp(-r2/1260)
+	return light*smoothstep(0, 0.018, progress)*(1-smoothstep(0.91, 1, progress))
+}
+
+// Match the two radial gradients at the hidden ends in extra/icon.svg.
+func shadow(p vec2) float {
+	return 0.75*max(0, 1-length(p)/51)
+}
+
+// Shockwave splits the source image. Here the source is a smooth band of
+// light, so sample its profile per channel without displacing the knot.
+func splitLight(front float) vec3 {
+	spread := 0.25*bell(front)
+	d := vec3(front)+vec3(-spread, 0, spread)
+	return Foreground.rgb*0.3*exp(-d*d)
+}
+
+func ribbon(p, hit, progress vec2, dye vec3, px float) vec4 {
+	cover := clamp((halfWidth-hit.y)/px+0.5, 0, 1)
+	if cover <= 0 {
 		return vec4(0)
 	}
-	p := uv * imageSrc1Size() - 0.5
-	f := fract(p)
-	p = floor(p) + 0.5
-	a := mix(imageSrc1At(p), imageSrc1At(p+vec2(1, 0)), f.x)
-	b := mix(imageSrc1At(p+vec2(0, 1)), imageSrc1At(p+vec2(1, 1)), f.x)
-	return mix(a, b, f.y)
+	col := srgb(dye)
+	if min(progress.x, progress.y) < 1.09 {
+		// The artwork splits at crossings, but the strokes split at landings.
+		// The previous comet finishes this band's first stretch from behind.
+		s := along(hit.x)-landing
+		q := hit.y/halfWidth
+		lag := progress-vec2(s, 1+s)
+		cap := s+min(progress.x, 0.08)
+		taper := 0.065*q*q
+		edge := max(min(lag.x, cap), lag.y)-taper
+		cover *= smoothstep(0, 0.012, edge)
+		if cover <= 0 {
+			return vec4(0)
+		}
+		// Keep the light on the moving tip, not on the rounded starting cap.
+		previous := step(abs(lag.y), abs(lag.x))
+		front := mix(lag.x, lag.y, previous)-taper-0.023
+		light := 1-smoothstep(0.91, 1, mix(progress.x, progress.y, previous))
+		col += light*(col*0.52*bell(front*10)+splitLight(front*38))
+	}
+	col = min(col, 1)
+	col *= 1-shadow(p-vec2(38.03653, -21.9604))
+	col *= 1-shadow(p-vec2(-38.03653, -21.9604))
+	return vec4(col, 1)*cover
+}
+
+func over(a, b vec4) vec4 {
+	return a+(1-a.a)*b
+}
+
+// In the nearest lobe's frame the tip is always at (0, -95.48). Fade
+// before the sector boundary so the three wakes can bend independently.
+func wisp(p vec2, bend, id, t float) vec4 {
+	h := -p.y
+	edge := smoothstep(0, 40, h*1.732-abs(p.x))*(1-smoothstep(250, 350, h))
+	age := t-id*stagger
+	head := mix(218, 85.2, smoothstep(-0.025, contact, age))
+	trail := h-head
+	if edge == 0 || trail < -70 || age <= 0 || age >= wispEnd {
+		return vec4(0)
+	}
+	s := h-85.2
+	phase := 2.4*id+age*9
+	x := p.x+23.2-bend*s-32*sin(0.033*s+phase)*smoothstep(0, 85, s)
+
+	// Let the moving tip stay sharp as the wake breaks into smoke.
+	uv := vec2(x/35, h/54+age*6)+id*17.3
+	flow := noise(uv+vec2(age*2, 0))-0.5
+	uv.x += 1.6*flow
+	current := noise(uv*2.7+6.1)-0.5
+	width := 10+smoothstep(0, 82, trail)*23+smoothstep(0.16, 0.46, age)*32
+	d := x/width+1.6*flow+0.95*current
+	veil := bell(d*0.68)*bell(trail/96)*smoothstep(-12, 8, trail)
+	fold := bell((d-0.8*current)*5)+0.5*bell((d+0.54+flow)*7)
+	flame := veil*(0.29+0.56*fold)*(0.88+current)
+
+	spark := length(vec2(x, trail))
+	heat := 1-smoothstep(contact, contact+0.008, age)
+	core := heat*(bell(spark/3)+0.55*bell(spark/10))
+	glow := heat*bell(spark/24)
+	cold := mix(vec3(0.27, 0.20, 0.53), vec3(0.53, 0.83, 1), smoothstep(0, 0.72, flame))
+	gold := mix(Yellow.rgb, vec3(1, 0.42, 0.15), 0.42)
+	color := mix(cold, gold, smoothstep(0.065, 0.16, age)*bell(trail/49))
+	light := color*(flame+0.48*glow)+mix(gold, vec3(1), 0.8)*core
+	light = min(light, 1)*edge*smoothstep(0, 0.05, age)*(1-smoothstep(0.21, wispEnd, age))
+	return vec4(light, max(light.r, max(light.g, light.b)))
+}
+
+func embers(p vec2, px, t float) float {
+	// The grid moves with the sparks so none pop at a cell boundary.
+	uv := p/29+vec2(0.24, 1.3)*(1-(1-t)*(1-t))
+	cell := floor(uv)
+	seed := hash(cell)
+	phase := hash(cell+21)
+	center := 0.19+0.62*vec2(hash(cell+17.5), hash(cell+8.54))
+	center += vec2(phase-0.5, seed-0.5)*t*(1-t)*0.75
+	d := length((fract(uv)-center)*29)
+	flare := bell((t-0.13-0.59*phase)*9)
+	intensity := seed*seed*(0.38+0.78*flare)
+	width := 1.2+flare
+	core := clamp((width/2-d)/px+0.5, 0, min(1, width/px))
+	return intensity*(core+0.17*bell(d/3.1))
+}
+
+func atmosphere(p vec2, px, t float) vec4 {
+	uv := p/168
+	falloff := exp(-dot(uv, uv)*0.56)
+	wind := (1-t)*(1-t)
+	bank := noise(uv*1.6+7.13+vec2(0, wind*0.37))
+	curl := uv*vec2(1, 1.55)+vec2(0.4*bank, 0.72*bank+uv.x*0.45+wind*0.12)
+	wisp := noise(curl*3.1+5.0)*0.65+noise(curl*8.6)*0.25+noise(curl*21)*0.10
+	density := bank*(0.45+wisp*wisp*1.8)
+	// Let the real window show through the gaps in the smoke, even on a light theme.
+	moon := mix(vec3(0.18, 0.32, 0.54), Foreground.rgb, 0.16)
+	gold := mix(Yellow.rgb, Foreground.rgb, 0.29)
+	haze := mix(moon, gold, 0.52*smoothstep(0.48, 1.2, density))
+	mist := vec4(haze, 1)*min(0.46, 0.44*density*falloff)*smoothstep(0, 0.35, t)
+	dust := embers(p, px, t)*falloff*smoothstep(0, 0.2, t)
+	return over(vec4(gold, 1)*min(1, dust), mist)
 }
 
 func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
-	pos := dstPos.xy - imageDstOrigin()
-	pane := pos / Resolution
-	fit := Resolution / imageSrc1Size()
-	size := imageSrc1Size() * (LogoScale * min(fit.x, fit.y))
-	uv := (pos - Resolution/2) / size + 0.5
-	mark := logo(uv)
-
-	// The still (Total == 1) and the last frame take exactly the same path.
-	settle := 1.0
-	flare := 0.0
+	pos := dstPos.xy-imageDstOrigin()
+	t := 1.0
 	if Frame < Total-1 {
-		t := Frame / (Total-1)
-		// Tilt the advancing edge with each fold of the mark.
-		fold := cos(8.5 * uv.y) * (uv.x-0.5)
-		front := mix(-0.3, 1.4, smoothstep(0.04, 0.88, t)) - uv.y - 0.14*fold
-		settle = smoothstep(0, 0.85, t)
-		flare = (1-smoothstep(0, 0.25, abs(front))) * sin(3.14159265*t)
-		mark.rgb = mix(mark.rgb, Foreground.rgb*mark.a, flare*0.78)
-		mark *= smoothstep(-0.09, 0.09, front)
+		t = Frame/(Total-1)
 	}
-	if Fog == 0 {
+	if t == 0 || LogoScale <= 0 {
+		return vec4(0)
+	}
+	unit := LogoScale*min(Resolution.x/206.166, Resolution.y/192.577)
+	px := 1/(0.994*unit)
+	p := ((pos-Resolution/2)/unit-vec2(0, 11))/0.994
+	turn := mat2(-0.5, 0.866025404, -0.866025404, -0.5)
+	y, r, g := Yellow.rgb, Red.rgb, Green.rgb
+	mark := vec4(0)
+	halo := vec3(0)
+	if dot(p, p) < 170*170 {
+		c, l := turn*p, p*turn
+		a := project(c)
+		b := project(p)
+		d := project(l)
+		progress := vec3(travel(t), travel(t-stagger), travel(t-2*stagger))
+		if min(a.y, min(b.y, d.y)) < halfWidth+px {
+			y0, r0, g0 := pigment(y), pigment(r), pigment(g)
+			ac := mix(y0, r0, smoothstep(-tipX, tipX, -c.x))
+			bc := mix(r0, g0, smoothstep(-tipX, tipX, -p.x))
+			dc := mix(g0, y0, smoothstep(-tipX, tipX, -l.x))
+			top := ribbon(c, a, progress.xy, ac, px)
+			right := ribbon(p, b, progress.yz, bc, px)
+			left := ribbon(l, d, progress.zx, dc, px)
+			// One crossing per sector. Drawing an overpass twice would
+			// double the opacity of its antialiased edge.
+			if c.y > p.y && c.y > l.y {
+				mark = over(top, over(right, left))
+			} else if l.y > p.y {
+				mark = over(left, over(top, right))
+			} else {
+				mark = over(right, over(left, top))
+			}
+		}
+		if Fog != 0 && mark.a < 1 {
+			dist := max(vec3(a.y, b.y, d.y)-halfWidth, 0)
+			w := exp(-dist*dist/840)
+			halo = (y*w.x+r*w.y+g*w.z)*0.08*smoothstep(0.63, 0.7, t)
+			if t > contact && t < 0.7 {
+				halo += comet(c, progress.x, y)+comet(p, progress.y, r)+comet(l, progress.z, g)
+				halo = min(halo, 1)
+			}
+		}
+	}
+	if Fog == 0 || mark.a >= 1 {
 		return mark
 	}
 
-	density := fogDensity((pos - Resolution/2) / size.y)
-	fog := (0.045 + 0.17*density) * settle
-	haze := mix(Foreground.rgb, tint(pane), 0.55)
-	mask := glow(uv)
-	strength := mask.r
-	light := mix(tint(uv), Foreground.rgb, 0.55*smoothstep(0, 0.42, strength))
-	opacity := (0.25*settle + 0.42*flare)*strength / (0.27 + strength)
-	result := mix(vec4(haze, 1)*fog, vec4(light, 1), opacity)
-
-	// Dither all four premultiplied channels to avoid bands in the faint fog.
-	noise := fract(52.9829189 * fract(dot(pos, vec2(0.06711056, 0.00583715))))
-	result = floor(result*255 + noise) / 255
-
-	// The narrow tips are all edge, so retain a little of their own color.
-	feather := 0.688 * (1-smoothstep(0.51, 0.82, mask.g))
-	veil := result.rgb + (1-result.a)*Background.rgb
-	mark.rgb = mix(mark.rgb, veil*mark.a, feather)
-	return mark + (1-mark.a)*result
+	halo *= 1-smoothstep(142, 170, length(p))
+	alpha := max(halo.r, max(halo.g, halo.b))
+	glow := vec4(halo+(vec3(alpha)-halo)*Background.rgb, alpha)
+	back := over(glow, atmosphere(p, px, t))
+	if t < wispEnd+2*stagger {
+		c, l := turn*p, p*turn
+		if p.y <= min(c.y, l.y) {
+			back = over(wisp(p, -0.28, 0, t), back)
+		} else if l.y < c.y {
+			back = over(wisp(l, -0.78, 1, t), back)
+		} else {
+			back = over(wisp(c, 0.58, 2, t), back)
+		}
+	}
+	back = floor(back*255+hash(floor(pos)))/255
+	return over(mark, back)
 }
