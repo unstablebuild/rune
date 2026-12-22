@@ -112,6 +112,7 @@ func TestDefaultConfigShowsTheLogoWithItsIntro(t *testing.T) {
 	workspace, err := cfg.GetConfig("workspace")
 	require.NoError(t, err)
 	for key, want := range map[string]string{
+		"wallpaper_script":             "",
 		"wallpaper_image_ascii":        "",
 		"wallpaper_ascii":              "",
 		"wallpaper_density_characters": " ▓▓▓▓",

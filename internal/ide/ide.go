@@ -47,6 +47,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/ansiart"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/ide/idenag"
@@ -664,6 +665,7 @@ func (i *IDE) init(
 	if i.ideConfig.images == nil {
 		i.ideConfig.images = NewImageCache(i.storage)
 	}
+	i.ideConfig.wallpaperScripts = ansiart.NewScripts(ansiart.RunBash, op.scheduleFn)
 	// Loaded while the rest of the IDE and its window are made, so the
 	// first frame draws them.
 	startupImages := i.ideConfig.hudImages(i.ideConfig.hudStyle())
@@ -814,6 +816,7 @@ func (i *IDE) init(
 			cfg.applySounds(i.soundRegistry, dataDir)
 			cfg.storage = i.ideConfig.storage
 			cfg.images = i.ideConfig.images
+			cfg.wallpaperScripts = ansiart.NewScripts(ansiart.RunBash, op.scheduleFn)
 			cfg.cellPixelSize = op.cellPixelSize
 			cfg.clip = op.clip
 			cfg.systemOpenURL = op.systemOpenURL

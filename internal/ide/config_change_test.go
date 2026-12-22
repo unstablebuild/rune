@@ -39,6 +39,7 @@ import (
 
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/ansiart"
 	"unstable.build/rune/internal/ide/idepkg/idepkgtest"
 )
 
@@ -490,6 +491,7 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 			base: map[string]any{"workspace.focus_wallpaper_image_ascii": picture}},
 		"workspace.focus_wallpaper_image":       {value: picture, base: focusWallpaper},
 		"workspace.focus_wallpaper_image_ascii": {value: picture, base: focusWallpaper},
+		"workspace.focus_wallpaper_script":      {value: "echo X", base: focusWallpaper},
 		"workspace.focus_wallpaper_shader":      {value: "plasma", base: focusWallpaper},
 		"workspace.tab_images":                  {value: map[string]any{"focus": map[string]any{"middle": uri}}},
 		"workspace.tab_sounds":                  {value: map[string]any{"hover": "info"}},
@@ -502,6 +504,7 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 			base: map[string]any{"workspace.wallpaper_image_ascii": picture}},
 		"workspace.wallpaper_image":       {value: picture},
 		"workspace.wallpaper_image_ascii": {value: picture},
+		"workspace.wallpaper_script":      {value: "echo X"},
 		"workspace.wallpaper_shader":      {value: "plasma"},
 	}
 
@@ -511,8 +514,11 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 		params:   map[string]any{"mode": "modal", "tui": false},
 	})
 	require.NoError(t, err)
+	scripts := ansiart.NewScripts(func(context.Context, string) ([]byte, error) {
+		return nil, nil
+	}, nil)
 	style := func(t *testing.T, cfg map[string]any) drawnHUDStyle {
-		c := ideConfig{cfg: cfg, errors: map[string]error{}}
+		c := ideConfig{cfg: cfg, errors: map[string]error{}, wallpaperScripts: scripts}
 		s := drawHUDStyle(c.hudStyle())
 		s.animations = c.ideAnimations()
 		require.Empty(t, c.errors)
