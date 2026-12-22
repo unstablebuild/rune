@@ -1928,6 +1928,28 @@ func TestWorkspaceTabManagerDropsClosedWorkspaceStatus(t *testing.T) {
 	}
 }
 
+func TestWorkspaceTabManagerAttachSyncsWithEventLoop(t *testing.T) {
+	m := &workspaceManagerHandler{
+		mu:               new(sync.Mutex),
+		scheduleNextTick: func(func()) bool { return true },
+	}
+	tm := &workspaceTabManager{parent: m}
+	uri, err := workspaceapi.ParseURI("file:///dev/tab")
+	require.NoError(t, err)
+	read := make(chan struct{})
+	// A terminal of the workspace being built names its tab on the event
+	// loop. The race detector fails the test if that read is unordered
+	// with attach.
+	go debug.CapturePanicReport(func() {
+		defer close(read)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_ = tm.SetTabName(uri, "vim", term.Attributes{})
+	})
+	tm.attach(&recordingTabManager{}, &workspaceHandler{})
+	<-read
+}
+
 func TestStatusInboxReopensExtensionProgramWithoutTab(t *testing.T) {
 	runner := newWaitReadyRunner()
 	close(runner.ready)

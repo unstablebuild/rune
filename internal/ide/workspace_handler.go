@@ -2588,7 +2588,6 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		_ = symbolDBCloser.Close()
 		return nil, fmt.Errorf("install cursor history: %w", err)
 	}
-	tm.tm = ex.Browser()
 	searchIndexCloser := h.openSearchIndex(cfg, ex, uri, cwd, indexDelay())
 	regexIndex := h.openRegexIndex(cfg, ex, uri, cwd, indexDelay())
 	h.subscribeSearchRegex(ex, uri, regexIndex, wsParser, apibrowser)
@@ -2609,7 +2608,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		configOverlay:       configOverlay,
 		extensionConfig:     extension.NewLiveConfig(cfg.cfg),
 	}
-	tm.workspace = wh
+	tm.attach(ex.Browser(), wh)
 
 	wsExec := workspaceshell.NewExecutor(cwd)
 	trackedCwd := &trackedWorkspace{Workspace: cwd, exec: wsExec}
@@ -6204,6 +6203,16 @@ type workspaceTabManager struct {
 	workspace *workspaceHandler
 	parent    *workspaceManagerHandler
 	tm        browser.TabManager
+}
+
+// attach is called off the event loop while the workspace builds, and
+// the callbacks the tab manager schedules read tm and w on the loop: the
+// IDE locker orders the two.
+func (f *workspaceTabManager) attach(tm browser.TabManager, w *workspaceHandler) {
+	f.parent.mu.Lock()
+	defer f.parent.mu.Unlock()
+	f.tm = tm
+	f.workspace = w
 }
 
 func (f *workspaceTabManager) Tab(uri workspaceapi.URI, icon rune, name string, h browserapi.Handler) (
