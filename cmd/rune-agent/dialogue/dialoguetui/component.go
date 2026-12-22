@@ -277,7 +277,10 @@ type Component struct {
 	// sentText maps the transcript nodes of sent messages to their text,
 	// for the newest one scrolled out of sight to be pinned.
 	sentText map[component.ListNode]string
-	pin      pinnedMessage
+	// plainSent are the nodes of sentText shown as plain text rather than
+	// markdown, in the style of ComponentConfig.SendMessageStringConfig.
+	plainSent []component.ListNode
+	pin       pinnedMessage
 	// jumpHovered is whether the pointer is over the jump-to-bottom arrow.
 	jumpHovered bool
 
@@ -502,6 +505,21 @@ func (c *Component) SetInputBoxColors(frame, content term.Attributes, bg term.Co
 	c.cfg.InputBox.ContentAttr = content
 	c.cfg.InputBackgroundColor = bg
 	c.applyBoxStyle()
+}
+
+// SetSendMessageStringConfig draws the messages sent as plain text, those
+// shown and those sent later, the pinned message and the chips of the
+// attachments sent with them in cfg's style from the next Draw on. The
+// messages sent as markdown keep the markdown's style.
+func (c *Component) SetSendMessageStringConfig(cfg component.StringConfig) {
+	c.cfg.SendMessageStringConfig = cfg
+	for _, node := range c.plainSent {
+		node.SetValue(c.plainSentMessage(c.sentText[node]))
+	}
+	for _, e := range c.sentAttachments {
+		e.grid.setAttr(cfg.Attributes)
+	}
+	c.pin.setStyle(cfg)
 }
 
 // style returns the look the chat is drawn with: that of
@@ -1166,18 +1184,22 @@ func (c *Component) AddSendMessageAttachments(msg string, atts []Attachment) {
 		c.sentAttachments = append(c.sentAttachments,
 			sentAttachmentGrid{node: node, span: span, grid: grid})
 	}
-	var strComp component.Responsive
-	strComp = component.NewResponsiveString(msg,
-		component.StringResponsiveConfig{
-			NoSplitWords: true,
-			StringConfig: c.cfg.SendMessageStringConfig,
-		})
-	strComp = component.NewSpan(strComp, c.cfg.SendMessageSpanConfig)
-	c.sentText[c.messages.PushBack(strComp)] = msg
+	node := c.messages.PushBack(c.plainSentMessage(msg))
+	c.sentText[node] = msg
+	c.plainSent = append(c.plainSent, node)
 	if c.cfg.SendMessageBottomPad > 0 {
 		c.messages.PushBack(spacer(c.cfg.SendMessageBottomPad))
 	}
 	c.moveTrailingToBack()
+}
+
+// plainSentMessage returns msg shown as a message sent as plain text.
+func (c *Component) plainSentMessage(msg string) component.Responsive {
+	str := component.NewResponsiveString(msg, component.StringResponsiveConfig{
+		NoSplitWords: true,
+		StringConfig: c.cfg.SendMessageStringConfig,
+	})
+	return component.NewSpan(str, c.cfg.SendMessageSpanConfig)
 }
 
 // queuedPrefix returns the prefix used for queued message rendering.
@@ -1270,19 +1292,15 @@ func (c *Component) AddSendMessageMarkdown(msg string) {
 	maxOff, scrolled := c.scrollState()
 	defer c.restoreScroll(maxOff, scrolled)
 	c.clearProgress()
-	var strComp component.Responsive
 	md, err := markdown.NewWithConfig(msg, *c.cfg.MarkdownConfig)
+	var node component.ListNode
 	if err != nil {
-		strComp = component.NewResponsiveString(msg,
-			component.StringResponsiveConfig{
-				NoSplitWords: true,
-				StringConfig: c.cfg.SendMessageStringConfig,
-			})
+		node = c.messages.PushBack(c.plainSentMessage(msg))
+		c.plainSent = append(c.plainSent, node)
 	} else {
-		strComp = md
+		node = c.messages.PushBack(component.NewSpan(md, c.cfg.SendMessageSpanConfig))
 	}
-	strComp = component.NewSpan(strComp, c.cfg.SendMessageSpanConfig)
-	c.sentText[c.messages.PushBack(strComp)] = msg
+	c.sentText[node] = msg
 	if c.cfg.SendMessageBottomPad > 0 {
 		c.messages.PushBack(spacer(c.cfg.SendMessageBottomPad))
 	}
@@ -2392,6 +2410,7 @@ func (c *Component) resetContent() {
 	}
 	c.sentAttachments = nil
 	clear(c.sentText)
+	c.plainSent = nil
 	c.jumpHovered = false
 	c.pin.hovered = false
 	c.msg.Reset()

@@ -341,7 +341,7 @@ func (v *chatView) upsertAttachment(a dialoguetui.Attachment) {
 }
 
 // restyle draws the view with the status bar, compose box frame, compose
-// box colours and focus style of style.
+// box colours, focus style and sent messages' style of style.
 func (v *chatView) restyle(style dialoguetui.ComponentConfig) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -349,6 +349,7 @@ func (v *chatView) restyle(style dialoguetui.ComponentConfig) {
 	v.comp.SetInputBoxFrameCharSet(style.InputBox.FrameCharSet)
 	v.comp.SetInputBoxColors(style.InputBox.FrameAttr, style.InputBox.ContentAttr, style.InputBackgroundColor)
 	v.comp.SetFocusStyle(style.Focus)
+	v.comp.SetSendMessageStringConfig(style.SendMessageStringConfig)
 }
 
 // end tells the view its session ended.

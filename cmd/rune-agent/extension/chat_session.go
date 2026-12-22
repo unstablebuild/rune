@@ -589,8 +589,8 @@ func (s *chatSession) attachToFocused(a dialoguetui.Attachment) {
 	v.upsertAttachment(a)
 }
 
-// restyle draws every view with the status bar, compose box frame and
-// compose box colours of style.
+// restyle draws every view with the status bar, compose box frame,
+// compose box colours, focus style and sent messages' style of style.
 func (s *chatSession) restyle(style dialoguetui.ComponentConfig) {
 	for _, v := range s.showing() {
 		v.restyle(style)

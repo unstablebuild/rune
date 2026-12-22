@@ -479,15 +479,7 @@ func ReadConfig(
 
 	ret.ReceiveMessageStringConfig.Bg = backgroundAttr.Bg
 
-	sendMsgBackgroundAttr, err := config.GetAttributes(own, "user_msg_background_attr")
-	if err != nil {
-		if err != config.ErrNotFound {
-			slog.Warn("get 'user_msg_background_attr' from extension config", "error", err)
-		}
-		sendMsgBackgroundAttr = term.Attributes{Bg: term.ColorGray}
-	}
-	ret.SendMessageStringConfig.BackgroundAttributes = sendMsgBackgroundAttr
-	ret.SendMessageStringConfig.Bg = sendMsgBackgroundAttr.Bg
+	ret.SendMessageStringConfig = sendMessageStringConfig(own)
 	ret.ReasoningStringConfig.BackgroundAttributes = backgroundAttr
 	ret.ReasoningStringConfig.Bg = backgroundAttr.Bg
 	ret.ToolCallStringConfig.BackgroundAttributes = backgroundAttr
@@ -516,14 +508,6 @@ func ReadConfig(
 	ret.SelectionConfig.DescStringConfig.Bg = backgroundAttr.Bg
 	ret.BackgroundColor = backgroundAttr.Bg
 
-	sendMsgAttr, err := config.GetAttributes(own, "user_msg_attr")
-	if err != nil {
-		if err != config.ErrNotFound {
-			slog.Warn("get 'user_msg_attr' from extension config", "error", err)
-		}
-	} else {
-		ret.SendMessageStringConfig.Attributes = sendMsgAttr
-	}
 	ret.PinnedMessageMaxRows = resolvePinnedUserMsgMaxLines(own)
 	ret.MessagesRowConfig.PadHorizontal = resolveTranscriptHorizontalPadding(own)
 	ret.SendMessageIcon = resolveUserMsgIcon(ret.SendMessageIcon, own)
@@ -610,11 +594,13 @@ func ReadConfig(
 }
 
 // ReadStyle returns cfg with the status bar, the compose box frame, the
-// compose box colours and the focus style ReadConfig reads from own and
-// host. They are what of a chat's look Component.SetStatusBarConfig,
-// Component.SetInputBoxFrameCharSet, Component.SetInputBoxColors and
-// Component.SetFocusStyle change while it is open. Their images come from
-// the caches cfg names, where StyleImages lists what to install first.
+// compose box colours, the focus style and the sent messages' style
+// ReadConfig reads from own and host. They are what of a chat's look
+// Component.SetStatusBarConfig, Component.SetInputBoxFrameCharSet,
+// Component.SetInputBoxColors, Component.SetFocusStyle and
+// Component.SetSendMessageStringConfig change while it is open. Their
+// images come from the caches cfg names, where StyleImages lists what to
+// install first.
 func ReadStyle(
 	cfg ComponentConfig, own, host config.Config, noti browserapi.Notifications,
 ) ComponentConfig {
@@ -626,7 +612,31 @@ func ReadStyle(
 	cfg.InputBox.FrameAttr, cfg.InputBox.ContentAttr, cfg.InputBackgroundColor = inputBoxColors(
 		own, readBackgroundAttr(own).Bg)
 	cfg.Focus = readFocusStyle(own, host, noti, bar)
+	cfg.SendMessageStringConfig = sendMessageStringConfig(own)
 	return cfg
+}
+
+// sendMessageStringConfig reads the style of the sent messages from own:
+// on user_msg_background_attr, gray when own leaves it out, in
+// user_msg_attr, whose background wins over it.
+func sendMessageStringConfig(own config.Config) component.StringConfig {
+	ret := DefaultComponentConfig().SendMessageStringConfig
+	bg, err := config.GetAttributes(own, "user_msg_background_attr")
+	if err != nil {
+		if !errors.Is(err, config.ErrNotFound) {
+			slog.Warn("get 'user_msg_background_attr' from extension config", "error", err)
+		}
+		bg = term.Attributes{Bg: term.ColorGray}
+	}
+	ret.BackgroundAttributes = bg
+	ret.Bg = bg.Bg
+	attr, err := config.GetAttributes(own, "user_msg_attr")
+	if err == nil {
+		ret.Attributes = attr
+	} else if !errors.Is(err, config.ErrNotFound) {
+		slog.Warn("get 'user_msg_attr' from extension config", "error", err)
+	}
+	return ret
 }
 
 // StyleImages returns the images of the compose box frames and the status

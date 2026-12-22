@@ -348,7 +348,8 @@ func (c *chat) showError(msg string) {
 }
 
 // restyle draws the chat with the status bar, compose box frame, compose
-// box colours and focus style of style, unless the chat closed.
+// box colours, focus style and sent messages' style of style, unless the
+// chat closed.
 func (c *chat) restyle(style dialoguetui.ComponentConfig) {
 	c.mu.Lock()
 	if c.ctx.Err() != nil {
@@ -359,6 +360,7 @@ func (c *chat) restyle(style dialoguetui.ComponentConfig) {
 	c.comp.SetInputBoxFrameCharSet(style.InputBox.FrameCharSet)
 	c.comp.SetInputBoxColors(style.InputBox.FrameAttr, style.InputBox.ContentAttr, style.InputBackgroundColor)
 	c.comp.SetFocusStyle(style.Focus)
+	c.comp.SetSendMessageStringConfig(style.SendMessageStringConfig)
 	c.mu.Unlock()
 	c.interrupt()
 }

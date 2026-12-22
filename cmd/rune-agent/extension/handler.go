@@ -639,8 +639,9 @@ type aiEditorHandler struct {
 	exit         atomic.Uint32
 	llmSvc       llmapi.Service
 	defaultModel string
-	// statusBarMu guards cfg.StatusBar, cfg.InputBox and
-	// cfg.InputBackgroundColor, which a config reload replaces.
+	// statusBarMu guards cfg.StatusBar, cfg.InputBox,
+	// cfg.InputBackgroundColor, cfg.Focus and cfg.SendMessageStringConfig,
+	// which a config reload replaces.
 	statusBarMu sync.Mutex
 	cfg         dialoguetui.ComponentConfig
 	// images holds the images of the chats' compose box frames and status
@@ -1072,9 +1073,10 @@ func (h *aiEditorHandler) watchReload(
 	}
 }
 
-// reloadStyle configures the status bar, the compose box frame and the
-// compose box colours of the open chats, and of those opened from now on,
-// with the status_bar block, input_box_frame_charset and input box colours
+// reloadStyle configures the status bar, the compose box frame, the
+// compose box colours and the sent messages' colours of the open chats,
+// and of those opened from now on, with the status_bar block,
+// input_box_frame_charset, input box colours and user message colours
 // host holds for this extension, reading their images again. host is the
 // config Rune serves; a host that could not be fetched leaves the chats as
 // they are.
@@ -1097,6 +1099,7 @@ func (h *aiEditorHandler) reloadStyle(ctx context.Context, host config.Config) e
 	h.cfg.InputBox.ContentAttr = cfg.InputBox.ContentAttr
 	h.cfg.InputBackgroundColor = cfg.InputBackgroundColor
 	h.cfg.Focus = cfg.Focus
+	h.cfg.SendMessageStringConfig = cfg.SendMessageStringConfig
 	h.statusBarMu.Unlock()
 	h.openChats.Range(func(_, v any) bool {
 		// Chats still opening hold no component yet; they read the

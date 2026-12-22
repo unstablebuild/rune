@@ -5448,3 +5448,102 @@ func TestComponentSetInputBoxColors(t *testing.T) {
 		})
 	}
 }
+
+func TestComponentSetSendMessageStringConfig(t *testing.T) {
+	const width, height = 20, 14
+	opened := component.StringConfig{
+		Attributes:           term.Attributes{Fg: term.ColorYellow, Bg: term.ColorGray},
+		BackgroundAttributes: term.Attributes{Bg: term.ColorGray},
+	}
+	restyled := component.StringConfig{
+		Attributes:           term.Attributes{Fg: term.ColorLime, Bg: term.ColorNavy},
+		BackgroundAttributes: term.Attributes{Bg: term.ColorNavy},
+	}
+	tests := []struct {
+		name string
+		// before runs before the restyle and after after it.
+		before, after func(c *Component)
+		find          string
+		pinned        bool
+		want          term.Attributes
+	}{
+		{
+			name:   "a sent message shown",
+			before: func(c *Component) { c.AddSendMessage("hello") },
+			find:   "hello",
+			want:   restyled.Attributes,
+		},
+		{
+			name:  "a message sent later",
+			after: func(c *Component) { c.AddSendMessage("hello") },
+			find:  "hello",
+			want:  restyled.Attributes,
+		},
+		{
+			name: "the attachments sent with a message",
+			before: func(c *Component) {
+				c.AddSendMessageAttachments("hello", []Attachment{{Name: "main.go"}})
+			},
+			find: "main.go",
+			want: restyled.Attributes,
+		},
+		{
+			name: "the pinned message",
+			before: func(c *Component) {
+				c.AddSendMessage("pinned")
+				for i := range 20 {
+					c.AddReceiveMessage(fmt.Sprintf("reply %d", i))
+				}
+				for range 16 {
+					c.SeekUp()
+				}
+			},
+			find:   "pinned",
+			pinned: true,
+			want:   restyled.Attributes,
+		},
+		{
+			name:   "a sent message shown as markdown keeps the markdown's style",
+			before: func(c *Component) { c.AddSendMessageMarkdown("hello") },
+			find:   "hello",
+			want:   term.Attributes{},
+		},
+		{
+			name: "a message sent after the transcript was reset",
+			before: func(c *Component) {
+				c.AddSendMessage("gone")
+				c.Reset()
+				c.AddSendMessage("hello")
+			},
+			find: "hello",
+			want: restyled.Attributes,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			comp := NewComponent(ComponentConfig{
+				PinnedMessageMaxRows:    2,
+				SendMessageStringConfig: opened,
+			})
+			t.Cleanup(func() { assert.NoError(t, comp.Close()) })
+			comp.Resize(width, height)
+			if tt.before != nil {
+				tt.before(comp)
+			}
+			comp.Draw(term.NewStringWriter(width, height))
+
+			comp.SetSendMessageStringConfig(restyled)
+			if tt.after != nil {
+				tt.after(comp)
+			}
+			w := term.NewStringWriter(width, height)
+			comp.Draw(w)
+			require.NoError(t, w.Flush())
+			pos := findText(t, w, width, tt.find)
+			offset := comp.MessagesPosition()
+			at := term.Coordinates{X: pos.X - offset.X, Y: pos.Y - offset.Y}
+			require.Equal(t, tt.pinned, comp.PinnedMessageAt(at), "pinned")
+			assert.Equal(t, tt.want, w.Cells()[pos.Y*width+pos.X].Attributes())
+		})
+	}
+}

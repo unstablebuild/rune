@@ -166,10 +166,11 @@ func New(m Manager, cfg Config) *Handler {
 }
 
 // Restyle gives the open chats, and those opened from now on, the status
-// bar, compose box frame and compose box colours dialoguetui.ReadStyle
-// reads from own and host, which take their images from the chat's
-// caches. It restyles the open chats in the background; a Restyle still
-// pending when another is called applies nothing.
+// bar, compose box frame, compose box colours, focus style and sent
+// messages' style dialoguetui.ReadStyle reads from own and host, which
+// take their images from the chat's caches. It restyles the open chats in
+// the background; a Restyle still pending when another is called applies
+// nothing.
 func (h *Handler) Restyle(own, host config.Config) {
 	h.mu.Lock()
 	h.restyles++
@@ -188,6 +189,7 @@ func (h *Handler) Restyle(own, host config.Config) {
 		h.cfg.Chat.InputBox.ContentAttr = cfg.InputBox.ContentAttr
 		h.cfg.Chat.InputBackgroundColor = cfg.InputBackgroundColor
 		h.cfg.Chat.Focus = cfg.Focus
+		h.cfg.Chat.SendMessageStringConfig = cfg.SendMessageStringConfig
 		chats := make([]*chat, 0, len(h.tabs))
 		for _, t := range h.tabs {
 			chats = append(chats, t.chat)

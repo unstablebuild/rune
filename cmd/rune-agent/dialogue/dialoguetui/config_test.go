@@ -374,6 +374,57 @@ func TestReadStyleInputBoxColors(t *testing.T) {
 	}
 }
 
+func TestReadStyleSendMessageColors(t *testing.T) {
+	tests := []struct {
+		name string
+		own  map[string]any
+		want component.StringConfig
+	}{
+		{
+			name: "every key",
+			own: map[string]any{
+				"user_msg_background_attr": map[string]any{"bg": "teal"},
+				"user_msg_attr":            map[string]any{"fg": "yellow"},
+			},
+			want: component.StringConfig{
+				Alignment:            component.AlignmentLeft,
+				Attributes:           term.Attributes{Fg: term.ColorYellow},
+				BackgroundAttributes: term.Attributes{Bg: term.ColorTeal},
+			},
+		},
+		{
+			name: "the background",
+			own:  map[string]any{"user_msg_background_attr": map[string]any{"bg": "teal"}},
+			want: component.StringConfig{
+				Alignment:            component.AlignmentLeft,
+				Attributes:           term.Attributes{Bg: term.ColorTeal},
+				BackgroundAttributes: term.Attributes{Bg: term.ColorTeal},
+			},
+		},
+		{
+			name: "nothing configured",
+			own:  map[string]any{},
+			want: component.StringConfig{
+				Alignment:            component.AlignmentLeft,
+				Attributes:           term.Attributes{Bg: term.ColorGray},
+				BackgroundAttributes: term.Attributes{Bg: term.ColorGray},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultComponentConfig()
+			cfg.SendMessageStringConfig.Attributes = term.Attributes{Fg: term.ColorLime, Bg: term.ColorNavy}
+			cfg.SendMessageStringConfig.BackgroundAttributes = term.Attributes{Bg: term.ColorNavy}
+			got := ReadStyle(cfg, config.MapConfig(tt.own), config.NopConfig(), nopNotifications{})
+			assert.Equal(t, tt.want, got.SendMessageStringConfig)
+
+			read := ReadConfig(config.MapConfig(tt.own), config.NopConfig(), clipboard.NewInMemory(), nopNotifications{})
+			assert.Equal(t, read.SendMessageStringConfig, got.SendMessageStringConfig, "as a chat opened with own")
+		})
+	}
+}
+
 func TestResolveInputBackgroundColor(t *testing.T) {
 	tests := []struct {
 		name string

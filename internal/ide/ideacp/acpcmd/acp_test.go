@@ -859,14 +859,48 @@ func TestHandlerRestyle(t *testing.T) {
 	}
 	style := func(marker, bg string) config.Config {
 		return config.MapConfig(map[string]any{
-			"status_bar":             map[string]any{"layout": "{{ .Conversation }} " + marker},
-			"input_background_color": bg,
+			"status_bar":               map[string]any{"layout": "{{ .Conversation }} " + marker},
+			"input_background_color":   bg,
+			"user_msg_attr":            map[string]any{"bg": bg},
+			"user_msg_background_attr": map[string]any{"bg": bg},
 			"focus": map[string]any{
 				"status_bar": map[string]any{"layout": "{{ .Conversation }} focus " + marker},
 			},
 		})
 	}
+	// sentBg returns the background of the message "asked", which it
+	// sends in tb's chat the first time.
+	sent := make(map[*chat]bool)
+	sentBg := func(tb *tab) term.Color {
+		t.Helper()
+		h.mu.Lock()
+		var c *chat
+		for _, open := range h.tabs {
+			if open.uri == tb.uri {
+				c = open.chat
+			}
+		}
+		h.mu.Unlock()
+		require.NotNil(t, c, "the chat of %s", tb.uri)
+		if !sent[c] {
+			sent[c] = true
+			c.mu.Lock()
+			c.comp.AddSendMessage("asked")
+			c.mu.Unlock()
+		}
+		w := term.NewStringWriter(width, height)
+		tb.Draw(w)
+		cells := w.Cells()
+		for i := range len(cells) - 4 {
+			if string([]rune{cells[i].Ch, cells[i+1].Ch, cells[i+2].Ch, cells[i+3].Ch, cells[i+4].Ch}) == "asked" {
+				return cells[i].Bg
+			}
+		}
+		require.Fail(t, "the sent message is not drawn")
+		return term.ColorDefault
+	}
 	open := newChat("open", window(1))
+	require.Equal(t, term.ColorDefault, sentBg(open), "opened")
 	closed := newChat("closed", window(2))
 	require.NoError(t, wm.closeTab(closed.uri))
 
@@ -875,10 +909,12 @@ func TestHandlerRestyle(t *testing.T) {
 	require.Eventually(t, func() bool { return strings.Contains(screen(open), "open ##") },
 		10*time.Second, 10*time.Millisecond, "the open chat takes the last style:\n%s", screen(open))
 	assert.True(t, inputBg(open, term.ColorBlue), "the open chat's compose box")
+	assert.Equal(t, term.ColorBlue, sentBg(open), "the open chat's sent message")
 	assert.Contains(t, screenIn(open, focused), "open focus ##", "the open chat in focus")
 	next := newChat("next", window(3))
 	assert.Contains(t, screen(next), "next ##", "a chat opened next")
 	assert.True(t, inputBg(next, term.ColorBlue), "a chat opened next: compose box")
+	assert.Equal(t, term.ColorBlue, sentBg(next), "a chat opened next: sent message")
 	assert.Contains(t, screenIn(next, focused), "next focus ##", "a chat opened next in focus")
 }
 

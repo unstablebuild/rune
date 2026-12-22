@@ -5301,6 +5301,58 @@ func TestReloadStyleInputBoxColors(t *testing.T) {
 	}
 }
 
+func TestReloadStyleSendMessageColors(t *testing.T) {
+	const width, height = 32, 8
+	host := config.MapConfig(map[string]any{"extensions": map[string]any{
+		extensionID: map[string]any{"config": map[string]any{
+			"status_bar":               map[string]any{"enabled": false},
+			"user_msg_attr":            map[string]any{"fg": "yellow", "bg": "teal"},
+			"user_msg_background_attr": map[string]any{"bg": "teal"},
+		}},
+	}})
+	// sent draws h and returns the attributes of the sent message "asked".
+	sent := func(t *testing.T, h tui.Handler) term.Attributes {
+		t.Helper()
+		h.Resize(width, height)
+		w := term.NewStringWriter(width, height)
+		h.Draw(w)
+		cells := w.Cells()
+		for i := range len(cells) - 4 {
+			if string([]rune{cells[i].Ch, cells[i+1].Ch, cells[i+2].Ch, cells[i+3].Ch, cells[i+4].Ch}) == "asked" {
+				return cells[i].Attributes()
+			}
+		}
+		require.Fail(t, "the sent message is not drawn")
+		return term.Attributes{}
+	}
+	asked := []llmapi.Message{{Role: llmapi.RoleUser, Content: "asked"}}
+	want := term.Attributes{Fg: term.ColorYellow, Bg: term.ColorTeal}
+
+	h := &aiEditorHandler{
+		n: stubNotifications{}, p: term.NopInterrupter(),
+		images: imageuri.NewCache(storagestub.NewInMemoryService()),
+	}
+	h.cfg = dialoguetui.DefaultComponentConfig()
+	h.cfg.SendMessageStringConfig.Attributes = term.Attributes{Fg: term.ColorLime, Bg: term.ColorNavy}
+	h.cfg.SendMessageStringConfig.BackgroundAttributes = term.Attributes{Bg: term.ColorNavy}
+	s, c := openBareChat(t, h, "open")
+	s.replace(asked)
+	require.Equal(t, term.Attributes{Fg: term.ColorLime, Bg: term.ColorNavy}, sent(t, c.content), "opened")
+
+	require.NoError(t, h.reloadStyle(context.Background(), host))
+	assert.Equal(t, want, sent(t, c.content), "the open chat")
+
+	nextMu := new(sync.Mutex)
+	next := dialoguetui.NewComponent(h.dialogueConfig(nextMu))
+	t.Cleanup(func() { assert.NoError(t, next.Close()) })
+	nextH, nextTx, _ := dialoguetui.Handler(context.Background(), nextMu, next, h.p)
+	defer close(nextTx)
+	nextMu.Lock()
+	next.AddSendMessage("asked")
+	nextMu.Unlock()
+	assert.Equal(t, want, sent(t, nextH), "a chat opened next")
+}
+
 func TestReloadStyleFocus(t *testing.T) {
 	const width, height = 32, 6
 	host := config.MapConfig(map[string]any{"extensions": map[string]any{
