@@ -41,6 +41,12 @@ func TestClaudeOpus5Dot5Catalog(t *testing.T) {
 	assert.True(t, SupportsAdaptiveThinking(ClaudeOpus5Dot5))
 }
 
+func TestClaudeSonnet5Dot6Catalog(t *testing.T) {
+	assert.Equal(t, 1000000, AvailableModels()[ClaudeSonnet5Dot6])
+	assert.Equal(t, 128000, MaxOutputTokens(ClaudeSonnet5Dot6))
+	assert.True(t, SupportsAdaptiveThinking(ClaudeSonnet5Dot6))
+}
+
 func TestClaudeOpus5Catalog(t *testing.T) {
 	assert.Equal(t, 1000000, AvailableModels()[ClaudeOpus5])
 	assert.Equal(t, 128000, MaxOutputTokens(ClaudeOpus5))
@@ -85,6 +91,7 @@ func TestMaxOutputTokens(t *testing.T) {
 		{ClaudeOpus5, 128000},
 		{ClaudeOpus5Dot6, 128000},
 		{ClaudeOpus5Dot5, 128000},
+		{ClaudeSonnet5Dot6, 128000},
 		{ClaudeSonnet5Dot5, 128000},
 		{ClaudeHaiku5Dot5, 128000},
 		{ClaudeSonnet5, 128000},
@@ -126,6 +133,7 @@ func TestSupportsEffort(t *testing.T) {
 		{ClaudeOpus5, true},
 		{ClaudeOpus5Dot6, true},
 		{ClaudeOpus5Dot5, true},
+		{ClaudeSonnet5Dot6, true},
 		{ClaudeSonnet5Dot5, true},
 		{ClaudeHaiku5Dot5, true},
 		{ClaudeSonnet5, true},
@@ -152,6 +160,7 @@ func TestSupportsAdaptiveThinking(t *testing.T) {
 		{ClaudeOpus5, true},
 		{ClaudeOpus5Dot6, true},
 		{ClaudeOpus5Dot5, true},
+		{ClaudeSonnet5Dot6, true},
 		{ClaudeSonnet5Dot5, true},
 		{ClaudeHaiku5Dot5, true},
 		{ClaudeSonnet5, true},
@@ -182,6 +191,7 @@ func TestSupportsSpeed(t *testing.T) {
 		{ClaudeOpus5Dot6, llmapi.SpeedStandard, true},
 		{ClaudeOpus5, llmapi.SpeedFast, true},
 		{ClaudeSonnet5Dot5, llmapi.SpeedFast, false},
+		{ClaudeSonnet5Dot6, llmapi.SpeedFast, false},
 		{ClaudeOpus4Dot8, llmapi.SpeedFast, false},
 		{ClaudeOpus5Dot5, llmapi.SpeedUltrafast, false},
 		{ClaudeSonnet5Dot5, llmapi.SpeedStandard, true},

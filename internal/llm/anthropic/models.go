@@ -38,6 +38,8 @@ const (
 	ClaudeOpus5Dot6 = "claude-opus-5-6"
 	// ClaudeOpus5Dot5 is Anthropic's Claude Opus 5.5 model.
 	ClaudeOpus5Dot5 = "claude-opus-5-5"
+	// ClaudeSonnet5Dot6 is Anthropic's Claude Sonnet 5.6 model.
+	ClaudeSonnet5Dot6 = "claude-sonnet-5-6"
 	// ClaudeSonnet5Dot5 is Anthropic's Claude Sonnet 5.5 model.
 	ClaudeSonnet5Dot5 = "claude-sonnet-5-5"
 	// ClaudeHaiku5Dot5 is Anthropic's Claude Haiku 5.5 model.
@@ -72,6 +74,7 @@ func AvailableModels() map[string]int {
 		ClaudeFable5:      1000000,
 		ClaudeOpus5Dot6:   1000000,
 		ClaudeOpus5Dot5:   1000000,
+		ClaudeSonnet5Dot6: 1000000,
 		ClaudeSonnet5Dot5: 1000000,
 		ClaudeHaiku5Dot5:  1000000,
 		ClaudeOpus5:       1000000,
@@ -91,7 +94,7 @@ func SupportsAdaptiveThinking(model string) bool {
 	switch model {
 	case ClaudeOpus4Dot6, ClaudeSonnet4Dot6, ClaudeOpus4Dot7, ClaudeOpus4Dot8,
 		ClaudeOpus5, ClaudeOpus5Dot5, ClaudeOpus5Dot6, ClaudeSonnet5, ClaudeSonnet5Dot5,
-		ClaudeHaiku5Dot5, ClaudeFable5, ClaudeFable5Dot1, ClaudeFable5Dot2:
+		ClaudeSonnet5Dot6, ClaudeHaiku5Dot5, ClaudeFable5, ClaudeFable5Dot1, ClaudeFable5Dot2:
 		return true
 	default:
 		return false
@@ -123,6 +126,7 @@ var maxOutputTokens = map[string]int{
 	ClaudeFable5:      128000,
 	ClaudeOpus5Dot6:   128000,
 	ClaudeOpus5Dot5:   128000,
+	ClaudeSonnet5Dot6: 128000,
 	ClaudeSonnet5Dot5: 128000,
 	ClaudeHaiku5Dot5:  128000,
 	ClaudeOpus5:       128000,
@@ -166,11 +170,12 @@ var claude46Efforts = map[string]bool{
 // DefaultEffortFor returns the effort level the provider applies when a
 // request omits one, or an empty string when the model publishes no
 // such default. Adaptive-thinking models document high, except Opus 5.5
-// and later and Haiku 5.5 which document medium; earlier models take an
-// explicit thinking budget instead of an effort level.
+// and later, Sonnet 5.6 and Haiku 5.5 which document medium; earlier models
+// take an explicit thinking budget instead of an effort level.
 func DefaultEffortFor(model string) string {
 	switch {
-	case model == ClaudeOpus5Dot6, model == ClaudeOpus5Dot5, model == ClaudeHaiku5Dot5:
+	case model == ClaudeOpus5Dot6, model == ClaudeOpus5Dot5, model == ClaudeSonnet5Dot6,
+		model == ClaudeHaiku5Dot5:
 		return "medium"
 	case SupportsAdaptiveThinking(model):
 		return "high"
