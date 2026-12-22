@@ -1281,9 +1281,10 @@ config = {
         # Automatically restore the previous session's files, terminals, and
         # window layout.
         "auto_restore": True,
-        # Precedence: wallpaper_shader, then wallpaper_image, then
-        # wallpaper_image_ascii, then wallpaper_ascii. The first non-empty one
-        # is shown; when all four are "" the built-in Rune logo is.
+        # Precedence: wallpaper_shader, then wallpaper_script, then
+        # wallpaper_image, then wallpaper_image_ascii, then wallpaper_ascii.
+        # The first non-empty one is shown; when all five are "" the built-in
+        # Rune logo is.
         # wallpaper_shader is a Kage shader the GUI draws over the whole
         # window: a built-in (gradient, noise, plasma, blaze or inferno) or a
         # .kage file. The terminal UI shows the next wallpaper instead. It
@@ -1309,6 +1310,10 @@ config = {
             "height": "60%", # or number of cells
             "fit":    "contain", # or "cover" or "fill".
         },
+        # wallpaper_script is a bash script. Rune runs it on this machine
+        # when it reads the config, and draws what it prints as a terminal
+        # would, colors included, trimmed and centered. It may run for 5s.
+        "wallpaper_script":             "",
         "wallpaper_image_ascii":        "",
         "wallpaper_ascii":              "",
         # Characters an image is encoded as ASCII with, from the darkest
@@ -1322,10 +1327,11 @@ config = {
         "wallpaper_background_attr":    attr(bg = "default"),
         # The wallpaper of the focused window while more than one is open,
         # with the same forms and precedence as the keys above. Without a
-        # focus_ picture, art or text, it shows the picture, art or text
-        # above; the attributes and density characters left out inherit
-        # theirs. With no focus_ key set, it is the wallpaper above.
+        # focus_ script, picture, art or text, it shows the script, picture,
+        # art or text above; the attributes and density characters left out
+        # inherit theirs. With no focus_ key set, it is the wallpaper above.
         # "focus_wallpaper_shader":             "",
+        # "focus_wallpaper_script":             "",
         # "focus_wallpaper_image":              "",
         # "focus_wallpaper_image_ascii":        "",
         # "focus_wallpaper_ascii":              "",

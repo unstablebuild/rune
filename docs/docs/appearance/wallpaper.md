@@ -7,9 +7,10 @@ sidebar_position: 3
 Rune shows a wallpaper in every [window](../learn/layout-management.md#windows) that
 has no tab to show. By default it is Rune's built-in logo, which plays an
 intro when Rune starts. You can replace it with ASCII or Unicode text that
-Rune renders directly, or give Rune a PNG image to show as a picture, up to the
-whole window, or to ASCII encode. In the GUI, a shader can also paint the
-whole window on the GPU, as a still or an animation.
+Rune renders directly, with the colored output of a script, or give Rune a PNG
+image to show as a picture, up to the whole window, or to ASCII encode. In the
+GUI, a shader can also paint the whole window on the GPU, as a still or an
+animation.
 
 Wallpaper settings live under `workspace`, so you can set one globally in
 `~/.rune/config.yaml` or `~/.rune/config.star`. A project can also provide its
@@ -32,12 +33,14 @@ Rune shows the first of these settings that is not empty:
 
 1. [`wallpaper_shader`](#run-a-shader): a shader drawn on the GPU, in the
    GUI.
-2. [`wallpaper_image`](#show-an-image): a PNG drawn as a picture.
-3. [`wallpaper_image_ascii`](#encode-an-image-to-ascii): a PNG encoded as
+2. [`wallpaper_script`](#draw-the-output-of-a-script): a bash script whose
+   colored output is drawn as a terminal would draw it.
+3. [`wallpaper_image`](#show-an-image): a PNG drawn as a picture.
+4. [`wallpaper_image_ascii`](#encode-an-image-to-ascii): a PNG encoded as
    ASCII art.
-4. [`wallpaper_ascii`](#use-ascii-art-directly): ASCII art drawn as written.
+5. [`wallpaper_ascii`](#use-ascii-art-directly): ASCII art drawn as written.
 
-When all four are empty, which is the default, Rune shows
+When all five are empty, which is the default, Rune shows
 [its built-in logo](#the-built-in-logo). Setting one takes over from those
 below it, so you never need to clear the others. A setting Rune cannot use,
 such as an image it cannot open, is reported as a configuration error and
@@ -138,6 +141,66 @@ one background. To put the art on a background of its own, leave
 
 Without a `wallpaper_attr`, ASCII art is drawn in your theme's blue in the
 GUI. In a terminal it is drawn in `#D34728` on a `#1e1e1e` background.
+
+## Draw the output of a script
+
+`wallpaper_ascii` draws every character in the same colors. To color the art
+character by character, choose `workspace.wallpaper_script`: a bash script
+whose output Rune draws as a terminal would, escape sequences included. Many
+tools that turn text into banners print colored output you can use as is:
+
+```yaml tab
+workspace:
+  wallpaper_script: |
+    printf '\e[38;5;202m█▀█ █ █ █▄ █ █▀▀\e[0m\n'
+    printf '\e[38;5;208m█▀▄ █▄█ █ ▀█ ██▄\e[0m\n'
+```
+
+```python tab
+config["workspace"]["wallpaper_script"] = """
+printf '\\e[38;5;202m█▀█ █ █ █▄ █ █▀▀\\e[0m\\n'
+printf '\\e[38;5;208m█▀▄ █▄█ █ ▀█ ██▄\\e[0m\\n'
+"""
+```
+
+For longer art, keep the script in a file and run it:
+
+```yaml tab
+workspace:
+  wallpaper_script: bash ~/.rune/wallpaper.sh
+```
+
+```python tab
+config["workspace"]["wallpaper_script"] = "bash ~/.rune/wallpaper.sh"
+```
+
+Rune runs the script with `bash -c` each time it loads your configuration,
+once however many windows show it, and draws the art once the script ends.
+Keep in mind that:
+
+- The script runs on your machine, in the directory Rune was started from,
+  with no input. `bash` must be on your `PATH`. On a remote workspace, the
+  script still runs on your machine.
+- Rune trims the blank rows and columns around the art and centers it as one
+  block. A space with a background color counts as art.
+- Lines are not wrapped. Rune keeps up to 512 columns and 512 rows, and cuts
+  off whatever does not fit in the window at the right and bottom edges.
+- The art keeps the background colors the script gives it, and takes the
+  `bg` of `wallpaper_background_attr` where it gives none.
+  `wallpaper_attr` has no effect on it.
+- A script that runs longer than 5 seconds, exits with an error, prints more
+  than 1 MiB, or prints nothing leaves the window empty. Rune writes why to
+  its log, with the start of what the script printed to stderr.
+- After editing a script in a file, run `workspacereload` to run it again.
+
+:::caution
+
+Unlike an image, a script runs code. A project's `.rune/config.yaml` can set
+`wallpaper_script` too, and Rune runs it once you
+[trust that file](../config.md#where-the-config-lives), the same as it does
+the commands of `terminal.shell`.
+
+:::
 
 ## Show an image
 
@@ -554,6 +617,7 @@ own `images`, and takes neither from `wallpaper_shader`.
 | Setting | What it does |
 | --- | --- |
 | `workspace.wallpaper_shader` | A [built-in shader](#built-in-shaders), or the path to a Kage shader, that the GUI draws over every empty window, or a section with its `shader`, `fps`, `duration`, `animate`, `seed`, `under_frame`, `uniforms` and `images` (see [Run a shader](#run-a-shader)). The terminal UI shows the next wallpaper instead. Defaults to a section whose `shader` is `""`, no shader. |
+| `workspace.wallpaper_script` | A bash script whose colored output Rune draws as the wallpaper, trimmed and centered (see [Draw the output of a script](#draw-the-output-of-a-script)). Defaults to `""`, no script. |
 | `workspace.wallpaper_image` | Path to a PNG that Rune shows as a picture, or a section with its `path`, `width`, `height` and `fit` (see [Show an image](#show-an-image)). Defaults to a section whose `path` is `""`, no picture. |
 | `workspace.wallpaper_image_ascii` | Path to a PNG that Rune encodes as colored ASCII art. Relative paths start from the directory Rune was started in. Defaults to `""`, no image. |
 | `workspace.wallpaper_ascii` | ASCII art drawn as written and centered as a block. Defaults to `""`, no art. |
@@ -562,8 +626,9 @@ own `images`, and takes neither from `wallpaper_shader`.
 | `workspace.wallpaper_background_attr` | Background and flags behind any wallpaper. Setting `bg` to a color other than `default` turns off the built-in logo's glow and overrides the `bg` of `wallpaper_attr`. |
 | `animations.intro` | Plays the intro of the built-in logo when Rune starts. Defaults to `true`. |
 
-Rune shows the first of `wallpaper_shader`, `wallpaper_image`,
-`wallpaper_image_ascii` and `wallpaper_ascii` that is not empty, else its
+Rune shows the first of `wallpaper_shader`, `wallpaper_script`,
+`wallpaper_image`, `wallpaper_image_ascii` and `wallpaper_ascii` that is not
+empty, else its
 built-in logo (see
 [Which wallpaper Rune shows](#which-wallpaper-rune-shows)). If Rune cannot open
 or decode an image, it reports a configuration error and moves on to the next
@@ -581,6 +646,9 @@ window. Showing a tab in the window replaces it. This is why every empty
 window in a split layout can show one independently.
 
 The art of `wallpaper_ascii` is centered and drawn without conversion. The
+output of `wallpaper_script` goes through the same terminal emulator as
+Rune's terminals, off screen, and the cells it draws are trimmed to the art
+and centered. The
 picture of `wallpaper_image` is laid out on whole cells, for the size of the
 GUI's font, so it is redrawn to fit when the window or the font size changes.
 The shader of `wallpaper_shader` is rendered on the GPU at the window's size in

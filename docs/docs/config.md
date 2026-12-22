@@ -192,7 +192,7 @@ workspace without reopening it, and read again every image they name:
 - `program_status`, every key;
 - `terminal.bell`, `terminal.status.notify` and
   `terminal.status.notify_interval`;
-- `workspace`: `wallpaper_shader`, `wallpaper_image`,
+- `workspace`: `wallpaper_shader`, `wallpaper_script`, `wallpaper_image`,
   `wallpaper_image_ascii`, `wallpaper_ascii`, `wallpaper`, `wallpaper_attr`,
   `wallpaper_background_attr`, `wallpaper_density_characters`, their
   `focus_` versions such as `focus_wallpaper_image`,
