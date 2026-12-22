@@ -28,8 +28,9 @@ func TestDefaultEffortFor(t *testing.T) {
 		want  string
 	}{
 		// Adaptive-thinking models document high as the level the
-		// provider applies when the request omits one; Opus 5.5 and
+		// provider applies when the request omits one; Opus 5.5+ and
 		// Haiku 5.5 document medium.
+		{ClaudeOpus5Dot6, "medium"},
 		{ClaudeOpus5Dot5, "medium"},
 		{ClaudeHaiku5Dot5, "medium"},
 		{ClaudeSonnet5Dot5, "high"},
