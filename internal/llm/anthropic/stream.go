@@ -59,9 +59,8 @@ type streamIterator struct {
 	reasoningBlocks []llmapi.ReasoningBlock
 	pendingThinking map[int64]*llmapi.ReasoningBlock
 
-	// Usage from message_start and message_delta events.
-	usage      ant.Usage
-	usageDelta ant.MessageDeltaUsage
+	// Cumulative usage merged from message_start and message_delta events.
+	usage ant.Usage
 
 	// Stop reason from message_delta.
 	stopReason ant.StopReason
@@ -182,7 +181,18 @@ func (s *streamIterator) handleStreamEvent(event ant.MessageStreamEventUnion) (l
 	case "message_delta":
 		delta := event.AsMessageDelta()
 		s.stopReason = delta.Delta.StopReason
-		s.usageDelta = delta.Usage
+		if delta.Usage.JSON.InputTokens.Valid() {
+			s.usage.InputTokens = delta.Usage.InputTokens
+		}
+		if delta.Usage.JSON.OutputTokens.Valid() {
+			s.usage.OutputTokens = delta.Usage.OutputTokens
+		}
+		if delta.Usage.JSON.CacheReadInputTokens.Valid() {
+			s.usage.CacheReadInputTokens = delta.Usage.CacheReadInputTokens
+		}
+		if delta.Usage.JSON.CacheCreationInputTokens.Valid() {
+			s.usage.CacheCreationInputTokens = delta.Usage.CacheCreationInputTokens
+		}
 
 	case "message_stop":
 		s.state = streamStateEmitDone
@@ -286,18 +296,17 @@ func (s *streamIterator) buildDoneEvent() llmapi.Event {
 
 	finishReason := mapStopReason(s.stopReason)
 
-	// Combine usage from message_start and message_delta.
 	// Anthropic splits input tokens into three buckets: InputTokens (uncached),
 	// CacheReadInputTokens, and CacheCreationInputTokens. TokensSent must be
 	// the sum of all three so it represents total input tokens, matching the
 	// semantics of OpenAI's PromptTokens which already includes cached tokens.
-	cached := int(s.usage.CacheReadInputTokens) + int(s.usageDelta.CacheReadInputTokens)
-	cacheCreated := int(s.usage.CacheCreationInputTokens) + int(s.usageDelta.CacheCreationInputTokens)
-	uncached := int(s.usage.InputTokens) + int(s.usageDelta.InputTokens)
+	cached := int(s.usage.CacheReadInputTokens)
+	cacheCreated := int(s.usage.CacheCreationInputTokens)
+	uncached := int(s.usage.InputTokens)
 
 	usage := llmapi.Usage{
 		TokensSent:         uncached + cached + cacheCreated,
-		TokensReceived:     int(s.usage.OutputTokens) + int(s.usageDelta.OutputTokens),
+		TokensReceived:     int(s.usage.OutputTokens),
 		TokensCached:       cached,
 		TokensCacheCreated: cacheCreated,
 	}
@@ -320,7 +329,6 @@ func (s *streamIterator) resetAccumulator() {
 	s.reasoningBlocks = nil
 	s.pendingThinking = nil
 	s.usage = ant.Usage{}
-	s.usageDelta = ant.MessageDeltaUsage{}
 	s.stopReason = ""
 }
 
