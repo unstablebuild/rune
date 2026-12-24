@@ -49,6 +49,8 @@ argument.
 | `lsp rename` |  | Rename the symbol at the cursor everywhere | <KeyBinding command="lsp rename" /> |
 | `lsp format` |  | Format the file, or the selection if text is selected | <KeyBinding command="lsp format" /> |
 | `lsp diagnostics` |  | Open a picker with every diagnostic in the file | <KeyBinding command="lsp diagnostics" /> |
+| `lsp list` |  | List every code action at the cursor or selection and apply the one you choose |  |
+| `lsp quickfix` |  | Apply a fix for the diagnostic at the cursor; when several fixes apply, pick one |  |
 
 ### Go to definition
 
@@ -110,6 +112,9 @@ without the picker, use:
 
 These are aliases for `jumptolocation next lsp-diagnostics` and
 `jumptolocation previous lsp-diagnostics`.
+
+The highlight of each severity is set with `lsp.diagnostics_attrs`; see
+[Diagnostics](../appearance/styling.md#diagnostics).
 
 ### Highlighting occurrences
 

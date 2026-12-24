@@ -1,0 +1,11 @@
+//kage:unit pixels
+
+package main
+
+var Focused float
+var Tint vec4
+
+// Tint where the window holds the focus, and half of it elsewhere.
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	return Tint * (0.5 + 0.5*Focused)
+}

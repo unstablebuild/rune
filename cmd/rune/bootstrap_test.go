@@ -42,9 +42,6 @@ import (
 )
 
 func TestTelemetryOptionToChoiceMapping(t *testing.T) {
-	require.Equal(t, " yes ", optTelemetryYes)
-	require.Equal(t, " no thanks ", optTelemetryNo)
-
 	cases := []struct {
 		option string
 		want   bool
@@ -60,8 +57,6 @@ func TestTelemetryOptionToChoiceMapping(t *testing.T) {
 	}
 }
 func TestOptionToChoiceMapping(t *testing.T) {
-	require.Equal(t, " standard ", optStandard)
-
 	cases := []struct {
 		option string
 		want   string
@@ -390,48 +385,50 @@ func (f *fakeBootstrapPrompter) Prompt(message string, options []string, binding
 }
 
 func TestBootstrapPromptProgression(t *testing.T) {
-	for _, tc := range []struct {
-		goos   string
-		askAlt bool
-	}{
-		{"darwin", true},
-		{"windows", false},
-	} {
-		t.Run(tc.goos, func(t *testing.T) {
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		t.Run(goos, func(t *testing.T) {
 			prompter := &fakeBootstrapPrompter{}
 			b := &bootstrapHandler{
 				prompter:     prompter,
 				publishEvent: func(term.Event) bool { return true },
-				goos:         tc.goos,
+				goos:         goos,
 			}
 
 			b.openWelcomePrompt()
 			require.Len(t, prompter.prompts, 1)
-			require.Equal(t, []string{optWelcomeGo}, prompter.prompts[0].options)
+			require.Equal(t, []string{"   Let's go   "}, prompter.prompts[0].options)
 
 			// Selecting welcome advances to Vim prompt.
 			prompter.prompts[0].handler.OnSelect(0, optWelcomeGo)
 			require.Len(t, prompter.prompts, 2)
 			require.Equal(t,
-				[]string{optStandard, optEmacs, optVimYes, optHelix},
+				[]string{"   standard   ", "   emacs   ", "    vim    ", "   helix   "},
 				prompter.prompts[1].options)
 
 			prompter.prompts[1].handler.OnSelect(0, optStandard)
 			require.Equal(t, editorStandard, b.chosenEditor)
 
-			if tc.askAlt {
-				require.Len(t, prompter.prompts, 3)
+			require.Len(t, prompter.prompts, 3)
+			if goos == "darwin" {
 				altPrompt := prompter.prompts[2]
 				require.Contains(t, altPrompt.message, "## Choose your Alt/Option (\u2325) key")
-				require.Equal(t, []string{optAltRight, optAltLeft, optAltNone}, altPrompt.options)
+				require.Equal(t, []string{"   right \u2325   ", "   left \u2325   ", "   neither   "}, altPrompt.options)
 				require.Equal(t, bootstrapAltModifierKeys, altPrompt.bindings)
 
 				altPrompt.handler.OnSelect(0, optAltLeft)
 				require.Equal(t, gui.AltModifierLeft, b.chosenAltModifier)
 				require.Len(t, prompter.prompts, 4)
 			} else {
-				require.Len(t, prompter.prompts, 3, "only macOS asks for the Option key")
 				require.Equal(t, gui.AltModifierNone, b.chosenAltModifier)
+				if len(keymeta.Options(goos, editorStandard)) > 1 {
+					metaPrompt := prompter.prompts[2]
+					require.Contains(t, metaPrompt.message, "## Choose your `<meta>` key")
+					alt := slices.Index(metaPrompt.options, metaOptionLabel(keymeta.Alt))
+					require.NotEqual(t, -1, alt)
+					metaPrompt.handler.OnSelect(alt, metaPrompt.options[alt])
+					require.Equal(t, keymeta.Alt, b.chosenMeta)
+					require.Len(t, prompter.prompts, 4)
+				}
 			}
 
 			telPrompt := prompter.prompts[len(prompter.prompts)-1]
@@ -441,16 +438,16 @@ func TestBootstrapPromptProgression(t *testing.T) {
 			require.Contains(t, telPrompt.message, "Telemetry page in the docs")
 			require.NotContains(t, telPrompt.message, "[Telemetry](")
 			require.NotContains(t, telPrompt.message, "```json")
-			require.Equal(t, []string{optTelemetryYes, optTelemetryNo}, telPrompt.options)
+			require.Equal(t, []string{"   yes   ", "   no thanks   "}, telPrompt.options)
 			require.Equal(t, bootstrapTelemetryKeys, telPrompt.bindings)
 		})
 	}
 }
 
 func TestBootstrapMetaPrompt(t *testing.T) {
-	superAlt := []string{" super ", " alt "}
+	superAlt := []string{"   super   ", "   alt   "}
 	superAltKeys := []term.KeyComb{{Ch: 's'}, {Ch: 'a'}}
-	emacs := []string{" super ", " ctrl+super ", " alt+super "}
+	emacs := []string{"   super   ", "   ctrl+super   ", "   alt+super   "}
 	emacsKeys := []term.KeyComb{{Ch: 's'}, {Ch: 'c'}, {Ch: 'a'}}
 	for _, tc := range []struct {
 		option   string
@@ -555,7 +552,7 @@ func TestBootstrapCapsLockPrompt(t *testing.T) {
 				require.Contains(t, caps.message, tc.wantName)
 				require.Contains(t, caps.message, "gui.key_mapping")
 				require.Contains(t, caps.message, "Press Caps Lock now to check")
-				require.Equal(t, []string{optCapsLockYes, optCapsLockNo}, caps.options)
+				require.Equal(t, []string{"   yes   ", "   no   "}, caps.options)
 				require.Equal(t, bootstrapCapsLockKeys, caps.bindings)
 
 				p := sdkhandler.NewPrompt(sdkhandler.PromptConfig{
@@ -614,7 +611,7 @@ func TestBootstrapCapsLockRoundTrip(t *testing.T) {
 }
 
 func TestBootstrapMetaPromptOptionsFollowTheTable(t *testing.T) {
-	for _, goos := range []string{"linux", "darwin"} {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
 		for _, editor := range []string{editorVim, editorHelix, editorStandard, editorEmacs} {
 			b := &bootstrapHandler{goos: goos, chosenEditor: editor}
 			require.Equal(t, keymeta.Options(goos, editor), b.metaOptions())

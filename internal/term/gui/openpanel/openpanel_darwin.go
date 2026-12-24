@@ -31,6 +31,8 @@ import "C"
 
 import "unsafe"
 
+const available = true
+
 func showPanel(tag int, opts Options) {
 	title := C.CString(opts.Title)
 	defer C.free(unsafe.Pointer(title))

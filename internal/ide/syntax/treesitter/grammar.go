@@ -225,9 +225,9 @@ func (nativeGrammarLoader) load(f grammarFiles) (*grammar, error) {
 	logGrammar(f.langID, log.TraceLevel, "loading parser %q", parserID)
 
 	var lang func() uintptr
-	sym, err := purego.Dlsym(lib, parserID)
+	sym, err := dlsym(lib, parserID)
 	if err != nil {
-		_ = purego.Dlclose(lib)
+		_ = dlclose(lib)
 		return nil, fmt.Errorf("load symbol %q: %w", parserID, err)
 	}
 	purego.RegisterFunc(&lang, sym)
@@ -239,7 +239,7 @@ func (nativeGrammarLoader) load(f grammarFiles) (*grammar, error) {
 	err = parser.SetLanguage(language)
 	parser.Close()
 	if err != nil {
-		_ = purego.Dlclose(lib)
+		_ = dlclose(lib)
 		return nil, fmt.Errorf("set parser language: %v", err)
 	}
 
@@ -252,7 +252,7 @@ func (nativeGrammarLoader) load(f grammarFiles) (*grammar, error) {
 				q.Close()
 			}
 		}
-		return purego.Dlclose(lib)
+		return dlclose(lib)
 	}
 
 	if f.highlights != "" {
@@ -342,7 +342,7 @@ func dlopenGrammar(path string) (uintptr, error) {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		path = resolved
 	}
-	lib, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	lib, err := dlopen(path)
 	if err != nil {
 		return 0, fmt.Errorf("dlopen %q: %w", path, err)
 	}

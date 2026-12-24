@@ -19,7 +19,6 @@ package browser
 import (
 	"io"
 	"net/url"
-	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/blue/logging"
@@ -30,7 +29,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	tcomponent "unstable.build/rune/internal/component"
-	"unstable.build/rune/internal/component/shader/shaderloop"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/programstatus"
@@ -269,10 +267,11 @@ func (i TabImages) Images(g *tcomponent.FrameGraphics) *tcomponent.TabImages {
 }
 
 // PromptButtonImage names the image URIs of a button in one state, as
-// component.ButtonImage places them. An empty URI leaves its cells
-// without an image.
+// component.ButtonImage places them: Whole covers the whole button with
+// one picture, under the others. An empty URI leaves its cells without
+// an image.
 type PromptButtonImage struct {
-	Left, Middle, Right string
+	Whole, Left, Middle, Right string
 }
 
 // Empty reports whether i names no image.
@@ -280,8 +279,14 @@ func (i PromptButtonImage) Empty() bool {
 	return i == PromptButtonImage{}
 }
 
+// URIs returns every URI i names, the empty ones included.
+func (i PromptButtonImage) URIs() []string {
+	return []string{i.Whole, i.Left, i.Middle, i.Right}
+}
+
 func (i PromptButtonImage) image(g *tcomponent.FrameGraphics) component.ButtonImage {
 	return component.ButtonImage{
+		Whole:  g.Image(i.Whole),
 		Left:   g.Image(i.Left),
 		Middle: g.Image(i.Middle),
 		Right:  g.Image(i.Right),
@@ -376,16 +381,10 @@ type Config struct {
 	// focused nor shown. A press dragged off the icon is not a click.
 	OnTabIconClick func(*Tab)
 
-	// ActiveTabShader names the continuous effect run over the labels of
-	// tabs whose program reported working via Component.SetTabStatus.
-	// Empty disables it. ActiveTabShaderFPS and ActiveTabShaderLoop tune
-	// the effect and fall back to the catalog defaults when zero.
-	// ActiveTabShaderParams tunes the colour and strength of the effects
-	// that blend text toward a colour.
-	ActiveTabShader       string
-	ActiveTabShaderFPS    int
-	ActiveTabShaderLoop   time.Duration
-	ActiveTabShaderParams shaderloop.Params
+	// ActiveTab is the continuous effect run over the tabs whose program
+	// reported working via Component.SetTabStatus. Without a Shader or a
+	// Kage there is none.
+	ActiveTab handler.TabEffect
 	// OnTabStatus is called whenever a tab's status changes, with the
 	// status it had before and the one it has now. A tab removed with a
 	// status reports a change to idle.
@@ -425,7 +424,7 @@ type Config struct {
 
 	component.FrameUnionCharSet
 	// WindowManagerConfig's Interrupter also animates the tab status
-	// spinner, the ActiveTabShader and the drop-target veil. Without
+	// spinner, the ActiveTab effect and the drop-target veil. Without
 	// one they hold still and only repaint when the host redraws for
 	// another reason.
 	handler.WindowManagerConfig
@@ -454,6 +453,7 @@ type TabStyle struct {
 	Images                TabImages
 	HighlightGraphics     tcomponent.LineGraphics
 	Sounds                handler.TabSounds
+	ActiveTab             handler.TabEffect
 }
 
 // Restyled returns c with the style of s. The rest of c, including the
@@ -481,6 +481,7 @@ func (c Config) Restyled(s Style) Config {
 	c.TabImages = s.Tabs.Images
 	c.FocusTabHighlightGraphics = s.Tabs.HighlightGraphics
 	c.TabSounds = s.Tabs.Sounds
+	c.ActiveTab = s.Tabs.ActiveTab
 	return c
 }
 

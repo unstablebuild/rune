@@ -20,17 +20,25 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/google/go-dap"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi/debugrpc"
 	"github.com/unstablebuild/rune-go-sdk/joincontext"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var _ debugrpc.DebuggerServer = (*Server)(nil)
 var _ io.Closer = (*Server)(nil)
+
+// releaseTimeout bounds the disconnect of a session whose stream ended
+// before the session did.
+const releaseTimeout = 5 * time.Second
 
 // Server implements DebuggerServer by wrapping a debugapi.Debugger.
 //
@@ -66,30 +74,80 @@ func (s *Server) CreateSession(
 	req *debugrpc.CreateSessionRequest,
 	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
 ) error {
+	return s.serveSession(stream, func(
+		ctx context.Context, sub debugapi.EventSubscriber,
+	) (string, *dap.Capabilities, error) {
+		return s.debugger.CreateSession(ctx, req.GetLangId(),
+			clientCapabilitiesFromProto(req.GetClient()), sub)
+	})
+}
+
+// CreateSessionConnect implements DebuggerServer. It is
+// CreateSession against an adapter already listening at the
+// requested address.
+func (s *Server) CreateSessionConnect(
+	req *debugrpc.CreateSessionConnectRequest,
+	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
+) error {
+	return s.serveSession(stream, func(
+		ctx context.Context, sub debugapi.EventSubscriber,
+	) (string, *dap.Capabilities, error) {
+		return s.debugger.CreateSessionConnect(ctx, req.GetLangId(),
+			req.GetAddress(), clientCapabilitiesFromProto(req.GetClient()), sub)
+	})
+}
+
+// serveSession creates a session with create and streams its
+// SessionEvents to the client until the session closes, the stream
+// is cancelled or the server shuts down. A session whose stream ends
+// first is disconnected, so a closed or restarted extension does not
+// leave its adapter and debuggee running.
+func (s *Server) serveSession(
+	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
+	create func(ctx context.Context, sub debugapi.EventSubscriber) (string, *dap.Capabilities, error),
+) error {
 	ctx, cancel := joincontext.New(stream.Context(), s.ctx)
 	defer cancel()
 
 	sub := newStreamSubscriber(stream)
-	sessionID, caps, err := s.debugger.CreateSession(ctx, req.GetLangId(),
-		clientCapabilitiesFromProto(req.GetClient()), sub)
+	defer sub.detach()
+	sessionID, caps, err := create(ctx, sub)
 	if err != nil {
 		return err
 	}
 
-	if err := stream.Send(&debugrpc.SessionEvent{
+	err = sub.send(&debugrpc.SessionEvent{
 		Payload: &debugrpc.SessionEvent_Opened{Opened: &debugrpc.SessionOpened{
 			SessionId:    sessionID,
 			Capabilities: capabilitiesToProto(caps),
 		}},
-	}); err != nil {
-		return err
+	})
+	if err == nil {
+		// Block until the subscriber observes a session close, the
+		// stream context is cancelled, or the server is shutting
+		// down. Errors from sub.run propagate back as the stream
+		// status code.
+		err = sub.run(ctx)
 	}
+	sub.detach()
+	if !sub.sessionEnded() {
+		s.releaseSession(sessionID)
+	}
+	return err
+}
 
-	// Block until the subscriber observes a session close, the
-	// stream context is cancelled, or the server is shutting
-	// down. Errors from sub.run propagate back as the stream
-	// status code.
-	return sub.run(ctx)
+// releaseSession disconnects a session whose stream ended before the
+// session did. Empty arguments let the adapter apply its default:
+// terminate a launched debuggee, detach from an attached one.
+func (s *Server) releaseSession(sessionID string) {
+	// s.ctx is cancelled when the server is closing, which is one of
+	// the cases that needs the disconnect.
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	if err := s.debugger.Disconnect(ctx, sessionID, &dap.DisconnectArguments{}); err != nil {
+		slog.Debug("disconnect orphaned debug session",
+			"session", sessionID, "error", err)
+	}
 }
 
 // streamSubscriber adapts a server-side SessionEvent stream to
@@ -99,12 +157,14 @@ func (s *Server) CreateSession(
 type streamSubscriber struct {
 	stream grpc.ServerStreamingServer[debugrpc.SessionEvent]
 
-	mu        sync.Mutex
-	closed    bool
-	closeOnce sync.Once
-	done      chan struct{}
-	closeErr  error
-	reason    string
+	// mu is held across stream.Send: a stream must not be sent on
+	// from two goroutines at once, nor after detach, which runs when
+	// its handler returns.
+	mu       sync.Mutex
+	closed   bool
+	ended    bool
+	done     chan struct{}
+	closeErr error
 }
 
 func newStreamSubscriber(
@@ -118,43 +178,67 @@ func newStreamSubscriber(
 
 // OnEvent implements debugapi.EventSubscriber.
 func (s *streamSubscriber) OnEvent(ev dap.EventMessage) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	s.mu.Unlock()
 	pb, err := dapEventToProto(ev)
 	if err != nil {
 		return
 	}
-	if err := s.stream.Send(&debugrpc.SessionEvent{
+	_ = s.send(&debugrpc.SessionEvent{
 		Payload: &debugrpc.SessionEvent_DapEvent{DapEvent: pb},
-	}); err != nil {
-		s.closeOnce.Do(func() {
-			s.mu.Lock()
-			s.closed = true
-			s.closeErr = err
-			s.mu.Unlock()
-			close(s.done)
-		})
-	}
+	})
 }
 
 // OnClose implements debugapi.EventSubscriber.
 func (s *streamSubscriber) OnClose(reason string) {
-	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.reason = reason
-		s.mu.Unlock()
-		_ = s.stream.Send(&debugrpc.SessionEvent{
-			Payload: &debugrpc.SessionEvent_Closed{
-				Closed: &debugrpc.SessionClosed{Reason: reason},
-			},
-		})
-		close(s.done)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ended = true
+	if s.closed {
+		return
+	}
+	_ = s.stream.Send(&debugrpc.SessionEvent{
+		Payload: &debugrpc.SessionEvent_Closed{
+			Closed: &debugrpc.SessionClosed{Reason: reason},
+		},
 	})
+	s.closeLocked()
+}
+
+// send forwards ev to the stream unless the subscriber is closed. A
+// failed send closes the subscriber and is reported by run.
+func (s *streamSubscriber) send(ev *debugrpc.SessionEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return s.closeErr
+	}
+	if err := s.stream.Send(ev); err != nil {
+		s.closeErr = err
+		s.closeLocked()
+		return err
+	}
+	return nil
+}
+
+// detach stops forwarding to the stream. It is idempotent.
+func (s *streamSubscriber) detach() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closeLocked()
+	}
+}
+
+func (s *streamSubscriber) closeLocked() {
+	s.closed = true
+	close(s.done)
+}
+
+// sessionEnded reports whether the session closed (OnClose ran), as
+// opposed to its stream failing or being cancelled first.
+func (s *streamSubscriber) sessionEnded() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ended
 }
 
 // run blocks until the subscriber reports a close or ctx is
@@ -185,6 +269,24 @@ func dapEventToProto(ev dap.EventMessage) (*debugrpc.Event, error) {
 	return &debugrpc.Event{Event: name, Body: body}, nil
 }
 
+// decodeExtra decodes the JSON object carried in a launch/attach
+// request's extra field. An empty field decodes to nil.
+func decodeExtra(raw []byte) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "extra: %v", err)
+	}
+	extra, ok := v.(map[string]any)
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"extra: must be a JSON object, got %s", raw)
+	}
+	return extra, nil
+}
+
 func clientCapabilitiesFromProto(c *debugrpc.ClientCapabilities) debugapi.ClientCapabilities {
 	if c == nil {
 		return debugapi.ClientCapabilities{}
@@ -208,6 +310,10 @@ func clientCapabilitiesFromProto(c *debugrpc.ClientCapabilities) debugapi.Client
 
 // Launch implements DebuggerServer.
 func (s *Server) Launch(ctx context.Context, req *debugrpc.LaunchRequest) (*debugrpc.LaunchResponse, error) {
+	extra, err := decodeExtra(req.GetExtra())
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := joincontext.New(ctx, s.ctx)
 	defer cancel()
 	args := debugapi.LaunchRequestArguments{
@@ -217,6 +323,7 @@ func (s *Server) Launch(ctx context.Context, req *debugrpc.LaunchRequest) (*debu
 		Env:         req.GetEnv(),
 		StopOnEntry: req.GetStopOnEntry(),
 		NoDebug:     req.GetNoDebug(),
+		Extra:       extra,
 	}
 
 	if err := s.debugger.Launch(ctx, req.GetSessionId(), args); err != nil {
@@ -228,11 +335,16 @@ func (s *Server) Launch(ctx context.Context, req *debugrpc.LaunchRequest) (*debu
 
 // Attach implements DebuggerServer.
 func (s *Server) Attach(ctx context.Context, req *debugrpc.AttachRequest) (*debugrpc.AttachResponse, error) {
+	extra, err := decodeExtra(req.GetExtra())
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := joincontext.New(ctx, s.ctx)
 	defer cancel()
 	args := debugapi.AttachRequestArguments{
 		PID:     int(req.GetPid()),
 		Program: req.GetProgram(),
+		Extra:   extra,
 	}
 
 	if err := s.debugger.Attach(ctx, req.GetSessionId(), args); err != nil {

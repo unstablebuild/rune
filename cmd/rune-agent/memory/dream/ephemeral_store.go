@@ -115,9 +115,22 @@ func (s *ephemeralStore) ArchiveAndReplace(_ context.Context, p dialoguemanager.
 	s.data[p.ArchivedDialogueID] = archived
 	replaced := p.Dialogue
 	replaced.Messages = p.Messages
+	replaced.TurnState = p.TurnState
 	replaced.MessageCount = len(p.Messages)
 	replaced.Version = 1
 	replaced.UpdatedAt = time.Now()
 	s.data[p.Dialogue.ID] = replaced
+	return nil
+}
+
+func (s *ephemeralStore) SetTurnState(_ context.Context, id string, ts dialoguemanager.TurnState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.data[id]
+	if !ok {
+		return storageapi.ErrNotFound
+	}
+	d.TurnState = ts
+	s.data[id] = d
 	return nil
 }

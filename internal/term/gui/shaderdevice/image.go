@@ -21,6 +21,7 @@ import (
 	"image/color"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
+	"unstable.build/rune/internal/component/gshader"
 )
 
 // Image is the output of a Device, an image.Image whose pixels stay on the
@@ -38,11 +39,14 @@ type Image struct {
 	reads int
 }
 
-var _ image.Image = (*Image)(nil)
+var _ gshader.Rendering = (*Image)(nil)
 
 func newImage(tex *ebiten.Image) *Image {
 	return &Image{tex: tex, bounds: tex.Bounds()}
 }
+
+// ShaderRendering satisfies gshader.Rendering.
+func (*Image) ShaderRendering() {}
 
 // ColorModel satisfies image.Image. The pixels are premultiplied.
 func (i *Image) ColorModel() color.Model { return color.RGBAModel }
@@ -59,6 +63,14 @@ func (i *Image) RGBAAt(x, y int) color.RGBA {
 	if !image.Pt(x, y).In(i.bounds) {
 		return color.RGBA{}
 	}
+	return i.RGBAPixels().RGBAAt(x, y)
+}
+
+// RGBAPixels returns the pixels At reads, with the image's bounds, for
+// callers that read them in bulk: image/draw would read the image a pixel
+// at a time. They may be read under the same conditions as At, and must
+// not be modified.
+func (i *Image) RGBAPixels() *image.RGBA {
 	if !i.fresh {
 		if i.pixels == nil {
 			i.pixels = image.NewRGBA(i.bounds)
@@ -71,7 +83,7 @@ func (i *Image) RGBAAt(x, y int) color.RGBA {
 		}
 		i.fresh = true
 	}
-	return i.pixels.RGBAAt(x, y)
+	return i.pixels
 }
 
 // invalidate drops the copy of the pixels after the texture changed.

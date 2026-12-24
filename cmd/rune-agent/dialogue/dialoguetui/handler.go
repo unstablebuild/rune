@@ -441,30 +441,24 @@ func (s *dialogueHandler) Handle(ev term.Event) (exit, handled bool) {
 	}
 
 	if s.comp.PromptInputMode() {
-		// Text input mode: route keys to the prompt inputbox.
+		// Text input mode: the answer is typed into the compose input,
+		// which owns every key but the ones that submit or dismiss it.
 		handled = true
-		switch ev.Key {
-		case term.KeyEnter:
+		switch {
+		case ev.Key == term.KeyEnter && (ev.Mod == 0 || ev.Mod == term.ModShift):
+			if !s.comp.Input().EnterSubmits(ev) {
+				return
+			}
 			ch, label, text := s.comp.PreparePromptInputSubmit()
 			s.mu.Unlock()
 			if ch != nil {
 				ch <- []string{label, text}
 			}
 			s.mu.Lock()
+		case ev.Mod == term.ModCtrl && ev.Ch == 'c':
+			s.comp.CancelPromptInput()
 		default:
-			if ev.Mod == term.ModCtrl && ev.Ch == 'c' {
-				// Ctrl-C dismisses the entire prompt while in text input mode.
-				ch := s.comp.PreparePromptDismiss()
-				s.mu.Unlock()
-				if ch != nil {
-					ch <- nil
-				}
-				s.mu.Lock()
-				return
-			}
-			if ib := s.comp.PromptInput(); ib != nil {
-				ib.Handle(ev)
-			}
+			s.comp.Input().Handle(ev)
 		}
 		return
 	} else if s.comp.HasActivePrompt() {
@@ -526,8 +520,12 @@ func (s *dialogueHandler) Handle(ev term.Event) (exit, handled bool) {
 	} else if s.comp.HasFreeInputPrompt() {
 		// Free-form prompt: the user types into the main inputbox.
 		// Enter submits the text; Esc dismisses.
-		switch ev.Key {
-		case term.KeyEnter:
+		switch {
+		case ev.Key == term.KeyEnter && (ev.Mod == 0 || ev.Mod == term.ModShift):
+			if !s.comp.Input().EnterSubmits(ev) {
+				handled = true
+				return
+			}
 			ch, text := s.comp.PrepareFreeInputSubmit()
 			if ch != nil {
 				handled = true
@@ -536,7 +534,7 @@ func (s *dialogueHandler) Handle(ev term.Event) (exit, handled bool) {
 				s.mu.Lock()
 			}
 			// If text was empty, do nothing (don't submit empty).
-		case term.KeyEsc:
+		case ev.Key == term.KeyEsc:
 			handled = true
 			ch := s.comp.PreparePromptDismiss()
 			s.mu.Unlock()
@@ -806,15 +804,9 @@ func (s *dialogueHandler) Cursor() (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.comp.PromptInputMode() {
-		// Show cursor inside the prompt input box.
-		cursor, style, ok = s.comp.PromptInputCursor()
-		if !ok {
-			return
-		}
-		cursor = term.CoordinatesSum(cursor, s.comp.MessagesPosition())
-		return
-	} else if s.comp.HasActivePrompt() {
+	// A prompt in text input mode is answered in the compose input,
+	// which shows the cursor.
+	if s.comp.HasActivePrompt() && !s.comp.PromptInputMode() {
 		return cursor, style, false
 	}
 	cursor, style, ok = s.comp.Cursor()

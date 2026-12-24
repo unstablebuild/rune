@@ -17,12 +17,14 @@
 package config_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/component"
+	"unstable.build/rune/internal/component/imageuri"
 	tconfig "unstable.build/rune/internal/config"
 )
 
@@ -236,13 +238,80 @@ func TestGetGraphics(t *testing.T) {
 	}
 	def := slots{Up: "file:///def/up.png", Down: "file:///def/down.png"}
 
+	shaders := slots{Up: "file:///def/up.kage#Glow=0", Down: "file:///def/down.kage"}
+
 	tests := []struct {
-		name    string
-		cfg     map[string]any
+		name string
+		cfg  map[string]any
+		// def overrides what the slots hold before.
+		def     *slots
 		noMode  bool
 		want    slots
 		wantErr []string
 	}{
+		{
+			name: "a shader fills the slots the table leaves out, with their states",
+			cfg: map[string]any{"art": map[string]any{
+				"shader": "file:///t/s.kage",
+				"up":     "file:///img/up.png",
+			}},
+			want: slots{Up: "file:///img/up.png", Down: "file:///t/s.kage#Hovered=1"},
+		},
+		{
+			name: "uniforms reach every shader of the table, those kept included",
+			cfg: map[string]any{"art": map[string]any{
+				"uniforms": map[string]any{"Glow": 1, "Tint": "#09090a", "Offset": []any{1, 2.5}},
+			}},
+			def: &shaders,
+			want: slots{
+				Up:   "file:///def/up.kage#Glow=1&Offset=1%2C2.5&Tint=%2309090a",
+				Down: "file:///def/down.kage#Glow=1&Hovered=1&Offset=1%2C2.5&Tint=%2309090a",
+			},
+		},
+		{
+			name: "a state its fragment sets keeps its value",
+			cfg:  map[string]any{"art": map[string]any{"down": "file:///t/d.kage#Hovered=0"}},
+			want: slots{Up: def.Up, Down: "file:///t/d.kage#Hovered=0"},
+		},
+		{
+			name: "uniforms and states leave pictures alone",
+			cfg:  map[string]any{"art": map[string]any{"uniforms": map[string]any{"Glow": 1}}},
+			want: def,
+		},
+		{
+			name: "an empty shader fills no slot",
+			cfg:  map[string]any{"art": map[string]any{"shader": ""}},
+			want: def,
+		},
+		{
+			name:    "a shader that is a picture fails",
+			cfg:     map[string]any{"art": map[string]any{"shader": "file:///t/s.png"}},
+			want:    def,
+			wantErr: []string{"art.shader: expected the URI of a .kage shader"},
+		},
+		{
+			name: "invalid uniforms fail",
+			cfg: map[string]any{"art": map[string]any{
+				"shader": "file:///t/s.kage",
+				"uniforms": map[string]any{
+					"glow": 1, "Frame": 1, "Tint": "reddish", "Offset": []any{1, "a"}, "Flag": true,
+				},
+			}},
+			want: def,
+			wantErr: []string{
+				"art.uniforms.glow: expected the name of a uniform",
+				"art.uniforms.Frame: is set by Rune",
+				`art.uniforms.Tint: unknown colour "reddish"`,
+				"art.uniforms.Offset: expected a list of numbers, got a string",
+				"art.uniforms.Flag: expected a number, a list of numbers or a colour, got a bool",
+			},
+		},
+		{
+			name:    "uniforms that are not a table fail",
+			cfg:     map[string]any{"art": map[string]any{"uniforms": 1}},
+			want:    def,
+			wantErr: []string{"art.uniforms: "},
+		},
 		{
 			name: "a missing table keeps every slot",
 			cfg:  map[string]any{},
@@ -298,13 +367,16 @@ func TestGetGraphics(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := def
+			if tt.def != nil {
+				got = *tt.def
+			}
 			overlay := &got.Overlay
 			if tt.noMode {
 				overlay = nil
 			}
 			err := tconfig.GetGraphics(config.MapConfig(tt.cfg), "art", overlay,
 				tconfig.GraphicsSlot{Key: "up", URI: &got.Up},
-				tconfig.GraphicsSlot{Key: "down", URI: &got.Down},
+				tconfig.GraphicsSlot{Key: "down", URI: &got.Down, State: imageuri.StateHovered},
 			)
 			if len(tt.wantErr) == 0 {
 				require.NoError(t, err)
@@ -317,23 +389,134 @@ func TestGetGraphics(t *testing.T) {
 	}
 }
 
+func TestGetGraphicsWithAShaderSlot(t *testing.T) {
+	tests := []struct {
+		name      string
+		art       map[string]any
+		wantWhole string
+		wantUp    string
+	}{
+		{
+			name:      "the slot takes the shader alone",
+			art:       map[string]any{"shader": "file:///t/s.kage", "uniforms": map[string]any{"Glow": 0.5}},
+			wantWhole: "file:///t/s.kage#Glow=0.5&Pressed=1", wantUp: "file:///def/up.png",
+		},
+		{
+			name:      "without a shader it keeps its value",
+			art:       map[string]any{"up": "file:///t/up.kage"},
+			wantWhole: "file:///def/whole.kage#Pressed=1", wantUp: "file:///t/up.kage#Pressed=1",
+		},
+		{
+			name:   "an empty shader clears it",
+			art:    map[string]any{"shader": ""},
+			wantUp: "file:///def/up.png",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			whole, up := "file:///def/whole.kage", "file:///def/up.png"
+			err := tconfig.GetGraphics(config.MapConfig(map[string]any{"art": tt.art}), "art", nil,
+				tconfig.GraphicsSlot{Key: tconfig.ShaderKey, URI: &whole, State: imageuri.StatePressed},
+				tconfig.GraphicsSlot{Key: "up", URI: &up, State: imageuri.StatePressed},
+			)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantWhole, whole)
+			assert.Equal(t, tt.wantUp, up)
+		})
+	}
+}
+
+func TestGetUniforms(t *testing.T) {
+	tests := []struct {
+		name     string
+		uniforms any
+		errKey   string
+		want     map[string]string
+		wantErrs []string
+	}{
+		{name: "without a table"},
+		{
+			name: "numbers, lists of numbers and colours",
+			uniforms: map[string]any{
+				"Glow": 0.1, "Count": 3, "Lift": -2.5, "Tint": "red", "Back": "default", "Pair": []any{0, 1e3},
+			},
+			errKey: "x",
+			want: map[string]string{
+				"Glow": "0.1", "Count": "3", "Lift": "-2.5", "Tint": "red", "Back": "default", "Pair": "0,1000",
+			},
+		},
+		{
+			name:     "a table that is not one",
+			uniforms: "Glow=1",
+			errKey:   "x",
+			wantErrs: []string{"x.uniforms: " + config.ErrInvalidType.Error()},
+		},
+		{
+			name: "every bad uniform",
+			uniforms: map[string]any{
+				"Frame": 1, "glow": 1, "Tint": "reddish", "Pair": []any{1, "two"}, "Map": map[string]any{},
+			},
+			errKey: "x",
+			wantErrs: []string{
+				"x.uniforms.Frame: is set by Rune",
+				"x.uniforms.glow: expected the name of a uniform",
+				`x.uniforms.Tint: unknown colour "reddish"`,
+				"x.uniforms.Pair: expected a list of numbers, got a string",
+				"x.uniforms.Map: expected a number, a list of numbers or a colour",
+			},
+		},
+		{
+			name:     "errors without a key",
+			uniforms: map[string]any{"Frame": 1},
+			wantErrs: []string{"uniforms.Frame: is set by Rune"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := map[string]any{}
+			if tt.uniforms != nil {
+				m["uniforms"] = tt.uniforms
+			}
+			got, err := tconfig.GetUniforms(config.MapConfig(m), tt.errKey)
+			for _, want := range tt.wantErrs {
+				assert.ErrorContains(t, err, want)
+			}
+			if tt.wantErrs == nil {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestFocusOverlay(t *testing.T) {
-	section := func() map[string]any {
+	section := func(shaders bool) map[string]any {
+		graphics := map[string]any{"topleft": "file:///tl.png", "topright": "file:///tr.png"}
+		if shaders {
+			graphics = map[string]any{
+				"shader": "file:///frame.kage", "topleft": "file:///tl.kage#Glow=1", "topright": "file:///tr.png",
+			}
+		}
 		return map[string]any{
 			"layout":          "a b",
 			"background_attr": map[string]any{"fg": "red", "bg": "blue"},
-			"graphics":        map[string]any{"topleft": "file:///tl.png", "topright": "file:///tr.png"},
+			"graphics":        graphics,
 			"images":          []any{"one", "two"},
 		}
 	}
 	tests := []struct {
 		name    string
+		shaders bool
 		focus   any
 		want    map[string]any
 		wantErr error
 	}{
 		{name: "without a focus table", wantErr: config.ErrNotFound},
 		{name: "with a focus value that isn't a table", focus: "x", wantErr: config.ErrInvalidType},
+		{
+			name: "with a focus value that isn't a table, over shaders", shaders: true, focus: "x",
+			wantErr: config.ErrInvalidType,
+		},
 		{
 			name:  "inheriting what the table leaves out",
 			focus: map[string]any{},
@@ -361,10 +544,42 @@ func TestFocusOverlay(t *testing.T) {
 				"sidebar_attr":    map[string]any{"bg": "white"},
 			},
 		},
+		{
+			name:    "without a focus table, telling the section's shaders",
+			shaders: true,
+			want: map[string]any{
+				"layout":          "a b",
+				"background_attr": map[string]any{"fg": "red", "bg": "blue"},
+				"graphics": map[string]any{
+					"shader":   "file:///frame.kage#Focused=1",
+					"topleft":  "file:///tl.kage#Focused=1&Glow=1",
+					"topright": "file:///tr.png",
+				},
+				"images": []any{"one", "two"},
+			},
+		},
+		{
+			name:    "telling the shaders the table names and those it inherits",
+			shaders: true,
+			focus: map[string]any{"graphics": map[string]any{
+				"topright": "file:///tr.kage", "bottomleft": "file:///bl.kage#Focused=0",
+			}},
+			want: map[string]any{
+				"layout":          "a b",
+				"background_attr": map[string]any{"fg": "red", "bg": "blue"},
+				"graphics": map[string]any{
+					"shader":     "file:///frame.kage#Focused=1",
+					"topleft":    "file:///tl.kage#Focused=1&Glow=1",
+					"topright":   "file:///tr.kage#Focused=1",
+					"bottomleft": "file:///bl.kage#Focused=0",
+				},
+				"images": []any{"one", "two"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m := section()
+			m := section(tt.shaders)
 			if tt.focus != nil {
 				m["focus"] = tt.focus
 			}
@@ -377,9 +592,58 @@ func TestFocusOverlay(t *testing.T) {
 			gotMap := make(map[string]any)
 			got.Iterate(func(k string, v any) { gotMap[k] = v })
 			assert.Equal(t, tt.want, gotMap)
-			want := section()
-			want["focus"] = tt.focus
+			want := section(tt.shaders)
+			if tt.focus != nil {
+				want["focus"] = tt.focus
+			}
 			assert.Equal(t, want, m, "the section must be left unchanged")
+		})
+	}
+}
+
+func TestWithState(t *testing.T) {
+	tests := []struct {
+		name      string
+		cfg       map[string]any
+		want      map[string]any
+		wantNamed bool
+	}{
+		{name: "empty", cfg: map[string]any{}, want: map[string]any{}},
+		{
+			name: "no shaders",
+			cfg:  map[string]any{"a": "file:///a.png", "b": 1, "c": []any{"x.kage"}},
+			want: map[string]any{"a": "file:///a.png", "b": 1, "c": []any{"x.kage"}},
+		},
+		{
+			name: "shaders at any depth, and only valid image URIs",
+			cfg: map[string]any{
+				"a": "file:///a.kage",
+				"b": map[string]any{"c": []any{"https://example.com/c.kage#Glow=1", map[string]any{
+					"d": "file:///d.kage",
+				}}},
+				"e": "/etc/e.kage",
+				"f": "ftp://example.com/f.kage",
+			},
+			want: map[string]any{
+				"a": "file:///a.kage#Hovered=1",
+				"b": map[string]any{"c": []any{"https://example.com/c.kage#Glow=1&Hovered=1", map[string]any{
+					"d": "file:///d.kage#Hovered=1",
+				}}},
+				"e": "/etc/e.kage",
+				"f": "ftp://example.com/f.kage",
+			},
+			wantNamed: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := fmt.Sprint(tt.cfg)
+			got, named := tconfig.WithState(config.MapConfig(tt.cfg), imageuri.StateHovered)
+			assert.Equal(t, tt.wantNamed, named)
+			gotMap := make(map[string]any)
+			got.Iterate(func(k string, v any) { gotMap[k] = v })
+			assert.Equal(t, tt.want, gotMap)
+			assert.Equal(t, before, fmt.Sprint(tt.cfg), "the config must be left unchanged")
 		})
 	}
 }

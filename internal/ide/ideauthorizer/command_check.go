@@ -192,19 +192,25 @@ func (a *Authorizer) checkCommand(
 			default:
 				pathList = innerPATH
 			}
+			dir := command.Dir
 			if !inv.TopLevel && dirDependent(inv.Name, pathList) {
-				p.dirUnknown = inv.Dir
-				if p.dirUnknown == "" && c.plan.DirChanged {
-					p.dirUnknown = "the script changes directory"
-				}
-				if p.dirUnknown != "" {
+				if inv.Dir != "" {
+					p.dirUnknown = inv.Dir
 					break
+				}
+				if inv.Chdir != "" {
+					sub, err := a.resolver.subdir(dir, inv.Chdir)
+					if err != nil {
+						p.dirUnknown = "the script changes directory, and " + err.Error()
+						break
+					}
+					dir = sub
 				}
 			}
 			if !inv.TopLevel && shellExpanded(inv.Name) {
 				break
 			}
-			resolved, err := a.resolver.resolve(ctx, inv.Name, command.Dir, pathList)
+			resolved, err := a.resolver.resolve(ctx, inv.Name, dir, pathList)
 			absent := inv.First && errors.Is(err, errExecutableNotFound)
 			if absent {
 				resolved = inv.Name + absentSuffix

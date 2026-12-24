@@ -18,12 +18,12 @@ package template
 
 import (
 	"cmp"
+	"errors"
 	"image"
 	"slices"
 	"strings"
 	"unicode"
 
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/imageuri"
@@ -51,49 +51,26 @@ type ImageElement struct {
 // %s verb, or before them when it has none. They are styled with attrs
 // over bg as Build styles them, but drawn as they are: further verbs are
 // not formatted, and control characters, which cannot be drawn, are
-// drawn as spaces. storage caches the downloaded image and is used
-// as-is: the caller owns its partitioning and lifetime. interrupter is
-// signalled whenever the image changes what it draws. It fails when
-// spec.Validate does, or when imageuri.New fails for spec, storage or
-// interrupter.
+// drawn as spaces. The image comes from images, so it draws from the
+// first frame when images holds it. interrupter is signalled whenever
+// the image changes what it draws. It fails when spec.Validate does,
+// when images is nil, or when images.New fails for spec.
 func NewImageElement(
 	spec Image, tmpl string, attrs term.Attributes, bg term.Color,
-	storage storageapi.Service, interrupter term.Interrupter,
+	images *imageuri.Cache, interrupter term.Interrupter,
 ) (*ImageElement, error) {
 	if err := spec.Validate(); err != nil {
 		return nil, err
 	}
-	view, err := imageuri.New(spec.URI, spec.TTL, storage, interrupter, imageuri.Style{
+	if images == nil {
+		return nil, errors.New("image element: nil image cache")
+	}
+	view, err := images.New(spec.URI, spec.TTL, interrupter, imageuri.Style{
 		Fit: spec.Fit, Layer: spec.Layer(), ProblemArt: spec.Alt,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return newImageElement(spec, view, tmpl, attrs, bg), nil
-}
-
-// NewLoadedImageElement returns the element NewImageElement would for
-// spec, tmpl, attrs and bg, but showing img as if it had just loaded
-// spec.URI: it never fetches, so it draws img from its first frame. It
-// fails when spec.Validate does.
-func NewLoadedImageElement(
-	spec Image, img image.Image, tmpl string, attrs term.Attributes, bg term.Color,
-) (*ImageElement, error) {
-	if err := spec.Validate(); err != nil {
-		return nil, err
-	}
-	view, err := imageuri.NewLoaded(spec.URI, img, imageuri.Style{
-		Fit: spec.Fit, Layer: spec.Layer(), ProblemArt: spec.Alt,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return newImageElement(spec, view, tmpl, attrs, bg), nil
-}
-
-func newImageElement(
-	spec Image, view *imageuri.Component, tmpl string, attrs term.Attributes, bg term.Color,
-) *ImageElement {
 	tmpl = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -115,7 +92,7 @@ func newImageElement(
 			pixels:   image.Pt(spec.XOffsetPixels, spec.YOffsetPixels),
 			overflow: spec.Overflow,
 		},
-	}
+	}, nil
 }
 
 func literal(text string, attrs term.Attributes, bg term.Color) []component.Floating {
@@ -171,13 +148,6 @@ func (i *ImageElement) DrawImage(w term.Writer, shifted bool) {
 // Close stops loading the image.
 func (i *ImageElement) Close() error {
 	return i.view.Close()
-}
-
-// Loaded returns the URI of the element's Image and the image it loaded
-// from it, which is nil until it has loaded and when loading fails, so
-// that NewLoadedImageElement can show it again without a fetch.
-func (i *ImageElement) Loaded() (uri string, img image.Image) {
-	return i.spec.URI, i.view.Loaded()
 }
 
 // PlaceImages places the ImageElements among items, the elements of a

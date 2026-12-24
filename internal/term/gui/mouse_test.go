@@ -423,6 +423,81 @@ func TestProcessMouseNoOpFrameDoesNotDispatch(t *testing.T) {
 	assert.Empty(t, mouse.processMouse(), "identical follow-up frame does not dispatch")
 }
 
+func TestProcessMouseReportsThePointerLeavingTheWindow(t *testing.T) {
+	type frame struct {
+		cursor image.Point
+		// covered means another window is above this one where the
+		// cursor is, or the cursor is outside the window.
+		covered bool
+		left    bool
+		want    []term.Event
+	}
+	// on is cell 11,4, and under is cell 5,2.
+	on, under, elsewhere := image.Point{X: 100, Y: 100}, image.Point{X: 50, Y: 50},
+		image.Point{X: 60, Y: 60}
+	move := func(key term.Key, x, y int) term.Event {
+		return term.Event{Type: term.EventMouse, Key: key, MouseX: x, MouseY: y}
+	}
+	leave := move(0, -1, -1)
+	tests := []struct {
+		name   string
+		frames []frame
+	}{
+		{
+			name: "moving over a window above leaves once",
+			frames: []frame{
+				{cursor: on, want: []term.Event{move(0, 11, 4)}},
+				{cursor: under, covered: true, want: []term.Event{leave}},
+				{cursor: elsewhere, covered: true},
+			},
+		},
+		{
+			name: "coming back reports where the pointer is",
+			frames: []frame{
+				{cursor: on, want: []term.Event{move(0, 11, 4)}},
+				{cursor: under, covered: true, want: []term.Event{leave}},
+				{cursor: under, want: []term.Event{move(0, 5, 2)}},
+			},
+		},
+		{
+			name: "coming back where the pointer left reports it",
+			frames: []frame{
+				{cursor: on, want: []term.Event{move(0, 11, 4)}},
+				{cursor: on, covered: true, want: []term.Event{leave}},
+				{cursor: on, want: []term.Event{move(0, 11, 4)}},
+			},
+		},
+		{
+			name: "a drag follows the pointer and leaves once released",
+			frames: []frame{
+				{cursor: on, left: true, want: []term.Event{move(term.MouseLeft, 11, 4)}},
+				{cursor: under, covered: true, left: true,
+					want: []term.Event{move(term.MouseLeft, 5, 2)}},
+				{cursor: under, covered: true,
+					want: []term.Event{move(term.MouseRelease, 5, 2), leave}},
+				{cursor: elsewhere, covered: true},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock, mouse := newTestMouse(t)
+			for i, f := range tt.frames {
+				mock.cursorPosition, mock.covered = f.cursor, f.covered
+				mock.pressedButtons = map[ebiten.MouseButton]struct{}{}
+				if f.left {
+					mock.pressedButtons[ebiten.MouseButtonLeft] = struct{}{}
+				}
+				events := mouse.processMouse()
+				for j := range events {
+					events[j].Context = nil
+				}
+				assert.Equal(t, f.want, events, "frame %d", i)
+			}
+		})
+	}
+}
+
 func TestCalculateCoordinatesMapsPixelsToCells(t *testing.T) {
 	_, mouse := newTestMouse(t)
 	mouse.state.x = 100
@@ -494,6 +569,7 @@ type mockMouseManager struct {
 	wheel          float64
 	wheelX         float64
 	cursorPosition image.Point
+	covered        bool
 }
 
 func (m *mockMouseManager) IsMouseButtonPressed(key ebiten.MouseButton) bool {
@@ -507,6 +583,10 @@ func (m *mockMouseManager) Wheel() (float64, float64) {
 
 func (m *mockMouseManager) CursorPosition() (int, int) {
 	return m.cursorPosition.X, m.cursorPosition.Y
+}
+
+func (m *mockMouseManager) IsWindowHovered() bool {
+	return !m.covered
 }
 
 func TestMouseWheelAccumulatesFractionalDeltas(t *testing.T) {

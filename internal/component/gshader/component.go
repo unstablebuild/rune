@@ -28,16 +28,17 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
-	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 // DefaultFPS is the frame rate of a Component whose Config sets none. At
-// 1920x1080, a frame of a full-window wallpaper costs the GUI about 80µs
-// on the CPU (gui's BenchmarkAnimatedWallpaper) and the built-in shaders
-// from 0.4 to 1.9ms on an Apple M-series GPU (kageshader's
-// BenchmarkBuiltins, under -tags e2e): at 30 frames a second, at most
-// about a sixteenth of each frame's time.
+// 1920x1080, a frame of a wallpaper costs the GUI about 35µs of its own
+// on the CPU (gui's BenchmarkWallpaperTile) and the built-in shaders from
+// 0.1 to 1.5ms on an Apple M-series GPU (kageshader's BenchmarkBuiltins,
+// under -tags e2e). Handing the frame to the GPU costs the CPU more than
+// either, about 1ms on Metal, which no benchmark here measures: at 30
+// frames a second, some 3% of a core.
 const DefaultFPS = 30
 
 // Config controls how a Component runs its shader.
@@ -54,10 +55,15 @@ type Config struct {
 	Layer term.ImageLayer
 	// Backdrop lets a component without a root, which fills a window,
 	// shade the frame around it as well, where
-	// component.FrameBackdropFromContext reports that the frame shows it,
+	// cell.FrameBackdropFromContext reports that the frame shows it,
 	// so that the picture reaches the frame's lines. The shader then sees
 	// the window as its picture, one cell wider on every side.
 	Backdrop bool
+	// Area, when set for a component with a root, limits the picture to
+	// the part of the component it returns on each Draw, in cells, which
+	// the shader sees as all there is: the root shows as it is around it,
+	// and alone where the area is empty.
+	Area func() image.Rectangle
 	// Key identifies the rendering to the device: components sharing a
 	// key and a size render once per draw. Zero gives the component its
 	// own.
@@ -84,8 +90,10 @@ type Config struct {
 //
 // An animation draws only when it is drawn: after each Draw it requests
 // the Draw of the next frame, once, so a component that is hidden stops
-// ticking until it is drawn again. Once a run that does not loop is over,
-// a Component with a root draws the root alone, and one without keeps
+// ticking until it is drawn again. A generator on a device that is an
+// Animator requests none: the device renders its frames for as long as
+// Draws keep placing it. Once a run that does not loop is over, a
+// Component with a root draws the root alone, and one without keeps
 // showing the last frame.
 type Component struct {
 	root          tui.Component
@@ -98,6 +106,11 @@ type Component struct {
 	// start is when the animation started, zero until it does.
 	start    time.Time
 	reported map[string]bool
+	// last is the picture the last Draw on a device placed, which reached
+	// lastOut cells past every side of c; its Src is nil when that Draw
+	// placed none.
+	last    term.Image
+	lastOut int
 
 	now       func() time.Time
 	afterFunc func(time.Duration, func()) (stop func() bool)
@@ -108,9 +121,30 @@ type Component struct {
 
 	closed   atomic.Bool
 	finished atomic.Bool
+	// fellBack is set while the last Draw showed the Fallback, or the
+	// root alone, in place of the picture.
+	fellBack atomic.Bool
 }
 
 var _ tui.Component = (*Component)(nil)
+
+type replayKey struct{}
+
+// ContextWithReplay returns ctx for a writer that captures the screen as
+// it last showed, outside a Draw on a device, where no Device is valid: a
+// Component drawn into it places again the picture its last Draw on a
+// device placed, and draws as without a device when that Draw placed none
+// or the Component was resized since. The picture's Src is valid only
+// until the next Render of its key, so a capture must read its pixels
+// before the next Draw on the device.
+func ContextWithReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, replayKey{}, true)
+}
+
+func replaying(ctx context.Context) bool {
+	replay, _ := ctx.Value(replayKey{}).(bool)
+	return replay
+}
 
 // New returns a Component that shades root, which may be nil for a
 // generator, with sh. It panics when cfg animates without an Interrupter.
@@ -140,6 +174,9 @@ func New(root tui.Component, sh Shader, cfg Config) *Component {
 
 // Resize satisfies tui.Component.
 func (c *Component) Resize(width, height int) {
+	if width != c.width || height != c.height {
+		c.last = term.Image{}
+	}
 	c.width, c.height = width, height
 	if c.root != nil {
 		c.buf = cell.NewBufferWriter(context.Background(), width, height)
@@ -155,46 +192,113 @@ func (c *Component) Draw(w term.Writer) {
 	if c.width <= 0 || c.height <= 0 {
 		return
 	}
+	if replaying(w.Context()) {
+		c.replay(w)
+		return
+	}
+	c.fellBack.Store(true)
 	device, ok := DeviceFromContext(w.Context())
 	if !ok {
 		c.drawFallback(w, nil)
 		return
 	}
-	frame, total, next, over := c.frame()
+	c.last = term.Image{}
+	var (
+		anim      Animation
+		now, next time.Time
+		frame     int
+		over      bool
+	)
+	total := 1
+	if c.cfg.Duration > 0 {
+		now = c.now()
+		anim = c.animation(now)
+		frame, next, over = anim.At(now)
+		total = anim.Total
+		if over {
+			c.finished.Store(true)
+		}
+	}
 	if over && c.root != nil {
 		c.root.Draw(w)
 		return
 	}
 	src := c.drawRoot(w)
+	area, rest := image.Rect(0, 0, c.width, c.height), src
+	if c.cfg.Area != nil && src != nil {
+		rest = c.drawAround(w, src)
+		if area = c.cfg.Area().Intersect(area); area.Empty() {
+			c.fellBack.Store(false)
+			if c.cfg.Duration > 0 && !over {
+				c.arm(next)
+			}
+			return
+		}
+		src = src.crop(area)
+	}
 	out := 0
-	if c.cfg.Backdrop && c.root == nil && tcomponent.FrameBackdropFromContext(w.Context()) {
+	if c.cfg.Backdrop && c.root == nil && cell.FrameBackdropFromContext(w.Context()) {
 		out = 1
 	}
-	f, err := device.Render(c.key, image.Pt(c.width+2*out, c.height+2*out), src,
-		c.shader.Shade(frame, total, Source()))
+	size := image.Pt(area.Dx()+2*out, area.Dy()+2*out)
+	animator, plays := device.(Animator)
+	plays = plays && c.root == nil && c.cfg.Duration > 0 && !over
+	var (
+		f   Frame
+		err error
+	)
+	if plays {
+		f, err = animator.Animate(c.key, size, anim, now)
+	} else {
+		f, err = device.Render(c.key, size, src, c.shader.Shade(frame, total, Source()))
+	}
 	if err != nil {
 		c.report(err)
-		c.drawFallback(w, src)
+		c.drawFallback(w, rest)
 		return
 	}
 	img := term.Image{
 		Src: f.Src, ID: f.ID, Version: f.Version,
-		Pos:   term.Coordinates{X: -out, Y: -out},
-		Width: c.width + 2*out, Height: c.height + 2*out,
+		Pos:   term.Coordinates{X: area.Min.X - out, Y: area.Min.Y - out},
+		Width: size.X, Height: size.Y,
 		Layer: c.cfg.Layer, Fit: term.ImageFitFill,
 	}
 	if out > 0 {
 		img.Clip = image.Rect(0, 0, c.width, c.height)
 	}
 	if !w.DrawImage(img) {
-		c.drawFallback(w, src)
+		c.drawFallback(w, rest)
 		return
 	}
+	c.fellBack.Store(false)
+	c.last, c.lastOut = img, out
 	if out > 0 {
 		c.drawBackdrop(w, img)
 	}
-	if c.cfg.Duration > 0 && !over {
+	if c.cfg.Duration > 0 && !over && !plays {
 		c.arm(next)
+	}
+}
+
+// replay draws c as its last Draw on a device did, without the device.
+func (c *Component) replay(w term.Writer) {
+	if c.root != nil && c.finished.Load() {
+		c.root.Draw(w)
+		return
+	}
+	src := c.drawRoot(w)
+	if c.cfg.Area != nil && src != nil {
+		src = c.drawAround(w, src)
+		if c.cfg.Area().Intersect(image.Rect(0, 0, c.width, c.height)).Empty() {
+			return
+		}
+	}
+	if c.last.Src == nil || !w.DrawImage(c.last) {
+		c.drawFallback(w, src)
+		return
+	}
+	if c.lastOut > 0 {
+		c.drawBackdrop(w, c.last)
 	}
 }
 
@@ -216,30 +320,18 @@ func (c *Component) drawBackdrop(w term.Writer, img term.Image) {
 	}
 }
 
-// frame returns the frame to show of total, when the next one is due and
-// whether a run that does not loop is over.
-func (c *Component) frame() (frame, total int, next time.Time, over bool) {
-	if c.cfg.Duration <= 0 {
-		return 0, 1, time.Time{}, false
-	}
-	now := c.now()
+// animation returns how c's shader plays, from now unless it started.
+func (c *Component) animation(now time.Time) Animation {
 	if c.start.IsZero() {
 		c.start = now
 	}
-	fps := float64(c.cfg.FPS)
-	total = max(1, int(c.cfg.Duration.Seconds()*fps))
-	played := int(max(0, now.Sub(c.start)).Seconds() * fps)
-	next = c.start.Add(time.Duration(float64(played+1) * float64(time.Second) / fps))
-	switch {
-	case c.cfg.Loop:
-		frame = played % total
-	case played >= total:
-		frame, over = total-1, true
-		c.finished.Store(true)
-	default:
-		frame = played
+	return Animation{
+		Shader: c.shader,
+		Start:  c.start,
+		FPS:    c.cfg.FPS,
+		Total:  max(1, int(c.cfg.Duration.Seconds()*float64(c.cfg.FPS))),
+		Loop:   c.cfg.Loop,
 	}
-	return frame, total, next, over
 }
 
 // drawRoot draws the root's cells to w and returns its rendering, nil
@@ -258,6 +350,16 @@ func (c *Component) drawRoot(w term.Writer) *Snapshot {
 		}
 	}
 	return &Snapshot{Cells: cells, Images: c.buf.Images()}
+}
+
+// drawAround draws the images of src, the root's rendering, which show
+// around a picture limited to the Area, and returns src without them, as
+// drawFallback takes it once they are drawn.
+func (c *Component) drawAround(w term.Writer, src *Snapshot) *Snapshot {
+	for _, img := range src.Images {
+		w.DrawImage(img)
+	}
+	return &Snapshot{Cells: src.Cells}
 }
 
 // drawFallback draws the Fallback, or else the root, whose rendering src
@@ -308,7 +410,7 @@ func (c *Component) wake() {
 	c.armed = false
 	c.mu.Unlock()
 	if !c.closed.Load() {
-		_ = c.cfg.Interrupter.Interrupt(context.Background())
+		_ = c.cfg.Interrupter.Interrupt(animframe.NewContext(context.Background()))
 	}
 }
 
@@ -335,7 +437,16 @@ func (c *Component) Close() error {
 }
 
 // Done reports whether c has no frames left to show: it is a still, its
-// run is over or it is closed.
+// run is over or it is closed. While it shows in place of its picture a
+// Fallback that has a Done method, such as another animation, it is done
+// once the Fallback is.
 func (c *Component) Done() bool {
-	return c.cfg.Duration <= 0 || c.finished.Load() || c.closed.Load()
+	if c.cfg.Duration <= 0 || c.finished.Load() || c.closed.Load() {
+		return true
+	}
+	if !c.fellBack.Load() {
+		return false
+	}
+	fallback, ok := c.cfg.Fallback.(interface{ Done() bool })
+	return ok && fallback.Done()
 }

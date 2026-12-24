@@ -120,11 +120,16 @@ changes.
 ## Applying config changes
 
 Rune watches your config file and the files it includes. When you save one,
-Rune reads the configuration again and applies what it can without a reload:
-`gui.env` variables, the appearance keys `themereload` covers, `sounds`, `acp`
-agents, newly added extensions and newly added tutorials. A notification then
-lists which of your changes are in effect and which are not yet. The rest
-takes a reload or a restart.
+or install a package that changes it, Rune reads the configuration again and
+applies the [appearance keys](#appearance-keys) in every open workspace, plus
+`gui.env` variables, `sounds`, `acp` agents, and newly added extensions and
+tutorials. Until it is done, a notification shows how many of the images your
+config names it has read. Another then lists the changes in effect now, those
+that take `workspacereload`, and those that take a restart.
+
+`configreload` does the same on demand, and also when nothing changed: it
+reads again every image your config names, so run it after you overwrite an
+image at the same path.
 
 `workspacereload` closes the focused workspace and opens it again. The open
 buffers, cursor positions, window layout and the extension tabs shown in it,
@@ -134,36 +139,89 @@ rebuilt from a fresh read of your config file and the workspace's
 the fastest way to try out a change and covers most of the configuration
 surface:
 
-- `editor.*`: mode, auto-save, tabspaces, comments, syntax size limits
+- `editor.*`: mode, auto-save, tabspaces, comments, syntax highlights and size
+  limits
 - `command.*`: prompt key, aliases, key bindings, history key, overlay
-- `syntax.*`, icons, frame and tab attributes, wallpaper
+- `browser.*`: icons, window dimming and the other window settings
 - `terminal.*`, including the plugin bar and `terminal.clipboard`
-- `sounds`
 - `extensions`: every extension process is stopped and started again
-- `debugger.*` adapters and language-server settings
-- `workspace.symbol_db` and extension auto-authorize settings
+- `debugger.*` adapters, `lsp.*` language-server settings and `console.*`
+- `search.*` indexing and the `authorizer` auto-authorize settings
 - `meta_open_url`
 
 Only the focused workspace is reloaded; other workspace tabs keep running with
 the configuration they were opened with.
+
+### Appearance keys
+
+Saving the config, `configreload` and [`runectl
+screenshot`](./develop/runectl.md#screenshots) apply these keys to every open
+workspace without reopening it, and read again every image they name:
+
+- `animations`: `active_content_tab`, `active_workspace_tab`,
+  `command_prompt`, `loading_workspace`, `open_workspace`, `screensaver` and
+  `cursor`, every key, and the `.kage` files they name, which Rune also
+  watches. Each plays its new setup the next time it starts: the next
+  prompt, workspace or jump, or the next idle timeout. One playing already
+  finishes as it was;
+- `browser.window_manager`: `frame_attr`, `focus_frame_attr`,
+  `frame_charset`, `focus_frame_charset`, `floating_frame_charset`,
+  `focus_floating_frame_charset`, `focus_window_bar_charset`, `scroll_bar_attr`,
+  `scroll_bar_charset`, `focus_scroll_bar_charset`, `scroll_bar_char`,
+  `scroll_bar_hover_char`, `background_attr`, `focus_background_attr`,
+  `background_graphics`, `focus_background_graphics`, `window_bar`,
+  `window_bar_charset`, `close_icon` and `close_icon_attr`;
+- `browser.frameunion_charset`;
+- `browser`: `focus_tab_attr`, `non_focus_tab_attr`, `focus_tab_icon_attr`,
+  `non_focus_tab_icon_attr`, `focus_tab_highlight_attr`, `hover_tab_attr`,
+  `focus_tab_highlight_char`, `tab_images`,
+  `focus_tab_highlight_graphics` and `tab_sounds`;
+- `browser.prompt`: `text_attr`, `highlight_attr`, `hover_attr`,
+  `clicked_attr`, `background_attr`, `field_attr`, `focus_field_attr`,
+  `placeholder_attr` and `images`;
+- `command`: `frame_charset`, `separator_charset`, `element_attr`,
+  `focus_element_attr`, `matched_text_attr`, `manual_attr`, `show_manual`
+  and `show_progress_hint`, from the next prompt you open;
+- `editor.status_bar`: `layout`, `background_attr`,
+  `foreground_error_attr` and `focus`;
+- `gui`: [`quick_menu`](./appearance/styling.md#quick-menu),
+  [`quick_menu_sounds`](./appearance/sounds.md#quick-menu), `themes`, `default_theme`,
+  `sound_volume` and [`app_icon`](#choose-the-apps-icon);
+- `notifications`: `attr`, `background_attr`, `frame_charset`, `padding`,
+  `progress_bar` and `progress_format`;
+- `program_status`, every key;
+- `terminal.bell`, `terminal.status.notify` and
+  `terminal.status.notify_interval`;
+- `workspace`: `wallpaper_shader`, `wallpaper_image`,
+  `wallpaper_image_ascii`, `wallpaper_ascii`, `wallpaper`, `wallpaper_attr`,
+  `wallpaper_background_attr`, `wallpaper_density_characters`, their
+  `focus_` versions such as `focus_wallpaper_image`,
+  `focus_tab_highlight_char`, `tab_images`,
+  `focus_tab_highlight_graphics` and `tab_sounds`;
+- `sounds`.
+
+`gui.default_theme` and `gui.sound_volume` apply only when they differ
+from the values Rune read last, so a theme or volume picked since then
+stays. Prompts already open keep their style until reopened. Notifications
+and the program status inbox already open take the new style at once.
+Running extensions are told to fetch their config again; see [Reloading
+configuration](./develop/sdk/go.md#reloading-configuration).
 
 ### Restart
 
 Everything that belongs to the process or to the GUI window is built once at
 startup and needs a restart:
 
-- all `gui.*` settings: fonts, themes, ligatures, opacity, blur,
-  scroll multiplier, sound volume, key mapping, quick menu, app icon,
-  `gui.env`. `runectl screenshot` applies the themes, sound volume, quick menu
-  and app icon without one, and themes and `gui.env` variables added by a
-  package install are available right away (see below).
-- `log.output_path` and `log.level`
+- the `gui.*` settings other than the [appearance keys](#appearance-keys) and
+  `gui.env`: fonts, ligatures, opacity, blur, scroll multiplier, key mapping
+- `log_path` and `log_level`
 - `models.*` (the LLM router), `notifications.auto_close`, `telemetry.*`
-- `animations.*`, `workspace.home`, clipboard and macro settings
+- `animations.*` other than the [appearance keys](#appearance-keys),
+  `workspace.home`, clipboard and macro settings
 - the configuration of the home screen shown when no workspace is open
 
 Some `gui.*` values can be changed for the current session with commands such
-as `guitheme`, `guifont`, `guifontsize`, `guiopacity` and `guivolume`. Those
+as `guithemecolors`, `guifont`, `guifontsize`, `guiopacity` and `guivolume`. Those
 changes are transient: write the corresponding key to your config file to make
 them permanent.
 
@@ -173,11 +231,6 @@ file from scratch. The new window comes up with your edited `gui.*` settings
 while the current one keeps running, which makes it a convenient way to test
 fonts, themes and window settings. Everything else in the restart list is
 per-process too, so the new window picks those up as well.
-
-Installing a package applies its config the same way a save does: `gui.env`
-variables, the keys `themereload` covers, `sounds`, `acp` agents, newly added
-extensions and newly added tutorials take effect live, and a notification
-lists which keys are in effect now and which need a restart.
 
 ## Editor Modes
 
@@ -324,7 +377,7 @@ config](https://github.com/unstablebuild/rune/tree/main/cmd/rune/rune.star).
         fg: silver
         flags: italic
       # function, function.builtin, function.method, type, property, 
-      # variable, operator, keyword, string, escape, number, 
+      # variable, operator, keyword, string, escape, number, boolean,
       # constant.builtin, comment, markup.heading, markup.raw, 
       # markup.raw.delimiter, markup.link, markup.link.url,
       # markup.link.label, markup.link.text, markup.list,
@@ -461,8 +514,10 @@ pixels are rejected.
     icon of Rune's launcher instead, so also set the `Icon=` line of
     `~/.local/share/applications/rune.desktop` to the absolute path of the
     image. Rune's installer writes that file; with the Debian package, copy
-    `/usr/share/applications/rune.desktop` there first. Upgrades from within
-    Rune keep the edit, but running the installer again replaces the file.
+    `/usr/share/applications/rune.desktop` there first. With Homebrew the file
+    is a link that `brew upgrade` replaces, so first replace the link with a
+    copy of the file it points to; Homebrew leaves a copy alone. Upgrades from
+    within Rune keep the edit, but running the installer again replaces the file.
   - On macOS the image replaces the icon in the Dock and the Command-Tab
     switcher. Finder, Launchpad and the Dock tile shown while Rune is not
     running keep the bundled icon.

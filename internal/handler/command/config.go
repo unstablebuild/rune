@@ -136,7 +136,8 @@ type Config struct {
 	// as shadow text. The hint is never part of the input buffer and
 	// disappears as soon as the argument is typed into.
 	ShowArgHint bool
-	// ArgHintAttr styles the shadow argument placeholder.
+	// ArgHintAttr styles the shadow argument placeholder. When Bg is
+	// term.ColorDefault the hint takes ElementAttr's background.
 	ArgHintAttr term.Attributes
 }
 

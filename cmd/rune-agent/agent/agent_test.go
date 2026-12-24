@@ -39,11 +39,14 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/cmd/rune-agent/agent/audit"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
+	"unstable.build/rune/cmd/rune-agent/hooks"
 	"unstable.build/rune/internal/llm/anthropic"
 	"unstable.build/rune/internal/llm/openai"
+	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 func TestAgentRun(t *testing.T) {
@@ -1727,10 +1730,19 @@ func TestAutoDiagnostics(t *testing.T) {
 	t.Run("unsupported-language apply_patch disables auto-diagnostics for that language for the session", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
+			file    string
 			diagErr string
 		}{
-			{"not supported yet", "error: diagnostic: python language LSP is not supported yet"},
-			{"server not running", "error: diagnostic: no language server: server python not running"},
+			{"not supported yet", "/workspace/main.py",
+				"error: diagnostic: python language LSP is not supported yet"},
+			{"server not running", "/workspace/main.py",
+				"error: diagnostic: no language server: server python not running"},
+			{"shared server not running", "/workspace/main.c",
+				"error: diagnostic: rpc error: code = Unknown desc = no language server: server ccpp not running"},
+			{"server rejects pull diagnostics", "/workspace/main.c",
+				"error: diagnostic: rpc error: code = Unknown desc = method not found"},
+			{"server rejects pull diagnostics capitalized", "/workspace/main.rs",
+				"error: diagnostic: rpc error: code = Unknown desc = Method not found"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				svc := &mockService{
@@ -1744,7 +1756,7 @@ func TestAutoDiagnostics(t *testing.T) {
 					name: "apply_patch",
 					result: ToolResult{
 						Content:      "applied 1/1 operations successfully",
-						TouchedFiles: []string{"/workspace/main.py"},
+						TouchedFiles: []string{tc.file},
 					},
 				}
 				diagTool := &mockTool{
@@ -2232,6 +2244,30 @@ func TestAgentCompact(t *testing.T) {
 		assert.True(t, hasEventType(events, EventCompacting))
 		assert.True(t, hasEventType(events, EventCompacted))
 		assert.True(t, hasEventType(events, EventDone))
+	})
+
+	t.Run("summarizes with the model the compact alias names at the time", func(t *testing.T) {
+		chat := llmapi.ModelEntry{Provider: "p", Name: "chat", ContextWindow: 1000}
+		small := llmapi.ModelEntry{Provider: "p", Name: "small", ContextWindow: 8000}
+		large := llmapi.ModelEntry{Provider: "p", Name: "large", ContextWindow: 16000}
+		svc := &mockService{
+			aliases: map[string]llmapi.ModelEntry{CompactModelAlias: small},
+			responses: []mockResponse{
+				toolCallResponse("compact", "{}", "c1"), stopResponse("first summary"), stopResponse("ok"),
+				toolCallResponse("compact", "{}", "c2"), stopResponse("second summary"), stopResponse("ok"),
+			},
+		}
+		tool := &mockTool{name: "compact", result: ToolResult{Compact: true}}
+		ag := NewAgent(svc, NewRegistry(tool), noSkills(), newMockStore(), NoMemory(),
+			Config{SystemPrompt: "sys", Model: chat})
+
+		require.Empty(t, eventsByType(collectEvents(t, ag.Run(t.Context(), "d", "one")), EventError))
+		svc.mu.Lock()
+		svc.aliases[CompactModelAlias] = large
+		svc.mu.Unlock()
+		require.Empty(t, eventsByType(collectEvents(t, ag.Run(t.Context(), "d", "two")), EventError))
+
+		assert.Equal(t, []llmapi.ModelEntry{chat, small, chat, chat, large, chat}, svc.models)
 	})
 
 	t.Run("compact forwards tool instructions to the summarizer", func(t *testing.T) {
@@ -3308,6 +3344,14 @@ func TestDefaultSystemPrompt(t *testing.T) {
 	// Stronger directive language.
 	assert.Contains(t, prompt, "always use")
 	assert.Contains(t, prompt, "Do NOT")
+
+	// Rune manages the context; the agent marks and pins rather than
+	// watching its size.
+	assert.Contains(t, prompt, "You do\n  not need to track the context's size")
+	assert.NotContains(t, prompt, "Consider compaction")
+	for _, tool := range []string{readOutputToolName, pinToolName, markSubtaskTool, policyToolName} {
+		assert.Contains(t, strings.ToLower(prompt), tool)
+	}
 }
 
 func TestSkillsInjectedPerTurn(t *testing.T) {
@@ -4089,6 +4133,8 @@ type mockService struct {
 	// modelCatalog backs Models() / GetModel(). Tests that care about
 	// catalog behaviour seed this; defaults to a single synthetic entry.
 	modelCatalog []llmapi.ModelEntry
+	// aliases resolves bare names like the router, before the catalog.
+	aliases map[string]llmapi.ModelEntry
 
 	// beforeCompletion is called just before processing the mock
 	// response, allowing tests to cancel contexts etc.
@@ -4102,6 +4148,7 @@ type mockResponse struct {
 	toolCalls         []llmapi.ToolCall
 	usage             llmapi.Usage
 	err               error
+	eventErr          error                   // error delivered as an in-band stream event
 	streamErr         error                   // error to return from iterator.Err() after consuming
 	rateLimitWarnings []*llmapi.RateLimitInfo // warnings to emit before text deltas
 	// providerItems are forwarded into DoneData.Message.ProviderItems so
@@ -4153,6 +4200,9 @@ func (m *mockService) CreateCompletion(
 	resp := m.responses[idx]
 	if resp.err != nil {
 		return nil, resp.err
+	}
+	if resp.eventErr != nil {
+		return iterator.FromSlice([]llmapi.Event{{Type: llmapi.EventStreamError, Error: resp.eventErr}}), nil
 	}
 
 	var items []llmapi.Event
@@ -4242,6 +4292,9 @@ func (m *mockService) Models() iterator.Iterator[llmapi.ModelEntry] {
 func (m *mockService) GetModel(_ context.Context, model llmapi.ModelEntry) (llmapi.ModelEntry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if alias, ok := m.aliases[model.Name]; ok && model.Provider == "" {
+		return alias, nil
+	}
 	for _, e := range m.modelCatalog {
 		if e.Name == model.Name {
 			return e, nil
@@ -4388,8 +4441,21 @@ func (s *mockStore) ArchiveAndReplace(_ context.Context, p dialoguemanager.Archi
 	replaced := p.Dialogue
 	replaced.Messages = p.Messages
 	replaced.ApprovedPlan = p.ApprovedPlan
+	replaced.TurnState = p.TurnState
 	replaced.MessageCount = len(p.Messages)
 	s.data[p.Dialogue.ID] = replaced
+	return nil
+}
+
+func (s *mockStore) SetTurnState(_ context.Context, id string, ts dialoguemanager.TurnState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.data[id]
+	if !ok {
+		return storageapi.ErrNotFound
+	}
+	d.TurnState = ts
+	s.data[id] = d
 	return nil
 }
 
@@ -5065,6 +5131,101 @@ func TestAutoCompact(t *testing.T) {
 	})
 }
 
+func TestAutoCompactOnContextWindowError(t *testing.T) {
+	overflow := &llmapi.ErrContextWindowExceeded{Count: 1100, Max: 1000}
+	for _, tc := range []struct {
+		name      string
+		rejection mockResponse
+	}{
+		{"create", mockResponse{err: overflow}},
+		{"iterator", mockResponse{streamErr: fmt.Errorf("provider: %w", overflow)}},
+		{"stream event", mockResponse{eventErr: errors.New("openai responses API: Your input exceeds the context window of this model.")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chatModel := llmapi.ModelEntry{Name: "chat", ContextWindow: 1000}
+			compactModel := llmapi.ModelEntry{Name: "summarizer", ContextWindow: 8000}
+			svc := &mockService{
+				aliases: map[string]llmapi.ModelEntry{CompactModelAlias: compactModel},
+				responses: []mockResponse{
+					toolCallResponse("lookup", `{}`, "call-1"), tc.rejection,
+					stopResponse("lookup complete"), stopResponse("answer"),
+				},
+			}
+			store := newMockStore()
+			tool := &mockTool{name: "lookup", result: ToolResult{Content: "lookup result"}}
+			ag := NewAgent(svc, NewRegistry(tool), noSkills(), store, NoMemory(), Config{
+				MaxIterations: 2, SystemPrompt: "sys", Model: chatModel,
+			})
+			events := collectEvents(t, ag.Run(t.Context(), "d", "look it up"))
+			require.Empty(t, eventsByType(events, EventError))
+			require.Len(t, eventsByType(events, EventCompacting), 1)
+			require.Len(t, eventsByType(events, EventCompacted), 1)
+			assert.Equal(t, llmapi.FinishReasonStop, events[len(events)-1].FinishReason)
+			assert.EqualValues(t, 1, tool.execCount.Load())
+			assert.Equal(t, []llmapi.ModelEntry{chatModel, chatModel, compactModel, chatModel}, svc.models)
+			require.Len(t, svc.requests, 4)
+			assert.Equal(t, 0, svc.requests[3].TokenCount)
+			archive, ok := store.getDialogue(ArchivedID("d"))
+			require.True(t, ok)
+			require.Len(t, archive.Messages, 4)
+			assert.Equal(t, "lookup result", archive.Messages[3].Content)
+			d, ok := store.getDialogue("d")
+			require.True(t, ok)
+			require.Len(t, d.Messages, 3)
+			assert.Equal(t, CompactSummaryPrefix+"lookup complete", d.Messages[1].Content)
+			assert.Equal(t, "answer", d.Messages[2].Content)
+		})
+	}
+}
+
+func TestAutoCompactOnContextWindowErrorStops(t *testing.T) {
+	overflow := &llmapi.ErrContextWindowExceeded{Count: 1100, Max: 1000}
+	quota := errors.New("rate limit exceeded")
+	summaryErr := errors.New("summarizer unavailable")
+	for _, tc := range []struct {
+		name         string
+		history      bool
+		blockCompact bool
+		responses    []mockResponse
+		compacts     int
+		wantErr      error
+	}{
+		{"no history", false, false, []mockResponse{{err: overflow}}, 0, overflow},
+		{"unrelated error", true, false, []mockResponse{{eventErr: quota}}, 0, quota},
+		{"compaction blocked by hook", true, true, []mockResponse{{err: overflow}}, 0, overflow},
+		{"summary failed", true, false, []mockResponse{{err: overflow}, {err: summaryErr}}, 1, summaryErr},
+		{"retry still too large", true, false, []mockResponse{{err: overflow}, stopResponse("summary"), {err: overflow}}, 1, overflow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMockStore()
+			if tc.history {
+				require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{ID: "d", Messages: []llmapi.Message{
+					{Role: llmapi.RoleSystem, Content: "sys"},
+					{Role: llmapi.RoleUser, Content: "hi"},
+					{Role: llmapi.RoleAssistant, Content: "hello"},
+				}}))
+			}
+			svc := &mockService{responses: tc.responses}
+			cfg := Config{SystemPrompt: "sys"}
+			if tc.blockCompact {
+				cfg.Hooks = hooks.NewRunner(hookCfg(hooks.EventPreCompact, "*", "exit 2"), blockingHookExec{}, nil, "")
+			}
+			ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), cfg)
+			events := collectEvents(t, ag.Run(t.Context(), "d", "continue"))
+			assert.Len(t, eventsByType(events, EventCompacting), tc.compacts)
+			errEvents := eventsByType(events, EventError)
+			require.Len(t, errEvents, 1)
+			assert.ErrorIs(t, errEvents[0].Error, tc.wantErr)
+			assert.Equal(t, len(tc.responses), svc.getCallCount())
+			if !hasEventType(events, EventCompacted) {
+				d, ok := store.getDialogue("d")
+				require.True(t, ok)
+				assert.Equal(t, "continue", d.Messages[len(d.Messages)-1].Content)
+			}
+		})
+	}
+}
+
 func TestAutoCompactPlumbsMaxOutputTokens(t *testing.T) {
 	countCalls := 0
 	svc := &mockService{
@@ -5126,6 +5287,11 @@ func TestAutoCompactUsesDefaultMaxOutputTokens(t *testing.T) {
 			// 2nd call: post-compaction normal response
 			stopResponse("Continuing after compaction"),
 		},
+		aliases: map[string]llmapi.ModelEntry{CompactModelAlias: {
+			Provider:      "anthropic",
+			Name:          "claude-haiku-4-5",
+			ContextWindow: 1000,
+		}},
 		contextWindowN: 1000,
 		countTokensFn: func(_ llmapi.ModelEntry, msgs []llmapi.Message) (int, error) {
 			countCalls++
@@ -5245,6 +5411,230 @@ func TestAutoCompact_DoesNotLoopWhenCompactionCannotReduceUsage(t *testing.T) {
 	assert.True(t, hasEventType(events, EventDone))
 }
 
+func mustTurnPolicy(t *testing.T, src string) *turnpolicy.Starlark {
+	t.Helper()
+	p, err := turnpolicy.Compile("test.star", src)
+	require.NoError(t, err)
+	return p
+}
+
+// seededStore returns a store whose dialogue "d" already has an exchange
+// that a compaction can summarize.
+func seededStore(t *testing.T) *mockStore {
+	t.Helper()
+	store := newMockStore()
+	require.NoError(t, store.Create(context.Background(), dialoguemanager.Dialogue{
+		ID: "d",
+		Messages: []llmapi.Message{
+			{Role: llmapi.RoleSystem, Content: "sys"},
+			{Role: llmapi.RoleUser, Content: "prior"},
+			{Role: llmapi.RoleAssistant, Content: "prior answer"},
+		},
+	}))
+	return store
+}
+
+func TestTurnPolicyForcedCompaction(t *testing.T) {
+	defer95 := "def should_compact(s):\n    return False\n"
+	for _, tc := range []struct {
+		name       string
+		tokens     int
+		wantCompac bool
+	}{
+		{"deferred below 95%", 940, false},
+		{"forced at 95%", 950, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counts := 0
+			responses := []mockResponse{stopResponse("answer")}
+			if tc.wantCompac {
+				responses = []mockResponse{stopResponse("summary"), stopResponse("answer")}
+			}
+			svc := &mockService{
+				responses:      responses,
+				contextWindowN: 1000,
+				countTokensFn: func(llmapi.ModelEntry, []llmapi.Message) (int, error) {
+					counts++
+					if counts == 1 {
+						return tc.tokens, nil
+					}
+					return 100, nil
+				},
+			}
+			ag := NewAgent(svc, NewRegistry(), noSkills(), seededStore(t), NoMemory(), Config{
+				SystemPrompt: "sys", Model: llmapi.ModelEntry{ContextWindow: 1000},
+				Policy: mustTurnPolicy(t, defer95),
+			})
+			events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
+			assert.Equal(t, tc.wantCompac, hasEventType(events, EventCompacted))
+			assert.Equal(t, len(responses), svc.getCallCount())
+		})
+	}
+}
+
+func TestTurnPolicyAntiThrashing(t *testing.T) {
+	early := "def should_compact(s):\n    return s.ctx_tokens * 100 >= s.window * 30\n"
+	for _, tc := range []struct {
+		name        string
+		sentAfter   int
+		compactions int
+	}{
+		{"blocked until the context grows", 350, 1},
+		{"allowed once the context grows to 4/3", 500, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			toolCall := toolCallResponse("lookup", `{}`, "c1")
+			toolCall.usage = llmapi.Usage{TokensSent: tc.sentAfter}
+			responses := []mockResponse{stopResponse("summary"), toolCall}
+			if tc.compactions == 2 {
+				responses = append(responses, stopResponse("summary 2"))
+			}
+			responses = append(responses, stopResponse("done"))
+			counts := 0
+			svc := &mockService{
+				responses:      responses,
+				contextWindowN: 1000,
+				countTokensFn: func(llmapi.ModelEntry, []llmapi.Message) (int, error) {
+					counts++
+					if counts == 1 {
+						return 400, nil
+					}
+					return 300, nil
+				},
+			}
+			tool := &mockTool{name: "lookup", result: ToolResult{Content: "found"}}
+			ag := NewAgent(svc, NewRegistry(tool), noSkills(), seededStore(t), NoMemory(), Config{
+				SystemPrompt: "sys", Model: llmapi.ModelEntry{ContextWindow: 1000},
+				Policy: mustTurnPolicy(t, early),
+			})
+			events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
+			require.Empty(t, eventsByType(events, EventError))
+			assert.Len(t, eventsByType(events, EventCompacted), tc.compactions)
+			assert.Equal(t, len(responses), svc.getCallCount())
+		})
+	}
+}
+
+func TestTurnPolicyFallback(t *testing.T) {
+	svc := &mockService{responses: []mockResponse{
+		toolCallResponse("lookup", `{}`, "c1"),
+		stopResponse("done"),
+	}}
+	auditStore := audit.NewStore(storagestub.NewInMemoryService())
+	tool := &mockTool{name: "lookup", result: ToolResult{Content: "found"}}
+	ag := NewAgent(svc, NewRegistry(tool), noSkills(), newMockStore(), NoMemory(), Config{
+		SystemPrompt: "sys",
+		Policy:       mustTurnPolicy(t, "def choose_effort(s):\n    return s.budget\n"),
+		Audit:        auditStore,
+	})
+	ag.SetEffort(llmapi.ReasoningEffortHigh)
+
+	events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
+	fallbacks := eventsByType(events, EventPolicyFallback)
+	require.Len(t, fallbacks, 1, "reported once per Run and hook")
+	assert.Equal(t, turnpolicy.HookChooseEffort, fallbacks[0].PolicyHook)
+	assert.Equal(t, 1, fallbacks[0].PolicyVersion)
+	assert.ErrorContains(t, fallbacks[0].Error, "no .budget attribute")
+	require.Len(t, svc.requests, 2)
+	for _, req := range svc.requests {
+		assert.Equal(t, llmapi.ReasoningEffortHigh, req.ReasoningEffort, "the default decides")
+	}
+
+	decisions, err := auditStore.Decisions(t.Context(), "d")
+	require.NoError(t, err)
+	require.Len(t, decisions, 2)
+	for _, d := range decisions {
+		assert.True(t, d.Fallback)
+		assert.Equal(t, string(llmapi.ReasoningEffortHigh), d.Result)
+	}
+}
+
+func TestTurnPolicyEffort(t *testing.T) {
+	svc := &mockService{responses: []mockResponse{
+		toolCallResponse("lookup", `{}`, "c1"),
+		stopResponse("done"),
+	}}
+	tool := &mockTool{name: "lookup", result: ToolResult{Content: "found"}}
+	ag := NewAgent(svc, NewRegistry(tool), noSkills(), newMockStore(), NoMemory(), Config{
+		SystemPrompt: "sys",
+		Policy:       mustTurnPolicy(t, "def choose_effort(s):\n    return LOW if s.step == 0 else ULTRA\n"),
+	})
+	ag.SetEffort(llmapi.ReasoningEffortHigh)
+
+	collectEvents(t, ag.Run(t.Context(), "d", "go"))
+	require.Len(t, svc.requests, 2)
+	assert.Equal(t, llmapi.ReasoningEffortLow, svc.requests[0].ReasoningEffort)
+	assert.Equal(t, llmapi.ReasoningEffortHigh, svc.requests[1].ReasoningEffort, "I4 caps at the chat's effort")
+}
+
+func TestTurnPolicyStop(t *testing.T) {
+	refuse := `
+def allow_stop(s):
+    return False
+
+def stop_note(s):
+    return "verify first (%d)" % s.stop_refusals
+`
+	for _, tc := range []struct {
+		name      string
+		stopHook  bool
+		wantNotes []string
+	}{
+		{"refused twice, then forced", false, []string{"verify first (0)", "verify first (1)"}},
+		{"the Stop hook cannot refuse past I3", true, []string{"verify first (0)", "verify first (1)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &mockService{responses: []mockResponse{
+				stopResponse("a"), stopResponse("b"), stopResponse("c"),
+			}}
+			cfg := Config{SystemPrompt: "sys", Policy: mustTurnPolicy(t, refuse)}
+			if tc.stopHook {
+				cfg.Hooks = hooks.NewRunner(hookCfg(hooks.EventStop, "*", "exit 2"), blockingHookExec{}, nil, "")
+			}
+			store := newMockStore()
+			ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), cfg)
+			events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
+			require.Empty(t, eventsByType(events, EventError))
+			assert.Equal(t, 3, svc.getCallCount())
+
+			d, ok := store.getDialogue("d")
+			require.True(t, ok)
+			var notes []string
+			for _, m := range d.Messages[2:] {
+				if m.Role == llmapi.RoleUser {
+					notes = append(notes, m.Content)
+				}
+			}
+			assert.Equal(t, tc.wantNotes, notes)
+		})
+	}
+}
+
+func TestTurnPolicyStopHookAfterOneRefusal(t *testing.T) {
+	svc := &mockService{responses: []mockResponse{
+		stopResponse("a"), stopResponse("b"), stopResponse("c"),
+	}}
+	once := "def allow_stop(s):\n    return s.stop_refusals > 0\n"
+	store := newMockStore()
+	ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), Config{
+		SystemPrompt: "sys",
+		Policy:       mustTurnPolicy(t, once),
+		Hooks:        hooks.NewRunner(hookCfg(hooks.EventStop, "*", "exit 2"), blockingHookExec{}, nil, ""),
+	})
+	collectEvents(t, ag.Run(t.Context(), "d", "go"))
+	assert.Equal(t, 3, svc.getCallCount(), "the policy refuses once, then the hook once")
+
+	d, ok := store.getDialogue("d")
+	require.True(t, ok)
+	var notes []string
+	for _, m := range d.Messages[2:] {
+		if m.Role == llmapi.RoleUser {
+			notes = append(notes, m.Content)
+		}
+	}
+	assert.Equal(t, []string{"Continue", "blocked by hook"}, notes)
+}
+
 func TestSummarizeEmptySummaryReturnsError(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -5264,7 +5654,7 @@ func TestSummarizeEmptySummaryReturnsError(t *testing.T) {
 				{Role: llmapi.RoleUser, Content: "hello"},
 				{Role: llmapi.RoleAssistant, Content: "hi there"},
 			}
-			_, err := Summarize(context.Background(), svc, llmapi.ModelEntry{}, msgs, 0, "")
+			_, err := Summarize(context.Background(), svc, llmapi.ModelEntry{}, msgs, 0, "", 0)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "empty summary")
 		})
@@ -5315,7 +5705,7 @@ func TestSummarizeTruncatedSummaryError(t *testing.T) {
 				{Role: llmapi.RoleUser, Content: "hello"},
 				{Role: llmapi.RoleAssistant, Content: "hi there"},
 			}
-			_, err := Summarize(context.Background(), svc, tt.model, msgs, tt.budget, "")
+			_, err := Summarize(context.Background(), svc, tt.model, msgs, tt.budget, "", 0)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.want)
 			if tt.wantRaise {
@@ -6026,4 +6416,524 @@ func TestToolOutputSanitizedForWire(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "expected sanitized tool result message in last request")
+}
+
+func TestTurnPolicyOutputShaping(t *testing.T) {
+	big := strings.Repeat("line of output\n", 2000)
+	trim := `
+def output_action(o, s):
+    return TRIM if o.tool == "dump" else KEEP
+
+def output_tokens(o, s):
+    return 600
+`
+	for _, tc := range []struct {
+		name      string
+		outputs   bool
+		wantTrim  bool
+		wantSaved bool
+	}{
+		{"trimmed with a read_output footer", true, true, true},
+		{"kept without an output store", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &mockService{responses: []mockResponse{
+				toolCallResponse("dump", `{}`, "c1"),
+				stopResponse("done"),
+			}}
+			outputs := dialoguemanager.NewOutputStore(t.TempDir())
+			cfg := Config{SystemPrompt: "sys", Policy: mustTurnPolicy(t, trim)}
+			if tc.outputs {
+				cfg.Outputs = outputs
+			}
+			tool := &mockTool{name: "dump", result: ToolResult{Content: big}}
+			ag := NewAgent(svc, NewRegistry(tool), noSkills(), newMockStore(), NoMemory(), cfg)
+			events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
+
+			results := eventsByType(events, EventToolResult)
+			require.Len(t, results, 1)
+			require.Len(t, svc.requests, 2)
+			sent := svc.requests[1].Messages[len(svc.requests[1].Messages)-1]
+			require.Equal(t, llmapi.RoleTool, sent.Role)
+			assert.Equal(t, results[0].ToolOutput, sent.Content, "the chat shows what the model sees")
+			if tc.wantTrim {
+				assert.LessOrEqual(t, len(sent.Content), 600*4+60)
+				assert.True(t, strings.HasSuffix(sent.Content,
+					fmt.Sprintf("[shortened from %d tokens, 2000 lines; call read_output with id=c1 to read the rest]", len(big)/4)))
+			} else {
+				assert.Equal(t, TruncateMiddle(big, DefaultMaxToolOutputBytes), sent.Content)
+			}
+			saved, total, err := outputs.Read("d", "c1", 0, 0)
+			if tc.wantSaved {
+				require.NoError(t, err)
+				assert.Equal(t, big, saved)
+				assert.Equal(t, len(big), total)
+			} else {
+				assert.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestOutputsSavedOnlyWhenShapeable(t *testing.T) {
+	svc := &mockService{responses: []mockResponse{
+		toolCallsResponse(
+			llmapi.ToolCall{ID: "small", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "small"}},
+			llmapi.ToolCall{ID: "large", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "large"}},
+			llmapi.ToolCall{ID: "page", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: readOutputToolName}},
+		),
+		stopResponse("done"),
+	}}
+	outputs := dialoguemanager.NewOutputStore(t.TempDir())
+	small := &mockTool{name: "small", result: ToolResult{Content: strings.Repeat("s", minShapeBytes)}}
+	large := &mockTool{name: "large", result: ToolResult{Content: strings.Repeat("l", minShapeBytes+1)}}
+	page := &mockTool{name: readOutputToolName, result: ToolResult{Content: strings.Repeat("p", 16_000)}}
+	ag := NewAgent(svc, NewRegistry(small, large, page), noSkills(), newMockStore(), NoMemory(), Config{
+		SystemPrompt: "sys", Outputs: outputs,
+	})
+	events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
+
+	_, _, err := outputs.Read("d", "small", 0, 0)
+	assert.Error(t, err)
+	got, _, err := outputs.Read("d", "large", 0, 0)
+	require.NoError(t, err)
+	assert.Equal(t, large.result.Content, got)
+	_, _, err = outputs.Read("d", "page", 0, 0)
+	assert.Error(t, err, "a read_output page is not saved again")
+	var pageOutputs int
+	for _, ev := range eventsByType(events, EventToolResult) {
+		if ev.ToolName == readOutputToolName {
+			pageOutputs++
+			assert.Equal(t, page.result.Content, ev.ToolOutput, "the default policy does not trim a page")
+		}
+	}
+	assert.Equal(t, 1, pageOutputs)
+}
+
+func call(id, name string) llmapi.ToolCall {
+	return llmapi.ToolCall{ID: id, Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: name, Arguments: "{}"}}
+}
+
+func TestCompactDialogueStepActions(t *testing.T) {
+	big := strings.Repeat("x", 4000)
+	d := dialoguemanager.Dialogue{
+		ID: "d",
+		Messages: []llmapi.Message{
+			{Role: llmapi.RoleSystem, Content: "sys"},
+			{Role: llmapi.RoleUser, Content: "task"},
+			{Role: llmapi.RoleAssistant, Content: "reading", ToolCalls: []llmapi.ToolCall{
+				call("c1", "read_file"), call("c2", "bash"), call("c3", "search"),
+			}},
+			{Role: llmapi.RoleTool, ToolCallID: "c1", Content: big},
+			{Role: llmapi.RoleTool, ToolCallID: "c2", Content: "PASS"},
+			{Role: llmapi.RoleTool, ToolCallID: "c3", Content: "matches"},
+			{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{call("c4", "bash")}},
+			{Role: llmapi.RoleTool, ToolCallID: "c4", Content: "noise"},
+			{Role: llmapi.RoleAssistant, Content: "done"},
+		},
+		TurnState: dialoguemanager.TurnState{Pins: []string{"c2", "c3", "c4"}, Marks: []string{"subtask"}},
+	}
+	for _, tc := range []struct {
+		name          string
+		actions       map[string]turnpolicy.Action
+		wantSummarize []string // tool call IDs the summarizer sees
+		wantCarried   []llmapi.Message
+		wantPins      []string
+	}{
+		{
+			name:          "without actions every step is summarized",
+			wantSummarize: []string{"c1", "c2", "c3", "c4"},
+		},
+		{
+			name: "kept and masked steps follow the summary, dropped ones vanish",
+			actions: map[string]turnpolicy.Action{
+				"c1": turnpolicy.Mask, "c2": turnpolicy.Keep, "c4": turnpolicy.Drop,
+			},
+			wantSummarize: []string{"c3"},
+			wantCarried: []llmapi.Message{
+				{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{call("c1", "read_file"), call("c2", "bash")}},
+				{Role: llmapi.RoleTool, ToolCallID: "c1", Name: "read_file", Content: "[output masked: 1000 tokens; call read_output with id=c1 to read it]"},
+				{Role: llmapi.RoleTool, ToolCallID: "c2", Name: "bash", Content: "PASS"},
+				{Role: llmapi.RoleUser, Content: CompactStepsNote},
+			},
+			wantPins: []string{"c2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &mockService{responses: []mockResponse{stopResponse("summary")}}
+			store := newMockStore()
+			require.NoError(t, store.Create(t.Context(), d))
+
+			var opts []CompactOption
+			if tc.actions != nil {
+				opts = append(opts, WithStepActions(tc.actions))
+			}
+			msgs, _, err := CompactDialogue(t.Context(), svc, llmapi.ModelEntry{}, store, d, opts...)
+			require.NoError(t, err)
+
+			var summarized []string
+			for _, m := range svc.requests[0].Messages {
+				if m.Role == llmapi.RoleTool {
+					summarized = append(summarized, m.ToolCallID)
+				}
+			}
+			assert.Equal(t, tc.wantSummarize, summarized)
+			require.GreaterOrEqual(t, len(msgs), 2)
+			assert.Equal(t, CompactSummaryPrefix+"summary", msgs[1].Content)
+			if tc.wantCarried == nil {
+				assert.Empty(t, msgs[2:])
+			} else {
+				assert.Equal(t, tc.wantCarried, msgs[2:])
+			}
+
+			stored, ok := store.getDialogue("d")
+			require.True(t, ok)
+			if tc.wantPins == nil {
+				assert.Empty(t, stored.TurnState.Pins)
+			} else {
+				assert.Equal(t, tc.wantPins, stored.TurnState.Pins)
+			}
+			assert.Empty(t, stored.TurnState.Marks)
+		})
+	}
+}
+
+func TestSplitStepsWithoutActions(t *testing.T) {
+	msgs := []llmapi.Message{
+		{Role: llmapi.RoleUser, Content: "task"},
+		{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{call("c1", "bash")}},
+		{Role: llmapi.RoleTool, ToolCallID: "c1", Content: "out"},
+	}
+	summarized, carried := splitSteps(msgs, nil)
+	assert.Equal(t, msgs, summarized)
+	assert.Nil(t, carried)
+}
+
+// proposeTool proposes source through the policy host, as the policy
+// tool does.
+type proposeTool struct{ source string }
+
+func (proposeTool) Definition() llmapi.Tool {
+	return llmapi.Tool{Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionDefinition{Name: "propose"}}
+}
+
+func (p proposeTool) Execute(ctx context.Context, _ string) ToolResult {
+	version, _, err := PolicyHostFromContext(ctx).Propose(p.source)
+	if err != nil {
+		return ToolResult{Content: err.Error(), IsError: true}
+	}
+	return ToolResult{Content: fmt.Sprintf("staged v%d", version)}
+}
+
+func (proposeTool) Summary(string) string         { return "" }
+func (proposeTool) NeedsDeterministicOrder() bool { return true }
+
+func TestTurnPolicyStagedAfterBatch(t *testing.T) {
+	big := strings.Repeat("line of output\n", 2000)
+	src := `
+def choose_effort(s):
+    return LOW
+
+def output_action(o, s):
+    return PREVIEW
+`
+	svc := &mockService{responses: []mockResponse{
+		toolCallsResponse(call("c1", "propose"), call("c2", "dump")),
+		stopResponse("done"),
+	}}
+	store := newMockStore()
+	dump := &mockTool{name: "dump", result: ToolResult{Content: big}}
+	ag := NewAgent(svc, NewRegistry(proposeTool{source: src}, dump), noSkills(), store, NoMemory(), Config{
+		SystemPrompt: "sys", Outputs: dialoguemanager.NewOutputStore(t.TempDir()),
+	})
+	ag.SetEffort(llmapi.ReasoningEffortHigh)
+	events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
+	require.Empty(t, eventsByType(events, EventError))
+
+	loaded := eventsByType(events, EventPolicyLoaded)
+	require.Len(t, loaded, 1)
+	assert.Equal(t, 1, loaded[0].PolicyVersion)
+	assert.Equal(t, []string{turnpolicy.HookChooseEffort, turnpolicy.HookOutputAction}, loaded[0].PolicyHooks)
+
+	require.Len(t, svc.requests, 2)
+	assert.Equal(t, llmapi.ReasoningEffortHigh, svc.requests[0].ReasoningEffort)
+	assert.Equal(t, llmapi.ReasoningEffortLow, svc.requests[1].ReasoningEffort, "the staged policy applies after the batch")
+	last := svc.requests[1].Messages[len(svc.requests[1].Messages)-1]
+	require.Equal(t, "c2", last.ToolCallID)
+	shaped := ToolResult{Content: big}
+	shapeToolResult(&shaped, "c2", turnpolicy.OutputTrim, turnpolicy.DefaultOutputTokens, DefaultMaxToolOutputBytes)
+	assert.Equal(t, shaped.Content, last.Content,
+		"the batch that staged the policy is shaped by the policy it ran under, not PREVIEW")
+	assert.True(t, slices.ContainsFunc(svc.requests[1].Messages, func(m llmapi.Message) bool {
+		return m.Role == llmapi.RoleSystem && strings.HasPrefix(m.Content, "Active turn policy v1")
+	}))
+
+	d, ok := store.getDialogue("d")
+	require.True(t, ok)
+	require.NotNil(t, d.TurnState.Policy)
+	assert.Equal(t, 1, d.TurnState.Policy.Version)
+	assert.Equal(t, "tool", d.TurnState.Policy.Origin)
+	assert.Equal(t, turnpolicy.Hash(d.TurnState.Policy.Source), d.TurnState.Policy.Hash)
+}
+
+func TestTurnPolicyStoredReload(t *testing.T) {
+	low := "def choose_effort(s):\n    return LOW\n"
+	for _, tc := range []struct {
+		name         string
+		stored       *dialoguemanager.PolicyRecord
+		configured   string
+		wantEffort   llmapi.ReasoningEffort
+		wantFallback bool
+	}{
+		{
+			name:       "the stored version decides",
+			stored:     &dialoguemanager.PolicyRecord{Version: 3, Source: low, Hash: turnpolicy.Hash(low), Origin: "tool"},
+			wantEffort: llmapi.ReasoningEffortLow,
+		},
+		{
+			name:       "the stored version wins over the configured policy",
+			stored:     &dialoguemanager.PolicyRecord{Version: 3, Source: low, Origin: "tool"},
+			configured: "def choose_effort(s):\n    return MINIMAL\n",
+			wantEffort: llmapi.ReasoningEffortLow,
+		},
+		{
+			name:       "a stored default version ignores the configured policy",
+			stored:     &dialoguemanager.PolicyRecord{Version: 2, Origin: "user"},
+			configured: low,
+			wantEffort: llmapi.ReasoningEffortHigh,
+		},
+		{
+			name:         "a stored version that no longer compiles falls back",
+			stored:       &dialoguemanager.PolicyRecord{Version: 4, Source: "def choose_effort(s):\n    for", Origin: "tool"},
+			wantEffort:   llmapi.ReasoningEffortHigh,
+			wantFallback: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &mockService{responses: []mockResponse{stopResponse("done")}}
+			store := newMockStore()
+			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+				ID:        "d",
+				Messages:  []llmapi.Message{{Role: llmapi.RoleSystem, Content: "sys"}},
+				TurnState: dialoguemanager.TurnState{Policy: tc.stored},
+			}))
+			cfg := Config{SystemPrompt: "sys"}
+			if tc.configured != "" {
+				cfg.Policy = mustTurnPolicy(t, tc.configured)
+			}
+			ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), cfg)
+			ag.SetEffort(llmapi.ReasoningEffortHigh)
+			events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
+			require.Len(t, svc.requests, 1)
+			assert.Equal(t, tc.wantEffort, svc.requests[0].ReasoningEffort)
+			assert.Equal(t, tc.wantFallback, hasEventType(events, EventPolicyFallback))
+		})
+	}
+}
+
+func TestLoadPolicy(t *testing.T) {
+	low := "def choose_effort(s):\n    return LOW\n"
+	stop := "def allow_stop(s):\n    return s.consecutive_errors == 0 or s.stop_refusals >= 2\n"
+
+	t.Run("a stored dialogue keeps the version for its next Run", func(t *testing.T) {
+		store := seededStore(t)
+		svc := &mockService{responses: []mockResponse{stopResponse("done")}}
+		ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), Config{SystemPrompt: "sys"})
+		ag.SetEffort(llmapi.ReasoningEffortHigh)
+
+		version, hooks, err := ag.LoadPolicy(t.Context(), "d", low)
+		require.NoError(t, err)
+		assert.Equal(t, 1, version)
+		assert.Equal(t, []string{turnpolicy.HookChooseEffort}, hooks)
+
+		version, hooks, err = ag.LoadPolicy(t.Context(), "d", stop)
+		require.NoError(t, err)
+		assert.Equal(t, 2, version)
+		assert.Equal(t, []string{turnpolicy.HookChooseEffort, turnpolicy.HookAllowStop}, hooks,
+			"hooks the new source leaves out keep their definition")
+
+		r, err := ag.ShowPolicy(t.Context(), "d")
+		require.NoError(t, err)
+		assert.Equal(t, 2, r.Version)
+		assert.Equal(t, "user", r.Origin)
+
+		collectEvents(t, ag.Run(t.Context(), "d", "go"))
+		assert.Equal(t, llmapi.ReasoningEffortLow, svc.requests[0].ReasoningEffort)
+
+		version, hooks, err = ag.LoadPolicy(t.Context(), "d", "")
+		require.NoError(t, err)
+		assert.Equal(t, 3, version)
+		assert.Empty(t, hooks)
+		r, err = ag.ShowPolicy(t.Context(), "d")
+		require.NoError(t, err)
+		assert.Empty(t, r.Source)
+	})
+
+	t.Run("a dialogue not stored yet starts with it and stores it", func(t *testing.T) {
+		store := newMockStore()
+		svc := &mockService{responses: []mockResponse{stopResponse("done")}}
+		ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), Config{SystemPrompt: "sys"})
+		ag.SetEffort(llmapi.ReasoningEffortHigh)
+
+		_, _, err := ag.LoadPolicy(t.Context(), "new", low)
+		require.NoError(t, err)
+		r, err := ag.ShowPolicy(t.Context(), "new")
+		require.NoError(t, err)
+		assert.Equal(t, 1, r.Version)
+
+		collectEvents(t, ag.Run(t.Context(), "new", "go"))
+		assert.Equal(t, llmapi.ReasoningEffortLow, svc.requests[0].ReasoningEffort)
+		d, ok := store.getDialogue("new")
+		require.True(t, ok)
+		require.NotNil(t, d.TurnState.Policy)
+		assert.Equal(t, low, d.TurnState.Policy.Source)
+	})
+
+	t.Run("a policy that breaks an invariant is rejected", func(t *testing.T) {
+		ag := NewAgent(&mockService{}, NewRegistry(), noSkills(), seededStore(t), NoMemory(), Config{SystemPrompt: "sys"})
+		_, _, err := ag.LoadPolicy(t.Context(), "d", "def allow_stop(s):\n    return False\n")
+		var ce *turnpolicy.Counterexample
+		require.ErrorAs(t, err, &ce)
+		assert.Equal(t, "I3", ce.Rule)
+	})
+
+	t.Run("an operator rule rejects a policy", func(t *testing.T) {
+		ag := NewAgent(&mockService{}, NewRegistry(), noSkills(), seededStore(t), NoMemory(), Config{
+			SystemPrompt: "sys",
+			Rules:        []turnpolicy.Rule{{Name: "no-low", Expr: "choose_effort(s) != LOW", Doc: "never low"}},
+		})
+		_, _, err := ag.LoadPolicy(t.Context(), "d", low)
+		var ce *turnpolicy.Counterexample
+		require.ErrorAs(t, err, &ce)
+		assert.Equal(t, "no-low", ce.Rule)
+	})
+
+	t.Run("the configured policy shows until the dialogue has its own", func(t *testing.T) {
+		ag := NewAgent(&mockService{}, NewRegistry(), noSkills(), seededStore(t), NoMemory(), Config{
+			SystemPrompt: "sys", Policy: mustTurnPolicy(t, low),
+		})
+		r, err := ag.ShowPolicy(t.Context(), "d")
+		require.NoError(t, err)
+		assert.Equal(t, dialoguemanager.PolicyRecord{
+			Version: 1, Source: low, Hash: turnpolicy.Hash(low), Origin: "config",
+		}, r)
+	})
+}
+
+func submitResponse(id, source string) mockResponse {
+	args, _ := json.Marshal(map[string]string{"source": source})
+	return toolCallResponse(submitPolicyTool, string(args), id)
+}
+
+func TestTurnPolicySideAuthor(t *testing.T) {
+	refuse := "def allow_stop(s):\n    return False\n"
+	low := "def choose_effort(s):\n    return LOW\n"
+	svc := &mockService{responses: []mockResponse{
+		submitResponse("a1", refuse),
+		submitResponse("a2", low),
+		stopResponse("done"),
+	}}
+	store := newMockStore()
+	tool := &mockTool{name: "policy"}
+	ag := NewAgent(svc, NewRegistry(tool), noSkills(), store, NoMemory(), Config{
+		SystemPrompt: "sys", PolicyAuthor: PolicyAuthorSide,
+	})
+	ag.SetEffort(llmapi.ReasoningEffortHigh)
+	events := collectEvents(t, ag.Run(t.Context(), "d", "fix the flaky test"))
+	require.Empty(t, eventsByType(events, EventError))
+	require.Len(t, svc.requests, 3)
+
+	authoring := svc.requests[0]
+	require.Len(t, authoring.Tools, 1)
+	assert.Equal(t, submitPolicyTool, authoring.Tools[0].Function.Name)
+	assert.Contains(t, authoring.Messages[1].Content, "fix the flaky test")
+	rejection := svc.requests[1].Messages[len(svc.requests[1].Messages)-1]
+	assert.Equal(t, llmapi.RoleTool, rejection.Role)
+	assert.Contains(t, rejection.Content, "rule I3 fails")
+
+	acting := svc.requests[2]
+	assert.Equal(t, llmapi.ReasoningEffortLow, acting.ReasoningEffort)
+	for _, m := range acting.Messages {
+		assert.NotContains(t, m.Content, submitPolicyTool, "the acting transcript never sees the author")
+	}
+	loaded := eventsByType(events, EventPolicyLoaded)
+	require.Len(t, loaded, 1)
+	d, ok := store.getDialogue("d")
+	require.True(t, ok)
+	require.NotNil(t, d.TurnState.Policy)
+	assert.Equal(t, "side", d.TurnState.Policy.Origin)
+}
+
+func TestReviseWithToolAuthor(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		author   PolicyAuthor
+		tools    []Tool
+		fired    bool
+		wantNote string
+	}{
+		{"fired with the policy tool", PolicyAuthorTool, []Tool{&mockTool{name: policyToolName}}, true, policyReviseNote},
+		{"the default author is the tool", "", []Tool{&mockTool{name: policyToolName}}, true, policyReviseNote},
+		{"not fired", PolicyAuthorTool, []Tool{&mockTool{name: policyToolName}}, false, ""},
+		{"without the policy tool", PolicyAuthorTool, nil, true, ""},
+		{"off", PolicyAuthorOff, []Tool{&mockTool{name: policyToolName}}, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ag := NewAgent(&mockService{}, NewRegistry(tc.tools...), noSkills(), newMockStore(), NoMemory(), Config{
+				PolicyAuthor: tc.author,
+			})
+			tracker := newTurnTracker(0, turnpolicy.Default{}, nil)
+			assert.Equal(t, tc.wantNote, ag.revise(t.Context(), tracker, "task", nil, 1, tc.fired))
+		})
+	}
+}
+
+func TestReviseWithSideAuthor(t *testing.T) {
+	low := "def choose_effort(s):\n    return LOW\n"
+	svc := &mockService{responses: []mockResponse{submitResponse("a1", low), submitResponse("a2", low)}}
+	ag := NewAgent(svc, NewRegistry(), noSkills(), newMockStore(), NoMemory(), Config{PolicyAuthor: PolicyAuthorSide})
+	tracker := newTurnTracker(1000, turnpolicy.Default{}, nil)
+
+	for _, step := range []struct {
+		iteration int
+		trigger   func()
+		fired     bool
+		wantCalls int
+	}{
+		{iteration: 1, wantCalls: 0},
+		{iteration: 2, trigger: func() { tracker.noteFallback("should_compact", errors.New("boom")) }, wantCalls: 1},
+		{iteration: 4, fired: true, wantCalls: 1},
+		{iteration: 7, fired: true, wantCalls: 2},
+		{iteration: 8, trigger: func() { tracker.startCompaction(); tracker.startCompaction() }, wantCalls: 2},
+	} {
+		if step.trigger != nil {
+			step.trigger()
+		}
+		assert.Empty(t, ag.revise(t.Context(), tracker, "task", nil, step.iteration, step.fired))
+		assert.Equal(t, step.wantCalls, svc.getCallCount(), "iteration %d", step.iteration)
+	}
+
+	p, r, ok := tracker.takeStaged()
+	require.True(t, ok)
+	assert.Equal(t, []string{turnpolicy.HookChooseEffort}, p.Defined())
+	assert.Equal(t, 2, r.Version, "each authoring stages the next version")
+	assert.Equal(t, policyOriginSide, r.Origin)
+	assert.Contains(t, svc.requests[0].Messages[1].Content, "Why now: the should_compact hook failed.")
+	assert.Contains(t, svc.requests[0].Messages[1].Content, "- should_compact: boom")
+	assert.Contains(t, svc.requests[1].Messages[1].Content, "Why now: the policy's revise hook fired.")
+}
+
+func TestReviseWithSideAuthorAfterACompactionFallback(t *testing.T) {
+	low := "def choose_effort(s):\n    return LOW\n"
+	svc := &mockService{responses: []mockResponse{submitResponse("a1", low)}}
+	ag := NewAgent(svc, NewRegistry(), noSkills(), newMockStore(), NoMemory(), Config{PolicyAuthor: PolicyAuthorSide})
+	tracker := newTurnTracker(1000, turnpolicy.Default{}, nil)
+	tracker.compactFellBack("test/test-model")
+
+	assert.Empty(t, ag.revise(t.Context(), tracker, "task", nil, 1, false))
+	require.Equal(t, 1, svc.getCallCount(), "a fallback asks the policy model for a revision")
+	assert.Contains(t, svc.requests[0].Messages[1].Content, "Why now: compaction fell back to test/test-model.")
+	assert.Contains(t, svc.requests[0].Messages[1].Content, "Compaction fallbacks this turn: 1.")
+	_, _, ok := tracker.takeStaged()
+	assert.True(t, ok)
 }

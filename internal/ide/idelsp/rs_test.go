@@ -21,6 +21,7 @@ package idelsp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
+	"unstable.build/rune/internal/ide/idelsp/jsonrpc2"
 )
 
 type rustReadyCallback struct {
@@ -502,6 +504,42 @@ func TestE2ERust(t *testing.T) {
 					},
 				})
 				require.NoError(t, err)
+			},
+		},
+		{
+			name: "ExecuteCommand reaches rust-analyzer, which advertises no commands",
+			fn: func(t *testing.T, mgr *Manager) {
+				// With no server advertising the command, it must still be
+				// sent rather than dropped, and rust-analyzer's own answer,
+				// which handles no workspace/executeCommand, must come back.
+				for _, srv := range mgr.allServers() {
+					require.Nil(t, srv.initResult().Capabilities.ExecuteCommandProvider,
+						"rust-analyzer now advertises commands; this case no longer covers the fallback")
+				}
+				_, err := mgr.ExecuteCommand(ctx, semanticapi.ExecuteCommandParams{
+					Command: "rune.e2e.unadvertised",
+				})
+				require.ErrorIs(t, err, jsonrpc2.ErrMethodNotFound)
+			},
+		},
+		{
+			// integration.rs is a module only the integration feature
+			// compiles, so rust-analyzer answers nothing from it.
+			name: "SymbolToolsSkipCfgDisabledSeed",
+			fn: func(t *testing.T, mgr *Manager) {
+				src := filepath.Dir(strings.TrimPrefix(mainURI, "file://"))
+				shapes := filepath.Join(src, "shapes.rs")
+				trait := locateIn(t, shapes, "pub trait Shape", "Shape")
+				impl := locateIn(t, shapes, "impl Shape for Square", "Shape")
+				assertSymbolToolsAnswer(t, ctx, mgr, filepath.Dir(src), []string{"rust"},
+					"shapes.Shape", filepath.Join("src", "integration.rs"), []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("src/shapes.rs:%d", trait.Line+1)}},
+						{tool: "find_implementations", want: []string{fmt.Sprintf("src/shapes.rs:%d", impl.Line+1)}},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("src/shapes.rs:%d:impl Shape for Square {", impl.Line+1),
+						}},
+						{tool: "describe_symbol", want: []string{"pub trait Shape"}},
+					})
 			},
 		},
 	}

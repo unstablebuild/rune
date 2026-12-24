@@ -26,6 +26,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 )
 
@@ -122,10 +123,12 @@ func (a browserAdapter) SetTabStatus(
 func (a browserAdapter) Interrupt(
 	ctx context.Context,
 ) error {
-	return a.b.PublishEvent(term.Event{
-		Type:    term.EventInterrupt,
-		Context: ctx,
-	})
+	ev := term.Event{Type: term.EventInterrupt, Context: ctx}
+	// The GUI reads an animation frame from the payload alone.
+	if animframe.FromContext(ctx) {
+		ev.Raw, _ = term.PayloadFromContext(ctx)
+	}
+	return a.b.PublishEvent(ev)
 }
 
 func (a browserAdapter) PublishEventNone() error {

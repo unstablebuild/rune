@@ -15,8 +15,8 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 // Package openpanel shows the platform's native open dialog. On macOS
-// it is backed by NSOpenPanel; on other platforms every request
-// completes immediately as cancelled.
+// it is backed by NSOpenPanel; on other platforms [Available] reports
+// false and every request completes immediately as cancelled.
 package openpanel
 
 import (
@@ -43,6 +43,13 @@ var (
 	nextTag = 1
 	pending = map[int]func([]string){}
 )
+
+// Available reports whether the platform has a native open panel. When
+// it does not, [Show] cannot tell a missing panel from a cancelled one,
+// so callers that need a path must collect it some other way.
+func Available() bool {
+	return available
+}
 
 // Show opens the native open panel and invokes done with the selected
 // paths once the user confirms. done(nil) signals cancellation, or

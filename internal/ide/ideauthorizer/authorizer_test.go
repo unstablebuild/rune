@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"slices"
 	"strings"
@@ -1932,7 +1933,7 @@ func TestAuthorizerAsksEveryTimeWhenNoDecisionForGoodCanCoverTheCommand(t *testi
 			cmd:  workspaceapi.Cmd{Path: "/bin/zsh", Args: []string{"-c", "=rm -rf x"}},
 			want: "\n\nRune asks every time because it runs no program a scope can describe."},
 		{name: "program in a directory not known until it runs",
-			cmd:  workspaceapi.Cmd{Path: "bash", Args: []string{"-c", "cd sub && ./build --fast"}},
+			cmd:  workspaceapi.Cmd{Path: "bash", Args: []string{"-c", "cd sub; ./build --fast"}},
 			want: "`./build` (the script changes directory, so Rune asks every time)."},
 	}
 	for _, tc := range cases {
@@ -2552,7 +2553,7 @@ func TestAuthorizerNeverPersistsApprovalsOfProgramsNotFound(t *testing.T) {
 		want string
 	}{
 		{name: "relative to a directory the script changes to",
-			cmd:  workspaceapi.Cmd{Path: "bash", Args: []string{"-c", "cd sub && make && ./build --fast"}},
+			cmd:  workspaceapi.Cmd{Path: "bash", Args: []string{"-c", "cd sub; make && ./build --fast"}},
 			want: "`./build` (the script changes directory, so Rune asks every time)"},
 		{name: "not on the PATH yet",
 			cmd:  workspaceapi.Cmd{Path: "bash", Args: []string{"-c", "make install && tool run"}},
@@ -2609,6 +2610,8 @@ func TestAuthorizerAuthorizeCommandBuildsOnPastDecisions(t *testing.T) {
 	} {
 		host.write(p, content(p), 0o755, built)
 	}
+	host.write("/ws/sub", "", fs.ModeDir|0o755, built)
+	host.write("/ws/link", "", fs.ModeSymlink|0o777, built)
 	storage := storagestub.NewInMemoryService()
 	opener := &stubPromptOpener{}
 	a, err := NewAuthorizer(texttest.NopEditor(), opener, storage, syncScheduleNextTick,
@@ -2756,9 +2759,30 @@ func TestAuthorizerAuthorizeCommandBuildsOnPastDecisions(t *testing.T) {
 			decision: PermissionAllowOnce, wantOptions: once,
 			wantNote: "Runs `./build` (find runs it in the directory of each file it finds, " +
 				"so Rune asks every time)."},
-		{name: "a script that changes directory does too",
-			cmd: bash("cd sub && ./build"), decision: PermissionAllowOnce, wantOptions: once,
+		{name: "a script that changes to a subdirectory runs the program there",
+			cmd: bash("cd sub && ./build --fast"), decision: PermissionAllowAlways,
+			picks: []string{"./build --fast *"}, wantOptions: scopes,
+			wantNote:    "Runs `/ws/sub/build`." + pick,
+			wantOffered: []string{"[x] ./build *", "└─ [ ] ./build --fast *", "   └─ [ ] ./build --fast"},
+			wantSaved:   map[string]string{"./build --fast *": allow}, wantApproved: []string{"/ws/sub/build"}},
+		{name: "so the approval covers that program however it is started",
+			cmd: workspaceapi.Cmd{Path: "./build", Args: []string{"--fast", "-v"}, Dir: "/ws/sub"}},
+		{name: "and the same script started from the subdirectory",
+			cmd: workspaceapi.Cmd{Path: "bash", Args: []string{"-c", "cd .. && cd sub && ./build --fast"},
+				Dir: "/ws/sub"},
+			decision: PermissionAllowOnce, wantOptions: once,
 			wantNote: "Runs `./build` (the script changes directory, so Rune asks every time)."},
+		{name: "a script that may have changed directory asks every time",
+			cmd: bash("cd sub; ./build --fast"), decision: PermissionAllowOnce, wantOptions: once,
+			wantNote: "Runs `./build` (the script changes directory, so Rune asks every time)."},
+		{name: "as does one that changes to a symbolic link, which may lead anywhere",
+			cmd: bash("cd link && ../build"), decision: PermissionAllowOnce, wantOptions: once,
+			wantNote: "Runs `../build` (the script changes directory, and link is a symbolic link, " +
+				"so Rune asks every time)."},
+		{name: "or to what is not a directory",
+			cmd: bash("cd build && ./x"), decision: PermissionAllowOnce, wantOptions: once,
+			wantNote: "Runs `./x` (the script changes directory, and build is not a directory, " +
+				"so Rune asks every time)."},
 		{name: "but not a name looked up in an absolute PATH",
 			cmd: bash("cd sub && head -n 1 x")},
 		{name: "xargs is approved by its file alone",

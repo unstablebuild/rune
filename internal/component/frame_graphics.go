@@ -23,10 +23,10 @@ import (
 	"log/slog"
 	"slices"
 
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/template"
 )
@@ -188,17 +188,29 @@ func (g BackgroundGraphics) slices(area image.Rectangle) [9]backgroundSlice {
 
 // FrameGraphics draws the images that FrameCharSet.Graphics names over
 // the border of a component.Frame. It keeps one image per URI, so a URI
-// is fetched and decoded once and shares one ImageID across every frame
-// and slot it is drawn in. The images of window backgrounds are kept per
-// URI and fit, apart from those of frames.
+// shares one ImageID across every frame and slot it is drawn in. The
+// images of window backgrounds are kept per URI and fit, apart from those
+// of frames. Its draws go through writers it keeps, so they must come one
+// after another: none may start another through the same FrameGraphics,
+// and it is not safe for concurrent use.
 type FrameGraphics struct {
-	storage     storageapi.Service
+	cache       *imageuri.Cache
 	interrupter term.Interrupter
 	images      map[string]*imageuri.Component
 	backgrounds map[backgroundKey]*imageuri.Component
-	// reloaded holds the images of the last Reload, which backgrounds
-	// first drawn since are made from instead of fetched.
-	reloaded map[string]image.Image
+
+	// cw, vw and dw are the writers the images are drawn through, kept
+	// because a writer escapes to its image, which would allocate one
+	// for every draw. They hold the writer of the last draw until the
+	// next.
+	cw cellImageWriter
+	vw component.VirtualWriter
+	dw drawnWriter
+	// answers are those given to the shader images of the slots drawn so
+	// far, kept for the same reason, and last the index of those given
+	// last, which the next cell of a side takes again.
+	answers []slotAnswers
+	last    int
 }
 
 type backgroundKey struct {
@@ -206,19 +218,32 @@ type backgroundKey struct {
 	fit term.ImageFit
 }
 
+// slotAnswers are what a shader image is told of the slot it is drawn
+// in: the canvas its picture is cut from, and the sides the slot faces.
+type slotAnswers struct {
+	canvas  image.Point
+	sides   Sides
+	answers *imageuri.Answers
+}
+
+// maxSlotAnswers bounds the answers a FrameGraphics keeps, which are as
+// many as the slots it draws differ in canvas and sides.
+const maxSlotAnswers = 64
+
 var frameImageStyle = imageuri.Style{
 	Fit:         term.ImageFitFill,
 	Layer:       term.ImageLayerAboveText,
 	HideLoading: true,
 }
 
-// NewFrameGraphics returns a FrameGraphics that caches the downloaded
-// images in storage and signals interrupter when one settles.
+// NewFrameGraphics returns a FrameGraphics that takes its images from
+// cache and signals interrupter when one that was still loading settles.
+// A nil cache draws no image.
 func NewFrameGraphics(
-	storage storageapi.Service, interrupter term.Interrupter,
+	cache *imageuri.Cache, interrupter term.Interrupter,
 ) *FrameGraphics {
 	return &FrameGraphics{
-		storage:     storage,
+		cache:       cache,
 		interrupter: interrupter,
 		images:      make(map[string]*imageuri.Component),
 		backgrounds: make(map[backgroundKey]*imageuri.Component),
@@ -261,11 +286,11 @@ func (g *FrameGraphics) draw(
 	limitX, limitY := width-1, height-1
 	sbPos, sbHeight, sb := f.ScrollBar()
 
-	cw := cellImageWriter{
+	cw := g.writer(cellImageWriter{
 		Writer: w,
 		under:  term.NewCell(' ', 1, f.Attributes),
 		keep:   gr.Overlay,
-	}
+	})
 	if over {
 		cw.under.Attrs |= term.AttrKeepBackground
 	}
@@ -276,7 +301,7 @@ func (g *FrameGraphics) draw(
 			return
 		}
 		cw.fallback = term.NewCell(ch, 1, f.Attributes)
-		g.drawFrameCell(&cw, c, term.Coordinates{X: x, Y: y})
+		g.drawFrameCell(cw, c, term.Coordinates{X: x, Y: y})
 	}
 
 	// Each side is drawn on its own, so that a renderer drawing images
@@ -322,10 +347,12 @@ func (w *FrameUnderWriter) SetCell(pos term.Coordinates, c term.Cell) {
 
 // frameCell is what a cell of a frame's border shows: the part at cell
 // of the picture of uri cut into size cells, or all of it when size is
-// at most 1 by 1. An empty uri shows no image.
+// at most 1 by 1. sides are the sides of the frame its slot faces: one
+// for an edge, two for a corner. An empty uri shows no image.
 type frameCell struct {
 	uri        string
 	cell, size image.Point
+	sides      Sides
 }
 
 // frameCellAt returns what gr draws over the cell at x, y of the border
@@ -345,15 +372,16 @@ func frameCellAt(gr component.FrameCharSetGraphics, x, y, width, height int) fra
 		dy = height - 1 - y
 	}
 	var corner string
+	var sides Sides
 	switch {
 	case !right && !bottom:
-		corner = gr.TopLeft
+		corner, sides = gr.TopLeft, SideTop|SideLeft
 	case right && !bottom:
-		corner = gr.TopRight
+		corner, sides = gr.TopRight, SideTop|SideRight
 	case !right && bottom:
-		corner = gr.BottomLeft
+		corner, sides = gr.BottomLeft, SideBottom|SideLeft
 	default:
-		corner = gr.BottomRight
+		corner, sides = gr.BottomRight, SideBottom|SideRight
 	}
 	cw, ch := max(1, gr.CornerWidth), max(1, gr.CornerHeight)
 	if corner != "" && dx < cw && dy < ch {
@@ -364,19 +392,19 @@ func frameCellAt(gr component.FrameCharSetGraphics, x, y, width, height int) fra
 		if bottom {
 			row = ch - 1 - dy
 		}
-		return frameCell{uri: corner, cell: image.Pt(col, row), size: image.Pt(cw, ch)}
+		return frameCell{uri: corner, cell: image.Pt(col, row), size: image.Pt(cw, ch), sides: sides}
 	}
 	switch {
 	case dx == 0 && dy == 0:
 		return frameCell{}
 	case y == 0:
-		return frameCell{uri: gr.HorizontalTop}
+		return frameCell{uri: gr.HorizontalTop, sides: SideTop}
 	case y == height-1:
-		return frameCell{uri: gr.HorizontalBottom}
+		return frameCell{uri: gr.HorizontalBottom, sides: SideBottom}
 	case x == 0:
-		return frameCell{uri: gr.VerticalLeft}
+		return frameCell{uri: gr.VerticalLeft, sides: SideLeft}
 	}
-	return frameCell{uri: gr.VerticalRight}
+	return frameCell{uri: gr.VerticalRight, sides: SideRight}
 }
 
 // drawBorder draws the border that f draws when it is width x height at
@@ -399,8 +427,10 @@ func (g *FrameGraphics) drawBorder(
 	limitX, limitY := width-1, height-1
 	sbPos, sbHeight, sb := f.ScrollBar()
 	gr := f.Graphics
-	// cw escapes, so it is allocated by the first image only.
 	var cw *cellImageWriter
+	if g != nil {
+		cw = g.writer(cellImageWriter{Writer: w, keep: true})
+	}
 	draw := func(ch rune, x, y int) {
 		pos := term.Coordinates{X: x, Y: y}
 		cell := term.NewCell(ch, 1, f.Attributes)
@@ -413,9 +443,6 @@ func (g *FrameGraphics) drawBorder(
 			under := cell
 			under.Attrs |= term.AttrKeepBackground
 			w.SetCell(pos, under)
-		}
-		if cw == nil {
-			cw = &cellImageWriter{Writer: w, keep: true}
 		}
 		if !g.drawFrameCell(cw, c, pos) && !gr.Overlay {
 			w.SetCell(pos, cell)
@@ -463,20 +490,20 @@ func (g *FrameGraphics) DrawSeparator(
 	if width < 3 || height < 3 || y <= 0 || y >= height-1 {
 		return
 	}
-	w = &component.VirtualWriter{Writer: w, Width: width, Height: height}
-	cw := cellImageWriter{
-		Writer: w,
+	g.vw = component.VirtualWriter{Writer: w, Width: width, Height: height}
+	cw := g.writer(cellImageWriter{
+		Writer: &g.vw,
 		under:  term.NewCell(' ', 1, f.Attributes),
 		layer:  term.ImageLayerAboveText,
-	}
+	})
 	draw := func(c frameCell, ch rune, x int, area image.Rectangle, overlay bool) bool {
 		if c.uri == "" {
 			return false
 		}
 		cw.keep = overlay
 		cw.fallback = term.NewCell(ch, 1, f.Attributes)
-		cw.cell, cw.size = c.cell, c.size
-		return g.drawArea(&cw, c.uri, term.Coordinates{X: x, Y: y}, area)
+		cw.cell, cw.size, cw.sides = c.cell, c.size, c.sides
+		return g.drawArea(cw, c.uri, term.Coordinates{X: x, Y: y}, area)
 	}
 	gr := cs.Graphics
 	for x := 1; x < width-1; x++ {
@@ -519,11 +546,11 @@ func (g *FrameGraphics) DrawScrollBar(
 	}
 	cs := f.ScrollBarCharSet
 	outset = max(0, min(outset, pos.X))
-	cw := cellImageWriter{
+	cw := g.writer(cellImageWriter{
 		Writer: w,
 		under:  term.NewCell(' ', 1, f.ScrollBarAttributes),
 		keep:   cs.Graphics.Overlay,
-	}
+	})
 	for i := range sbHeight {
 		ch, uri := cs.At(i, sbHeight)
 		if uri == "" {
@@ -534,7 +561,7 @@ func (g *FrameGraphics) DrawScrollBar(
 		}
 		cw.fallback = term.NewCell(ch, 1, f.ScrollBarAttributes)
 		at := term.Coordinates{X: pos.X, Y: pos.Y + i}
-		g.drawArea(&cw, uri, at,
+		g.drawArea(cw, uri, at,
 			image.Rect(at.X-outset, at.Y, at.X+1, at.Y+1))
 	}
 }
@@ -555,8 +582,8 @@ func (g *FrameGraphics) DrawCell(
 	under.Ch = ' '
 	under.Extra = nil
 	under.Attrs |= term.AttrKeepBackground
-	cw := cellImageWriter{Writer: w, under: under, fallback: cell}
-	if !g.drawCell(&cw, uri, pos) {
+	cw := g.writer(cellImageWriter{Writer: w, under: under, fallback: cell})
+	if !g.drawCell(cw, uri, pos) {
 		w.SetCell(pos, cell)
 	}
 }
@@ -574,14 +601,14 @@ func (g *FrameGraphics) DrawLine(
 	if length <= 0 || lg.Empty() {
 		return
 	}
-	cw := cellImageWriter{Writer: w, keep: true, layer: layer}
+	cw := g.writer(cellImageWriter{Writer: w, keep: true, layer: layer})
 	for i := range length {
 		uri := lg.uri(i, length)
 		if uri == "" {
 			continue
 		}
 		pos := linePos(from, i, vertical)
-		if !g.drawCell(&cw, uri, pos) && !lg.Overlay {
+		if !g.drawCell(cw, uri, pos) && !lg.Overlay {
 			w.SetCell(pos, cell)
 		}
 	}
@@ -595,7 +622,7 @@ func (g *FrameGraphics) DrawLine(
 func (g *FrameGraphics) DrawBackground(
 	w term.Writer, gr BackgroundGraphics, area image.Rectangle, bare []image.Rectangle,
 ) []image.Rectangle {
-	dw := drawnWriter{Writer: w}
+	g.dw = drawnWriter{Writer: w}
 	for _, s := range gr.slices(area) {
 		if s.area.Empty() {
 			continue
@@ -605,15 +632,16 @@ func (g *FrameGraphics) DrawBackground(
 			bare = append(bare, s.area)
 			continue
 		}
-		dw.drawn = false
+		g.dw.drawn = false
 		img.Resize(s.area.Dx(), s.area.Dy())
-		img.Draw(&component.VirtualWriter{
-			Writer: &dw,
+		g.vw = component.VirtualWriter{
+			Writer: &g.dw,
 			Offset: term.Coordinates{X: s.area.Min.X, Y: s.area.Min.Y},
 			Width:  s.area.Dx(),
 			Height: s.area.Dy(),
-		})
-		if !dw.drawn {
+		}
+		img.Draw(&g.vw)
+		if !g.dw.drawn {
 			bare = append(bare, s.area)
 		}
 	}
@@ -623,7 +651,7 @@ func (g *FrameGraphics) DrawBackground(
 // background returns the image of a background slice, or nil if uri is
 // empty or cannot be displayed.
 func (g *FrameGraphics) background(uri string, fit term.ImageFit) *imageuri.Component {
-	if uri == "" {
+	if uri == "" || g.cache == nil {
 		return nil
 	}
 	key := backgroundKey{uri: uri, fit: fit}
@@ -631,13 +659,8 @@ func (g *FrameGraphics) background(uri string, fit term.ImageFit) *imageuri.Comp
 	if ok {
 		return img
 	}
-	style := imageuri.Style{Fit: fit, Layer: term.ImageLayerBelowBackground, HideLoading: true}
-	var err error
-	if src, ok := g.reloaded[uri]; ok {
-		img, err = imageuri.NewLoaded(uri, src, style)
-	} else {
-		img, err = imageuri.New(uri, template.DefaultImageTTL, g.storage, g.interrupter, style)
-	}
+	img, err := g.cache.New(uri, template.DefaultImageTTL, g.interrupter,
+		imageuri.Style{Fit: fit, Layer: term.ImageLayerBelowBackground, HideLoading: true})
 	if err != nil {
 		slog.Warn("frame graphics: new background image", "error", err)
 	}
@@ -674,32 +697,23 @@ func (g *FrameGraphics) Close() error {
 	return errors.Join(errs...)
 }
 
-// Reload replaces every image g holds with images: g draws each without
-// fetching it, and fetches any other URI again, through storage, the
-// next time it draws it, in frames and backgrounds alike. The images it
-// held are closed.
-func (g *FrameGraphics) Reload(images map[string]image.Image) {
-	old := g.images
-	g.images = make(map[string]*imageuri.Component, len(images))
-	for uri, src := range images {
-		img, err := imageuri.NewLoaded(uri, src, frameImageStyle)
-		if err != nil {
-			slog.Warn("frame graphics: reload image", "error", err)
-		}
-		g.images[uri] = img
-	}
-	for _, img := range old {
+// Reload closes every image g holds, so that g takes each from its cache
+// again the next time it draws it, in frames and backgrounds alike.
+func (g *FrameGraphics) Reload() {
+	for _, img := range g.images {
 		if img != nil {
 			_ = img.Close()
 		}
 	}
+	clear(g.images)
 	for _, img := range g.backgrounds {
 		if img != nil {
 			_ = img.Close()
 		}
 	}
 	clear(g.backgrounds)
-	g.reloaded = images
+	clear(g.answers)
+	g.answers = g.answers[:0]
 }
 
 // Image returns the image of uri, the one that g draws wherever uri is
@@ -717,12 +731,14 @@ func (g *FrameGraphics) Image(uri string) tui.Component {
 
 // image returns the image for uri, or nil if it cannot be displayed.
 func (g *FrameGraphics) image(uri string) *imageuri.Component {
+	if g.cache == nil {
+		return nil
+	}
 	img, ok := g.images[uri]
 	if ok {
 		return img
 	}
-	img, err := imageuri.New(uri, template.DefaultImageTTL, g.storage,
-		g.interrupter, frameImageStyle)
+	img, err := g.cache.New(uri, template.DefaultImageTTL, g.interrupter, frameImageStyle)
 	if err != nil {
 		slog.Warn("frame graphics: new image", "error", err)
 	}
@@ -743,8 +759,48 @@ func (g *FrameGraphics) drawCell(
 func (g *FrameGraphics) drawFrameCell(
 	cw *cellImageWriter, c frameCell, pos term.Coordinates,
 ) bool {
-	cw.cell, cw.size = c.cell, c.size
+	cw.cell, cw.size, cw.sides = c.cell, c.size, c.sides
 	return g.drawCell(cw, c.uri, pos)
+}
+
+// writer returns g's cellImageWriter set to cw, to draw the images of
+// one call through.
+func (g *FrameGraphics) writer(cw cellImageWriter) *cellImageWriter {
+	g.cw = cw
+	return &g.cw
+}
+
+// slotAnswers returns what a shader image is told of a slot that faces
+// sides, of the picture cut into size cells: that it renders over all of
+// them, when they are more than one. The same slot gets the same answers,
+// for the image to tell that it has looked at them already.
+func (g *FrameGraphics) slotAnswers(size image.Point, sides Sides) *imageuri.Answers {
+	var canvas image.Point
+	if size.X > 1 || size.Y > 1 {
+		canvas = image.Pt(max(1, size.X), max(1, size.Y))
+	}
+	if g.last < len(g.answers) {
+		if a := g.answers[g.last]; a.canvas == canvas && a.sides == sides {
+			return a.answers
+		}
+	}
+	for i, a := range g.answers {
+		if a.canvas == canvas && a.sides == sides {
+			g.last = i
+			return a.answers
+		}
+	}
+	if len(g.answers) >= maxSlotAnswers {
+		clear(g.answers)
+		g.answers = g.answers[:0]
+	}
+	a := &imageuri.Answers{
+		Canvas:   canvas,
+		Uniforms: gshader.Uniforms{gshader.UniformOutsideSides: int(sides)},
+	}
+	g.last = len(g.answers)
+	g.answers = append(g.answers, slotAnswers{canvas: canvas, sides: sides, answers: a})
+	return a
 }
 
 // drawArea draws the image of uri stretched over the cells of area, in
@@ -765,7 +821,7 @@ func (g *FrameGraphics) drawArea(
 		Height: area.Dy(),
 	}
 	img.Resize(area.Dx(), area.Dy())
-	img.Draw(&cw.area)
+	img.DrawWith(&cw.area, g.slotAnswers(cw.size, cw.sides))
 	return cw.drawn
 }
 
@@ -773,10 +829,16 @@ func (g *FrameGraphics) drawArea(
 // or over the cell as it is when keep is set, and fallback back when
 // Writer cannot draw the image. The image is drawn in layer on at's row
 // and above the text of any other row it reaches, whose text is not at's.
+// An image under the text, such as what a shader paints inside a frame's
+// line, stays under the text of every row. Of the images drawn in place
+// of one cell, only the first writes the cell, which would cover those
+// before it.
 // When deferred is set, the part on at's row under the text goes to it
 // instead, counted as drawn, for the caller to draw later. Only the part
 // at cell of the image's picture cut into size cells is drawn, or all of
-// it when size is at most 1 by 1.
+// it when size is at most 1 by 1. A shader image a FrameGraphics draws
+// through it renders over all size cells, and is told that its slot faces
+// sides.
 type cellImageWriter struct {
 	term.Writer
 	under, fallback term.Cell
@@ -785,6 +847,7 @@ type cellImageWriter struct {
 	layer           term.ImageLayer
 	at              term.Coordinates
 	cell, size      image.Point
+	sides           Sides
 	area            component.VirtualWriter
 	deferred        *[]deferredImage
 }
@@ -802,42 +865,47 @@ type deferredImage struct {
 // because writers treat a cell written after an image as covering it.
 func (w *cellImageWriter) DrawImage(img term.Image) bool {
 	img = croppedToCell(img, w.cell, w.size)
-	if !w.keep {
+	if !w.keep && !w.drawn {
 		w.Writer.SetCell(w.at, w.under)
 	}
 	if w.drawImage(img) {
 		w.drawn = true
 		return true
 	}
-	if !w.keep {
+	if !w.keep && !w.drawn {
 		w.Writer.SetCell(w.at, w.fallback)
 	}
 	return false
 }
 
 // drawImage draws img in layer on at's row and above the text elsewhere,
-// reporting whether Writer drew it.
+// or under the text everywhere when img is, reporting whether Writer drew
+// it.
 func (w *cellImageWriter) drawImage(img term.Image) bool {
+	around := term.ImageLayerAboveText
+	if img.Layer == term.ImageLayerBelowText {
+		around = img.Layer
+	}
 	if w.layer == term.ImageLayerAboveText {
-		img.Layer = w.layer
+		img.Layer = around
 		return w.Writer.DrawImage(img)
 	}
 	b := img.Bounds()
 	drawn := false
-	for _, part := range []struct {
+	for i, part := range []struct {
 		rows  image.Rectangle
 		layer term.ImageLayer
 	}{
-		{image.Rect(b.Min.X, b.Min.Y, b.Max.X, w.at.Y), term.ImageLayerAboveText},
+		{image.Rect(b.Min.X, b.Min.Y, b.Max.X, w.at.Y), around},
 		{image.Rect(b.Min.X, w.at.Y, b.Max.X, w.at.Y+1), w.layer},
-		{image.Rect(b.Min.X, w.at.Y+1, b.Max.X, b.Max.Y), term.ImageLayerAboveText},
+		{image.Rect(b.Min.X, w.at.Y+1, b.Max.X, b.Max.Y), around},
 	} {
 		p, ok := img.Clipped(part.rows)
 		if !ok {
 			continue
 		}
 		p.Layer = part.layer
-		if w.deferred != nil && part.layer != term.ImageLayerAboveText {
+		if w.deferred != nil && i == 1 {
 			*w.deferred = append(*w.deferred, deferredImage{img: p, at: w.at, fallback: w.fallback})
 			drawn = true
 			continue

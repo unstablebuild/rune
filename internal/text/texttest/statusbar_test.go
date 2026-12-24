@@ -633,7 +633,7 @@ func TestStatusBarRestyle(t *testing.T) {
 			name:    "draws the fields of the new layout",
 			initial: `{{ .Status }}`,
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
-				styles.Restyle(restyleStyle(t, `<{{ .Filepath }}>{{ .Status }}`), nil)
+				styles.Restyle(restyleStyle(t, `<{{ .Filepath }}>{{ .Status }}`))
 				assert.Contains(t, f.row(), "<relpath.go")
 				assert.Contains(t, f.row(), "NORMAL")
 			},
@@ -642,7 +642,7 @@ func TestStatusBarRestyle(t *testing.T) {
 			name:    "keeps the status message",
 			initial: `{{ .Status }}`,
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
-				styles.Restyle(restyleStyle(t, `[{{ .Status }}]`), nil)
+				styles.Restyle(restyleStyle(t, `[{{ .Status }}]`))
 				assert.Equal(t, "[NORMAL]", strings.TrimSpace(f.row()))
 			},
 		},
@@ -652,7 +652,7 @@ func TestStatusBarRestyle(t *testing.T) {
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
 				style := restyleStyle(t, `{{ .Status }}`)
 				style.BackgroundColor = term.ColorBlue
-				styles.Restyle(style, nil)
+				styles.Restyle(style)
 				cells := f.cells()
 				for i := range len("NORMAL") {
 					assert.Equal(t, term.ColorBlue, cells[i].Bg, i)
@@ -666,7 +666,7 @@ func TestStatusBarRestyle(t *testing.T) {
 				f.sendSyntax(t, syntax.State{LangID: "GO", ParserError: "oops"}, "GO")
 				style := restyleStyle(t, `{{ .Language }}`)
 				style.ErrorColor = term.ColorBlue
-				styles.Restyle(style, nil)
+				styles.Restyle(style)
 				cells := f.cells()
 				for i := range len("GO") {
 					assert.Equal(t, term.ColorBlue, cells[i].Fg, i)
@@ -678,7 +678,7 @@ func TestStatusBarRestyle(t *testing.T) {
 			initial: `{{ .Language }}`,
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
 				f.sendSyntax(t, syntax.State{LangID: "GO"}, "GO")
-				styles.Restyle(restyleStyle(t, `[{{ .Language }}]`), nil)
+				styles.Restyle(restyleStyle(t, `[{{ .Language }}]`))
 				assert.Equal(t, "[GO]", strings.TrimSpace(f.row()))
 			},
 		},
@@ -687,7 +687,7 @@ func TestStatusBarRestyle(t *testing.T) {
 			initial: `{{ .GitShortRef }}`,
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
 				f.settle(t, "main")
-				styles.Restyle(restyleStyle(t, `<{{ .GitShortRef }}>`), nil)
+				styles.Restyle(restyleStyle(t, `<{{ .GitShortRef }}>`))
 				assert.Equal(t, "<main>", strings.TrimSpace(f.row()))
 			},
 		},
@@ -696,8 +696,8 @@ func TestStatusBarRestyle(t *testing.T) {
 			initial: `{{ .Status }}`,
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
 				assert.Zero(t, f.streams.Load())
-				styles.Restyle(restyleStyle(t, `{{ .Language }}`), nil)
-				styles.Restyle(restyleStyle(t, `[{{ .Language }}]`), nil)
+				styles.Restyle(restyleStyle(t, `{{ .Language }}`))
+				styles.Restyle(restyleStyle(t, `[{{ .Language }}]`))
 				f.sendSyntax(t, syntax.State{LangID: "GO"}, "[GO]")
 				// The bar opens the stream from a goroutine; a state only
 				// reaches it once the stream is open.
@@ -708,8 +708,8 @@ func TestStatusBarRestyle(t *testing.T) {
 			name:    "keeps streaming the language it streamed",
 			initial: `{{ .Language }}`,
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
-				styles.Restyle(restyleStyle(t, `{{ .Status }}`), nil)
-				styles.Restyle(restyleStyle(t, `[{{ .Language }}]`), nil)
+				styles.Restyle(restyleStyle(t, `{{ .Status }}`))
+				styles.Restyle(restyleStyle(t, `[{{ .Language }}]`))
 				f.sendSyntax(t, syntax.State{LangID: "GO"}, "[GO]")
 				assert.Equal(t, int32(1), f.streams.Load())
 			},
@@ -720,7 +720,7 @@ func TestStatusBarRestyle(t *testing.T) {
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
 				before := f.row()
 				require.NoError(t, f.bar.Close())
-				styles.Restyle(restyleStyle(t, `[{{ .Status }}]`), nil)
+				styles.Restyle(restyleStyle(t, `[{{ .Status }}]`))
 				assert.Equal(t, before, f.row())
 			},
 		},
@@ -728,7 +728,7 @@ func TestStatusBarRestyle(t *testing.T) {
 			name:    "creates bars with the style restyled last",
 			initial: `{{ .Status }}`,
 			run: func(t *testing.T, styles *text.StatusBarStyles, _ *restyleBar) {
-				styles.Restyle(restyleStyle(t, `[{{ .Status }}]`), nil)
+				styles.Restyle(restyleStyle(t, `[{{ .Status }}]`))
 				f := newRestyleBar(t, styles)
 				assert.Equal(t, "[NORMAL]", strings.TrimSpace(f.row()))
 			},
@@ -832,9 +832,9 @@ func TestStatusBarFocusStyle(t *testing.T) {
 			run: func(t *testing.T, styles *text.StatusBarStyles, f *restyleBar) {
 				f.focus(true)
 				assert.Equal(t, "[NORMAL]", strings.TrimSpace(f.row()))
-				styles.Restyle(withFocus(t, `{{ .Status }}`, `<{{ .Status }}>`), nil)
+				styles.Restyle(withFocus(t, `{{ .Status }}`, `<{{ .Status }}>`))
 				assert.Equal(t, "<NORMAL>", strings.TrimSpace(f.row()))
-				styles.Restyle(restyleStyle(t, `({{ .Status }})`), nil)
+				styles.Restyle(restyleStyle(t, `({{ .Status }})`))
 				assert.Equal(t, "(NORMAL)", strings.TrimSpace(f.row()))
 			},
 		},

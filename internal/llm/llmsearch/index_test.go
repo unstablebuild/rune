@@ -464,6 +464,66 @@ func TestIndexWaitAfterClose(t *testing.T) {
 	assert.False(t, ti.event(t, textapi.EventTypeFlush, "geo/distance.py"))
 }
 
+func TestIndexDelay(t *testing.T) {
+	tests := []struct {
+		name  string
+		delay time.Duration
+		// act runs once the index was opened.
+		act        func(t *testing.T, ctx context.Context, ti *testIndex)
+		wantLoaded bool
+	}{
+		{
+			name:  "the index waits its delay before it reads the storage",
+			delay: time.Hour,
+		},
+		{
+			name:       "the index reads the storage and scans once its delay passed",
+			delay:      50 * time.Millisecond,
+			act:        func(t *testing.T, _ context.Context, ti *testIndex) { ti.wait(t) },
+			wantLoaded: true,
+		},
+		{
+			name:  "a search does not wait for the delay",
+			delay: time.Hour,
+			act: func(t *testing.T, ctx context.Context, ti *testIndex) {
+				_, _, err := ti.idx.search(ctx, searchapi.SemanticRequest{Query: "palindrome"})
+				require.NoError(t, err)
+			},
+			wantLoaded: true,
+		},
+		{
+			name:  "a reindex does not wait for the delay",
+			delay: time.Hour,
+			act: func(t *testing.T, _ context.Context, ti *testIndex) {
+				require.NoError(t, ti.idx.Reindex())
+			},
+			wantLoaded: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+			defer cancel()
+			ti := newTestIndex(t, newRegistry(t, true), NewFakeEmbedderFactory())
+			ti.delay = tt.delay
+			ti.start(t, DefaultOptions())
+			if tt.act != nil {
+				tt.act(t, ctx, ti)
+			}
+			if !tt.wantLoaded {
+				assert.Never(t, func() bool { return ti.idx.Status().Loaded }, 100*time.Millisecond,
+					5*time.Millisecond, "the index read the storage before its delay")
+				return
+			}
+			ti.wait(t)
+			st := ti.idx.Status()
+			assert.True(t, st.Loaded)
+			assert.True(t, st.Scanned)
+			assert.Positive(t, st.Files[stateDone])
+		})
+	}
+}
+
 // blockingEmbedder holds every EmbedTexts until its context ends.
 type blockingEmbedder struct {
 	fakeEmbedder

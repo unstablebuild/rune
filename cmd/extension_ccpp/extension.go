@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
@@ -158,18 +159,41 @@ func (e *ccppExtension) extendWorkspaceWith(
 		},
 	}
 	offer := &compdbOffer{
-		baseCtx:    ctx,
-		fs:         fs,
-		cfg:        cfg,
-		notify:     notify,
-		prompter:   prompter,
-		compdb:     compdb,
-		gen:        gen,
-		wsDir:      wsRoot.Dir,
-		considered: map[string]bool{},
+		baseCtx:      ctx,
+		fs:           fs,
+		cfg:          cfg,
+		notify:       notify,
+		prompter:     prompter,
+		compdb:       compdb,
+		gen:          gen,
+		wsDir:        wsRoot.Dir,
+		regenSettle:  regenSettle,
+		considered:   map[string]bool{},
+		staleOffered: map[string]time.Time{},
+		declined:     map[string]bool{},
+		regenerated:  map[string]regeneration{},
+		settled:      map[string]bool{},
 	}
 	if err := editor.SubscribeEvents([]textapi.EventType{textapi.EventTypeOpen}, offer); err != nil {
 		return fmt.Errorf("subscribe ccpp compile_commands.json offer: %w", err)
+	}
+	watch := &diagnosisWatch{
+		baseCtx: ctx,
+		lsp:     lsp,
+		fs:      fs,
+		cfg:     cfg,
+		notify:  notify,
+		compdb:  compdb,
+		state:   state,
+		offer:   offer,
+		wsDir:   wsRoot.Dir,
+		delay:   diagnosisDelay,
+		retries: diagnosisRetries,
+		pending: map[string]*pendingDiagnosis{},
+	}
+	evs := []textapi.EventType{textapi.EventTypeOpen, textapi.EventTypeFlush, textapi.EventTypeEdit}
+	if err := editor.SubscribeEvents(evs, watch); err != nil {
+		return fmt.Errorf("subscribe ccpp stale compile_commands.json watch: %w", err)
 	}
 
 	focus := &focusTracker{wsDir: wsRoot.Dir}
@@ -199,7 +223,7 @@ func (e *ccppExtension) extendWorkspaceWith(
 	// actions and custom requests. Their selection subscription and
 	// lifetime are workspace-scoped, so they register once up front.
 	sel := lspcmd.NewSelectionTracker()
-	evs := []textapi.EventType{textapi.EventTypeSelection, textapi.EventTypeCursor}
+	evs = []textapi.EventType{textapi.EventTypeSelection, textapi.EventTypeCursor}
 	if err := editor.SubscribeEvents(evs, sel); err != nil {
 		return fmt.Errorf("subscribe selection events: %w", err)
 	}

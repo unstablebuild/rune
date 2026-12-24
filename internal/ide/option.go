@@ -34,11 +34,12 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
-	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	yaml "gopkg.in/yaml.v3"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
@@ -115,6 +116,18 @@ func WithConfigChangeHook(
 	}
 }
 
+// WithColorThemePreview installs how the IDE shows the color theme
+// name, one of gui.themes, while the user considers it. preview returns
+// what shows again the one shown before, which may be called any number
+// of times, or reports false, showing nothing, for a color theme it
+// does not have. Both run on the event loop. Without it, a package
+// install that adds color themes does not offer them.
+func WithColorThemePreview(preview func(name string) (restore func(), ok bool)) Option {
+	return func(opts *options) {
+		opts.colorThemePreview = preview
+	}
+}
+
 // WithExtensionsRunner sets the Extensions facility of this IDE.
 // The default is no extension runner.
 func WithExtensionsRunner(p ExtensionsRunner) Option {
@@ -130,6 +143,17 @@ func WithExtensionsRunner(p ExtensionsRunner) Option {
 func WithWatchedFilesChangeHook(hook func(int)) Option {
 	return func(opts *options) {
 		opts.watchedFilesChangeHook = hook
+	}
+}
+
+// WithWindowTitleHook installs a hook invoked with the title for the OS
+// window that shows the IDE, each time the IDE lays its workspaces out: the
+// name of the focused workspace, or "" while none is focused. Most calls
+// repeat the title of the call before. The hook runs with the locker of
+// WithLocker held, on the event loop or off it.
+func WithWindowTitleHook(hook func(title string)) Option {
+	return func(opts *options) {
+		opts.windowTitleHook = hook
 	}
 }
 
@@ -234,9 +258,11 @@ func WithWorkspaceOpenCompleter(scheme string, c command.Completer) Option {
 // the intro that animates it in at startup.
 type Logo struct {
 	Wallpaper browser.Wallpaper
-	// Shader returns the intro, which runs at ShaderFPS for ShaderDuration.
-	// It is nil for a logo without an intro.
-	Shader         func(term.Attributes, component.FrameCharSet) shader.Shader
+	// NewOnBackground draws the logo without its glow when the wallpaper
+	// background color is explicit. Nil keeps Wallpaper.NewComponent.
+	NewOnBackground func() browser.ComponentCloser
+	// A positive ShaderDuration enables the wallpaper's intro. Its playback
+	// settings are available through WallpaperIntroFromContext during a run.
 	ShaderFPS      int
 	ShaderDuration time.Duration
 }
@@ -434,6 +460,18 @@ func WithOpenShader(
 	}
 }
 
+// WithOpenKageShader configures the IDE to play program, a Kage program,
+// in place of the [WithOpenShader] shader where Kage programs run, which
+// still plays elsewhere. It plays at the fps and for the duration that
+// WithOpenShader sets, reading the workspace as imageSrc0 and the screen
+// it takes over as imageSrc1. A shader that animations.open_workspace
+// sets replaces it.
+func WithOpenKageShader(program *gshader.Program) Option {
+	return func(opts *options) {
+		opts.openKageProgram = program
+	}
+}
+
 // WithTabBarOffset configures the IDE to render
 // with a tab bar x offset in cells to accomodate
 // perhaps another UI element.
@@ -566,6 +604,28 @@ func WithoutSessionReopen() Option {
 	}
 }
 
+// WithImageCache makes the IDE take the images of its HUD from images,
+// which NewImageCache makes, so that images it holds already draw from
+// the IDE's first frame. Without it the IDE makes its own.
+func WithImageCache(images *imageuri.Cache) Option {
+	return func(opts *options) {
+		opts.images = images
+	}
+}
+
+// WithStartupCover plays the loading-workspace animation of
+// WithLoadingShader in place of the screen until the images of the HUD
+// load, for 2s at most, unless they load before the first frame or no
+// loading-workspace animation plays, as without WithLoadingShader or with
+// animations.loading_workspace off. It ends with the intro, if it is due,
+// or else reveals the screen with the open-workspace animation, as a
+// workspace that loaded does.
+func WithStartupCover() Option {
+	return func(opts *options) {
+		opts.startupCover = true
+	}
+}
+
 type options struct {
 	publishEvent         EventPublisher
 	extensionRunner      ExtensionsRunner
@@ -598,6 +658,8 @@ type options struct {
 	debugCommands        bool
 	streamingOpen        bool
 	disableSessionReopen bool
+	images               *imageuri.Cache
+	startupCover         bool
 
 	workspaceOpenCompleters map[string]command.Completer
 	// trustedWorkspaceConfigs holds the workspaceConfigFingerprint of
@@ -616,13 +678,18 @@ type options struct {
 	openShaderFn           func(term.Attributes, shader.Snapshot) shader.Shader
 	openShaderFPS          int
 	openShaderDuration     time.Duration
+	openKageProgram        *gshader.Program
 	starlarkTutorials      map[string]string
 	tutorialPlaylist       []TutorialPlaylistItem
 	startingTutorial       string
 
 	configChangeHook func(ConfigChange) (ConfigChangeResult, error)
 
+	colorThemePreview func(name string) (restore func(), ok bool)
+
 	watchedFilesChangeHook func(int)
+
+	windowTitleHook func(string)
 
 	commandDispatchHook func()
 

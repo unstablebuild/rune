@@ -62,6 +62,14 @@ func (s syncComponent) completionOpen() bool {
 	return s.comp.CompletionOpen()
 }
 
+// answeringPrompt reports whether the chat's prompt is being answered
+// in the compose input, where Ctrl-C goes back to its options.
+func (s syncComponent) answeringPrompt() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.comp.PromptInputMode()
+}
+
 // setStatusBarState mutates the chat's status bar state.
 func (s syncComponent) setStatusBarState(fn func(*dialoguetui.StatusBarState)) {
 	if s.session != nil {

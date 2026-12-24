@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image/color"
 	"io/fs"
 	"os"
 	"os/user"
@@ -61,7 +62,6 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/codesearch"
-	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
@@ -224,7 +224,6 @@ func TestIDEInitializationIntegration(t *testing.T) {
 
 	t.Run("intro of the built-in logo is run", func(t *testing.T) {
 		configPath := makeConfigFile(t, logoConfig)
-		initShader := new(mockShader)
 
 		dataDir, err := os.MkdirTemp("", "")
 		require.NoError(t, err)
@@ -237,25 +236,22 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			WithPublishEvent(nopPublishEvent),
 			WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
 			WithLocker(new(sync.Mutex)),
-			withTestLogo(func(_ term.Attributes, _ component.FrameCharSet) shader.Shader {
-				return initShader
-			}))
+			withTestLogo())
 		require.NoError(t, err)
 
 		i.initRunning()
 		i.root.Draw(&term.NoopWriter{})
-		assert.True(t, initShader.called)
+		assert.IsType(t, &wallpaperIntro{}, i.root.shader)
 
 		reloaded, err := i.workspaceHandler.reloadConfig()
 		require.NoError(t, err)
-		assert.NotNil(t, reloaded.intro().shader, "a reload keeps the logo")
+		assert.True(t, reloaded.intro().plays(), "a reload keeps the logo")
 		assert.Empty(t, reloaded.errors)
 		assert.NoError(t, i.closeResources())
 	})
 
 	t.Run("intro is not run over a wallpaper of the user", func(t *testing.T) {
 		configPath := makeConfigFile(t, "workspace:\n  wallpaper_ascii: art\n")
-		initShader := new(mockShader)
 		dataDir := t.TempDir()
 
 		i := new(IDE)
@@ -263,14 +259,13 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			WithPublishEvent(nopPublishEvent),
 			WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
 			WithLocker(new(sync.Mutex)),
-			withTestLogo(func(_ term.Attributes, _ component.FrameCharSet) shader.Shader {
-				return initShader
-			}))
+			withTestLogo())
 		require.NoError(t, err)
 
+		initial := i.root.shader
 		i.initRunning()
 		i.root.Draw(&term.NoopWriter{})
-		assert.False(t, initShader.called)
+		assert.Same(t, initial, i.root.shader)
 
 		err = i.root.HandleCommand(context.Background(), textapi.Command{
 			Name: "shaderrun", Args: []string{introShaderName},
@@ -281,7 +276,6 @@ func TestIDEInitializationIntegration(t *testing.T) {
 
 	t.Run("intro is not run when animations.intro is off, but can be previewed", func(t *testing.T) {
 		configPath := makeConfigFile(t, logoConfig+"animations:\n  intro: false\n")
-		initShader := new(mockShader)
 		dataDir := t.TempDir()
 
 		i := new(IDE)
@@ -289,30 +283,24 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			WithPublishEvent(nopPublishEvent),
 			WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
 			WithLocker(new(sync.Mutex)),
-			withTestLogo(func(_ term.Attributes, _ component.FrameCharSet) shader.Shader {
-				return initShader
-			}))
+			withTestLogo())
 		require.NoError(t, err)
 
+		initial := i.root.shader
 		i.initRunning()
 		i.root.Draw(&term.NoopWriter{})
-		assert.False(t, initShader.called)
+		assert.Same(t, initial, i.root.shader)
 
 		err = i.root.HandleCommand(context.Background(), textapi.Command{
 			Name: "shaderrun", Args: []string{introShaderName},
 		})
 		require.NoError(t, err)
 		i.root.Draw(&term.NoopWriter{})
-		assert.True(t, initShader.called)
+		assert.IsType(t, &wallpaperIntro{}, i.root.shader)
 		assert.NoError(t, i.closeResources())
 	})
 
-	t.Run("init shader factory receives attrs set via SetThemeColors before Ready", func(t *testing.T) {
-		// Documents RUNE-203 contract: callers MUST invoke
-		// SetThemeColors before Ready() so the init-shader
-		// factory observes the configured GUI theme background.
-		// Calling SetThemeColors after Ready() leaves the
-		// shader runner painting with the stale config defAttr.
+	t.Run("the shader runner keeps theme colors set before Ready", func(t *testing.T) {
 		configPath := makeConfigFile(t, logoConfig)
 
 		dataDir, err := os.MkdirTemp("", "")
@@ -321,15 +309,11 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			_ = os.RemoveAll(dataDir)
 		})
 
-		var captured term.Attributes
 		i, err := New("", configPath, dataDir, pkgtrust.NewStore(), newTestStorage(t, dataDir),
 			WithPublishEvent(nopPublishEvent),
 			WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
 			WithLocker(new(sync.Mutex)),
-			withTestLogo(func(attr term.Attributes, _ component.FrameCharSet) shader.Shader {
-				captured = attr
-				return new(mockShader)
-			}))
+			withTestLogo())
 		require.NoError(t, err)
 
 		wantAttr := term.Attributes{
@@ -340,9 +324,7 @@ func TestIDEInitializationIntegration(t *testing.T) {
 
 		_ = i.Ready()
 
-		assert.Equal(t, wantAttr, captured,
-			"init shader factory must observe attrs set via "+
-				"SetThemeColors prior to Ready()")
+		assert.Equal(t, wantAttr, i.root.defAttr)
 		assert.NoError(t, i.closeResources())
 	})
 
@@ -882,7 +864,7 @@ command:
 
 	// Sanity: alias is wired through configuration.
 	wh := i.workspaceHandler
-	aliases := i.ideConfig.commandAliases()
+	aliases := i.ideConfig.commandAliases(wh.commandHistory)
 	wonAlias, ok := aliases["won"]
 	require.True(t, ok, "won alias must be registered from YAML config")
 	require.Len(t, wonAlias.Completers, 2,
@@ -2510,13 +2492,13 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			require.NotNil(t, wh)
 			_, homeIndexed := router.SearchService().Index(home)
 			assert.False(t, homeIndexed, "the home workspace is never indexed")
+			assert.False(t, wh.regexIndex.Status().Ready, "the regex index waits before it reads the index")
+			if idx, ok := wh.searchIndexCloser.(*llmsearch.Index); ok {
+				assert.False(t, idx.Status().Loaded, "the semantic index waits before it reads its storage")
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			require.NoError(t, wh.regexIndex.Wait(ctx))
-			assert.Equal(t, tt.regexIndexed, wh.regexIndex.Status().Ready)
-			_, err = os.Stat(codesearch.IndexFile(filepath.Join(dataDir, "codesearch"), wh.uri))
-			assert.Equal(t, tt.regexIndexed, err == nil, "the regex index persists only when regexp indexing is enabled")
 			regexIt, err := wh.regexIndex.RegexpSearch(ctx, searchapi.RegexpRequest{Pattern: `func Invoice\w+`})
 			require.NoError(t, err)
 			lines, err := sdkiterator.ToSlice(ctx, regexIt)
@@ -2524,6 +2506,10 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			assert.Equal(t, []searchapi.RegexpResult{{
 				Path: "invoice.go", Line: 4, Text: "func InvoiceTotal() {}", Spans: [][2]int{{0, 17}},
 			}}, lines, "searchregex works with or without an index")
+			require.NoError(t, wh.regexIndex.Wait(ctx), "a search has the regex index read without waiting")
+			assert.Equal(t, tt.regexIndexed, wh.regexIndex.Status().Ready)
+			_, err = os.Stat(codesearch.IndexFile(filepath.Join(dataDir, "codesearch"), wh.uri))
+			assert.Equal(t, tt.regexIndexed, err == nil, "the regex index persists only when regexp indexing is enabled")
 
 			idx, ok := wh.searchIndexCloser.(*llmsearch.Index)
 			require.Equal(t, tt.semanticIndexed, ok)
@@ -2532,8 +2518,11 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, idx.Wait(ctx))
-			it, _, err := router.SemanticSearch(ctx, wh.uri, searchapi.SemanticRequest{Query: "invoice sales tax"})
+			query := searchapi.SemanticRequest{Query: "invoice sales tax"}
+			_, _, err = router.SemanticSearch(ctx, wh.uri, query)
+			require.NoError(t, err)
+			require.NoError(t, idx.Wait(ctx), "a search has the semantic index read without waiting")
+			it, _, err := router.SemanticSearch(ctx, wh.uri, query)
 			require.NoError(t, err)
 			hits, err := sdkiterator.ToSlice(ctx, it)
 			require.NoError(t, err)
@@ -2596,6 +2585,10 @@ func TestWorkspaceSymbolIndexing(t *testing.T) {
 			require.NotNil(t, wh)
 			idx := wh.symbolIndex
 			require.NotNil(t, idx)
+			if tt.indexed {
+				assert.Never(t, func() bool { return idx.Status().Scanned }, time.Second, 10*time.Millisecond,
+					"the index waits before it scans the workspace")
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
@@ -3020,12 +3013,9 @@ func makeTestFiles(t *testing.T) (*os.File, *os.File) {
 // logoConfig names no wallpaper, so windows show the built-in logo.
 const logoConfig = "workspace:\n  wallpaper_ascii: \"\"\n"
 
-// withTestLogo sets the built-in logo, which intro animates in for a
-// second.
-func withTestLogo(intro func(term.Attributes, component.FrameCharSet) shader.Shader) Option {
+func withTestLogo() Option {
 	return WithLogo(Logo{
 		Wallpaper:      browser.NopWallpaper(),
-		Shader:         intro,
 		ShaderFPS:      30,
 		ShaderDuration: time.Second,
 	})
@@ -3288,9 +3278,7 @@ func TestIDEStartingTutorialDispatchesOnReady(t *testing.T) {
 				WithLocker(mu),
 				WithScheduleNextTick(scheduleNextTick),
 				WithStarlarkTutorial("basics", minimalStarTutorial),
-				withTestLogo(func(_ term.Attributes, _ component.FrameCharSet) shader.Shader {
-					return new(mockShader)
-				}),
+				withTestLogo(),
 			}
 			if tc.starting != "" {
 				opts = append(opts, WithStartingTutorial(tc.starting))
@@ -3403,6 +3391,36 @@ func TestIDEOnboardingActiveGate(t *testing.T) {
 				"gate must survive the gap between playlist tutorials")
 		})
 	}
+}
+
+func TestIDEDrawsItsHUDImagesOnTheFirstFrame(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	frame := filepath.Join(dir, "frame.png")
+	gray := color.Gray{Y: 128}
+	writeHUDTestPNG(t, frame, gray)
+	configPath := makeConfigFile(t, "browser:\n  window_manager:\n    frame_charset:\n"+
+		"      graphics:\n        topleft: file://"+frame+"\n")
+	dataDir := t.TempDir()
+	mu := new(sync.Mutex)
+	i, err := New("", configPath, dataDir, pkgtrust.NewStore(), newTestStorage(t, dataDir),
+		WithPublishEvent(nopPublishEvent),
+		WithExtensionsRunner(FuncExtensionsRunner(testRunnerFn)),
+		WithLocker(mu))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = i.Close() })
+	select {
+	case <-i.startupImages:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the startup images did not settle")
+	}
+	root := i.Ready()
+	mu.Lock()
+	defer mu.Unlock()
+	root.Resize(80, 24)
+	w := &imageRecorder{Writer: term.NewStringWriter(80, 24)}
+	root.Draw(w)
+	assert.True(t, w.drew(gray), "the home screen draws its frame image on the first frame")
 }
 
 func TestIDESetRightInsetReachesTheHomeWorkspace(t *testing.T) {
@@ -3994,6 +4012,16 @@ func TestIDEOpenDoesNotReadProtectedDirs(t *testing.T) {
 	}
 	i.workspaceHandler.mu.Unlock()
 	require.NotNil(t, cwd, "cwd workspace must be installed")
+
+	// Only an OS that guards a directory makes Rune keep out of it;
+	// elsewhere the walks workspace open starts read it like any other.
+	protected := vctrl.ProtectedDirMatcher(cwd)
+	for _, root := range forbidden {
+		if !protected.MatchRelPath(root, true) {
+			require.NoError(t, i.closeResources())
+			t.Skipf("%s is not protected on this platform", root)
+		}
+	}
 
 	// LoadGitignore is the workspace-open tree walk run by the FS
 	// monitor and task manager; drive it directly so the assertion is

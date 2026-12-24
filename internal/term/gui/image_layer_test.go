@@ -22,6 +22,7 @@ import (
 	"image/color"
 	"image/draw"
 	"testing"
+	"time"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/benchdraw"
@@ -253,7 +254,7 @@ func TestImageLayerDrawsDeviceRenderingsFromTheGPU(t *testing.T) {
 	d.Begin(pixelSize(m), shaderdevice.Theme{})
 	f, err := d.Render(term.NewImageID(), image.Pt(3, 2), nil, gshader.Solid(term.ColorRed))
 	require.NoError(t, err)
-	d.End()
+	d.End(time.Now())
 
 	var l imageLayer
 	defer l.deallocate()

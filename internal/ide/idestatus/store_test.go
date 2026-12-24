@@ -34,6 +34,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/ide/idehistory"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/programstatus"
@@ -351,7 +352,7 @@ func TestStatusStoreSetStyle(t *testing.T) {
 	assert.Equal(t, '#', marker(), "an open inbox draws the style set since")
 	assert.Nil(t, store.images, "without graphics, the inbox draws no images")
 
-	store.graphics = tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+	store.graphics = tcomponent.NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), term.NopInterrupter())
 	t.Cleanup(func() { assert.NoError(t, store.graphics.Close()) })
 	store.SetStyle(style)
 	require.NotNil(t, store.images)

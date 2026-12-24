@@ -42,6 +42,7 @@ import (
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/gui/appicon"
 	"unstable.build/rune/internal/term/gui/drawrect"
 	"unstable.build/rune/internal/term/gui/font"
@@ -115,6 +116,13 @@ type GUI struct {
 	// outlive the renderer, which a resize replaces.
 	shaders     *shaderdevice.Device
 	shaderTheme shaderdevice.Theme
+	// shaderClock tells which frames are due of the animations shaders
+	// plays, shaderDue is when the next of them is, zero when it is not
+	// known, and shaderTimer wakes the loop for it, setting shaderWoken.
+	shaderClock func() time.Time
+	shaderDue   time.Time
+	shaderTimer *time.Timer
+	shaderWoken atomic.Bool
 
 	originalColorValues map[tcell.Color]int32
 	originalValuesColor map[int32]tcell.Color
@@ -138,7 +146,10 @@ type GUI struct {
 	lastPositionX int
 	lastPositionY int
 	iteration     int64
-	deviceScale   float64
+	// draws counts the draws of the handler, for what it draws to tell
+	// whether it took part in the one before.
+	draws       uint64
+	deviceScale float64
 	// cellPixelSize is the cell pitch in device pixels, packed as
 	// width<<32|height and published on every resize for readers off
 	// the event loop.
@@ -156,6 +167,9 @@ type GUI struct {
 	prevTickKey bool
 
 	interruptPending atomic.Bool
+	// animationPending coalesces the interrupts of animation frames, which
+	// the next draw shows, whatever it is drawn for.
+	animationPending atomic.Bool
 	started          atomic.Bool
 	// publish is publishClosed plus the count of in-flight enqueues.
 	publish  atomic.Uint64
@@ -175,6 +189,13 @@ type GUI struct {
 	// application icon, or the default icon when there are none. It
 	// must run on the main thread.
 	setAppIcon func(images []image.Image)
+
+	// windowTitle is the title Run or SetWindowTitle set last, which
+	// Update has yet to show while windowTitlePending.
+	windowTitle        string
+	windowTitlePending bool
+	// setWindowTitle titles the window. It must run on the main thread.
+	setWindowTitle func(title string)
 }
 
 // appIconSizes are the sides of the pictures of an AppIcon, from the
@@ -312,8 +333,10 @@ func newGUI(handler tui.Handler, offscreen *offscreenSize, options []Option) (*G
 		defaultWidth:     defaultWidth,
 		defaultHeight:    defaultHeight,
 		setAppIcon:       showAppIcon,
+		setWindowTitle:   ebiten.SetWindowTitle,
 	}
 	ret.shaders = shaderdevice.New(ret.renderCells)
+	ret.shaderClock = time.Now
 	ret.input = newInput(ret.fontManager)
 	ret.mouse = newMouse(ret.fontManager)
 	ret.drag = newDragPoller(ret.mouse)
@@ -358,10 +381,14 @@ func newGUI(handler tui.Handler, offscreen *offscreenSize, options []Option) (*G
 }
 
 // Run starts the main loop and runs the graphical TUI with the specified
-// options. It closes g once the loop returns. A panic on the loop
-// propagates with g left open, as Close would run the ticks still queued
-// over state the panic interrupted.
+// options, in a window titled title until SetWindowTitle changes it. It
+// closes g once the loop returns. A panic on the loop propagates with g
+// left open, as Close would run the ticks still queued over state the
+// panic interrupted.
 func (g *GUI) Run(title string) error {
+	// Before the loop, so the window is titled when it first shows.
+	g.windowTitle = title
+	g.setWindowTitle(title)
 	ebiten.SetScreenClearedEveryFrame(false)
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetRunnableOnUnfocused(true)
@@ -410,6 +437,9 @@ func (g *GUI) Close() error {
 		g.runAcceptedUserFuncs()
 		g.cancelCtx()
 		g.cursorEffect.close()
+		if g.shaderTimer != nil {
+			g.shaderTimer.Stop()
+		}
 		g.shaders.Close()
 		if g.renderer != nil {
 			g.renderer.deallocate()
@@ -559,10 +589,32 @@ func (g *GUI) AppIcon() *AppIcon {
 	return g.appIcon
 }
 
+// SetWindowTitle titles the window title from the next Update on: the name
+// that the taskbar, the window switcher and Mission Control show for it.
+// It must run on the GUI event loop.
+func (g *GUI) SetWindowTitle(title string) {
+	if title == g.windowTitle {
+		return
+	}
+	g.windowTitle = title
+	g.windowTitlePending = true
+}
+
+// WindowTitle returns the title Run or SetWindowTitle set last. It must
+// run on the GUI event loop.
+func (g *GUI) WindowTitle() string {
+	return g.windowTitle
+}
+
 // PublishEvent returns true only if ev's UserFunc will run exactly once.
 func (g *GUI) PublishEvent(ev term.Event) bool {
 	if ev.Type == term.EventInterrupt && ev.Raw == nil && ev.UserFunc == nil {
 		g.interruptPending.Store(true)
+		g.scheduleFrame()
+		return true
+	}
+	if animframe.IsEvent(ev) {
+		g.animationPending.Store(true)
 		g.scheduleFrame()
 		return true
 	}
@@ -630,6 +682,15 @@ func (g *GUI) Update() error {
 	g.pendingEvents = append(g.pendingEvents, g.mouse.processMouse()...)
 	g.pendingEvents = g.input.processEvents(g.pendingEvents)
 	g.pendingEvents = append(g.pendingEvents, g.processWindowClosed()...)
+	// A shader runs under the UI lock, as in the Draw that placed it. The
+	// loop also wakes between the frames of one that plays, and those
+	// ticks leave the lock to whoever waits for it.
+	if woken := g.shaderWoken.Swap(false); g.shaders.Playing() &&
+		(woken || !g.shaderClock().Before(g.shaderDue)) {
+		g.mu.Lock()
+		g.playShaders()
+		g.mu.Unlock()
+	}
 	needsDraw := g.needsDraw
 
 	// Underlines must appear and disappear on the modifier alone, with no
@@ -645,6 +706,7 @@ func (g *GUI) Update() error {
 	g.pointer.sync()
 
 	interruptPending := g.interruptPending.Swap(false)
+	animationFrame := g.animationPending.Swap(false)
 	for len(g.updateChan) > 0 {
 		g.pendingEvents = append(g.pendingEvents, <-g.updateChan)
 	}
@@ -660,7 +722,8 @@ func (g *GUI) Update() error {
 	// with the extension RPC goroutines that need it, and the loop holds
 	// it for the whole tick. An empty queue means no interrupt was
 	// pending either, so no draw and no echo wait can be owed.
-	if len(g.pendingEvents) == 0 && !needsDraw && g.drag.idle() && !g.appIconPending {
+	if len(g.pendingEvents) == 0 && !needsDraw && !animationFrame && g.drag.idle() &&
+		!g.appIconPending && !g.windowTitlePending {
 		g.prevTickKey = false
 		g.iteration++
 		return nil
@@ -703,7 +766,7 @@ func (g *GUI) Update() error {
 					payloadCtx = term.ContextWithPayload(g.ctx, ev.Raw)
 				}
 			}
-			needsDraw = false
+			needsDraw, animationFrame = false, false
 			g.drawHandler(payloadCtx)
 		case term.EventError, term.EventResize:
 			/* not dispatched by GUI */
@@ -742,7 +805,7 @@ func (g *GUI) Update() error {
 	// under key repeat).
 	if keyEvents == 1 && !sawInterrupt && g.echoLikely && len(g.updateChan) == 0 {
 		if g.awaitEchoInterrupt() && g.interruptPending.Swap(false) {
-			needsDraw = false
+			needsDraw, animationFrame = false, false
 			g.drawHandler(context.Background())
 		} else {
 			g.echoLikely = false
@@ -750,6 +813,8 @@ func (g *GUI) Update() error {
 	}
 	if needsDraw {
 		g.drawHandler(ctx)
+	} else if animationFrame {
+		g.drawHandler(animframe.NewContext(g.ctx))
 	}
 	// After the events, so an icon a UserFunc set shows in its own frame.
 	if g.appIconPending {
@@ -759,6 +824,10 @@ func (g *GUI) Update() error {
 			images = g.appIcon.images
 		}
 		g.setAppIcon(images)
+	}
+	if g.windowTitlePending {
+		g.windowTitlePending = false
+		g.setWindowTitle(g.windowTitle)
 	}
 
 	// Zero the slots before truncating: term.Event contains heap pointers
@@ -1006,6 +1075,8 @@ func (g *GUI) LastPosition() (x, y int) {
 }
 
 func (g *GUI) drawHandler(ctx context.Context) {
+	g.draws++
+	ctx = animframe.ContextWithDraw(ctx, g.draws)
 	// Every draw redraws the whole handler, so whatever the device
 	// rendered for an earlier draw and not for this one is no longer
 	// placed, and End can free it.
@@ -1013,12 +1084,46 @@ func (g *GUI) drawHandler(ctx context.Context) {
 	g.writer.SetContext(gshader.ContextWithDevice(frameContext(ctx, g.fontManager), g.shaders))
 	_ = g.writer.Clear(g.defaultAttr)
 	g.handler.Draw(g.writer)
-	g.shaders.End()
+	g.shaders.End(g.shaderClock())
 	g.cursor.pos, g.cursor.style, g.cursor.show = g.handler.Cursor()
 	g.hasContent = true
 	g.needsDraw = false
 	g.needsRender = true
 	g.links.invalidate()
+	g.playShaders()
+}
+
+// playShaders renders the frames now due of the animations the last draw
+// left the device playing, such as a wallpaper's, and wakes the loop when
+// the next is due. The window is rendered again with them, but nothing is
+// drawn: a frame costs no draw of the windows around it. A draw follows
+// only an animation that stopped, for its component to see that it did.
+func (g *GUI) playShaders() {
+	now := g.shaderClock()
+	changed, stopped, next := g.shaders.Advance(now)
+	g.needsRender = g.needsRender || changed
+	if stopped {
+		g.needsDraw = true
+		g.scheduleFrame()
+	}
+	g.shaderDue = next
+	if next.IsZero() {
+		return
+	}
+	wait := max(time.Millisecond, next.Sub(now))
+	if g.shaderTimer == nil {
+		g.shaderTimer = time.AfterFunc(wait, func() { debug.CapturePanicReport(g.wakeForShaders) })
+		return
+	}
+	g.shaderTimer.Reset(wait)
+}
+
+// wakeForShaders wakes the loop to play the shaders, whatever shaderClock
+// makes of the time by then: a clock that went back must not leave an
+// animation waiting for a wake that already came.
+func (g *GUI) wakeForShaders() {
+	g.shaderWoken.Store(true)
+	g.scheduleFrame()
 }
 
 func (g *GUI) resize(width, height int, deviceScale float64) {
@@ -1122,19 +1227,6 @@ func (g *GUI) SetCursorEffect(src []byte, duration time.Duration) error {
 func (g *GUI) CellPixelSize() (width, height int) {
 	packed := g.cellPixelSize.Load()
 	return int(packed >> 32), int(packed & 0xffffffff)
-}
-
-// CellRect returns the origin and size, in points relative to the
-// window's content area, of the cell grid region starting at cell
-// (x, y) and spanning width by height cells. Native overlays use it to
-// align themselves with the grid.
-func (g *GUI) CellRect(x, y, width, height int) (px, py, pw, ph float64) {
-	scale := g.deviceScale
-	if scale <= 0 {
-		scale = 1
-	}
-	return g.fontManager.PixelX(x) / scale, g.fontManager.PixelY(y) / scale,
-		g.fontManager.PixelX(width) / scale, g.fontManager.PixelY(height) / scale
 }
 
 func (g *GUI) log(level log.Level, msg string, args ...any) {

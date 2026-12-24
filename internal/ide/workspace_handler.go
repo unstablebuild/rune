@@ -20,9 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"os"
@@ -43,6 +43,7 @@ import (
 	"github.com/unstablebuild/blue/release"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/pkgapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
@@ -63,7 +64,6 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/component/notifications"
-	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
@@ -80,6 +80,7 @@ import (
 	"unstable.build/rune/internal/ide/console/pkgconsole"
 	"unstable.build/rune/internal/ide/console/searchconsole"
 	"unstable.build/rune/internal/ide/defsearch"
+	"unstable.build/rune/internal/ide/fuzzysearch"
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/ideacp"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
@@ -97,6 +98,7 @@ import (
 	"unstable.build/rune/internal/ide/idescavenger"
 	"unstable.build/rune/internal/ide/idestatus"
 	"unstable.build/rune/internal/ide/idetask"
+	"unstable.build/rune/internal/ide/keymeta"
 	"unstable.build/rune/internal/ide/regexsearch"
 	"unstable.build/rune/internal/ide/semanticsearch"
 	"unstable.build/rune/internal/ide/syntax/multitree"
@@ -109,6 +111,7 @@ import (
 	"unstable.build/rune/internal/llm/llmrouter"
 	"unstable.build/rune/internal/llm/llmsearch"
 	"unstable.build/rune/internal/localstorage"
+	"unstable.build/rune/internal/localstorage/writeasync"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
 	"unstable.build/rune/internal/text"
@@ -154,13 +157,18 @@ type workspaceManagerHandler struct {
 	// localExecutor runs the llama-servers of local models on this
 	// machine. The IDE owns it, as the servers outlive every workspace:
 	// a workspace's executor is closed with the workspace.
-	localExecutor           *extensionsExecutor
-	exitPromptOpen          bool
-	scheduleNextTick        func(func()) bool
-	confirmedForceExit      bool
-	notifications           *notisManager
-	storage                 storageapi.Service
-	ideStorage              storageapi.Service
+	localExecutor      *extensionsExecutor
+	exitPromptOpen     bool
+	scheduleNextTick   func(func()) bool
+	confirmedForceExit bool
+	notifications      *notisManager
+	storage            storageapi.Service
+	ideStorage         storageapi.Service
+	// asyncStorage is ideStorage writing behind the caller, for what the
+	// event loop stores and only reads back through it.
+	asyncStorage storageapi.Service
+	// indexesOpened is set once a workspace opened its indexes.
+	indexesOpened           atomic.Bool
 	workspace               workspace.WorkspaceManager
 	clip                    clipboard.Register
 	macro                   *idemacro.Recorder
@@ -199,10 +207,15 @@ type workspaceManagerHandler struct {
 	lastSession             idehistory.Session
 	reopenPending           bool
 	sessionReopenDisabled   bool
+	// extensionStartDelay is how long an installed workspace waits before
+	// it starts its extensions; nil starts them at once.
+	extensionStartDelay     func() time.Duration
 	configChangeHook        func(ConfigChange) (ConfigChangeResult, error)
+	colorThemePreview       func(name string) (restore func(), ok bool)
 	configChange            configChangeState
 	configWatcher           *configWatcher
 	watchedFilesChangeHook  func(int)
+	windowTitleHook         func(string)
 	tutorialsInstalled      func(names []string) ([]string, error)
 	onboardingActive        func() bool
 	commandObserver         *commandObserverRegistry
@@ -223,10 +236,12 @@ type workspaceManagerHandler struct {
 	barFocusIconAttr    term.Attributes
 	barNonFocusIconAttr term.Attributes
 	barHighlightAttr    term.Attributes
-	// graphics holds the images of the bar, which loadHUD refreshes the
-	// cache of through graphicsStorage. Nil until the bar is styled.
-	graphics        *tcomponent.FrameGraphics
-	graphicsStorage storageapi.Service
+	// graphics holds the images of the bar, which it takes from images.
+	// Nil until the bar is styled.
+	graphics *tcomponent.FrameGraphics
+	// images holds the images of the HUD, which loadHUD reads again and
+	// applyHUD installs.
+	images *imageuri.Cache
 	// hud is the latest HUD applyHUD installed, nil before the first.
 	// hudLoads counts the HUD loads started, which builds compare with
 	// hud.load to tell whether they read the config before it.
@@ -263,6 +278,9 @@ type workspaceManagerHandler struct {
 	extReadyWait   time.Duration
 	extCommandWait time.Duration
 	extHandleWait  time.Duration
+	// workspaceImagesTimeout bounds how long a workspace build waits for
+	// the HUD images of its config, counted from the start of the build.
+	workspaceImagesTimeout time.Duration
 }
 
 type openFileTarget struct {
@@ -284,6 +302,7 @@ type pendingWorkspace struct {
 	canceled          atomic.Bool
 	buildPhase        atomic.Uint32
 	onReady           []readyJob
+	background        bool
 	cwd               workspace.Workspace
 	teardownBegin     sync.Once
 	teardownStart     sync.Once
@@ -311,6 +330,14 @@ func (p *pendingWorkspace) failReady(err error) {
 		}
 	}
 	p.onReady = nil
+}
+
+// takesFocus reports whether p takes focus when it opens: unless it was
+// put in the background, it opens into the slot in sight, or a command
+// workspaceready queued on it expects it in focus.
+func (p *pendingWorkspace) takesFocus(focus int) bool {
+	return !p.background || p.slot == focus ||
+		slices.ContainsFunc(p.onReady, func(job readyJob) bool { return len(job.cmd) > 0 })
 }
 
 // resultWaitKey marks a dispatch whose caller waits for the result of
@@ -747,12 +774,17 @@ func (h *workspaceManagerHandler) init(
 	}
 	h.storage = storage
 	h.ideStorage = storageapi.WithPartition(h.storage, "ide")
+	h.asyncStorage = writeasync.New(storageapi.WithPartition(h.storage, "ide"))
 	h.workspaceTrust = newWorkspaceTrust(
 		storageapi.WithPartition(h.ideStorage, workspaceTrustPartition),
 		h.trustedWorkspaceConfigs, h.promptWorkspaceTrust)
 	h.commandHistory = search.NewHistory(
-		h.ideStorage, commandHistoryDocumentID, cfg.commandMaxHistory())
+		h.asyncStorage, commandHistoryDocumentID, cfg.commandMaxHistory())
 	cfg.storage = h.ideStorage
+	if cfg.images == nil {
+		cfg.images = NewImageCache(storage)
+	}
+	h.images = cfg.images
 	h.events = newEventRouter(publishEvent)
 	h.frameCharSet = cfg.windowFrameCharset()
 	notiConfig.Interrupter = h.events.globalInterrupter()
@@ -798,6 +830,7 @@ func (h *workspaceManagerHandler) init(
 	h.extReadyWait = extensionReadyWait
 	h.extCommandWait = extensionCommandWait
 	h.extHandleWait = extensionHandleWait
+	h.workspaceImagesTimeout = workspaceImagesTimeout
 	h.status = idestatus.New(statusWorkspaces{h}, tabStatusConfigFor(cfg),
 		cfg.statusNotifyConfig(), cfg.sounds, cfg.statusInboxStyle(), h.frameGraphics(),
 		h.scheduleNextTick, h.events.globalInterrupter())
@@ -814,9 +847,9 @@ func (h *workspaceManagerHandler) init(
 	h.homeURI = homeDirUri
 	h.homeWorkspace = homeWorkspace
 	h.configWatcher = newConfigWatcher(homeWorkspace, func() {
-		h.configChanged("file saved")
+		h.configChanged(configChangeRequest{source: "file saved"})
 	})
-	h.configWatcher.set(cfg.includedFiles)
+	h.configWatcher.set(cfg.watchedFiles())
 	h.setReleaseManager(releaseManager)
 	// Construct the llama-server pools, search service and router here,
 	// after setReleaseManager has installed h.pkgmanager and
@@ -870,7 +903,7 @@ func (h *workspaceManagerHandler) init(
 			return h.newEditor(reloader, homeDirUri, h.homeWorkspace,
 				tm, terminal, cfg, vctrl.NopService(), homeStatusBars)
 		},
-		homeWorkspace, h.ideStorage, h.notifications, h.homeURI,
+		homeWorkspace, h.asyncStorage, h.notifications, h.homeURI,
 		cfg.terminalConfig(), cfg.pluginBarConfig(),
 		h.events.newPublisher(h.homeURI), 0 /* vte capacity */, h.clip, h.macro,
 		h.dispatchOnPreview, tm, homeParser,
@@ -943,7 +976,7 @@ func (h *workspaceManagerHandler) init(
 	h.union.Frame = cfg.frame()
 	h.styleWorkspaceUnion(cfg.windowFrameAttr(), cfg.frameUnionCharset())
 	h.workspaceBarKind = cfg.workspaceBarKind()
-	h.state = idehistory.New(h.ideStorage)
+	h.state = idehistory.New(h.asyncStorage)
 	h.initScavenger(ctx)
 
 	// Read the previous session before any workspace install can
@@ -1041,7 +1074,8 @@ func (h *workspaceManagerHandler) initScavenger(ctx context.Context) {
 	cleaner.AddWorkspaceHook(symboldb.CleanupWorkspaceHook(h.ideStorage))
 	cleaner.AddWorkspaceHook(llmsearch.CleanupWorkspaceHook(h.ideStorage))
 	cleaner.AddWorkspaceHook(codesearch.CleanupWorkspaceHook(h.codesearchDir()))
-	cleaner.AddWorkspaceHook(h.state.ClearWorkspaceState)
+	// A cleanup that fails is tried again, so it must not write behind.
+	cleaner.AddWorkspaceHook(idehistory.New(h.ideStorage).ClearWorkspaceState)
 	h.scavenger = cleaner
 	cleaner.Start(ctx)
 }
@@ -1322,7 +1356,45 @@ func (h *workspaceManagerHandler) makeWorkspaceTabName(
 	if w == nil {
 		return strconv.Itoa(i + 1)
 	}
+	return h.workspaceTabPath(w.uri)
+}
+
+// windowTitle names the focused workspace for the OS window that shows it:
+// the name workspacerename gave it, or else the last element of its path,
+// as the taskbars and window switchers that show the title cut it short.
+// A root has no last element and is named in full. The title is empty
+// while no workspace is focused.
+func (h *workspaceManagerHandler) windowTitle() string {
+	w := h.workspaces[h.focus]
+	if w == nil {
+		return ""
+	}
+	if w.tabname != "" {
+		return w.tabname
+	}
+	if name := path.Base(w.uri.Path()); name != "/" && name != "." {
+		return name
+	}
 	return h.workspaceDisplayPath(w.uri)
+}
+
+// workspaceTabPath renders uri for the workspace bar. A remote workspace
+// keeps its scheme, host and folder, but drops the user and elides the
+// directories above the folder when there are two or more, as remote paths
+// seldom fit the bar: ssh://me@box/home/me/src/api reads ssh://box/.../api.
+func (h *workspaceManagerHandler) workspaceTabPath(
+	uri workspaceapi.URI,
+) string {
+	switch uri.Scheme() {
+	case workspace.SSHScheme, workspace.RuneScheme, workspace.TailscaleScheme:
+	default:
+		return h.workspaceDisplayPath(uri)
+	}
+	dir, folder := path.Split(path.Clean("/" + uri.Path()))
+	if strings.Count(dir, "/") > 2 {
+		dir = "/.../"
+	}
+	return uri.Scheme() + "://" + uri.Host() + dir + folder
 }
 
 // workspaceDisplayPath renders uri for humans, shortening the user's
@@ -1366,6 +1438,11 @@ func (h *workspaceManagerHandler) Resize(width, height int) {
 	h.bar.SetFocus(barFocusIdx)
 	h.bar.SetHighlight(barFocusIdx)
 	h.decorateWorkspaceBar()
+	// Every change of the focused workspace or of its name lays the bar
+	// out again, so the title is reported here rather than at each of them.
+	if h.windowTitleHook != nil {
+		h.windowTitleHook(h.windowTitle())
+	}
 	h.empty.Resize(width, height)
 	// bar needs to be drawn last so frame union characters
 	// are drawn last
@@ -1519,8 +1596,16 @@ func (h *workspaceManagerHandler) Selection() (string, bool) {
 	return h.focusHandler().Selection()
 }
 
-func (h *workspaceManagerHandler) initExtensions(manager extension.Runner, cfg ideConfig) {
-	var wg sync.WaitGroup
+// initExtensions starts the extensions of cfg on manager and waits for
+// their handshakes, each for extReadyWait at most. It reports whether
+// any of them completed its handshake.
+func (h *workspaceManagerHandler) initExtensions(
+	ctx context.Context, manager extension.Runner, cfg ideConfig,
+) bool {
+	var (
+		wg    sync.WaitGroup
+		ready atomic.Bool
+	)
 	userExtensions := cfg.extensions()
 
 	wg.Add(len(h.builtinExtensions))
@@ -1537,6 +1622,10 @@ func (h *workspaceManagerHandler) initExtensions(manager extension.Runner, cfg i
 			err := manager.Run(id, cmdAndArgs, pconfig)
 			if err != nil {
 				log.Errorf("failed to run built-in extension with id %q: %v", id, err)
+				return
+			}
+			if h.extensionReady(ctx, manager, id) {
+				ready.Store(true)
 			}
 		})
 	}
@@ -1551,16 +1640,83 @@ func (h *workspaceManagerHandler) initExtensions(manager extension.Runner, cfg i
 			defer wg.Done()
 			if err := startUserExtension(manager, id, path, pconfig); err != nil {
 				log.Errorf("failed to run extension with id %q: %v", id, err)
+				return
+			}
+			if h.extensionReady(ctx, manager, id) {
+				ready.Store(true)
 			}
 		})
 	}
 
 	wg.Wait()
+	return ready.Load()
 }
 
+// startWorkspaceExtensions starts the extensions of cfg on the runner of
+// the workspace of ex after extensionStartDelay, unless ctx ends first,
+// and ends the startup of ex once they started. A workspace that has
+// none to start ends it at once, so its commands never wait.
+func (h *workspaceManagerHandler) startWorkspaceExtensions(
+	ctx context.Context, ex *ex, runner extension.Runner, cfg ideConfig,
+) {
+	if !h.runsExtensions(cfg) {
+		ex.extensions.end(false)
+		return
+	}
+	var delay time.Duration
+	if h.extensionStartDelay != nil {
+		delay = h.extensionStartDelay()
+	}
+	go debug.CapturePanicReport(func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			ex.extensions.end(false)
+			return
+		}
+		ex.extensions.end(h.initExtensions(ctx, runner, cfg))
+	})
+}
+
+// runsExtensions reports whether a workspace whose config is cfg starts
+// any extension.
+func (h *workspaceManagerHandler) runsExtensions(cfg ideConfig) bool {
+	if len(h.builtinExtensions) > 0 {
+		return true
+	}
+	for _, p := range cfg.extensions() {
+		if path, _ := extensionRunArgs(p); path != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// extensionReady waits for the extension id on runner to complete its
+// handshake, for extReadyWait at most, and reports whether it did.
+func (h *workspaceManagerHandler) extensionReady(
+	ctx context.Context, runner extension.Runner, id string,
+) bool {
+	ctx, cancel := context.WithTimeout(ctx, h.extReadyWait)
+	defer cancel()
+	return runner.WaitReady(ctx, id) == nil
+}
+
+// retiredExtensions are the extensions whose commands Rune now provides
+// itself. A user may still have their packages installed, so their
+// entries keep a path; started, they would fail to register commands
+// that are already registered.
+var retiredExtensions = map[string]bool{"fuzzy_search": true}
+
 // extensionRunArgs returns an empty path for an entry that only configures
-// an extension, which the package that installs it gives a path.
+// an extension, which the package that installs it gives a path, and for
+// a retired extension.
 func extensionRunArgs(p extensionConfig) (string, config.Config) {
+	if retiredExtensions[p.id] {
+		return "", config.MapConfig(make(map[string]any))
+	}
 	path, _ := p.path()
 	pconfig, ok := p.config()
 	if !ok {
@@ -1581,6 +1737,8 @@ func startUserExtension(
 
 // startInstalledExtensions starts, on every open workspace, the
 // extensions of ids that cfg gives a path, and returns the ids it did.
+// The commands of a workspace wait for them until they complete their
+// handshake, which it does not wait for.
 func (h *workspaceManagerHandler) startInstalledExtensions(cfg ideConfig, ids []string) []string {
 	if len(ids) == 0 {
 		return nil
@@ -1606,34 +1764,59 @@ func (h *workspaceManagerHandler) startInstalledExtensions(cfg ideConfig, ids []
 		return nil
 	}
 
+	type workspaceRun struct {
+		runner  extension.Runner
+		startup *extensionStartup
+	}
 	h.mu.Lock()
 	// The home/empty workspace intentionally runs no extensions (see the
 	// home-runner setup in init), so a package install must not start them
 	// there either.
-	runners := make([]extension.Runner, 0, h.workspaceCount)
+	runs := make([]workspaceRun, 0, h.workspaceCount)
 	for _, hm := range h.workspaces {
 		if hm == nil {
 			continue
 		}
 		if runner, ok := hm.Extensions.Load().(extension.Runner); ok && runner != nil {
-			runners = append(runners, runner)
+			run := workspaceRun{runner: runner}
+			if hm.ex != nil {
+				run.startup = hm.ex.extensions
+			}
+			run.startup.begin()
+			runs = append(runs, run)
 		}
 	}
 	h.mu.Unlock()
 
 	var wg sync.WaitGroup
-	for _, runner := range runners {
+	for _, run := range runs {
+		var (
+			readyWG sync.WaitGroup
+			ready   atomic.Bool
+		)
 		for _, a := range toStart {
-			runner, a := runner, a
 			wg.Add(1)
+			readyWG.Add(1)
 			go debug.CapturePanicReport(func() {
 				defer wg.Done()
-				if err := startUserExtension(runner, a.id, a.path, a.pconfig); err != nil {
+				if err := startUserExtension(run.runner, a.id, a.path, a.pconfig); err != nil {
 					log.Errorf("failed to start installed extension with id %q: %v",
 						a.id, err)
+					readyWG.Done()
+					return
 				}
+				go debug.CapturePanicReport(func() {
+					defer readyWG.Done()
+					if h.extensionReady(context.Background(), run.runner, a.id) {
+						ready.Store(true)
+					}
+				})
 			})
 		}
+		go debug.CapturePanicReport(func() {
+			readyWG.Wait()
+			run.startup.end(ready.Load())
+		})
 	}
 	wg.Wait()
 	started := make([]string, 0, len(toStart))
@@ -1648,11 +1831,35 @@ func (h *workspaceManagerHandler) startInstalledExtensions(cfg ideConfig, ids []
 type configChangeState struct {
 	mu      sync.Mutex
 	running bool
-	// rerun is the source of the call that arrived during a run, "" for
+	// rerun is what the calls that arrived during a run ask for, zero for
 	// none.
-	rerun string
+	rerun configChangeRequest
 	// lastApplied is the config tree the process runs with.
 	lastApplied map[string]any
+	// lastShaders is the source of each shader file lastApplied names, by
+	// path, as readShaderSources reads them.
+	lastShaders map[string][]byte
+}
+
+// configChangeRequest asks configChanged to apply the user config.
+type configChangeRequest struct {
+	// source says what changed the config, for the notice. It is never
+	// empty.
+	source string
+	// force applies the config even when it did not change, which reads
+	// the images it names again, and notifies what that did either way.
+	force bool
+	// pkgs are the packages whose install or removal wrote the config,
+	// sorted.
+	pkgs []string
+}
+
+// merge returns the request that asks for what r and then next do: the
+// source of next, forced when either is, for the packages of both.
+func (r configChangeRequest) merge(next configChangeRequest) configChangeRequest {
+	next.force = next.force || r.force
+	next.pkgs = slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(r.pkgs), next.pkgs...))))
+	return next
 }
 
 // packageInstalled has the symbol index of every open workspace scan
@@ -1670,24 +1877,24 @@ func (h *workspaceManagerHandler) packageInstalled() {
 
 // configChanged reads the user config again and puts what differs from
 // the one in effect into effect, as far as the running process can,
-// then tells the user what did and did not take. source says what
-// changed the config, for the notice. It must not run on the event
-// loop; it may run on any goroutine, and concurrent calls coalesce.
-func (h *workspaceManagerHandler) configChanged(source string) {
+// then tells the user what did and did not take, as req asks. It must
+// not run on the event loop; it may run on any goroutine, and concurrent
+// calls coalesce into one run that asks for what they all do.
+func (h *workspaceManagerHandler) configChanged(req configChangeRequest) {
 	s := &h.configChange
 	s.mu.Lock()
 	if s.running {
-		s.rerun = source
+		s.rerun = s.rerun.merge(req)
 		s.mu.Unlock()
 		return
 	}
 	s.running = true
 	s.mu.Unlock()
 	for {
-		h.runConfigChange(source)
+		h.runConfigChange(req)
 		s.mu.Lock()
-		source, s.rerun = s.rerun, ""
-		if source == "" {
+		req, s.rerun = s.rerun, configChangeRequest{}
+		if req.source == "" {
 			s.running = false
 			s.mu.Unlock()
 			return
@@ -1696,38 +1903,48 @@ func (h *workspaceManagerHandler) configChanged(source string) {
 	}
 }
 
-func (h *workspaceManagerHandler) runConfigChange(source string) {
-	notifications := h.notifications.current()
-	change, result, err := h.applyConfigChange(source)
-	if err != nil {
-		_, _ = notifications.Notify(browserapi.LevelError, "Config changed (%s): %v", source, err)
-	}
-	if change.New != nil {
-		notifyConfigChange(notifications, change, result)
+func (h *workspaceManagerHandler) runConfigChange(req configChangeRequest) {
+	change, result, err := h.applyConfigChange(req)
+	notifyConfigChange(h.notifications.current(), req, change, result, err)
+	if err == nil {
+		// Scheduled after the change hook scheduled installing the HUD,
+		// which gives the GUI the added color themes to preview.
+		offerColorThemes(h, req.pkgs, change)
 	}
 }
 
 // applyConfigChange reads the config again and applies what differs from
-// the one in effect. It returns the change it applied, zero when the
-// config did not change or did not load, and what it made live.
-func (h *workspaceManagerHandler) applyConfigChange(source string) (
+// the one in effect, or all it applies of a change when req is forced.
+// It returns the change it applied, zero when the config did not load or
+// did not change and req is not forced, and what it made live. While it
+// applies a change, a notification shows how far it got.
+func (h *workspaceManagerHandler) applyConfigChange(req configChangeRequest) (
 	ConfigChange, ConfigChangeResult, error,
 ) {
 	cfg, err := h.reloadConfig()
 	if err != nil {
 		// The previous set of files stays watched, so the fix is seen.
-		return ConfigChange{}, ConfigChangeResult{}, fmt.Errorf("load config: %w", err)
+		return ConfigChange{}, ConfigChangeResult{}, err
 	}
 	if h.configWatcher != nil {
-		h.configWatcher.set(cfg.includedFiles)
+		h.configWatcher.set(cfg.watchedFiles())
 	}
+	shaderFiles := cfg.shaderFiles()
+	shaders := readShaderSources(shaderFiles)
 	s := &h.configChange
 	s.mu.Lock()
-	change := ConfigChange{Old: s.lastApplied, New: cfg.cfg, Source: source}
+	change := ConfigChange{Old: s.lastApplied, New: cfg.cfg, Source: req.source,
+		Files: changedShaderKeys(shaderFiles, s.lastShaders, shaders)}
 	s.mu.Unlock()
-	if reflect.DeepEqual(change.Old, change.New) {
+	if !req.force && len(change.Files) == 0 && reflect.DeepEqual(change.Old, change.New) {
 		return ConfigChange{}, ConfigChangeResult{}, nil
 	}
+	// Reading the images the config names again takes a while, with
+	// nothing to show for it until the change is applied. It is closed
+	// after what the hook scheduled, which installs the HUD.
+	progress := newConfigProgress(h.notifications.current(), h.scheduleNextTick)
+	defer progress.done()
+	change.Progress = progress
 
 	var result ConfigChangeResult
 	var errs error
@@ -1763,33 +1980,43 @@ func (h *workspaceManagerHandler) applyConfigChange(source string) (
 
 	s.mu.Lock()
 	s.lastApplied = cfg.cfg
+	s.lastShaders = shaders
 	s.mu.Unlock()
 	return change, result, errs
 }
 
-// notifyConfigChange tells the user which of the paths change touched
-// are in effect and which need a restart.
+// notifyConfigChange tells the user what applying the config as req
+// asks did, as applyConfigChange returned it: err, and which of the paths
+// change touched are in effect and which take workspacereload or a
+// restart. A forced req is notified even when nothing changed.
 func notifyConfigChange(
-	notifications browserapi.Notifications, change ConfigChange,
-	result ConfigChangeResult,
+	notifications browserapi.Notifications, req configChangeRequest,
+	change ConfigChange, result ConfigChangeResult, err error,
 ) {
-	inEffect, pending := change.summarize(result.LivePaths)
+	prefix := fmt.Sprintf("Config changed (%s)", req.source)
+	if req.force {
+		prefix = "Config reloaded"
+	}
+	loaded := change.New != nil
 	switch {
-	case len(inEffect) == 0 && len(pending) == 0:
-		return
-	case len(pending) == 0:
-		_, _ = notifications.Notify(browserapi.LevelSuccess,
-			"Config changed (%s). All changes are in effect now: %s.",
-			change.Source, strings.Join(inEffect, ", "))
-	case len(inEffect) == 0:
-		_, _ = notifications.Notify(browserapi.LevelInfo,
-			"Config changed (%s). None of the changes are in effect yet; "+
-				"restart the program to load: %s.",
-			change.Source, strings.Join(pending, ", "))
+	case err == nil:
+	case loaded:
+		_, _ = notifications.Notify(browserapi.LevelError, "%s: %v", prefix, err)
+	case req.force:
+		_, _ = notifications.Notify(browserapi.LevelError, "Could not reload the config: %v", err)
 	default:
-		_, _ = notifications.Notify(browserapi.LevelInfo,
-			"Config changed (%s). In effect now: %s. Restart the program to load: %s.",
-			change.Source, strings.Join(inEffect, ", "), strings.Join(pending, ", "))
+		_, _ = notifications.Notify(browserapi.LevelError, "%s: load config: %v", prefix, err)
+	}
+	if !loaded {
+		return
+	}
+	level, msg, ok := change.summarize(result.LivePaths).notice(prefix)
+	if !ok && req.force {
+		level, msg, ok = browserapi.LevelSuccess, prefix+". No changes since it was last "+
+			"applied; the images it names were read again.", true
+	}
+	if ok {
+		_, _ = notifications.Notify(level, "%s", msg)
 	}
 }
 
@@ -1856,11 +2083,7 @@ func (h *workspaceManagerHandler) textOpts(
 				"rune-agent": "Drop files here to add to chat",
 			}),
 		text.WithDirtyTabAttr(cfg.dirtyTabAttr()),
-		text.WithActiveTabShader(
-			cfg.animationsActiveTabShader(animActiveContentTab),
-			cfg.animationsActiveTabFPS(animActiveContentTab),
-			cfg.animationsActiveTabLoop(animActiveContentTab),
-			cfg.animationsActiveTabParams(animActiveContentTab)),
+		text.WithActiveTab(tabs.ActiveTab),
 		text.WithOnTabStatus(func(
 			tab workspaceapi.URI, _, status programstatus.Summary,
 		) {
@@ -1878,7 +2101,7 @@ func (h *workspaceManagerHandler) textOpts(
 		text.WithIconSet(cfg.icons()),
 		text.WithTabOverrideIcon(cfg.tabOverrideIcon()),
 		text.WithCommandOverlayConfig(cfg.commandOverlayConfig()),
-		text.WithCommandAliases(cfg.commandAliases()),
+		text.WithCommandAliases(cfg.commandAliases(h.commandHistory)),
 		text.WithPromptConfig(promptConfig),
 		text.WithEventPublisher(h.events.newPublisher(uri)),
 		text.WithTabBarOffset(h.tabBarOffset),
@@ -1939,6 +2162,7 @@ func (h *workspaceManagerHandler) addWorkspace(
 	uri workspaceapi.URI, shouldRestore, promptRecommended bool, slot int,
 ) error {
 	if i, ok := h.findInstalledSlot(uri); ok {
+		h.backgroundPending()
 		h.switchToWorkspace(i)
 		return nil
 	}
@@ -1985,7 +2209,7 @@ func (h *workspaceManagerHandler) addWorkspace(
 		}
 		scheduled := h.scheduleNextTick(func() {
 			if pending.canceled.Load() || h.pending[uri.String()] != pending {
-				h.shaderRunner.stopLoading()
+				h.settleLoading()
 				cancel()
 				h.pendingWG.Done()
 				return
@@ -1997,7 +2221,7 @@ func (h *workspaceManagerHandler) addWorkspace(
 					h.lastReservedPending = nil
 				}
 				pending.failReady(fmt.Errorf("load workspace %s: %w", uri.String(), err))
-				h.shaderRunner.stopLoading()
+				h.settleLoading()
 				cancel()
 				log.Errorf("load workspace %s: %v", uri.String(), err)
 				_, _ = h.notifications.current().Notify(browserapi.LevelError,
@@ -2016,6 +2240,22 @@ func (h *workspaceManagerHandler) addWorkspace(
 	return nil
 }
 
+// backgroundPending keeps the workspaces still loading from taking focus
+// when they open, for the workspace asked for last to have it.
+func (h *workspaceManagerHandler) backgroundPending() {
+	for _, p := range h.pending {
+		p.background = true
+	}
+}
+
+// settleLoading ends the loading transition once no workspace is left
+// loading.
+func (h *workspaceManagerHandler) settleLoading() {
+	if len(h.pending) == 0 {
+		h.shaderRunner.stopLoading()
+	}
+}
+
 // launchBuild runs the async workspace build for an already-reserved
 // pending slot. Callers must have incremented pendingWG; every exit
 // path below (install, abort) decrements it.
@@ -2030,6 +2270,19 @@ func (h *workspaceManagerHandler) launchBuild(
 		if pending.canceled.Load() {
 			h.abortPendingBuild(pending, built, cancel)
 			return
+		}
+		if buildErr == nil {
+			// Terminal snapshots run to megabytes: decoding them on the
+			// event loop stalls the frame that installs the workspace.
+			built.state, built.stateErr = h.state.LoadWorkspaceState(ctx, uri)
+			if built.notice != nil {
+				// Showing the notice reads the workspace and the storage,
+				// either of which may be a network away.
+				built.notice.Preload(ctx)
+			}
+			// The loading animation plays until the workspace can draw
+			// its HUD complete.
+			<-built.imagesLoaded
 		}
 		scheduled := h.scheduleNextTick(func() {
 			defer h.pendingWG.Done()
@@ -2047,7 +2300,7 @@ func (h *workspaceManagerHandler) abortPendingBuild(
 ) {
 	h.mu.Lock()
 	h.beginPendingWorkspaceTeardown(pending)
-	h.shaderRunner.stopLoading()
+	h.settleLoading()
 	h.mu.Unlock()
 	if built != nil {
 		h.discardBuiltWorkspace(built)
@@ -2179,6 +2432,7 @@ func (h *workspaceManagerHandler) reservePendingSlot(
 	if h.workspaces[slot] != nil {
 		return nil, fmt.Errorf("workspace slot %d is occupied", slot)
 	}
+	h.backgroundPending()
 	pending := &pendingWorkspace{
 		uri:       uri,
 		slot:      slot,
@@ -2192,9 +2446,16 @@ func (h *workspaceManagerHandler) reservePendingSlot(
 type builtWorkspace struct {
 	cfg       ideConfig
 	configErr error
+	// state is the session persisted for the workspace, as read once
+	// the build returned.
+	state    idehistory.State
+	stateErr error
 	// hudLoads is the count of HUD loads started when the build read
 	// its config.
-	hudLoads            uint64
+	hudLoads uint64
+	// imagesLoaded is closed once the HUD images of cfg have settled, or
+	// workspaceImagesTimeout passed since the build started.
+	imagesLoaded        <-chan struct{}
 	wh                  *workspaceHandler
 	ex                  *ex
 	runner              extension.Runner
@@ -2220,6 +2481,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 	hudLoads := h.hudLoads.Load()
 	cfg, configErr := h.reloadConfig()
 	cfg.storage = h.ideStorage
+	cfg.images = h.images
 	cfg.scheduleNextTick = h.scheduleNextTick
 	isUserConfig := h.isUserConfig(uri, h.workspaceConfigFilename)
 	configOverlay, _, wConfigErr := loadWorkspaceConfig(
@@ -2240,6 +2502,9 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		// what it held here would undo the edits made to it since.
 		configOverlay = nil
 	}
+	// Loaded alongside the rest of the build, which then waits for them.
+	imagesLoaded := prefetchImages(ctx, h.images, cfg.hudImages(cfg.hudStyle()),
+		h.workspaceImagesTimeout)
 
 	// tracked from the build phase rather than the event loop: this is
 	// storage I/O, and the workspace owns storage from here on
@@ -2254,7 +2519,8 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 
 	parser := treesitter.NewParser(cwd, h.pkgmanager.libDir, uri).
 		WithCaptureNamesAttributes(cfg.syntaxConfig().CaptureNamesAttributes)
-	symbolIndex, indexedSymbols := h.openSymbolIndex(cfg, uri, cwd, parser)
+	indexDelay := h.indexDelays()
+	symbolIndex, indexedSymbols := h.openSymbolIndex(cfg, uri, cwd, parser, indexDelay())
 	symbolDBCloser := io.Closer(symbolIndex)
 	var wsParser syntaxapi.Parser = parser
 	if indexedSymbols {
@@ -2282,7 +2548,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 			return h.newEditor(reloader, uri, multicwd, tm, terminal,
 				cfg, vctrlService, statusBars)
 		},
-		multicwd, h.ideStorage, h.notifications, uri,
+		multicwd, h.asyncStorage, h.notifications, uri,
 		cfg.terminalConfig(), cfg.pluginBarConfig(), h.events.newPublisher(uri),
 		h.initialVTECapacity, h.clip, h.macro, h.dispatchOnPreview,
 		tm, wsParser,
@@ -2314,7 +2580,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 	apibrowser := newBrowserAdapter(ex.Browser())
 	fexURI, _ := workspaceapi.ParseURI(fileExplorerURI)
 	cursorHistoryCloser, err := idecursor.WithHistory(
-		ex.Editor(), h.ideStorage, apibrowser, apibrowser, ex.workspace,
+		ex.Editor(), h.asyncStorage, apibrowser, apibrowser, ex.workspace,
 		wsParser, visibleManager, uri,
 		h.scheduleNextTick, fexURI, gitshowBaseURI(),
 	)
@@ -2323,8 +2589,8 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		return nil, fmt.Errorf("install cursor history: %w", err)
 	}
 	tm.tm = ex.Browser()
-	searchIndexCloser := h.openSearchIndex(cfg, ex, uri, cwd)
-	regexIndex := h.openRegexIndex(cfg, ex, uri, cwd)
+	searchIndexCloser := h.openSearchIndex(cfg, ex, uri, cwd, indexDelay())
+	regexIndex := h.openRegexIndex(cfg, ex, uri, cwd, indexDelay())
 	h.subscribeSearchRegex(ex, uri, regexIndex, wsParser, apibrowser)
 	h.subscribeSearchDefs(ex, uri, symbolIndex, wsParser, apibrowser)
 
@@ -2374,6 +2640,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		if isExecutor {
 			ex.setExecutor(exec, wsExec, extExec.shell)
 		}
+		ex.extensions = newExtensionStartup(h.builtinExtensions, wh.extensionConfig, h.extCommandWait)
 		wh.Extensions.Store(runner)
 		wh.lspManager = lspManager
 		wh.dapManager = dapManager
@@ -2386,6 +2653,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		cfg:                 cfg,
 		configErr:           configErr,
 		hudLoads:            hudLoads,
+		imagesLoaded:        imagesLoaded,
 		wh:                  wh,
 		ex:                  ex,
 		runner:              runner,
@@ -2399,7 +2667,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		hostPackages:        hostPkgs,
 		promptStorage:       promptStorage,
 	}
-	if noticeCfg, ok := newNoticeConfig(cfg, h.ideStorage, uri); ok {
+	if noticeCfg, ok := newNoticeConfig(cfg, h.asyncStorage, uri); ok {
 		built.notice = idenotice.New(
 			cwd, apibrowser, wsParser, h.scheduleNextTick,
 			ex.onLinkClick, noticeCfg)
@@ -2408,11 +2676,11 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 }
 
 // openSearchIndex opens the code search index of the workspace uri and
-// feeds it the workspace's editor events. It returns nil when search is
-// disabled or the index cannot open: the workspace then works without
-// search.
+// feeds it the workspace's editor events; it reads its storage after
+// delay. It returns nil when search is disabled or the index cannot
+// open: the workspace then works without search.
 func (h *workspaceManagerHandler) openSearchIndex(
-	cfg ideConfig, ex *ex, uri workspaceapi.URI, cwd workspace.Workspace,
+	cfg ideConfig, ex *ex, uri workspaceapi.URI, cwd workspace.Workspace, delay time.Duration,
 ) io.Closer {
 	if !cfg.workspaceSearch() {
 		return nil
@@ -2425,6 +2693,7 @@ func (h *workspaceManagerHandler) openSearchIndex(
 		Notify:   h.notifications.current(),
 		Schedule: h.scheduleNextTick,
 		Options:  cfg.searchConfig().Options,
+		Delay:    delay,
 	})
 	if err != nil {
 		h.empty.log(log.ErrorLevel, "search index for workspace %q: %v", uri.Path(), err)
@@ -2442,15 +2711,17 @@ func (h *workspaceManagerHandler) codesearchDir() string {
 }
 
 // openRegexIndex opens the trigram index searchregex searches the
-// workspace uri with, and feeds it the workspace's editor events. With
-// search.regex_enabled off it keeps no index: every search reads every file.
+// workspace uri with, and feeds it the workspace's editor events; it
+// reads or builds the index after delay. With search.regex_enabled off
+// it keeps no index: every search reads every file.
 func (h *workspaceManagerHandler) openRegexIndex(
-	cfg ideConfig, ex *ex, uri workspaceapi.URI, cwd workspace.Workspace,
+	cfg ideConfig, ex *ex, uri workspaceapi.URI, cwd workspace.Workspace, delay time.Duration,
 ) *codesearch.Index {
 	searchCfg := cfg.searchConfig()
 	icfg := codesearch.Config{
 		Root: uri, FS: cwd, ExcludedFolders: searchCfg.Options.ExcludedFolders,
 		Notify: h.notifications.current(), Schedule: h.scheduleNextTick,
+		Delay: delay,
 	}
 	if !cfg.workspaceRegexSearch() {
 		return codesearch.Open(icfg)
@@ -2489,12 +2760,13 @@ func (h *workspaceManagerHandler) subscribeSearchRegex(
 }
 
 // openSymbolIndex opens the symbol index of the workspace uri over
-// backing, and reports whether it keeps one: with search.symbols_enabled
-// off, or when its database cannot open, it keeps none, lookups go to
-// backing and searchfunc, searchvar and searchtype parse the files they
-// cover.
+// backing, which reads its database and scans after delay, and reports
+// whether it keeps one: with search.symbols_enabled off, or when its
+// database cannot open, it keeps none, lookups go to backing and
+// searchfunc, searchvar and searchtype parse the files they cover.
 func (h *workspaceManagerHandler) openSymbolIndex(
 	cfg ideConfig, uri workspaceapi.URI, cwd workspace.Workspace, backing treesitter.Parser,
+	delay time.Duration,
 ) (*symboldb.Parser, bool) {
 	scfg := symboldb.Config{
 		Root: uri, FS: cwd, Backing: backing,
@@ -2508,6 +2780,7 @@ func (h *workspaceManagerHandler) openSymbolIndex(
 			storageapi.WithPartition(h.ideStorage, symboldb.PartitionName), uri.String())
 		notify, schedule := h.notifications.current(), h.scheduleNextTick
 		scfg.Progress = func() symboldb.Progress { return symboldb.NotifyProgress(notify, schedule) }
+		scfg.Delay = delay
 		idx, err := symboldb.New(scfg)
 		if err == nil {
 			return idx, true
@@ -2518,6 +2791,33 @@ func (h *workspaceManagerHandler) openSymbolIndex(
 	// Without a database New does not fail.
 	idx, _ := symboldb.New(scfg)
 	return idx, false
+}
+
+const (
+	firstIndexDelay = 5 * time.Second
+	laterIndexDelay = 30 * time.Second
+	indexJitter     = 30 * time.Second
+)
+
+// indexDelays returns how long each index of the workspace opened next
+// waits before it reads what it persisted and scans the workspace. That
+// competes with the opening of workspaces for the CPU: the indexes of
+// the first workspace wait only for its opening, and those of the
+// workspaces after it spread over half a minute so that opening many at
+// once does not have as many indexes read at once.
+func (h *workspaceManagerHandler) indexDelays() func() time.Duration {
+	if h.indexesOpened.CompareAndSwap(false, true) {
+		return func() time.Duration { return firstIndexDelay }
+	}
+	return func() time.Duration { return laterIndexDelay + rand.N(indexJitter) }
+}
+
+// randomExtensionStartDelay is how long a workspace waits once installed
+// before it starts its extensions, language servers among them: starting
+// them competes with the opening of workspaces for the CPU. Workspaces
+// opened together start theirs at random over a second.
+func randomExtensionStartDelay() time.Duration {
+	return time.Second + rand.N(time.Second)
 }
 
 // subscribeSearchDefs registers the searchfunc, searchvar and searchtype
@@ -2542,6 +2842,44 @@ func (h *workspaceManagerHandler) subscribeSearchDefs(
 	}
 	for _, man := range defsearch.Manuals() {
 		if err := ex.editorObserver.SubscribeCommand(man, defsearch.New(man.Name, cfg)); err != nil {
+			log.Errorf("subscribe %s command: %v", man.Name, err)
+		}
+	}
+}
+
+// subscribeFuzzySearch registers the searchfile, searchtext and searchast
+// commands of ex. Their finders read their options from cfg as they open,
+// so a config reload applies to the next one.
+func (h *workspaceManagerHandler) subscribeFuzzySearch(
+	ex *ex, apibrowser browserapi.Browser, apieditor textapi.Editor,
+	notifications browserapi.Notifications, pkgs pkgapi.Manager,
+	parser syntaxapi.Parser, cfg *extension.LiveConfig,
+) {
+	ignore, err := vctrl.LoadGitignore(ex.workspace)
+	if err != nil {
+		ex.log(log.WarnLevel, "fuzzy search: load gitignore: %v", err)
+		ignore = vctrl.NopMatcher(false)
+	}
+	live := func() ideConfig { return ideConfig{cfg: cfg.Config(), errors: map[string]error{}} }
+	fcfg := fuzzysearch.Config{
+		Clients: finder.Clients{
+			Storage:        storageapi.WithPartition(h.extensionsStorage, fuzzysearch.PartitionName),
+			ResourceOpener: apibrowser,
+			WindowManager:  apibrowser,
+			Interrupter:    apibrowser,
+			Notifications:  notifications,
+			Editor:         apieditor,
+			FileSystem:     ex.workspace,
+			Executor:       workspaceExecutorAdapter{e: ex.executor},
+			IgnoreMatcher:  ignore,
+		},
+		Packages: pkgs,
+		Parser:   parser,
+		Options:  func(key string) config.Config { return live().fuzzySearchOptions(key) },
+		Meta:     func() keymeta.Meta { return live().metaKey() },
+	}
+	for _, man := range fuzzysearch.Manuals() {
+		if err := ex.editorObserver.SubscribeCommand(man, fuzzysearch.New(man.Name, fcfg)); err != nil {
 			log.Errorf("subscribe %s command: %v", man.Name, err)
 		}
 	}
@@ -2605,7 +2943,19 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 	buildErr error,
 	shouldRestore, promptRecommended bool,
 ) {
-	defer h.shaderRunner.stopLoading()
+	// Taking focus ends the loading transition whatever else loads. Short
+	// of that, the last workspace to load ends it, revealing the screen
+	// as it is.
+	var focused bool
+	defer func() {
+		if !focused && len(h.pending) > 0 {
+			return
+		}
+		if !focused {
+			h.shaderRunner.captureOpenShaderCells()
+		}
+		h.shaderRunner.stopLoading()
+	}()
 	// One-shot: only the first install of the session consumes the
 	// previous session's snapshot.
 	defer h.maybeReopenLastSession()
@@ -2659,7 +3009,7 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 	ex.setThemeColors(h.theme)
 	if h.hud != nil && h.hud.load > built.hudLoads && wh.configOverlay == nil {
 		// The build read the config before the installed HUD's load did.
-		ex.restyle(h.hud.base, h.hud.images, h.hud.statusBarImages)
+		ex.restyle(h.hud.base)
 		// Its extensions have not started yet, so they need not be told.
 		wh.extensionConfig.Set(h.hud.cfg)
 	}
@@ -2692,20 +3042,28 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 	})
 
 	if built.runner != nil {
-		// load async to speed up workspace initialization
-		go debug.CapturePanicReport(func() {
-			h.initExtensions(built.runner, built.cfg)
-		})
+		h.startWorkspaceExtensions(ctx, ex, built.runner, built.cfg)
 	}
 
-	// Capture the current root before switching slots so the open shader can
-	// burn away the previous screen. Capturing inside the shader would be too
-	// late: by its first Draw, the newly opened workspace is already focused.
-	h.shaderRunner.captureOpenShaderCells()
-
+	focused = pending.takesFocus(h.focus)
+	if focused {
+		// Capture the current root before switching slots so the open
+		// shader can burn away the previous screen. Capturing inside the
+		// shader would be too late: by its first Draw, the newly opened
+		// workspace is already focused.
+		h.shaderRunner.captureOpenShaderCells()
+	}
 	h.workspaces[pending.slot] = wh
 	h.workspaceCount++
-	h.switchToWorkspace(pending.slot)
+	if focused {
+		h.switchToWorkspace(pending.slot)
+	} else {
+		h.Resize(h.width, h.height)
+		// At the size it shows at once in focus, for the session it
+		// restores to lay out as it would in focus.
+		fx := h.focusEx()
+		wh.Resize(fx.width, fx.height)
+	}
 	h.persistLastSession()
 
 	if built.notice != nil {
@@ -2728,12 +3086,12 @@ func (h *workspaceManagerHandler) installPendingWorkspace(
 
 	h.logNonFatalErrs(wh.Browser(), built.configErr, built.cfg.errors)
 
-	state, err := h.state.LoadWorkspaceState(ctx, uri)
-	if err != nil {
+	if built.stateErr != nil {
 		_, _ = h.notifications.current().Notify(browserapi.LevelError,
-			"load workspace state for %s: %v", uri.String(), err)
+			"load workspace state for %s: %v", uri.String(), built.stateErr)
 		return
 	}
+	state := built.state
 	fexplorerURI, _ := workspaceapi.ParseURI(fileExplorerURI)
 	wh.historyCloser = h.state.SubscribeEvents(
 		ctx, uri, &ex.comp, exSnapshotter{ex: ex, wh: wh, status: h.status},
@@ -2873,7 +3231,10 @@ func (h *workspaceManagerHandler) buildExtensions(
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("new command authorizer: %w", err)
 	}
-	var graphics thandlerrpc.GraphicsConfig
+	graphics := thandlerrpc.GraphicsConfig{
+		// The HUD's, so that a HUD reload reloads them too.
+		Shaders: h.frameGraphics().Image,
+	}
 	res := extension.BrowserResources(newExtensionBrowser(ex), h.events.newPublisher(uri), graphics)
 	res = extension.MergeResourceMap(res,
 		extension.EditorResources(ex.Browser(), ed, h.events.newPublisher(uri), graphics))
@@ -2892,6 +3253,7 @@ func (h *workspaceManagerHandler) buildExtensions(
 		Config:           lspConfig(cfg),
 		ScheduleNextTick: cfg.scheduleNextTick,
 		Icons:            cfg.lspIcons(),
+		Attrs:            cfg.lspDiagnosticsAttrs(),
 	}
 	// Resolve the workspace root once, expanding ~ on the workspace host so
 	// the LSP/DAP managers agree with the RootURI the language extensions
@@ -2950,6 +3312,7 @@ func (h *workspaceManagerHandler) buildExtensions(
 	if err != nil {
 		log.Errorf("subscribe LSP manager: %v", err)
 	}
+	ex.subscribeFileRenames(lsp)
 	// Register the top-level "debugger" REPL command and its
 	// command-prompt handler. debugshell.Handler owns the active
 	// debug session lifecycle (initialize, launch, attach,
@@ -3002,9 +3365,8 @@ func (h *workspaceManagerHandler) buildExtensions(
 	res = extension.MergeResourceMap(res, extension.ACPResources(acp))
 	own, host := cfg.agentChatConfig()
 	chat := dialoguetui.ReadConfig(own, host, h.clip, notifications)
-	ex.acpChatImages = storageapi.WithPartition(h.ideStorage, "acp_chat_images")
-	chat.StatusBar.Storage = ex.acpChatImages
-	chat.InputBox.GraphicsStorage = ex.acpChatImages
+	chat.StatusBar.Images = h.images
+	chat.InputBox.Images = h.images
 	ex.acpChats = acpcmd.New(acp, acpcmd.Config{
 		WindowManager: apibrowser,
 		Interrupter:   apibrowser,
@@ -3075,6 +3437,8 @@ func (h *workspaceManagerHandler) buildExtensions(
 		if err := ex.editorObserver.SubscribeCommand(semanticsearch.Manual(), searchHandler); err != nil {
 			log.Errorf("subscribe %s command: %v", semanticsearch.Name, err)
 		}
+		h.subscribeFuzzySearch(ex, apibrowser, apieditor, notifications,
+			extensionPackages{pkgs: pkgs}, parser, extensionConfig)
 	}
 
 	// Register the top-level `pkg` REPL command for package management.
@@ -3453,8 +3817,9 @@ func (h *workspaceManagerHandler) logNonFatalErrs(
 }
 
 // styleWorkspaceBar styles the workspace bar with s, and its frame with
-// frameAttr and cs. The images of s come from frameGraphics as it is
-// now, so a Reload of it must come first.
+// frameAttr and cs, and starts over the effect over its working tabs. The
+// images of s come from frameGraphics as it is now, so a Reload of it
+// must come first.
 func (h *workspaceManagerHandler) styleWorkspaceBar(
 	s workspaceBarStyle, frameAttr term.Attributes, cs component.FrameCharSet,
 ) {
@@ -3479,13 +3844,14 @@ func (h *workspaceManagerHandler) styleWorkspaceBar(
 	h.bar.Sounds = s.sounds
 	if h.shadedBar != nil {
 		h.shadedBar.SetDefAttr(s.nonFocusTabAttr)
+		h.shadedBar.SetEffect(s.activeTab)
+		h.refreshWorkspaceActivity()
 	}
 }
 
 func (h *workspaceManagerHandler) frameGraphics() *tcomponent.FrameGraphics {
 	if h.graphics == nil {
-		h.graphicsStorage = storageapi.WithPartition(h.ideStorage, frameImagesPartition)
-		h.graphics = tcomponent.NewFrameGraphics(h.graphicsStorage, h.events.globalInterrupter())
+		h.graphics = tcomponent.NewFrameGraphics(h.images, h.events.globalInterrupter())
 	}
 	return h.graphics
 }
@@ -3503,9 +3869,9 @@ func (h *workspaceManagerHandler) styleWorkspaceUnion(
 // loadHUD reads the config file and the images its HUD names, dropping
 // their cached copies. A workspace whose own config overlaid the user's
 // gets that overlay layered on the config read. It fails when the config
-// does not load. It must not run on the event loop: it takes the IDE
-// locker.
-func (h *workspaceManagerHandler) loadHUD(ctx context.Context) (*HUD, error) {
+// does not load. It reports the images it read to progress, which may be
+// nil. It must not run on the event loop: it takes the IDE locker.
+func (h *workspaceManagerHandler) loadHUD(ctx context.Context, progress Progress) (*HUD, error) {
 	load := h.hudLoads.Add(1)
 	cfg, err := h.reloadConfig()
 	if err != nil {
@@ -3521,21 +3887,19 @@ func (h *workspaceManagerHandler) loadHUD(ctx context.Context) (*HUD, error) {
 	h.mu.Unlock()
 
 	hud := &HUD{
-		load:            load,
-		base:            cfg.hudStyle(),
-		workspaces:      make(map[string]hudStyle, len(overlays)),
-		skip:            make(map[string]struct{}),
-		images:          make(map[string]image.Image),
-		statusBarImages: make(map[string]image.Image),
-		configErrs:      cfg.errors,
-		cfg:             cfg.cfg,
-		workspaceCfgs:   make(map[string]map[string]any, len(overlays)),
+		load:          load,
+		base:          cfg.hudStyle(),
+		animations:    cfg.ideAnimations(),
+		workspaces:    make(map[string]hudStyle, len(overlays)),
+		skip:          make(map[string]struct{}),
+		configErrs:    cfg.errors,
+		cfg:           cfg.cfg,
+		workspaceCfgs: make(map[string]map[string]any, len(overlays)),
 	}
 	// applyHUD hands the agents to every workspace, so their errors are
 	// reported with the HUD's.
 	_ = cfg.acpConfigs()
-	uris := hud.base.imageURIs()
-	statusBarImages := hud.base.statusBarImages()
+	specs := cfg.hudImages(hud.base)
 	for uri, contents := range overlays {
 		wcfg := cfg
 		// The workspace reported the errors of its own config when it
@@ -3549,38 +3913,15 @@ func (h *workspaceManagerHandler) loadHUD(ctx context.Context) (*HUD, error) {
 		style := wcfg.hudStyle()
 		hud.workspaces[uri] = style
 		hud.workspaceCfgs[uri] = wcfg.cfg
-		uris = append(uris, style.imageURIs()...)
-		statusBarImages = append(statusBarImages, style.statusBarImages()...)
+		specs = append(specs, wcfg.hudImages(style)...)
 	}
-	slices.Sort(uris)
-	uris = slices.Compact(uris)
-
-	storage := storageapi.WithPartition(h.ideStorage, frameImagesPartition)
-	defer storage.Close() //nolint:errcheck
-	for _, uri := range uris {
-		img, err := imageuri.Refresh(ctx, uri, template.DefaultImageTTL, storage)
-		if err != nil {
-			log.Warnf("reload HUD image: %v", err)
-			continue
+	specs = uniqueImages(specs)
+	report := func(read, total int) {
+		if progress != nil {
+			progress.Report(int64(read), int64(total), fmt.Sprintf("%d of %d images read", read, total))
 		}
-		hud.images[uri] = img
 	}
-
-	statusBarStorage := storageapi.WithPartition(h.ideStorage, statusBarImagesPartition)
-	defer statusBarStorage.Close() //nolint:errcheck
-	refreshed := make(map[string]struct{}, len(statusBarImages))
-	for _, spec := range statusBarImages {
-		if _, ok := refreshed[spec.URI]; ok {
-			continue
-		}
-		refreshed[spec.URI] = struct{}{}
-		img, err := imageuri.Refresh(ctx, spec.URI, spec.TTL, statusBarStorage)
-		if err != nil {
-			log.Warnf("reload status bar image: %v", err)
-			continue
-		}
-		hud.statusBarImages[spec.URI] = img
-	}
+	hud.images = h.images.Refresh(ctx, specs, report)
 	return hud, nil
 }
 
@@ -3594,15 +3935,17 @@ func (h *workspaceManagerHandler) applyHUD(hud *HUD) (applied bool, signalled in
 		return false, 0
 	}
 	h.hud = hud
+	h.images.Install(hud.images)
 	h.logNonFatalErrs(h.focusBrowser(), nil, hud.configErrs)
 	h.status.SetNotifyConfig(hud.base.notifyStatus)
 	wm := hud.base.browser.WindowManager
-	h.frameGraphics().Reload(hud.images)
+	h.frameGraphics().Reload()
 	h.styleWorkspaceBar(hud.base.workspaceBar, wm.FrameAttr, wm.FrameCharSet)
 	h.decorateWorkspaceBar()
 	h.status.SetStyle(hud.base.statusInbox)
 	h.styleWorkspaceUnion(wm.FrameAttr, hud.base.browser.FrameUnionCharSet)
-	h.empty.restyle(hud.base, hud.images, hud.statusBarImages)
+	h.shaderRunner.setAnimations(hud.animations)
+	h.empty.restyle(hud.base)
 	h.empty.restyleChats(hud.cfg)
 	for _, w := range h.workspaces {
 		if w == nil || w.ex == nil {
@@ -3622,7 +3965,7 @@ func (h *workspaceManagerHandler) applyHUD(hud *HUD) (applied bool, signalled in
 			}
 			style, cfg = hud.base, hud.cfg
 		}
-		w.ex.restyle(style, hud.images, hud.statusBarImages)
+		w.ex.restyle(style)
 		w.ex.restyleChats(cfg)
 		signalled += w.reloadExtensionConfig(cfg)
 		w.reloadACPConfig(cfg)
@@ -3935,6 +4278,10 @@ const extensionCommandWait = 10 * time.Second
 // follow-up commands until the workspace is torn down.
 const extensionReadyWait = 30 * time.Second
 
+// workspaceImagesTimeout is the default of
+// workspaceManagerHandler.workspaceImagesTimeout.
+const workspaceImagesTimeout = 2 * time.Second
+
 // extensionHandleWait bounds how long an extensionready follow-up waits
 // for an out-of-process extension command to finish handling, so a wedged
 // extension surfaces an error and the queue keeps draining instead of
@@ -4155,14 +4502,14 @@ func (h *workspaceManagerHandler) Close() (ret error) {
 	if err := h.empty.Close(); err != nil {
 		ret = multierror.Append(ret, err)
 	}
+	if err := h.asyncStorage.Close(); err != nil {
+		ret = multierror.Append(ret, err)
+	}
 	if h.graphics != nil {
 		if err := h.graphics.Close(); err != nil {
 			ret = multierror.Append(ret, err)
 		}
-		if err := h.graphicsStorage.Close(); err != nil {
-			ret = multierror.Append(ret, err)
-		}
-		h.graphics, h.graphicsStorage = nil, nil
+		h.graphics = nil
 	}
 	if h.homeACPManager != nil {
 		if err := h.homeACPManager.Close(); err != nil {
@@ -4370,10 +4717,7 @@ func (h *workspaceManagerHandler) initTabs(
 	h.bar.SetBorder(workspacesBarFrame)
 	h.bar.SetNameSeparator(cfg.tabNameSeparator())
 	h.shadedBar = handler.NewShadedTabs(&h.bar, handler.ShadedTabsConfig{
-		Shader:      cfg.animationsActiveTabShader(animActiveWorkspaceTab),
-		FPS:         cfg.animationsActiveTabFPS(animActiveWorkspaceTab),
-		Loop:        cfg.animationsActiveTabLoop(animActiveWorkspaceTab),
-		Params:      cfg.animationsActiveTabParams(animActiveWorkspaceTab),
+		TabEffect:   cfg.activeTabEffect(animActiveWorkspaceTab),
 		DefAttr:     cfg.nonFocusTabAttr(),
 		Interrupter: h.events.globalInterrupter(),
 		Active:      h.activeWorkspaceBarIndices,
@@ -5644,9 +5988,9 @@ func (h *workspaceManagerHandler) Interrupt(ctx context.Context) error {
 }
 
 // persistLastSession records the currently installed workspaces so the
-// next run can offer to reopen them. It runs synchronously on the event
-// loop: the document is small and the write must not race with the
-// installs and closes that mutate h.workspaces.
+// next run can offer to reopen them. It captures the session on the event
+// loop, so that it does not race with the installs and closes that mutate
+// h.workspaces, and asyncStorage stores it behind the loop.
 func (h *workspaceManagerHandler) persistLastSession() {
 	session := idehistory.Session{FocusSlot: h.focus, SavedAt: time.Now()}
 	for i, w := range h.workspaces {
@@ -5688,16 +6032,31 @@ func (h *workspaceManagerHandler) maybeReopenLastSession() {
 	}
 	h.reopenPending = false
 	targets := h.lastSessionReopenTargets()
+	var focused workspaceapi.URI
+	for _, w := range h.lastSession.Workspaces {
+		if w.Slot == h.lastSession.FocusSlot {
+			focused = w.URI
+		}
+	}
 	h.lastSession = idehistory.Session{}
 	if len(targets) == 0 {
 		return
 	}
-	h.openReopenSessionPrompt(h.focusEx(), targets)
+	h.openReopenSessionPrompt(h.focusEx(), targets, focused)
 }
 
+// reopenSessionWorkspaces opens targets, and focuses the workspace focused
+// in the previous session, focused, whether it is among them or open.
 func (h *workspaceManagerHandler) reopenSessionWorkspaces(
-	targets []idehistory.SessionWorkspace,
+	targets []idehistory.SessionWorkspace, focused workspaceapi.URI,
 ) {
+	// The workspace opened last takes focus.
+	last := slices.IndexFunc(targets, func(w idehistory.SessionWorkspace) bool {
+		return w.URI.Equal(focused)
+	})
+	if last >= 0 {
+		targets = append(slices.Delete(slices.Clone(targets), last, last+1), targets[last])
+	}
 	for _, w := range targets {
 		slot := w.Slot
 		if slot < 0 || slot >= len(h.workspaces) || !h.slotIsFree(slot) {
@@ -5707,6 +6066,10 @@ func (h *workspaceManagerHandler) reopenSessionWorkspaces(
 			_, _ = h.notifications.current().Notify(browserapi.LevelError,
 				"Failed to reopen workspace %s: %v", w.URI.String(), err)
 		}
+	}
+	if i, ok := h.findInstalledSlot(focused); ok {
+		h.backgroundPending()
+		h.switchToWorkspace(i)
 	}
 }
 
@@ -5738,7 +6101,7 @@ func (h *workspaceManagerHandler) waitAliasRuns(exes []*ex) {
 		h.mu.Lock()
 		busy := false
 		for _, e := range exes {
-			if e.runInFlight != nil || len(e.runQueue) > 0 {
+			if e.runInFlight || len(e.runQueue) > 0 {
 				busy = true
 				break
 			}
@@ -5801,6 +6164,31 @@ func (h *workspaceManagerHandler) openURI(file workspaceapi.URI, focus bool) err
 		return err
 	}
 	return err
+}
+
+func (h *workspaceManagerHandler) openURIAt(uri workspaceapi.URI, line, col int) error {
+	ex := h.exHandler(h.focusHandler())
+	// A file:// link that names no file is reported, the way a bare path
+	// is, rather than opening an empty buffer the user did not ask for.
+	if uri.Scheme() == workspace.FileScheme {
+		if _, err := ex.workspace.Stat(uri.Path()); err != nil {
+			return fmt.Errorf("open %s: %w", uri.Path(), err)
+		}
+	}
+	return ex.openFileAt(uri, line, col)
+}
+
+func (h *workspaceManagerHandler) openWorkspacePathAt(path string, line, col int) error {
+	ex := h.exHandler(h.focusHandler())
+	expanded := ex.expandPathVars(path)
+	uri, err := ex.workspace.URI(expanded)
+	if err != nil {
+		return err
+	}
+	if _, err := ex.workspace.Stat(expanded); err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	return ex.openFileAt(uri, line, col)
 }
 
 func (h *workspaceManagerHandler) openFile(file string, focus bool) error {

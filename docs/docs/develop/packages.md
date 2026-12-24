@@ -159,7 +159,10 @@ When a user installs one, Rune:
 
 Rune applies what it can of the new config at once, starting a registered
 extension and registering tutorials and sounds, and tells the user which
-settings need a restart.
+settings need a restart. When the install adds color themes to `gui.themes`,
+Rune asks whether to use one, showing each as the user moves to it, and writes
+the one picked as `gui.default_theme` in the user's config; see
+[Themes](../appearance/themes.md#share-your-theme).
 
 This is the same on a git install and a first-party archive install: the
 difference is only where the files come from. A git-hosted extension usually
@@ -308,8 +311,9 @@ The keys layer like any other: each included file adds to what the files
 before it set, and the user's own values stay on top. Rune does not start an
 extension that has no `path`, so if the extension isn't installed yet, its
 config waits until a package installs it and adds the `path`. An extension
-reads the new config when it starts, or sooner if it reloads its config on
-`themereload`, as Rune Agent does for its status bar and compose box frame.
+reads the new config when it starts, or sooner if it [reloads its
+config](./sdk/go.md#reloading-configuration) when Rune signals a config
+change, as Rune Agent does for its status bar and compose box frame.
 
 ### Registering a tutorial
 
@@ -419,18 +423,16 @@ backs [fuzzy search](../learn/search.md): the archive carries the `rg` binary
 under `bin/`, and the overlay wires the two commands fuzzy search reads:
 
 ```yaml title="config.yaml"
-extensions:
-  fuzzy_search:
-    config:
-      file:
-        command: rg -l ""
-      line:
-        command: rg --color never -n --no-heading --max-columns 500 ""
+search:
+  file:
+    command: rg -l ""
+  text:
+    command: rg --color never -n --no-heading --max-columns 500 ""
 ```
 
 It refers to `rg` by name because the binary is already on the `PATH`.
-Everything else in the user's `extensions` and `fuzzy_search` configuration
-is left untouched. A user installs it by name from the
+Everything else in the user's `search` configuration is left untouched. A
+user installs it by name from the
 [console](../learn/console.md):
 
 ```

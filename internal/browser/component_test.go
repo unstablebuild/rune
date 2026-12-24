@@ -45,8 +45,10 @@ import (
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
 	thandler "unstable.build/rune/internal/handler"
 	rhandlertest "unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 )
 
@@ -688,7 +690,7 @@ func TestComponentTabGraphics(t *testing.T) {
 		Selected: PromptButtonImage{Left: focus, Middle: focus, Right: focus},
 	}}
 	cfg.FocusTabHighlightGraphics = tcomponent.LineGraphics{Middle: highlight}
-	cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	loaded := make(loadInterrupter, 8)
 	cfg.Interrupter = loaded
 	b := NewComponent(cfg)
@@ -789,7 +791,7 @@ func TestComponentFocusWindowTabImages(t *testing.T) {
 				cfg.TabImages.FocusWindow = button(window)
 				loads++
 			}
-			cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			loaded := make(loadInterrupter, 8)
 			cfg.Interrupter = loaded
 			b := NewComponent(cfg)
@@ -1782,7 +1784,7 @@ func TestRemoveTabDoesNotRetainPointersInTail(t *testing.T) {
 func newActivityComponent(t *testing.T, onActivity func()) (*Component, []*Tab) {
 	t.Helper()
 	cfg := DefaultConfig()
-	cfg.ActiveTabShader = "pulse"
+	cfg.ActiveTab.Shader = "pulse"
 	if onActivity != nil {
 		cfg.OnTabStatus = func(workspaceapi.URI, programstatus.Summary, programstatus.Summary) {
 			onActivity()
@@ -2188,7 +2190,7 @@ func TestRemoveTabClearsStatus(t *testing.T) {
 
 func TestCloseStopsTabActivity(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.ActiveTabShader = "pulse"
+	cfg.ActiveTab.Shader = "pulse"
 	cfg.Interrupter = term.NopInterrupter()
 	b := NewComponent(cfg)
 	uri, err := workspaceapi.ParseURI("file:///a")
@@ -2206,6 +2208,29 @@ func TestCloseStopsTabActivity(t *testing.T) {
 	assert.Nil(t, b.spinner)
 }
 
+func TestComponentRestyleActiveTab(t *testing.T) {
+	b, tabs := newActivityComponent(t, nil)
+	restyle := func(effect thandler.TabEffect) {
+		b.Restyle(Style{
+			WindowManager: b.config.WindowManagerConfig,
+			Wallpaper:     b.config.Wallpaper,
+			Tabs:          TabStyle{ActiveTab: effect},
+		})
+	}
+	restyle(thandler.TabEffect{})
+	assert.False(t, b.shadedTabs.Running(), "no tab is working")
+
+	require.True(t, b.SetTabStatus(tabs[1].uri, programstatus.Report{State: programstatus.Working, Progress: -1}))
+	assert.False(t, b.shadedTabs.Running(), "without an effect there is nothing to run")
+
+	restyle(thandler.TabEffect{Shader: "pulse"})
+	assert.True(t, b.shadedTabs.Running(), "the effect starts over the working tab")
+	assert.Equal(t, "pulse", b.config.ActiveTab.Shader)
+
+	restyle(thandler.TabEffect{})
+	assert.False(t, b.shadedTabs.Running(), "the effect stops once it is turned off")
+}
+
 // newStatusComponent returns a frameless Component with the tabs
 // "abcdefghij" (icon 'a') and "b" (icon 'B') open, the second one in
 // the focused window, so the first tab's icon lands on cell 0 and its
@@ -2216,7 +2241,7 @@ func newStatusComponent(t *testing.T) (*Component, []*Tab, func() []term.Cell) {
 	cfg.Frame = false
 	cfg.FrameUnion = false
 	cfg.Dim = false
-	cfg.ActiveTabShader = "pulse"
+	cfg.ActiveTab.Shader = "pulse"
 	cfg.Interrupter = term.NopInterrupter()
 	b := NewComponent(cfg)
 	t.Cleanup(func() { _ = b.Close() })
@@ -2475,6 +2500,26 @@ func TestSetTabStatusSpinnerCycles(t *testing.T) {
 	b.Draw(term.NewStringWriter(40, 10))
 	assert.Equal(t, frames[1], b.tabs.TabIcon(0))
 	assert.Equal(t, frames[1], b.tabs.TabIcon(1))
+}
+
+func TestStatusSpinnerInterruptsForAnimationFrames(t *testing.T) {
+	frames := make(chan context.Context, 1)
+	s := newStatusSpinner(term.FuncInterrupter(func(ctx context.Context) error {
+		select {
+		case frames <- ctx:
+		default:
+		}
+		return nil
+	}), 1000)
+	t.Cleanup(s.cancel)
+
+	select {
+	case ctx := <-frames:
+		assert.True(t, animframe.FromContext(ctx))
+		assert.Positive(t, s.epoch.Load())
+	case <-time.After(5 * time.Second):
+		t.Fatal("the spinner did not interrupt")
+	}
 }
 
 func TestSetTabStatusWithoutSpinnerKeepsIcon(t *testing.T) {
@@ -4272,7 +4317,7 @@ func newPointerLess(t *testing.T) *thandler.Less {
 func newPointerComponent(t *testing.T, tabBarOffset int) *Component {
 	t.Helper()
 	cfg := DefaultConfig()
-	cfg.ActiveTabShader = "pulse"
+	cfg.ActiveTab.Shader = "pulse"
 	cfg.RightInset = 2
 	cfg.TabBarOffset = tabBarOffset
 	cfg.WindowManagerConfig.WindowBar = true

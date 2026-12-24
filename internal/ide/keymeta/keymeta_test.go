@@ -71,11 +71,14 @@ func TestOptions(t *testing.T) {
 	}{
 		{"darwin", "vim", []Meta{Super}},
 		{"darwin", "emacs", []Meta{Super}},
-		{"windows", "vim", []Meta{Super}},
+		{"freebsd", "vim", []Meta{Super}},
 		{"linux", "vim", []Meta{Super, Alt}},
 		{"linux", "helix", []Meta{Super, Alt}},
 		{"linux", "standard", []Meta{Super, Alt}},
 		{"linux", "emacs", []Meta{Super, CtrlSuper, AltSuper}},
+		{"windows", "vim", []Meta{Alt, Super}},
+		{"windows", "standard", []Meta{Alt, Super}},
+		{"windows", "emacs", []Meta{AltSuper, CtrlSuper, Super}},
 	} {
 		t.Run(tc.goos+"/"+tc.mode, func(t *testing.T) {
 			assert.Equal(t, tc.want, Options(tc.goos, tc.mode))

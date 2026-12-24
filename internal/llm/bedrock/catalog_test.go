@@ -123,7 +123,7 @@ func TestListCatalog_ResolvesContextWindowFromStaticCatalog(t *testing.T) {
 		profiles: []bedrocktypes.InferenceProfileSummary{
 			// Geo and global profiles of catalog models.
 			profile("au.anthropic.claude-opus-5-5", string(bedrocktypes.InferenceProfileStatusActive)),
-			profile("global.openai.gpt-6.2-astra", string(bedrocktypes.InferenceProfileStatusActive)),
+			profile("global.openai.gpt-6.3-astra", string(bedrocktypes.InferenceProfileStatusActive)),
 		},
 		models: []bedrocktypes.FoundationModelSummary{
 			// Bare foundation-model ID of a catalog inference profile.
@@ -140,7 +140,7 @@ func TestListCatalog_ResolvesContextWindowFromStaticCatalog(t *testing.T) {
 	}
 	assert.Equal(t, AvailableModels()[NovaPro], byName["amazon.nova-pro-v1:0"])
 	assert.Equal(t, 1_000_000, byName["au.anthropic.claude-opus-5-5"])
-	assert.Equal(t, 1_050_000, byName["global.openai.gpt-6.2-astra"])
+	assert.Equal(t, 1_050_000, byName["global.openai.gpt-6.3-astra"])
 	assert.Zero(t, byName["some.unknown-model-v1:0"])
 }
 

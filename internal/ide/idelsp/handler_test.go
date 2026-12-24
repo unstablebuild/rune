@@ -39,6 +39,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/text"
 )
 
@@ -722,6 +723,107 @@ func TestCallbackHandler_PublishDiagnostics_IconConfig(t *testing.T) {
 	assert.Equal(t, ">", ed.locations[4].Icon)
 }
 
+func TestCallbackHandler_PublishDiagnostics_AttrConfig(t *testing.T) {
+	t.Parallel()
+	severities := []semanticapi.DiagnosticSeverity{
+		semanticapi.DiagnosticSeverityError,
+		semanticapi.DiagnosticSeverityWarning,
+		semanticapi.DiagnosticSeverityInformation,
+		semanticapi.DiagnosticSeverityHint,
+	}
+	tests := []struct {
+		name  string
+		attrs AttrSet
+		want  []term.Attributes
+	}{
+		{
+			name: "unset keeps the defaults",
+			want: []term.Attributes{
+				{Bg: term.ColorRed},
+				{Bg: term.ColorYellow},
+				{Bg: term.ColorBlue},
+				{Bg: term.ColorGray},
+			},
+		},
+		{
+			name: "every severity is overridable",
+			attrs: AttrSet{
+				semanticapi.DiagnosticSeverityError: {
+					Fg: term.ColorBlack, Bg: term.ColorMaroon,
+				},
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorOlive,
+				},
+				semanticapi.DiagnosticSeverityInformation: {
+					Fg: term.ColorWhite, Bg: term.ColorNavy,
+				},
+				semanticapi.DiagnosticSeverityHint: {
+					Fg: term.ColorSilver, Attrs: term.AttrItalic,
+				},
+			},
+			want: []term.Attributes{
+				{Fg: term.ColorBlack, Bg: term.ColorMaroon},
+				{Fg: term.ColorBlack, Bg: term.ColorOlive},
+				{Fg: term.ColorWhite, Bg: term.ColorNavy},
+				{Fg: term.ColorSilver, Attrs: term.AttrItalic},
+			},
+		},
+		{
+			name: "omitted severities keep their default",
+			attrs: AttrSet{
+				semanticapi.DiagnosticSeverityWarning: {
+					Fg: term.ColorBlack, Bg: term.ColorYellow,
+				},
+			},
+			want: []term.Attributes{
+				{Bg: term.ColorRed},
+				{Fg: term.ColorBlack, Bg: term.ColorYellow},
+				{Bg: term.ColorBlue},
+				{Bg: term.ColorGray},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			uri, err := workspaceapi.ParseURI("file:///tmp/test.go")
+			require.NoError(t, err)
+			ed := &mockEditor{handler: &mockEditorHandler{uri: uri}}
+			h := NewCallbackHandler(
+				nil, nil, nil, ed, caseFS{}, "",
+				CallbackHandlerConfig{Attrs: tt.attrs},
+			)
+			diags := make([]semanticapi.Diagnostic, 0, len(severities)+1)
+			for _, sev := range severities {
+				diags = append(diags, semanticapi.Diagnostic{
+					Range:    semanticapi.Range{End: semanticapi.Position{Character: 1}},
+					Severity: sev,
+					Message:  "diag",
+				})
+			}
+			diags = append(diags, semanticapi.Diagnostic{
+				Range:    semanticapi.Range{End: semanticapi.Position{Character: 1}},
+				Severity: semanticapi.DiagnosticSeverityInformation,
+				Source:   "compiler",
+				Message:  "can inline Add",
+			})
+			err = h.PublishDiagnostics(t.Context(), semanticapi.PublishDiagnosticsParams{
+				URI:         "file:///tmp/test.go",
+				Diagnostics: diags,
+			})
+			require.NoError(t, err)
+			require.Len(t, ed.locations, len(diags))
+			for i, want := range tt.want {
+				assert.Equal(t, want, ed.locations[i].Attr, "severity %d", severities[i])
+			}
+			// Compiler optimizer diagnostics keep their category color.
+			assert.Equal(t,
+				term.Attributes{Bg: term.GetColor("indigo")},
+				ed.locations[len(severities)].Attr)
+		})
+	}
+}
+
 func TestCallbackHandler_Diagnostics(t *testing.T) {
 	t.Parallel()
 
@@ -1186,6 +1288,57 @@ func TestCallbackHandler_WaitFileProcessed(t *testing.T) {
 		err := h.WaitFileProcessed(ctx, uri)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Less(t, time.Since(start), 500*time.Millisecond)
+	})
+
+	t.Run("released wait observes the published diagnostics", func(t *testing.T) {
+		t.Parallel()
+		uri := "file:///tmp/test.go"
+		diag := semanticapi.Diagnostic{
+			Severity: semanticapi.DiagnosticSeverityError,
+			Message:  "undefined: x",
+		}
+		modes := []struct {
+			name    string
+			change  func(h *CallbackHandler)
+			version int32
+		}{
+			{
+				name:    "versioned edit",
+				change:  func(h *CallbackHandler) { h.FileDidChange(uri, 2, true, false) },
+				version: 2,
+			},
+			{
+				name:   "unversioned out-of-band change",
+				change: func(h *CallbackHandler) { h.FileDidChange(uri, 0, false, true) },
+			},
+		}
+		for _, mode := range modes {
+			t.Run(mode.name, func(t *testing.T) {
+				t.Parallel()
+				// The race between the release and the cache write is
+				// narrow, so it is attempted many times; the publish
+				// runs on its own goroutine so the wait is usually
+				// armed first.
+				for i := range 200 {
+					h := newHandler()
+					mode.change(h)
+					published := make(chan struct{})
+					go debug.CapturePanicReport(func() {
+						defer close(published)
+						assert.NoError(t, h.PublishDiagnostics(t.Context(), semanticapi.PublishDiagnosticsParams{
+							URI:         uri,
+							Version:     mode.version,
+							Diagnostics: []semanticapi.Diagnostic{diag},
+						}))
+					})
+					require.NoError(t, h.WaitFileProcessed(t.Context(), uri))
+					got := h.PublishedDiagnostics(uri)
+					<-published
+					require.Equal(t, []semanticapi.Diagnostic{diag}, got,
+						"attempt %d: wait released before its diagnostics were cached", i)
+				}
+			})
+		}
 	})
 
 	t.Run("InvalidateAllPending blocks wait for unrelated URI until next publish", func(t *testing.T) {
@@ -2338,7 +2491,7 @@ func TestDiagnosticSeverityToAttr(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			attr, icon := diagnosticSeverityToAttr(tt.severity, DefaultIconSet())
+			attr, icon := diagnosticSeverityToAttr(tt.severity, DefaultAttrSet(), DefaultIconSet())
 			style := term.Style(attr)
 			assert.Equal(t, tt.wantBg, style.Bg)
 			assert.Equal(t, tt.wantIcon, icon)

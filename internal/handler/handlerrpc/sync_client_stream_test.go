@@ -18,17 +18,26 @@ package handlerrpc
 
 import (
 	"context"
+	"image"
 	"io"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/component"
 	sdkhandler "github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/handler/handlerrpc"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"github.com/unstablebuild/rune-go-sdk/tui"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
+	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/handlerrpc/handlerrpctest"
 	"unstable.build/rune/internal/handler/handlertest"
@@ -157,6 +166,74 @@ func TestSyncClientStreamWithoutGraphics(t *testing.T) {
 	assert.Equal(t, 8, w.Cells)
 	assert.Equal(t, []handlerrpctest.CellPixelSize{{}}, h.CellPixelSizes(), "the extension is not told the cell size")
 	assert.Equal(t, []bool{false}, h.Shown())
+}
+
+// shaderExtension is an extension's handler that draws img, a shader
+// image, over the cells of at.
+type shaderExtension struct {
+	*sdkhandler.TestHandler
+	img tui.Component
+	at  image.Rectangle
+}
+
+func (e *shaderExtension) Draw(w term.Writer) {
+	e.img.Resize(e.at.Dx(), e.at.Dy())
+	e.img.Draw(&component.VirtualWriter{
+		Writer: w, Offset: term.Coordinates{X: e.at.Min.X, Y: e.at.Min.Y},
+		Width: e.at.Dx(), Height: e.at.Dy(),
+	})
+}
+
+func (e *shaderExtension) Close() error { return nil }
+
+func TestSyncClientStreamDrawsShaderImages(t *testing.T) {
+	const uri = "file:///bar.kage"
+	program := gshader.MustProgram("bar.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+
+		"func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn vec4(1)\n}\n"))
+	assets := map[string]imageuri.Asset{uri: {Program: program}}
+	tests := []struct {
+		name    string
+		shaders bool
+	}{
+		{name: "by a host that renders them", shaders: true},
+		{name: "by a host that does not"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The extension cannot read the file: the host does.
+			img, err := imageuritest.NewAssetCache(nil).New(uri, time.Hour, term.NopInterrupter(),
+				imageuri.Style{Layer: term.ImageLayerBelowText, ProblemArt: "✗"})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, img.Close()) })
+			g := tcomponent.NewFrameGraphics(imageuritest.NewAssetCache(assets), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
+			graphics := streamGraphics(0)
+			if tt.shaders {
+				graphics.Shaders = g.Image
+			}
+			h := &shaderExtension{TestHandler: sdkhandler.NewTestHandler(), img: img, at: image.Rect(1, 1, 4, 2)}
+			client := newSyncExtension(t, h, WithGraphics(graphics))
+			client.Resize(5, 2)
+
+			dev := &gshadertest.Device{CellSize: image.Pt(8, 16)}
+			w := frameAt(dev.Context(context.Background()), 8, 16)
+			client.Draw(w)
+			if !tt.shaders {
+				assert.Empty(t, w.Images)
+				assert.Empty(t, dev.Calls)
+				return
+			}
+			require.Len(t, w.Images, 1)
+			got := w.Images[0].Image
+			assert.True(t, gshader.IsRendering(got.Src))
+			require.Len(t, dev.Calls, 1)
+			assert.Equal(t, image.Pt(3, 1), dev.Calls[0].Size)
+			assert.Equal(t, term.Coordinates{X: 1, Y: 1}, got.Pos)
+			assert.Equal(t, image.Pt(3, 1), image.Pt(got.Width, got.Height))
+			assert.Equal(t, term.ImageLayerBelowText, got.Layer)
+			assert.NoError(t, client.Close())
+		})
+	}
 }
 
 // focusRecorder is an extension's handler that records the window focus

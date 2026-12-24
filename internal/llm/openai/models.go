@@ -27,6 +27,8 @@ import (
 const LLMProvider = "openai"
 
 const (
+	// GPT6Dot3Astra is the GPT-6.3 Astra model.
+	GPT6Dot3Astra = "gpt-6.3-astra"
 	// GPT6Dot2Astra is the GPT-6.2 Astra model.
 	GPT6Dot2Astra = "gpt-6.2-astra"
 	// GPT6Dot2Sol is the GPT-6.2 Sol model.
@@ -112,7 +114,7 @@ func SupportsSpeed(model string, speed llmapi.Speed) bool {
 		return true
 	case llmapi.SpeedFast:
 		switch model {
-		case GPT6Dot2Astra, GPT6Dot2Sol, GPT6Astra, GPT6Dot1Sol, GPT6Dot1Terra,
+		case GPT6Dot3Astra, GPT6Dot2Astra, GPT6Dot2Sol, GPT6Astra, GPT6Dot1Sol, GPT6Dot1Terra,
 			GPT6Sol, GPT6Luna, GPT5Dot6, GPT5Dot6Sol, GPT5Dot6Terra, GPT5Dot6Luna,
 			GPT5Dot5, GPT5Dot4, GPT5Dot4Mini, GPT5Dot2, GPT5Dot1, GPT4Dot1,
 			GPT4Dot1Mini, GPT4o:
@@ -120,7 +122,7 @@ func SupportsSpeed(model string, speed llmapi.Speed) bool {
 		}
 	case llmapi.SpeedUltrafast:
 		switch model {
-		case GPT6Dot2Astra, GPT6Dot2Sol, GPT6Astra, GPT6Dot1Sol:
+		case GPT6Dot3Astra, GPT6Dot2Astra, GPT6Dot2Sol, GPT6Astra, GPT6Dot1Sol:
 			return true
 		}
 	}
@@ -296,6 +298,7 @@ func NormalizeEffort(model, effort string) (normalized string, warning string) {
 // provider at runtime for account- or region-specific limits.
 func AvailableModels() map[string]int {
 	return map[string]int{
+		GPT6Dot3Astra:   1050000,
 		GPT6Dot2Astra:   1050000,
 		GPT6Dot2Sol:     1050000,
 		GPT6Astra:       1050000,
@@ -344,12 +347,13 @@ func ModelEntries() []llmapi.ModelEntry {
 // FlagshipModel returns the provider's top model identifier. It is
 // deterministic, unlike iterating ModelEntries() whose order is
 // map-random.
-func FlagshipModel() string { return GPT6Dot2Astra }
+func FlagshipModel() string { return GPT6Dot3Astra }
 
 // maxOutputTokens maps each model to its documented maximum output-token
 // (API max_completion_tokens / max_tokens) ceiling. Models absent from the
 // map have an unknown ceiling; MaxOutputTokens returns 0 for them.
 var maxOutputTokens = map[string]int{
+	GPT6Dot3Astra:   128000,
 	GPT6Dot2Astra:   128000,
 	GPT6Dot2Sol:     128000,
 	GPT6Astra:       128000,

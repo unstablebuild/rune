@@ -38,6 +38,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 
 	"unstable.build/rune/internal/browser"
@@ -1023,7 +1024,7 @@ func TestComponentKeepsFrameImagesAtFocusedCorners(t *testing.T) {
 			cfg.TabBarOffset = tcase.tabOffset
 			cfg.WindowManagerConfig.FrameCharSet.Graphics = graphics
 			cfg.WindowManagerConfig.FocusFrameCharSet.Graphics = graphics
-			cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			loaded := make(frameImageInterrupter, 1)
 			cfg.Interrupter = loaded
 			c := browser.NewComponent(cfg)
@@ -1446,6 +1447,39 @@ func TestComponentPromptHoverMovesHighlight(t *testing.T) {
 	assert.Equal(t, 1, selected, "enter selects the hovered option")
 }
 
+func TestComponentOpenPreviewPrompt(t *testing.T) {
+	c := browser.NewComponent(browser.DefaultConfig())
+	c.Resize(80, 30)
+	var focused []int
+	selected := -1
+	cfg := browserapi.PromptConfig{Message: "Pick one", Options: []string{"Aaa", "Bbb", "Ccc"}}
+	_, opened, err := c.OpenPreviewPrompt(cfg, func(i int) { focused = append(focused, i) },
+		handler.FuncPromptHandler(func(i int, _ string) { selected = i }, func() error { return nil }))
+	require.NoError(t, err)
+	require.True(t, opened)
+	assert.True(t, c.Prompting())
+	assert.Equal(t, []int{0}, focused, "opening reports the first option")
+
+	_, opened, err = c.OpenPreviewPrompt(cfg, func(int) { t.Error("a deduplicated prompt reports nothing") },
+		handler.NopPromptHandler())
+	require.NoError(t, err)
+	assert.False(t, opened, "the same message is open already")
+	_, opened, err = c.OpenPrompt(cfg, handler.NopPromptHandler())
+	require.NoError(t, err)
+	assert.False(t, opened, "a prompt deduplicates against a preview prompt")
+
+	c.Handle(term.Event{Type: term.EventKey, Key: term.KeyArrowRight})
+	c.Handle(term.Event{Type: term.EventKey, Key: term.KeyArrowRight})
+	c.Handle(term.Event{Type: term.EventKey, Key: term.KeyEnter})
+	assert.Equal(t, []int{0, 1, 2}, focused)
+	assert.Equal(t, 2, selected)
+	assert.False(t, c.Prompting())
+
+	_, _, err = c.OpenPreviewPrompt(browserapi.PromptConfig{Message: "Pick one"}, func(int) {},
+		handler.NopPromptHandler())
+	assert.Error(t, err, "a prompt needs an option")
+}
+
 func TestComponentPromptLinkClick(t *testing.T) {
 	const width, height = 60, 20
 	const link = "https://example.com/advisory"
@@ -1669,7 +1703,7 @@ func TestComponentPromptButtonImages(t *testing.T) {
 			loaded := make(frameImageInterrupter, 1)
 			cfg.Interrupter = loaded
 			if tcase.storage {
-				cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+				cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			}
 			c := browser.NewComponent(cfg)
 			defer func() { assert.NoError(t, c.Close()) }()
@@ -2142,7 +2176,7 @@ func TestComponentRestyle(t *testing.T) {
 
 	cfg := browser.DefaultConfig()
 	cfg.Wallpaper = wallpaper("BART")
-	cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.WindowManagerConfig.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	cfg.Interrupter = make(frameImageInterrupter, 1)
 	c := browser.NewComponent(cfg)
 	defer func() { assert.NoError(t, c.Close()) }()

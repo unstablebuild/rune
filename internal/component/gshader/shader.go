@@ -46,10 +46,12 @@ type Shader interface {
 //
 // Each node has a size, worked out from the leaves up from the shaded area
 // A (see [Size]):
-//   - SourceNode, SolidNode and PictureNode are A. A PictureNode is drawn
-//     into A with its Fit.
-//   - RunNode is the size of its first input, or A when it has none. Inputs
-//     of another size are scaled to it.
+//   - SourceNode, SolidNode, PictureNode and CellsNode are A. A
+//     PictureNode is drawn into A with its Fit, and a CellsNode scaled to
+//     it.
+//   - RunNode is the size of its first input other than a ResourceNode, or
+//     A when it has none. Inputs of another size are scaled to it, but for
+//     ResourceNodes, which its program reads at their own size.
 //   - CropNode is the size of its Rect.
 //   - PlaceNode is the size of Under, with Over scaled into Rect.
 //
@@ -70,6 +72,29 @@ type PictureNode struct {
 	ID      term.ImageID
 	Version uint64
 	Fit     term.ImageFit
+}
+
+// ResourceNode is a picture that a RunNode's program reads at its own
+// size, laying it out as it chooses: imageSrcNSize is the picture's size in
+// pixels, and imageSrcNAt takes a position in the picture's pixels, from
+// its top-left corner, and is transparent outside it. A ResourceNode
+// without pixels is a single transparent pixel. It is only valid as an
+// input of a RunNode. ID identifies its pixels to the device, which
+// uploads them again only when Version changes.
+type ResourceNode struct {
+	Src     image.Image
+	ID      term.ImageID
+	Version uint64
+}
+
+// CellsNode is the rendering of Snapshot, as SourceNode is of what is
+// being shaded, for a screen kept past the Draw that showed it. ID
+// identifies the rendering to the device, which renders it once per ID.
+// The pictures of Snapshot must keep their pixels for as long as the node
+// is rendered, so they cannot be the renderings of a device.
+type CellsNode struct {
+	Snapshot *Snapshot
+	ID       term.ImageID
 }
 
 // RunNode is the output of Program run with Uniforms over Inputs, which it
@@ -93,12 +118,14 @@ type PlaceNode struct {
 	Rect        image.Rectangle
 }
 
-func (SourceNode) isNode()  {}
-func (SolidNode) isNode()   {}
-func (PictureNode) isNode() {}
-func (RunNode) isNode()     {}
-func (CropNode) isNode()    {}
-func (PlaceNode) isNode()   {}
+func (SourceNode) isNode()   {}
+func (SolidNode) isNode()    {}
+func (PictureNode) isNode()  {}
+func (ResourceNode) isNode() {}
+func (CellsNode) isNode()    {}
+func (RunNode) isNode()      {}
+func (CropNode) isNode()     {}
+func (PlaceNode) isNode()    {}
 
 // MaxInputs is how many inputs a RunNode reads at most.
 const MaxInputs = 4
@@ -113,6 +140,14 @@ func Solid(c term.Color) Node { return SolidNode{Color: c} }
 func Picture(src image.Image, id term.ImageID, version uint64, fit term.ImageFit) Node {
 	return PictureNode{Src: src, ID: id, Version: version, Fit: fit}
 }
+
+// Resource returns a ResourceNode.
+func Resource(src image.Image, id term.ImageID, version uint64) Node {
+	return ResourceNode{Src: src, ID: id, Version: version}
+}
+
+// Cells returns a CellsNode of s, which id identifies.
+func Cells(s *Snapshot, id term.ImageID) Node { return CellsNode{Snapshot: s, ID: id} }
 
 // Run returns a RunNode of p with u over inputs. It panics with more than
 // MaxInputs inputs.
@@ -136,10 +171,12 @@ func Place(over, under Node, r image.Rectangle) Node {
 func Size(n Node, area image.Point) image.Point {
 	switch n := n.(type) {
 	case RunNode:
-		if len(n.Inputs) == 0 {
-			return area
+		for _, in := range n.Inputs {
+			if _, ok := in.(ResourceNode); !ok {
+				return Size(in, area)
+			}
 		}
-		return Size(n.Inputs[0], area)
+		return area
 	case CropNode:
 		return n.Rect.Size()
 	case PlaceNode:
@@ -150,8 +187,8 @@ func Size(n Node, area image.Point) image.Point {
 }
 
 // Equal reports whether a and b describe the same texture: Programs are
-// compared by pointer, Pictures by ID, Version and Fit, and Uniforms by
-// value.
+// compared by pointer, Pictures by ID, Version and Fit, Cells by ID, and
+// Uniforms by value.
 func Equal(a, b Node) bool {
 	switch a := a.(type) {
 	case nil:
@@ -165,6 +202,12 @@ func Equal(a, b Node) bool {
 	case PictureNode:
 		b, ok := b.(PictureNode)
 		return ok && a.ID == b.ID && a.Version == b.Version && a.Fit == b.Fit
+	case ResourceNode:
+		b, ok := b.(ResourceNode)
+		return ok && a.ID == b.ID && a.Version == b.Version
+	case CellsNode:
+		b, ok := b.(CellsNode)
+		return ok && a.ID == b.ID
 	case RunNode:
 		b, ok := b.(RunNode)
 		return ok && a.Program == b.Program && a.Uniforms.Equal(b.Uniforms) &&
@@ -207,8 +250,9 @@ func Nop() Shader { return nopShader{} }
 func (nopShader) Shade(_, _ int, src Node) Node { return src }
 
 type programShader struct {
-	p *Program
-	u Uniforms
+	p      *Program
+	u      Uniforms
+	inputs []Node
 }
 
 // FromProgram returns a Shader that runs p over what it shades, which p
@@ -218,7 +262,24 @@ func FromProgram(p *Program, u Uniforms) Shader {
 	return programShader{p: p, u: u}
 }
 
+// FromProgramOver returns a Shader that runs p as FromProgram does, and
+// over inputs as well, which p reads as imageSrc1 on. It panics with
+// more than MaxInputs-1 inputs.
+func FromProgramOver(p *Program, u Uniforms, inputs ...Node) Shader {
+	Run(p, nil, append([]Node{Source()}, inputs...)...)
+	return programShader{p: p, u: u, inputs: inputs}
+}
+
 func (s programShader) Shade(frame, total int, src Node) Node {
+	if len(s.inputs) == 0 {
+		return Run(s.p, s.uniforms(frame, total), src)
+	}
+	return Run(s.p, s.uniforms(frame, total), append([]Node{src}, s.inputs...)...)
+}
+
+// uniforms returns s's uniforms with the time of frame of total set over
+// them.
+func (s programShader) uniforms(frame, total int) Uniforms {
 	u := make(Uniforms, len(s.u)+3)
 	for k, v := range s.u {
 		u[k] = v
@@ -226,7 +287,24 @@ func (s programShader) Shade(frame, total int, src Node) Node {
 	u[UniformFrame] = float32(frame)
 	u[UniformTotal] = float32(total)
 	u[UniformProgress] = Progress(frame, total)
-	return Run(s.p, u, src)
+	return u
+}
+
+type generatorShader struct {
+	programShader
+	inputs []Node
+}
+
+// Generator returns a Shader that runs p as FromProgram does, but over
+// inputs, which p reads as imageSrc0 on, instead of over what it shades.
+// It panics with more than MaxInputs inputs.
+func Generator(p *Program, u Uniforms, inputs ...Node) Shader {
+	Run(p, nil, inputs...)
+	return generatorShader{programShader: programShader{p: p, u: u}, inputs: inputs}
+}
+
+func (s generatorShader) Shade(frame, total int, _ Node) Node {
+	return Run(s.p, s.uniforms(frame, total), s.inputs...)
 }
 
 // Progress returns frame / total, or 0 when total is not positive.

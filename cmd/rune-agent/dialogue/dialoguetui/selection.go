@@ -106,7 +106,32 @@ func (s *Selection) Height(width int) int {
 			h += wrappedLines(opt.Description, width, descIndent)
 		}
 	}
-	return h
+	h++ // blank line before key hint
+	return h + len(s.hintLines(width))
+}
+
+// hintLines lays out the keys the handler binds while a selection
+// prompt is active, wrapping between hints so none is cut off.
+func (s *Selection) hintLines(width int) []string {
+	hints := []string{"<up/down> <c-j/k> move", "<enter> submit", "<esc> cancel"}
+	if s.multiSelect {
+		hints = append([]string{"<space> toggle"}, hints...)
+	}
+	const sep = " · "
+	var lines []string
+	cur := ""
+	for _, h := range hints {
+		if cur != "" && utf8.RuneCountInString(cur+sep+h) > width {
+			lines = append(lines, cur)
+			cur = ""
+		}
+		if cur == "" {
+			cur = h
+		} else {
+			cur += sep + h
+		}
+	}
+	return append(lines, cur)
 }
 
 // Resize satisfies tui.Component.
@@ -231,6 +256,16 @@ func (s *Selection) Draw(w term.Writer) {
 				y++
 			}
 		}
+	}
+
+	y++ // blank line before key hint
+	for _, hint := range s.hintLines(s.width) {
+		if y >= s.height {
+			return
+		}
+		x := max(s.width-utf8.RuneCountInString(hint), 0)
+		drawText(w, x, y, hint, s.cfg.DescStringConfig.Attributes, s.width-x)
+		y++
 	}
 }
 

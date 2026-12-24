@@ -29,6 +29,9 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/rune-go-sdk/handler/handlerrpc"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 // DefaultMaxImageBytes is used when Graphics.MaxBytes is zero.
@@ -46,6 +49,13 @@ type GraphicsConfig struct {
 	// MaxBytes bounds the pixel bytes each stream keeps; zero means
 	// DefaultMaxImageBytes.
 	MaxBytes uint64
+	// Shaders returns the component that draws the shader at uri as Rune
+	// draws its own shader images, or nil when it cannot, for the
+	// term.ShaderImage placements of extensions. It is called during Draw
+	// alone. Shaders are advertised only with it, and only the shaders of
+	// file URIs are drawn: the host reads what the URI names, so an
+	// extension cannot make it fetch a URL.
+	Shaders func(uri string) tui.Component
 }
 
 type imageStore struct {
@@ -61,9 +71,17 @@ type imageStore struct {
 	images     map[uint64]*hostImage
 	// drawn are the buffers of the last Draw, which its writers may read until
 	// their next Clear.
-	drawn  []*image.RGBA
-	warned bool
-	log    func(level log.Level, msg string, args ...any)
+	drawn []*image.RGBA
+	sw    shaderPlacementWriter
+	// shaders are the shader images placed so far on the writer whose
+	// context is shaderParent.
+	shaders      []hostShader
+	shaderParent context.Context
+	// drawnURIs remembers, across draws, whether the host draws the shader
+	// of each URI placed, which takes parsing the URI to tell.
+	drawnURIs map[string]bool
+	warned    bool
+	log       func(level log.Level, msg string, args ...any)
 }
 
 type hostImage struct {
@@ -160,6 +178,7 @@ func (st *imageStore) graphics(cell pixelSize) *handlerrpc.Graphics {
 		CellHeight: cell.height,
 		ArenaDir:   st.dir,
 		MaxBytes:   st.maxBytes(),
+		Shaders:    st.cfg.Shaders != nil,
 	}
 }
 
@@ -408,6 +427,10 @@ func (st *imageStore) drop(id uint64) {
 
 func (st *imageStore) draw(w term.Writer, placements []*handlerrpc.ImagePlacement) {
 	for _, p := range placements {
+		if p.GetShader() != nil {
+			st.drawShader(w, p)
+			continue
+		}
 		if p.GetFill() && p.GetId() == 0 {
 			if !w.DrawImage(p.ToModel()) {
 				return
@@ -426,6 +449,156 @@ func (st *imageStore) draw(w term.Writer, placements []*handlerrpc.ImagePlacemen
 			return
 		}
 	}
+}
+
+// drawShader draws the shader image p as Rune draws its own, where the
+// extension placed it.
+func (st *imageStore) drawShader(w term.Writer, p *handlerrpc.ImagePlacement) {
+	if st.cfg.Shaders == nil {
+		return
+	}
+	placed := p.ToModel()
+	src := placed.Src.(*term.ShaderImage)
+	canvas := src.Canvas
+	if canvas.X <= 0 || canvas.Y <= 0 {
+		canvas = image.Pt(placed.Width, placed.Height)
+	}
+	if canvas.X <= 0 || canvas.Y <= 0 {
+		return
+	}
+	ctx, ok := st.shaderContext(w.Context(), src.URI, canvas, gshader.Uniforms(src.Uniforms))
+	if !ok {
+		return
+	}
+	comp := st.cfg.Shaders(src.URI)
+	if comp == nil {
+		return
+	}
+	st.sw = shaderPlacementWriter{Writer: w, placed: placed, size: src.Size, ctx: ctx}
+	comp.Resize(canvas.X, canvas.Y)
+	comp.Draw(&st.sw)
+	st.sw = shaderPlacementWriter{}
+}
+
+// hostShader is a shader image an extension placed: whether the host draws
+// the shader of its URI, and the context that answers the shader its
+// canvas and uniforms.
+type hostShader struct {
+	uri      string
+	canvas   image.Point
+	uniforms gshader.Uniforms
+	drawn    bool
+	ctx      context.Context
+}
+
+// maxHostShaders bounds the shader images the store remembers, which it
+// looks through for every placement.
+const maxHostShaders = 16
+
+// shaderContext returns the context to draw the shader image of uri over
+// canvas with uniforms on a writer whose context is parent, and false
+// when the host does not draw the shader of uri. The placements of an
+// image on one writer share a context, as an extension places an image
+// once for each cell it covers: the component that draws them tells by
+// the answers of the context that it has looked at them already, and the
+// URI is parsed once. uniforms must not be modified once it returns.
+func (st *imageStore) shaderContext(
+	parent context.Context, uri string, canvas image.Point, uniforms gshader.Uniforms,
+) (context.Context, bool) {
+	if parent != st.shaderParent {
+		clear(st.shaders)
+		st.shaderParent, st.shaders = parent, st.shaders[:0]
+	}
+	for i := range st.shaders {
+		if sh := &st.shaders[i]; sh.uri == uri && sh.canvas == canvas && sh.uniforms.Equal(uniforms) {
+			return sh.ctx, sh.drawn
+		}
+	}
+	if len(st.shaders) >= maxHostShaders {
+		clear(st.shaders)
+		st.shaders = st.shaders[:0]
+	}
+	sh := hostShader{uri: uri, canvas: canvas, uniforms: uniforms, drawn: st.drawsShader(uri)}
+	if sh.drawn {
+		sh.ctx = imageuri.ContextWithOnlyAnswers(parent, imageuri.Answers{Canvas: canvas, Uniforms: uniforms})
+	}
+	st.shaders = append(st.shaders, sh)
+	return sh.ctx, sh.drawn
+}
+
+// drawsShader reports hostShaderURI of uri, which it parses once for the
+// draws that place it: an extension places the same few URIs in every
+// frame, once for each canvas and set of uniforms.
+func (st *imageStore) drawsShader(uri string) bool {
+	drawn, ok := st.drawnURIs[uri]
+	if ok {
+		return drawn
+	}
+	// The extension chooses the URIs, so they are bounded as the shader
+	// images are.
+	if len(st.drawnURIs) >= maxHostShaders {
+		clear(st.drawnURIs)
+	}
+	if st.drawnURIs == nil {
+		st.drawnURIs = make(map[string]bool)
+	}
+	drawn = hostShaderURI(uri)
+	st.drawnURIs[uri] = drawn
+	return drawn
+}
+
+// hostShaderURI reports whether the host draws the shader of uri for an
+// extension: whether uri is a file URI of a .kage file.
+func hostShaderURI(uri string) bool {
+	const scheme = "file:"
+	return len(uri) > len(scheme) && strings.EqualFold(uri[:len(scheme)], scheme) &&
+		imageuri.IsShaderURI(uri)
+}
+
+// shaderPlacementWriter forwards the pictures that a shader image renders
+// over its canvas to Writer as the extension placed the image: over its
+// cells, in its layer, with its crop scaled from size, the pixels the
+// extension cut it from, to the picture's. A part the shader paints under
+// the text stays there. The cells it would write are the extension's to
+// write, so it drops them.
+type shaderPlacementWriter struct {
+	term.Writer
+	ctx    context.Context
+	placed term.Image
+	size   image.Point
+}
+
+// Context satisfies term.Writer.
+func (w *shaderPlacementWriter) Context() context.Context { return w.ctx }
+
+// SetCell satisfies term.Writer.
+func (w *shaderPlacementWriter) SetCell(term.Coordinates, term.Cell) {}
+
+// UnionAttributes satisfies term.Writer.
+func (w *shaderPlacementWriter) UnionAttributes(term.Coordinates, term.Attributes) {}
+
+// DrawImage satisfies term.Writer.
+func (w *shaderPlacementWriter) DrawImage(img term.Image) bool {
+	out := w.placed
+	out.Src, out.ID, out.Version = img.Src, img.ID, img.Version
+	out.Crop = scaledCrop(w.placed.Crop, w.size, img.Src.Bounds().Size())
+	if img.Layer == term.ImageLayerBelowText && out.Layer == term.ImageLayerAboveText {
+		out.Layer = img.Layer
+	}
+	return w.Writer.DrawImage(out)
+}
+
+// scaledCrop returns crop, in a picture from pixels, in a picture to
+// pixels.
+func scaledCrop(crop image.Rectangle, from, to image.Point) image.Rectangle {
+	if crop.Empty() || from.X <= 0 || from.Y <= 0 || from == to {
+		return crop
+	}
+	scale := func(v, to, from int) int { return (v*to + from/2) / from }
+	return image.Rect(
+		scale(crop.Min.X, to.X, from.X), scale(crop.Min.Y, to.Y, from.Y),
+		scale(crop.Max.X, to.X, from.X), scale(crop.Max.Y, to.Y, from.Y),
+	)
 }
 
 func validUploadName(name string) bool {

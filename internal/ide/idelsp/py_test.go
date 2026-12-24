@@ -21,6 +21,7 @@ package idelsp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -663,6 +664,25 @@ func TestE2EPython(t *testing.T) {
 					Start: semanticapi.Position{Line: 38, Character: 4},
 					End:   semanticapi.Position{Line: 38, Character: 9},
 				}, result.LocationLinks[0].OriginSelectionRange)
+			},
+		},
+		{
+			// integration.py only uses shapes.Square on Python 2, which
+			// ty still analyzes, so the tools answer from that seed.
+			name: "SymbolToolsAnswerFromVersionGatedSeed",
+			fn: func(t *testing.T, mgr *Manager) {
+				root := filepath.Dir(strings.TrimPrefix(mainURI, "file://"))
+				square := locateIn(t, filepath.Join(root, "shapes.py"), "class Square(Shape):", "Square")
+				assertSymbolToolsAnswer(t, ctx, mgr, root, []string{"python"},
+					"shapes.Square", "integration.py", []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("shapes.py:%d", square.Line+1)}},
+						// ty does not implement textDocument/implementation.
+						{tool: "find_implementations", want: []string{"Unknown request"}, wantErr: true},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("shapes.py:%d:class Square(Shape):", square.Line+1),
+						}},
+						{tool: "describe_symbol", want: []string{"Square is a Shape with four equal sides."}},
+					})
 			},
 		},
 	}

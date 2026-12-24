@@ -37,6 +37,8 @@ type Program struct {
 	// uniforms are the Kage types of the uniforms the source declares,
 	// by name.
 	uniforms map[string]string
+	// reads are the inputs the source names.
+	reads [MaxInputs]bool
 }
 
 // NewProgram returns the program of src, named name in errors. It checks
@@ -75,7 +77,30 @@ func NewProgram(name string, src []byte) (*Program, error) {
 	if !hasFragment {
 		return nil, fmt.Errorf("%s: missing func Fragment", name)
 	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			p.read(id.Name)
+		}
+		return true
+	})
 	return p, nil
+}
+
+// read records the inputs that the identifier name reads: the one a
+// function such as imageSrc2At names, or all of them for the functions
+// about the texture they share.
+func (p *Program) read(name string) {
+	rest, ok := strings.CutPrefix(name, "imageSrc")
+	if !ok {
+		return
+	}
+	if rest != "" && rest[0] >= '0' && int(rest[0]-'0') < MaxInputs {
+		p.reads[rest[0]-'0'] = true
+		return
+	}
+	for i := range p.reads {
+		p.reads[i] = true
+	}
 }
 
 // MustProgram is NewProgram for sources known to be valid, such as
@@ -134,4 +159,10 @@ func (p *Program) Uniforms() map[string]string { return maps.Clone(p.uniforms) }
 func (p *Program) Declares(name string) bool {
 	_, ok := p.uniforms[name]
 	return ok
+}
+
+// Reads reports whether p may read its input i, imageSrc0 for 0, which a
+// RunNode of p need not hold a texture for when it does not.
+func (p *Program) Reads(i int) bool {
+	return i >= 0 && i < MaxInputs && p.reads[i]
 }

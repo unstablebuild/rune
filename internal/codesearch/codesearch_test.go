@@ -222,7 +222,9 @@ type indexEnv struct {
 	indexDir string
 	file     string
 	notify   *recordingNotifications
-	idx      *Index
+	// delay is the Config.Delay the index opens with.
+	delay time.Duration
+	idx   *Index
 }
 
 func newIndexEnv(t *testing.T, files map[string]string, indexed bool) *indexEnv {
@@ -244,6 +246,7 @@ func (e *indexEnv) open(t *testing.T) {
 	e.idx = Open(Config{
 		Root: e.root, FS: e.fs, File: e.file, Notify: e.notify,
 		Schedule: func(fn func()) bool { fn(); return true },
+		Delay:    e.delay,
 	})
 	t.Cleanup(func() {
 		e.fs.unblock()
@@ -1338,6 +1341,62 @@ func TestSearchAfterClose(t *testing.T) {
 	_, err := idx.RegexpSearch(context.Background(), searchapi.RegexpRequest{Pattern: "Retry"})
 	assert.ErrorIs(t, err, errClosed)
 	assert.False(t, idx.Handle(context.Background(), event(root, textapi.EventTypeFlush, "main.go")))
+}
+
+func TestDelay(t *testing.T) {
+	tests := []struct {
+		name  string
+		delay time.Duration
+		// act runs once the index was opened.
+		act       func(t *testing.T, e *indexEnv)
+		wantReady bool
+	}{
+		{
+			name:  "the index waits its delay before it is read or built",
+			delay: time.Hour,
+		},
+		{
+			name:      "the index is built once its delay passed",
+			delay:     50 * time.Millisecond,
+			act:       func(t *testing.T, e *indexEnv) { e.wait(t) },
+			wantReady: true,
+		},
+		{
+			name:  "a search reads every file and does not wait for the delay",
+			delay: time.Hour,
+			act: func(t *testing.T, e *indexEnv) {
+				assert.Equal(t, bothNeedles, search(t, e.idx, needle))
+				e.wait(t)
+			},
+			wantReady: true,
+		},
+		{
+			name:  "a reindex does not wait for the delay",
+			delay: time.Hour,
+			act: func(t *testing.T, e *indexEnv) {
+				require.NoError(t, e.idx.Reindex())
+				e.wait(t)
+			},
+			wantReady: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newIndexEnv(t, needleFiles, true)
+			e.delay = tt.delay
+			e.open(t)
+			if tt.act != nil {
+				tt.act(t, e)
+			}
+			if tt.wantReady {
+				assert.True(t, e.idx.Status().Ready)
+				assert.Equal(t, bothNeedles, search(t, e.idx, needle))
+				return
+			}
+			assert.Never(t, func() bool { return e.idx.Status().Ready || e.builds() > 0 },
+				100*time.Millisecond, 5*time.Millisecond, "the index was built before its delay")
+		})
+	}
 }
 
 func TestCleanupWorkspaceHook(t *testing.T) {

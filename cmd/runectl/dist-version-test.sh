@@ -22,6 +22,11 @@ tar -czf "$work/runectl.tar.gz" -C "$work/bundle" .
 
 cat >"$work/fakebin/bluectl" <<'EOF'
 #!/bin/bash
+# Stands in for the real template output: the git-head of the listed version.
+if [[ "$3" == release && "$4" == list ]]; then
+	printf '%s\n' "${BLUECTL_TEST_PUBLISHED_HEAD:-}"
+	exit 0
+fi
 printf '%s\n' "$@" >"$BLUECTL_TEST_ARGS"
 EOF
 chmod +x "$work/fakebin/bluectl"
@@ -71,3 +76,45 @@ if [[ "${args[0]}" != '-c' || "${args[1]}" != "$BLUECTL_CONFIG_DIR" || "${args[2
 fi
 
 echo 'PASS: runectl version is explicit and independent of the Rune tag.'
+
+# Rerunning after a version is published from this commit skips the upload.
+rm -f "$BLUECTL_TEST_ARGS"
+head="$(git -C "$work/repo" rev-parse HEAD)"
+(cd "$work/repo" && BLUECTL_TEST_PUBLISHED_HEAD="$head" RUNECTL_VERSION=v1.1.3 PATH="$work/fakebin:$PATH" bash "$repo_root/cmd/runectl/dist.sh" >"$work/rerun-output" 2>&1)
+if [[ -e "$BLUECTL_TEST_ARGS" ]] || ! grep -q 'already published' "$work/rerun-output"; then
+	echo "FAIL: rerun of a published version did not skip the upload" >&2
+	cat "$work/rerun-output" >&2
+	exit 1
+fi
+
+# A version published from another commit is neither skipped nor overwritten.
+if (cd "$work/repo" && BLUECTL_TEST_PUBLISHED_HEAD=0000000000000000000000000000000000000000 RUNECTL_VERSION=v1.1.3 PATH="$work/fakebin:$PATH" bash "$repo_root/cmd/runectl/dist.sh" >"$work/conflict-output" 2>&1); then
+	echo "FAIL: a version published from another commit was accepted" >&2
+	exit 1
+fi
+if [[ -e "$BLUECTL_TEST_ARGS" ]] || ! grep -q 'already published from commit 0000000' "$work/conflict-output"; then
+	echo "FAIL: conflicting published version did not abort before upload" >&2
+	cat "$work/conflict-output" >&2
+	exit 1
+fi
+
+echo 'PASS: runectl publish is idempotent for the same commit and refuses another.'
+
+# Local edits mark the recorded tag dirty unless DIST_ALLOW_DIRTY=1.
+echo seed >"$work/repo/tracked"
+git -C "$work/repo" add tracked
+git -C "$work/repo" commit -q -m tracked
+git -C "$work/repo" tag -f v0.14.0 >/dev/null
+echo edit >"$work/repo/tracked"
+for allow in '' 1; do
+	rm -f "$BLUECTL_TEST_ARGS"
+	(cd "$work/repo" && DIST_ALLOW_DIRTY="$allow" RUNECTL_VERSION=v1.1.3 PATH="$work/fakebin:$PATH" bash "$repo_root/cmd/runectl/dist.sh" >/dev/null)
+	want='git-tag=v0.14.0-dirty'
+	[[ "$allow" == 1 ]] && want='git-tag=v0.14.0'
+	if ! grep -qx -- "$want" "$BLUECTL_TEST_ARGS"; then
+		echo "FAIL: DIST_ALLOW_DIRTY='$allow' did not record $want" >&2
+		exit 1
+	fi
+done
+
+echo 'PASS: DIST_ALLOW_DIRTY=1 records the clean tag of a dirty tree.'

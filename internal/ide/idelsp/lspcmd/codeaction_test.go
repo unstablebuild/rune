@@ -674,3 +674,105 @@ func TestCodeActionPickerPointerLeaves(t *testing.T) {
 		assert.Empty(t, ch, "the pointer must not pick an action")
 	}
 }
+
+func TestDiagnosticContextLSP(t *testing.T) {
+	t.Parallel()
+
+	diag := func(code string, sl, sc, el, ec uint32) semanticapi.Diagnostic {
+		return semanticapi.Diagnostic{
+			Range: semanticapi.Range{
+				Start: semanticapi.Position{Line: sl, Character: sc},
+				End:   semanticapi.Position{Line: el, Character: ec},
+			},
+			Message: code,
+		}
+	}
+	cursor := func(line, char uint32) semanticapi.Range {
+		p := semanticapi.Position{Line: line, Character: char}
+		return semanticapi.Range{Start: p, End: p}
+	}
+	onLine2 := diag("on line 2", 2, 4, 2, 7)
+	onLine5 := diag("on line 5", 5, 0, 5, 3)
+	other := diag("other file", 2, 4, 2, 7)
+	src := &mockDiagnosticsSource{diags: map[string][]semanticapi.Diagnostic{
+		"file:///ws/main.lua":  {onLine2, onLine5},
+		"file:///ws/other.lua": {other},
+	}}
+	carried := diag("carried", 9, 0, 9, 1)
+
+	tests := []struct {
+		name  string
+		src   DiagnosticsSource
+		uri   string
+		rng   semanticapi.Range
+		only  []semanticapi.CodeActionKind
+		diags []semanticapi.Diagnostic
+		want  []semanticapi.Diagnostic
+	}{
+		{
+			name: "attaches the diagnostic under the cursor to an unfiltered request",
+			src:  src, uri: "file:///ws/main.lua", rng: cursor(2, 5),
+			want: []semanticapi.Diagnostic{onLine2},
+		},
+		{
+			name: "attaches to a quickfix request",
+			src:  src, uri: "file:///ws/main.lua", rng: cursor(5, 3),
+			only: []semanticapi.CodeActionKind{"quickfix"},
+			want: []semanticapi.Diagnostic{onLine5},
+		},
+		{
+			name: "attaches every diagnostic a selection overlaps",
+			src:  src, uri: "file:///ws/main.lua",
+			rng:  semanticapi.Range{End: semanticapi.Position{Line: 9}},
+			want: []semanticapi.Diagnostic{onLine2, onLine5},
+		},
+		{
+			name: "matches a key that differs only in encoding",
+			src: &mockDiagnosticsSource{diags: map[string][]semanticapi.Diagnostic{
+				"file:///ws/my%20file.lua": {onLine2},
+			}},
+			uri: "file:///ws/my file.lua", rng: cursor(2, 4),
+			want: []semanticapi.Diagnostic{onLine2},
+		},
+		{
+			name: "attaches none away from diagnostics",
+			src:  src, uri: "file:///ws/main.lua", rng: cursor(3, 0),
+			want: []semanticapi.Diagnostic{},
+		},
+		{
+			name: "keeps the diagnostics a request already carries",
+			src:  src, uri: "file:///ws/main.lua", rng: cursor(2, 5),
+			diags: []semanticapi.Diagnostic{carried},
+			want:  []semanticapi.Diagnostic{carried},
+		},
+		{
+			name: "leaves a refactor request alone",
+			src:  src, uri: "file:///ws/main.lua", rng: cursor(2, 5),
+			only: []semanticapi.CodeActionKind{"refactor"},
+			want: []semanticapi.Diagnostic{},
+		},
+		{
+			name: "works without a source",
+			uri:  "file:///ws/main.lua", rng: cursor(2, 5),
+			want: []semanticapi.Diagnostic{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			inner := &codeActionLSP{}
+			l := diagnosticContextLSP{LSP: inner, src: tt.src}
+			diags := tt.diags
+			if diags == nil {
+				diags = []semanticapi.Diagnostic{}
+			}
+			_, err := l.CodeAction(t.Context(), semanticapi.CodeActionParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: tt.uri},
+				Range:        tt.rng,
+				Context:      semanticapi.CodeActionContext{Diagnostics: diags, Only: tt.only},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, inner.request().Context.Diagnostics)
+		})
+	}
+}

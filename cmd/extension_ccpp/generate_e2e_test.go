@@ -84,8 +84,9 @@ func newGenerateEnv(t *testing.T, fixture string, prompter *fakePrompter) *e2eEn
 // its #error guard allows only with its build's flags.
 func (e *e2eEnv) waitClean(t *testing.T, file string) {
 	t.Helper()
+	uri := e.uris[file]
 	require.Eventually(t, func() bool {
-		diags, ok := e.cb.diagnosticsFor(e.uris[file])
+		diags, ok := e.cb.diagnosticsFor(uri)
 		return ok && len(diags) == 0
 	}, e2eWait, e2eTick, "clangd never compiled %s with its build's flags", file)
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/term/gui/shaderdevice/shaderdevicetest"
 )
@@ -126,6 +127,220 @@ func TestHarnessDrawsNodesOnTheGPU(t *testing.T) {
 }
 
 func channel(v float64) uint8 { return uint8(v*255 + 0.5) }
+
+func TestHarnessReadsResourcesAtTheirOwnSize(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	red := color.RGBA{R: 0xff, A: 0xff}
+	blue := color.RGBA{B: 0xff, A: 0xff}
+	// 2x3, red at its top-left pixel and blue below it.
+	pic := image.NewRGBA(image.Rect(0, 0, 2, 3))
+	pic.SetRGBA(0, 0, red)
+	pic.SetRGBA(0, 1, blue)
+	resource := gshader.Resource(pic, term.NewImageID(), 1)
+	program := func(body string) *gshader.Program {
+		return gshader.MustProgram("resources.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+
+			"func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\t"+body+"\n}\n"))
+	}
+	tests := []struct {
+		name string
+		sh   gshader.Shader
+		at   image.Point
+		want color.RGBA
+	}{
+		{
+			name: "in its own pixels",
+			sh:   gshader.Generator(program("return imageSrc1At(dstPos.xy)"), nil, gshader.Resource(nil, 1, 1), resource),
+			at:   image.Pt(0, 1), want: blue,
+		},
+		{
+			name: "transparent outside it",
+			sh:   gshader.Generator(program("return imageSrc1At(dstPos.xy)"), nil, gshader.Resource(nil, 1, 1), resource),
+			at:   image.Pt(2, 0), want: color.RGBA{},
+		},
+		{
+			name: "with its size, and a pixel for an empty one",
+			sh: gshader.Generator(program("return vec4(imageSrc0Size(), imageSrc1Size()) / 16"), nil,
+				gshader.Resource(nil, 1, 1), resource),
+			at: image.Pt(5, 5), want: color.RGBA{R: 16, G: 16, B: 32, A: 48},
+		},
+		{
+			name: "beside an input the size of the run",
+			sh: shaderFunc(func() gshader.Node {
+				return gshader.Run(program("return imageSrc0At(srcPos) + imageSrc1At(srcPos)"), nil, solid(term.ColorBlue).Shade(0, 1, nil), resource)
+			}),
+			at: image.Pt(0, 0), want: color.RGBA{R: 0xff, B: 0xff, A: 0xff},
+		},
+		{
+			name: "beside an input the size of the run, past the resource",
+			sh: shaderFunc(func() gshader.Node {
+				return gshader.Run(program("return imageSrc0At(srcPos) + imageSrc1At(srcPos)"), nil, solid(term.ColorBlue).Shade(0, 1, nil), resource)
+			}),
+			at: image.Pt(20, 20), want: blue,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := shaderdevicetest.New(t)
+			h.Theme.Resolve = func(term.Color) color.RGBA { return blue }
+			pixels, err := h.Render(tt.sh, 0, 1, image.Pt(8, 4))
+			require.NoError(t, err)
+			assertNear(t, tt.want, pixels.RGBAAt(tt.at.X, tt.at.Y))
+		})
+	}
+}
+
+// shaderFunc is a shader of the tree a function returns.
+type shaderFunc func() gshader.Node
+
+func (f shaderFunc) Shade(int, int, gshader.Node) gshader.Node { return f() }
+
+// roundedFrameSrc is the frame of the styling guide's "Shader images",
+// which rounds the corners of the window it frames.
+const roundedFrameSrc = `//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var OutsideSides int
+var InsideColor vec4
+
+const Width = 3.0
+const Radius = 14.0
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	// How far the pixel is from the sides of the window the slot faces.
+	away := vec2(1000)
+	if OutsideSides%2 == 1 {
+		away.y = dstPos.y
+	}
+	if OutsideSides/2%2 == 1 {
+		away.x = Resolution.x - dstPos.x
+	}
+	if OutsideSides/4%2 == 1 {
+		away.y = Resolution.y - dstPos.y
+	}
+	if OutsideSides/8%2 == 1 {
+		away.x = dstPos.x
+	}
+	// How far it is inside the window's rounded outline.
+	inside := min(away.x, away.y)
+	if away.x < Radius && away.y < Radius {
+		inside = Radius - length(vec2(Radius)-away)
+	}
+	line := vec4(0.72, 0.64, 1, 1)
+	onLine := 1 - smoothstep(Width-0.5, Width+0.5, inside)
+	return mix(InsideColor, line, onLine) * smoothstep(-0.5, 0.5, inside)
+}
+`
+
+func TestHarnessDrawsARoundedFrame(t *testing.T) {
+	frame := gshader.MustProgram("frame.kage", []byte(roundedFrameSrc))
+	navy := color.RGBA{B: 0x80, A: 0xff}
+	line := color.RGBA{R: 184, G: 163, B: 255, A: 0xff}
+	tests := []struct {
+		name   string
+		sides  int
+		inside any
+		at     image.Point
+		want   color.RGBA
+	}{
+		{name: "outside the curve of a corner", sides: 1 | 8, inside: term.ColorNavy, at: image.Pt(1, 1)},
+		{name: "on the line of a corner", sides: 1 | 8, inside: term.ColorNavy, at: image.Pt(20, 1), want: line},
+		{name: "inside a corner, the window's colour", sides: 1 | 8, inside: term.ColorNavy, at: image.Pt(20, 20), want: navy},
+		{name: "inside a corner where Rune paints nothing", sides: 1 | 8, inside: [4]float32{}, at: image.Pt(20, 20)},
+		{name: "on the line of the bottom right corner", sides: 2 | 4, inside: term.ColorNavy, at: image.Pt(26, 20), want: line},
+		{name: "inside a right edge", sides: 2, inside: term.ColorNavy, at: image.Pt(1, 1), want: navy},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := shaderdevicetest.New(t)
+			h.PixelSize = cell.PixelSize{Width: 14, Height: 34}
+			h.Theme.ResolveCellBackground = func(term.Color) color.RGBA { return navy }
+			pixels, err := h.Render(gshader.Generator(frame, gshader.Uniforms{
+				gshader.UniformOutsideSides: tt.sides, gshader.UniformInsideColor: tt.inside,
+			}), 0, 1, image.Pt(2, 1))
+			require.NoError(t, err)
+			shaderdevicetest.RequireGPU(t)
+			assertNear(t, tt.want, pixels.RGBAAt(tt.at.X, tt.at.Y))
+		})
+	}
+}
+
+func TestHarnessDrawsTheInsideOfALineUnderIt(t *testing.T) {
+	frame := gshader.MustProgram("frame.kage", []byte(roundedFrameSrc))
+	tests := []struct {
+		name   string
+		inside color.RGBA
+	}{
+		{name: "an opaque window", inside: color.RGBA{B: 0x80, A: 0xff}},
+		{name: "a translucent window", inside: color.RGBA{B: 0x40, A: 0x80}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const sides = 1 | 8
+			full := gshader.Generator(frame, gshader.Uniforms{
+				gshader.UniformOutsideSides: sides, gshader.UniformInsideColor: term.ColorNavy,
+			})
+			line := gshader.Generator(frame, gshader.Uniforms{gshader.UniformOutsideSides: sides})
+			render := func(sh gshader.Shader) *image.RGBA {
+				t.Helper()
+				h := shaderdevicetest.New(t)
+				h.PixelSize = cell.PixelSize{Width: 14, Height: 34}
+				h.Theme.ResolveCellBackground = func(term.Color) color.RGBA { return tt.inside }
+				pixels, err := h.Render(sh, 0, 1, image.Pt(2, 1))
+				require.NoError(t, err)
+				return pixels
+			}
+			want, over, under := render(full), render(line), render(gshader.Under(full, line))
+			shaderdevicetest.RequireGPU(t)
+			assertNear(t, tt.inside, under.RGBAAt(20, 20), "the inside")
+			assertNear(t, color.RGBA{}, under.RGBAAt(20, 1), "under the line")
+			assertNear(t, color.RGBA{}, under.RGBAAt(1, 1), "outside the line")
+			b := want.Rect
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					o, u := over.RGBAAt(x, y), under.RGBAAt(x, y)
+					composite := func(o, u uint8) uint8 {
+						return uint8(int(o) + (int(u)*(0xff-int(over.RGBAAt(x, y).A))+0x7f)/0xff)
+					}
+					got := color.RGBA{
+						R: composite(o.R, u.R), G: composite(o.G, u.G),
+						B: composite(o.B, u.B), A: composite(o.A, u.A),
+					}
+					if assertNear(t, want.RGBAAt(x, y), got, "the line over the inside at %d,%d", x, y); t.Failed() {
+						return
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestHarnessMasksTheOutsideOfALine(t *testing.T) {
+	frame := gshader.MustProgram("frame.kage", []byte(roundedFrameSrc))
+	const sides = 1 | 8
+	full := gshader.Generator(frame, gshader.Uniforms{
+		gshader.UniformOutsideSides: sides, gshader.UniformInsideColor: [4]float32{1, 1, 1, 1},
+	})
+	line := gshader.Generator(frame, gshader.Uniforms{gshader.UniformOutsideSides: sides})
+	h := shaderdevicetest.New(t)
+	h.PixelSize = cell.PixelSize{Width: 14, Height: 34}
+	mask, err := h.Render(gshader.Outside(full, line), 0, 1, image.Pt(2, 1))
+	require.NoError(t, err)
+	shaderdevicetest.RequireGPU(t)
+	white := color.RGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+	assertNear(t, color.RGBA{}, mask.RGBAAt(20, 20), "inside the line")
+	assertNear(t, white, mask.RGBAAt(20, 1), "on the line")
+	assertNear(t, white, mask.RGBAAt(1, 1), "outside the curve of the corner")
+	// The top row is the line, and outside its curve, its outer edge
+	// partly covered: none of it shows what is under the slot.
+	for x := range mask.Rect.Dx() {
+		got := mask.RGBAAt(x, 0)
+		if assertNear(t, white, got, "on the top row at %d,0", x); t.Failed() {
+			return
+		}
+	}
+}
 
 func assertNear(t *testing.T, want, got color.RGBA, msgAndArgs ...any) {
 	t.Helper()

@@ -37,6 +37,7 @@ import (
 	status "google.golang.org/grpc/status"
 	"unstable.build/rune/internal/browser"
 	thandlerrpc "unstable.build/rune/internal/handler/handlerrpc"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/workspace/processctx"
 )
 
@@ -278,6 +279,12 @@ func (s *Server) Publish(
 	if err != nil {
 		s.log(log.WarnLevel, "error converting rpc event to model: %v", err)
 		return nil, err
+	}
+	// The frame of an extension's animation is one the extension renders,
+	// which only a draw that asks it for one gets: as an animation frame,
+	// the host would draw the frame it has.
+	if animframe.IsEvent(ev) {
+		ev.Raw = nil
 	}
 
 	// Deliberately unlocked: EventPublisher is contracted to be

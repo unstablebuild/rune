@@ -97,7 +97,7 @@ func TestPromptStitcherDrawsFrameGraphics(t *testing.T) {
 			b.ex.config.FrameCharSet.Graphics = tt.graphics
 			h := newCommandPromptHandler(b.ex.cmd, b.ex, func() error { return nil })
 			assert.Equal(t, tt.images, b.ex.graphics != nil,
-				"the frame images partition is opened only for a frame with images")
+				"the frame graphics are made only for a frame with images")
 			h.Resize(width, height)
 			for _, ch := range "edit" {
 				h.Handle(term.Event{Type: term.EventKey, Ch: ch})

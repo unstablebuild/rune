@@ -835,7 +835,7 @@ func TestEditorReloadsWhenAnIncludedFileChanges(t *testing.T) {
 	assert.Equal(t, "file saved", changes[0].Source)
 	assert.True(t, changes[0].TouchesPath("editor", "tabspaces"))
 	assert.Contains(t, flatScreen(e.screen()), "Config changed (file saved). None of the changes "+
-		"are in effect yet; restart the program to load: editor.tabspaces.")
+		"are in effect yet. Run workspacereload to load: editor.tabspaces.")
 
 	require.NoError(t, os.WriteFile(etc, installed, 0o644))
 	require.Eventually(t, func() bool { return len(h.takeChanges()) > 0 },
@@ -847,6 +847,37 @@ func TestEditorReloadsWhenAnIncludedFileChanges(t *testing.T) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	assert.Equal(t, state.lastApplied, cfg.cfg, "the config in effect follows the file")
+}
+
+func TestEditorAppliesNothingWhenItsConfigIsReadAgainUnchanged(t *testing.T) {
+	h := newRestartHostWithConfig(t, "browser:\n  icons:\n    default: d\n"+
+		"    terminal: t\n    directory: D\n    open_directory: O\n")
+	e := h.start(t, launch{})
+	change, _, err := e.workspaceHandler.applyConfigChange(configChangeRequest{source: "test"})
+	require.NoError(t, err)
+	assert.Nil(t, change.New, "starting leaves the config in effect as the file has it")
+}
+
+func TestEditorReloadsWhenItsWallpaperShaderChanges(t *testing.T) {
+	still, err := os.ReadFile("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	animation, err := os.ReadFile("testdata/wallpaper_animation.kage")
+	require.NoError(t, err)
+	shader := filepath.Join(t.TempDir(), "wall.kage")
+	require.NoError(t, os.WriteFile(shader, still, 0o644))
+	h := newRestartHostWithConfig(t, "workspace:\n  wallpaper_shader: "+shader+"\n")
+	e := h.start(t, launch{})
+
+	require.NoError(t, os.WriteFile(shader, animation, 0o644))
+	var changes []ConfigChange
+	require.Eventually(t, func() bool {
+		changes = append(changes, h.takeChanges()...)
+		return len(changes) > 0
+	}, 10*time.Second, 20*time.Millisecond, "saving the shader reloads it")
+	e.drain()
+	require.Len(t, changes, 1)
+	assert.Equal(t, "file saved", changes[0].Source)
+	assert.Equal(t, [][]string{{"workspace", "wallpaper_shader"}}, changes[0].ChangedPaths())
 }
 
 type launch struct {
@@ -864,8 +895,9 @@ type restartHost struct {
 	dir, dataDir, configPath string
 	rm                       *idepkgtest.ReleaseManager
 
-	mu      sync.Mutex
-	changes []ConfigChange
+	mu       sync.Mutex
+	changes  []ConfigChange
+	previews []string
 }
 
 const startpkgConfig = "gui:\n  env:\n    STARTPKG_HOME: $RUNE_DATADIR/lib/$RUNE_PKG_ID\n" +
@@ -903,6 +935,21 @@ func newRestartHost(t *testing.T) *restartHost {
 	return h
 }
 
+// newRestartHostWithConfig returns a host with no packages whose user
+// config is config.
+func newRestartHostWithConfig(t *testing.T, config string) *restartHost {
+	t.Helper()
+	dir := t.TempDir()
+	h := &restartHost{
+		dir:        dir,
+		dataDir:    t.TempDir(),
+		configPath: filepath.Join(dir, "rune.yaml"),
+		rm:         idepkgtest.NewReleaseManager(idepkgtest.MakePackages(), idepkgtest.MakeBundles()),
+	}
+	h.writeConfig(t, config)
+	return h
+}
+
 type startedEditor struct {
 	*IDE
 	mu      *sync.Mutex
@@ -930,6 +977,7 @@ func (h *restartHost) start(t *testing.T, l launch) *startedEditor {
 		WithLocker(mu),
 		WithScheduleNextTick(sched),
 		WithConfigChangeHook(h.afterChange),
+		WithColorThemePreview(h.previewColorTheme),
 		// Its reopen prompt would be a second floating window.
 		WithoutSessionReopen(),
 	)
@@ -984,6 +1032,27 @@ func (h *restartHost) takeChanges() []ConfigChange {
 	return changes
 }
 
+// previewColorTheme records name, and "restore" when what it returns
+// runs.
+func (h *restartHost) previewColorTheme(name string) (func(), bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.previews = append(h.previews, name)
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.previews = append(h.previews, "restore")
+	}, true
+}
+
+func (h *restartHost) takePreviews() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	previews := h.previews
+	h.previews = nil
+	return previews
+}
+
 func (h *restartHost) expand(s string) string {
 	return strings.ReplaceAll(s, "<DATA>", h.dataDir)
 }
@@ -1018,6 +1087,13 @@ func (e *startedEditor) screen() string {
 func (e *startedEditor) press(key rune) {
 	e.mu.Lock()
 	e.root.Handle(term.Event{Type: term.EventKey, Ch: key})
+	e.mu.Unlock()
+	e.drain()
+}
+
+func (e *startedEditor) pressKey(key term.Key) {
+	e.mu.Lock()
+	e.root.Handle(term.Event{Type: term.EventKey, Key: key})
 	e.mu.Unlock()
 	e.drain()
 }

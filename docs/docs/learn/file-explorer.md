@@ -135,6 +135,12 @@ half-apply a rename.
 This save-and-confirm step is your safety net. You get the speed of bulk
 text editing with a final, reviewable summary before a single file moves.
 
+Once renames and moves are applied, Rune tells the running language
+servers about them. A server that tracks imports by path can then offer
+to update the references to the moved files. For example, the Lua
+language server asks whether to rewrite the `require` calls that load a
+module you moved.
+
 ## What it hides
 
 The explorer shows the same set of files the rest of Rune considers

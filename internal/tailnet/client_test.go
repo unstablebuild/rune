@@ -39,42 +39,97 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/netmap"
+	"tailscale.com/types/key"
+	"tailscale.com/types/views"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/runenet"
 	"unstable.build/rune/internal/tailnet/tailnettest"
 )
 
+// fakeClient is the version of the Tailscale client a fakeLocalAPI
+// stands in for.
+type fakeClient struct {
+	name    string
+	version string
+	// servesNetMap is whether it hands out the whole network map on its
+	// notification bus, as clients before 1.104 do.
+	servesNetMap bool
+}
+
+var (
+	legacyClient = fakeClient{name: "1.102", version: "1.102.5-t5fb2a81b0", servesNetMap: true}
+	modernClient = fakeClient{name: "1.106", version: "1.106.6-tbd219a182"}
+	// oldClient also sends the whole map on every change, whatever it
+	// was asked for, as clients before 1.100 do.
+	oldClient = fakeClient{name: "1.98", version: "1.98.0-t1a2b3c4d5", servesNetMap: true}
+)
+
+// forEachClient runs test against a legacy and a modern Tailscale
+// client.
+func forEachClient(t *testing.T, test func(t *testing.T, client fakeClient)) {
+	for _, client := range []fakeClient{legacyClient, modernClient} {
+		t.Run(client.name, func(t *testing.T) { test(t, client) })
+	}
+}
+
 // fakeLocalAPI serves the slice of a Tailscale client's LocalAPI this
-// package reads, from a network map the test sets. Its notification bus
+// package reads, from a tailnet the test sets. Its notification bus
 // stays open, and carries what the test pushes.
 type fakeLocalAPI struct {
 	requests atomic.Int32
-	// mapReads counts the reads of the whole network map.
-	mapReads atomic.Int32
+	// statusReads counts the reads of the tailnet's state.
+	statusReads atomic.Int32
+	// netMapSubs counts the subscriptions asking for the whole network
+	// map, and rejectedSubs those the client turned down.
+	netMapSubs   atomic.Int32
+	rejectedSubs atomic.Int32
 
-	mu       sync.Mutex
-	state    ipn.State
-	self     *tailcfg.Node
-	peers    []*tailcfg.Node
-	users    map[tailcfg.UserID]tailcfg.UserProfile
-	ssh      *tailcfg.SSHPolicy
-	caps     map[tailcfg.NodeID]tailcfg.PeerCapMap
-	watchers map[chan ipn.Notify]struct{}
+	mu     sync.Mutex
+	client fakeClient
+	state  ipn.State
+	// noSelf is whether the client knows nothing of this machine yet.
+	noSelf bool
+	// statusErr and busErr, when non-zero, are the HTTP status reading
+	// the state, and subscribing to the bus, fail with.
+	statusErr int
+	busErr    int
+	self      *tailcfg.Node
+	peers     []*tailcfg.Node
+	users     map[tailcfg.UserID]tailcfg.UserProfile
+	ssh       *tailcfg.SSHPolicy
+	caps      map[tailcfg.NodeID]tailcfg.PeerCapMap
+	watchers  map[chan busMessage]struct{}
 }
 
-func newFakeLocalAPI(t *testing.T, self *tailcfg.Node, peers ...*tailcfg.Node) (*fakeLocalAPI, *local.Client) {
+// busMessage is a message of the notification bus. NetMap is the whole
+// network map, as clients before 1.104 send it.
+type busMessage struct {
+	ipn.Notify
+	NetMap *fakeNetMap `json:",omitempty"`
+}
+
+// fakeNetMap is the part of a network map this package reads.
+type fakeNetMap struct {
+	SelfNode  *tailcfg.Node
+	Peers     []*tailcfg.Node
+	SSHPolicy *tailcfg.SSHPolicy
+}
+
+func newFakeLocalAPI(
+	t *testing.T, client fakeClient, self *tailcfg.Node, peers ...*tailcfg.Node,
+) (*fakeLocalAPI, *local.Client) {
 	t.Helper()
 	f := &fakeLocalAPI{
-		state: ipn.Running,
-		self:  self,
-		peers: peers,
+		client: client,
+		state:  ipn.Running,
+		self:   self,
+		peers:  peers,
 		users: map[tailcfg.UserID]tailcfg.UserProfile{
 			alice:  {ID: alice, LoginName: "alice@example.com"},
 			bob:    {ID: bob, LoginName: "bob@example.com"},
 			tagged: {ID: tagged, LoginName: "tagged-devices"},
 		},
-		watchers: make(map[chan ipn.Notify]struct{}),
+		watchers: make(map[chan busMessage]struct{}),
 	}
 	server := httptest.NewServer(f)
 	t.Cleanup(func() {
@@ -93,6 +148,9 @@ func newFakeLocalAPI(t *testing.T, self *tailcfg.Node, peers ...*tailcfg.Node) (
 
 func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.requests.Add(1)
+	f.mu.Lock()
+	w.Header().Set("Tailscale-Version", f.client.version)
+	f.mu.Unlock()
 	if r.URL.Path == "/localapi/v0/watch-ipn-bus" {
 		f.watch(w, r)
 		return
@@ -101,11 +159,12 @@ func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch r.URL.Path {
 	case "/localapi/v0/status":
-		st := &ipnstate.Status{BackendState: f.state.String()}
-		for _, p := range f.self.Addresses {
-			st.TailscaleIPs = append(st.TailscaleIPs, p.Addr())
+		f.statusReads.Add(1)
+		if f.statusErr != 0 {
+			http.Error(w, "status failed", f.statusErr)
+			return
 		}
-		_ = json.NewEncoder(w).Encode(st)
+		_ = json.NewEncoder(w).Encode(f.statusLocked(r.FormValue("peers") != "false"))
 	case "/localapi/v0/whois":
 		addr, err := netip.ParseAddrPort(r.FormValue("addr"))
 		if err != nil {
@@ -130,20 +189,82 @@ func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// statusLocked is the client's state as /localapi/v0/status reports it.
+func (f *fakeLocalAPI) statusLocked(withPeers bool) *ipnstate.Status {
+	st := &ipnstate.Status{
+		Version:      f.client.version,
+		BackendState: f.state.String(),
+		User:         f.users,
+	}
+	if f.noSelf {
+		return st
+	}
+	st.Self = peerStatus(f.self)
+	st.TailscaleIPs = st.Self.TailscaleIPs
+	if !withPeers {
+		return st
+	}
+	st.Peer = make(map[key.NodePublic]*ipnstate.PeerStatus, len(f.peers))
+	for _, n := range f.peers {
+		var k key.NodePublic
+		if err := k.UnmarshalText(fmt.Appendf(nil, "nodekey:%064x", n.ID)); err != nil {
+			panic(err)
+		}
+		st.Peer[k] = peerStatus(n)
+	}
+	return st
+}
+
+func peerStatus(n *tailcfg.Node) *ipnstate.PeerStatus {
+	p := &ipnstate.PeerStatus{
+		ID:       n.StableID,
+		HostName: n.Hostinfo.Hostname(),
+		DNSName:  n.Name,
+		OS:       n.Hostinfo.OS(),
+		UserID:   n.User,
+		Online:   n.Online != nil && *n.Online,
+	}
+	for _, prefix := range n.Addresses {
+		p.TailscaleIPs = append(p.TailscaleIPs, prefix.Addr())
+	}
+	if len(n.Tags) > 0 {
+		tags := views.SliceOf(n.Tags)
+		p.Tags = &tags
+	}
+	return p
+}
+
 // watch serves the notification bus: the current state, and the map
-// when asked for it, then whatever the test pushes.
+// when asked for it and the client hands it out, then whatever the
+// test pushes, until the client restarts.
 func (f *fakeLocalAPI) watch(w http.ResponseWriter, r *http.Request) {
 	mask, err := strconv.ParseUint(r.FormValue("mask"), 10, 64)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	pushed := make(chan ipn.Notify, 16)
+	wantsNetMap := mask&(1<<3) != 0
+	if wantsNetMap {
+		f.netMapSubs.Add(1)
+	}
+	pushed := make(chan busMessage, 16)
 	f.mu.Lock()
+	if f.busErr != 0 {
+		f.mu.Unlock()
+		http.Error(w, "bus failed", f.busErr)
+		return
+	}
+	if !f.client.servesNetMap {
+		if err := ipn.ValidateNotifyWatchOpt(ipn.NotifyWatchOpt(mask)); err != nil {
+			f.mu.Unlock()
+			f.rejectedSubs.Add(1)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	state := f.state
-	initial := ipn.Notify{State: &state}
-	if ipn.NotifyWatchOpt(mask)&ipn.NotifyInitialNetMap != 0 {
-		f.mapReads.Add(1)
+	initial := busMessage{Notify: ipn.Notify{Version: f.client.version, State: &state}}
+	if wantsNetMap && state == ipn.Running {
 		initial.NetMap = f.netMapLocked()
 	}
 	f.watchers[pushed] = struct{}{}
@@ -159,29 +280,20 @@ func (f *fakeLocalAPI) watch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.(http.Flusher).Flush()
+		var ok bool
 		select {
 		case <-r.Context().Done():
 			return
-		case n = <-pushed:
+		case n, ok = <-pushed:
+			if !ok {
+				return
+			}
 		}
 	}
 }
 
-func (f *fakeLocalAPI) netMapLocked() *netmap.NetworkMap {
-	peers := make([]tailcfg.NodeView, 0, len(f.peers))
-	for _, p := range f.peers {
-		peers = append(peers, p.View())
-	}
-	users := make(map[tailcfg.UserID]tailcfg.UserProfileView, len(f.users))
-	for id, u := range f.users {
-		users[id] = u.View()
-	}
-	return &netmap.NetworkMap{
-		SelfNode:     f.self.View(),
-		Peers:        peers,
-		UserProfiles: users,
-		SSHPolicy:    f.ssh,
-	}
+func (f *fakeLocalAPI) netMapLocked() *fakeNetMap {
+	return &fakeNetMap{SelfNode: f.self, Peers: f.peers, SSHPolicy: f.ssh}
 }
 
 // push sends n to every open notification bus.
@@ -189,7 +301,36 @@ func (f *fakeLocalAPI) push(n ipn.Notify) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for w := range f.watchers {
-		w <- n
+		w <- busMessage{Notify: n}
+	}
+}
+
+// pushNetMap sends the whole network map to every open notification
+// bus, as clients before 1.100 announce every change.
+func (f *fakeLocalAPI) pushNetMap() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for w := range f.watchers {
+		w <- busMessage{NetMap: f.netMapLocked()}
+	}
+}
+
+// watching is how many notification buses are open.
+func (f *fakeLocalAPI) watching() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.watchers)
+}
+
+// restartAs restarts the Tailscale client as client: its notification
+// buses end, as they do when the client is upgraded.
+func (f *fakeLocalAPI) restartAs(client fakeClient) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.client = client
+	for w := range f.watchers {
+		close(w)
+		delete(f.watchers, w)
 	}
 }
 
@@ -306,8 +447,34 @@ func peerNames(peers []runenet.Peer) []string {
 }
 
 func TestClientPeers(t *testing.T) {
+	forEachClient(t, testClientPeers)
+
+	t.Run("follows a client that sends the whole map on each change", func(t *testing.T) {
+		laptop, desktop, studio := testNode(1, "laptop", alice), testNode(2, "desktop", alice),
+			testNode(4, "studio", alice)
+		f, lc := newFakeLocalAPI(t, oldClient, laptop, desktop)
+		dialer := &stubDialer{serving: map[netip.Addr]bool{testAddr(2): true, testAddr(4): true}}
+		c := newTestClient(t, lc, dialer)
+		c.snaps.ttl = time.Hour
+		got, err := c.Peers(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, []string{"desktop"}, peerNames(got))
+
+		f.set(func(f *fakeLocalAPI) { f.peers = append(f.peers, studio) })
+		require.Eventually(t, func() bool { return f.watching() > 0 },
+			5*time.Second, 10*time.Millisecond)
+		f.pushNetMap()
+		require.Eventually(t, func() bool {
+			got, err := c.Peers(context.Background())
+			return err == nil && slices.Equal([]string{"desktop", "studio"}, peerNames(got))
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+}
+
+func testClientPeers(t *testing.T, client fakeClient) {
+	// Rune's own node is a machine like any other: what the Tailscale
+	// client reports of machines does not tell it apart.
 	headless := testNode(6, "headless", 0, "tag:server")
-	headless.Hostinfo = (&tailcfg.Hostinfo{Hostname: "headless", App: runenet.App}).View()
 	asleep := testNode(7, "asleep", alice)
 	asleep.Online = nil
 	nameless := testNode(8, "", alice)
@@ -324,7 +491,7 @@ func TestClientPeers(t *testing.T) {
 	}
 	serving := map[netip.Addr]bool{
 		testAddr(2): true, testAddr(4): true, testAddr(5): true,
-		testAddr(7): true, testAddr(8): true, testAddr(9): true,
+		testAddr(6): true, testAddr(7): true, testAddr(8): true, testAddr(9): true,
 	}
 
 	cases := []struct {
@@ -336,22 +503,22 @@ func TestClientPeers(t *testing.T) {
 		{
 			name: "a user's machine",
 			self: testNode(1, "laptop", alice),
-			// Bob's laptop would refuse alice, so it is not asked;
-			// Rune's own node is known to serve without asking.
-			want:       []string{"desktop", "headless", "nameless", "server"},
-			wantProbed: []string{workspaceAddr(2), workspaceAddr(3), workspaceAddr(5), workspaceAddr(8)},
+			// Bob's laptop would refuse alice, so it is not asked.
+			want: []string{"desktop", "headless", "nameless", "server"},
+			wantProbed: []string{workspaceAddr(2), workspaceAddr(3), workspaceAddr(5),
+				workspaceAddr(6), workspaceAddr(8)},
 		},
 		{
 			name: "a tagged machine",
 			self: testNode(1, "ci", 0, "tag:ci"),
 			// A user's machines never let a tagged one in.
 			want:       []string{"headless", "server"},
-			wantProbed: []string{workspaceAddr(5)},
+			wantProbed: []string{workspaceAddr(5), workspaceAddr(6)},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, lc := newFakeLocalAPI(t, tc.self, peers...)
+			f, lc := newFakeLocalAPI(t, client, tc.self, peers...)
 			dialer := &stubDialer{serving: serving}
 			c := newTestClient(t, lc, dialer)
 
@@ -362,6 +529,7 @@ func TestClientPeers(t *testing.T) {
 			}
 			assert.Equal(t, tc.want, peerNames(got))
 			assert.ElementsMatch(t, tc.wantProbed, dialer.calls())
+			assert.Zero(t, f.netMapSubs.Load(), "listing machines reads no network map")
 
 			// The answers are remembered.
 			again, err := c.Peers(context.Background())
@@ -381,11 +549,11 @@ func TestClientPeers(t *testing.T) {
 		}
 	}
 	answered := func(c *Client, p *tailcfg.Node, want probeAnswer) func() bool {
-		return func() bool { return c.answer(p.View()) == want }
+		return func() bool { return c.answer(p.StableID) == want }
 	}
 
 	t.Run("a machine that does not answer does not hold up the list", func(t *testing.T) {
-		_, lc := newFakeLocalAPI(t, laptop, desktop, phone)
+		_, lc := newFakeLocalAPI(t, client, laptop, desktop, phone)
 		dialer := silentDesktop()
 		c := newTestClient(t, lc, dialer)
 		c.probeTimeout = time.Second
@@ -409,7 +577,7 @@ func TestClientPeers(t *testing.T) {
 	})
 
 	t.Run("a machine that did not answer is asked again later", func(t *testing.T) {
-		_, lc := newFakeLocalAPI(t, laptop, desktop, phone)
+		_, lc := newFakeLocalAPI(t, client, laptop, desktop, phone)
 		dialer := silentDesktop()
 		c := newTestClient(t, lc, dialer)
 		c.probeTimeout = 100 * time.Millisecond
@@ -426,7 +594,7 @@ func TestClientPeers(t *testing.T) {
 	})
 
 	t.Run("a machine known to serve is asked again without waiting", func(t *testing.T) {
-		_, lc := newFakeLocalAPI(t, laptop, desktop)
+		_, lc := newFakeLocalAPI(t, client, laptop, desktop)
 		dialer := &stubDialer{serving: map[netip.Addr]bool{testAddr(2): true}}
 		c := newTestClient(t, lc, dialer)
 		c.probeTTL = 0
@@ -461,7 +629,7 @@ func TestClientPeers(t *testing.T) {
 		// A listing that finds a machine unknown can lose the race to the
 		// probe another one started; each round gives it a fresh chance.
 		for range 20 {
-			_, lc := newFakeLocalAPI(t, laptop, nodes...)
+			_, lc := newFakeLocalAPI(t, client, laptop, nodes...)
 			dialer := &stubDialer{serving: up}
 			c := newTestClient(t, lc, dialer)
 			c.listWait = time.Hour
@@ -483,7 +651,7 @@ func TestClientPeers(t *testing.T) {
 	})
 
 	t.Run("machines are probed before they are listed", func(t *testing.T) {
-		f, lc := newFakeLocalAPI(t, laptop, desktop, phone)
+		f, lc := newFakeLocalAPI(t, client, laptop, desktop, phone)
 		dialer := &stubDialer{}
 		c := New(Config{
 			LocalClient: lc,
@@ -517,7 +685,7 @@ func TestClientPeers(t *testing.T) {
 	})
 
 	t.Run("follows the tailnet", func(t *testing.T) {
-		f, lc := newFakeLocalAPI(t, laptop, desktop)
+		f, lc := newFakeLocalAPI(t, client, laptop, desktop)
 		dialer := &stubDialer{serving: map[netip.Addr]bool{testAddr(2): true, testAddr(4): true}}
 		c := newTestClient(t, lc, dialer)
 		c.snaps.ttl = time.Hour
@@ -535,7 +703,7 @@ func TestClientPeers(t *testing.T) {
 	})
 
 	t.Run("describes each machine", func(t *testing.T) {
-		_, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice), testNode(2, "desktop", alice))
+		_, lc := newFakeLocalAPI(t, client, testNode(1, "laptop", alice), testNode(2, "desktop", alice))
 		c := newTestClient(t, lc, &stubDialer{serving: serving})
 		got, err := c.Peers(context.Background())
 		require.NoError(t, err)
@@ -549,7 +717,7 @@ func TestClientPeers(t *testing.T) {
 	})
 
 	t.Run("fails while Tailscale is not connected", func(t *testing.T) {
-		f, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice), peers...)
+		f, lc := newFakeLocalAPI(t, client, testNode(1, "laptop", alice), peers...)
 		f.set(func(f *fakeLocalAPI) { f.state = ipn.NeedsLogin })
 		_, err := newTestClient(t, lc, &stubDialer{}).Peers(context.Background())
 		assert.ErrorIs(t, err, ErrNotRunning)
@@ -562,7 +730,9 @@ func TestClientPeers(t *testing.T) {
 	})
 }
 
-func TestClientDial(t *testing.T) {
+func TestClientDial(t *testing.T) { forEachClient(t, testClientDial) }
+
+func testClientDial(t *testing.T, client fakeClient) {
 	cases := []struct {
 		name    string
 		peer    string
@@ -582,7 +752,7 @@ func TestClientDial(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice),
+			f, lc := newFakeLocalAPI(t, client, testNode(1, "laptop", alice),
 				testNode(2, "desktop", alice), testNode(3, "phone", alice))
 			if tc.state != ipn.NoState {
 				f.set(func(f *fakeLocalAPI) { f.state = tc.state })
@@ -605,7 +775,7 @@ func TestClientDial(t *testing.T) {
 	}
 
 	t.Run("a machine that joined after the map was read", func(t *testing.T) {
-		f, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice), testNode(2, "desktop", alice))
+		f, lc := newFakeLocalAPI(t, client, testNode(1, "laptop", alice), testNode(2, "desktop", alice))
 		dialer := &stubDialer{serving: map[netip.Addr]bool{testAddr(2): true, testAddr(4): true}}
 		c := newTestClient(t, lc, dialer)
 		c.snaps.ttl = time.Hour
@@ -617,16 +787,16 @@ func TestClientDial(t *testing.T) {
 		conn, err = c.Dial(context.Background(), "studio")
 		require.NoError(t, err)
 		_ = conn.Close()
-		assert.Equal(t, int32(2), f.mapReads.Load())
+		assert.Equal(t, int32(2), f.statusReads.Load())
 
 		conn, err = c.Dial(context.Background(), "desktop")
 		require.NoError(t, err)
 		_ = conn.Close()
-		assert.Equal(t, int32(2), f.mapReads.Load(), "a fresh map is reused")
+		assert.Equal(t, int32(2), f.statusReads.Load(), "a fresh map is reused")
 	})
 
 	t.Run("an attachment goes to the attachment port", func(t *testing.T) {
-		_, lc := newFakeLocalAPI(t, testNode(1, "laptop", alice), testNode(2, "desktop", alice))
+		_, lc := newFakeLocalAPI(t, client, testNode(1, "laptop", alice), testNode(2, "desktop", alice))
 		dialer := &stubDialer{serving: map[netip.Addr]bool{testAddr(2): true}}
 		c := newTestClient(t, lc, dialer)
 		conn, err := c.DialAttachment(context.Background(), "desktop")

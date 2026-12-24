@@ -20,16 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/debug"
 )
@@ -283,14 +282,10 @@ type StatusBarConfig struct {
 	// DurationPrecision, when positive, truncates the elapsed time to
 	// this granularity.
 	DurationPrecision time.Duration
-	// Storage caches the images the layout downloads. It is required
-	// when Layout has a StatusBarImage component, and is used as-is: the
-	// caller owns its partitioning and lifetime.
-	Storage storageapi.Service
-	// Images holds images read already, by URI. A StatusBarImage
-	// component whose URI it holds draws its image from the first frame
-	// and never downloads it.
-	Images map[string]image.Image
+	// Images holds the images of the layout, so that a StatusBarImage
+	// component whose image it holds draws it from the first frame. It is
+	// required when Layout has a StatusBarImage component.
+	Images *imageuri.Cache
 }
 
 // StatusBarState is everything the status bar reports. It is replaced
@@ -462,12 +457,8 @@ func (b *StatusBar) newImage(comp StatusBarComponent) (*template.ImageElement, e
 	if attrs.Fg == term.ColorDefault {
 		attrs.Fg = b.cfg.ForegroundColor
 	}
-	if img, ok := b.cfg.Images[comp.Image.URI]; ok {
-		return template.NewLoadedImageElement(comp.Image, img, comp.Template, attrs,
-			b.cfg.BackgroundColor)
-	}
 	return template.NewImageElement(comp.Image, comp.Template, attrs,
-		b.cfg.BackgroundColor, b.cfg.Storage, &b.interrupter)
+		b.cfg.BackgroundColor, b.cfg.Images, &b.interrupter)
 }
 
 // start hands the bar the interrupter that repaints it as its images

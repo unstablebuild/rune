@@ -122,8 +122,8 @@ func (h *Handler) drawPreview(w term.Writer, ann Annotation) {
 	if startLine+h.previewH > len(h.previewCells) {
 		startLine = max(0, len(h.previewCells)-h.previewH)
 	}
-	// Match innerSpan's horizontal padding so the preview, separator
-	// and inner finder share the same left/right margins.
+	// Match the inner finder's horizontal padding so the preview,
+	// separator and list share the same left/right margins.
 	leftPad := spanHorizontalPad / 2
 	rightPad := spanHorizontalPad - leftPad
 	contentW := max(0, h.innerW-leftPad-rightPad)

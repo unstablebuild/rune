@@ -25,6 +25,7 @@ import (
 	"image/draw"
 	"math"
 	"slices"
+	"time"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
 	"github.com/unstablebuild/rune-go-sdk/term"
@@ -36,6 +37,11 @@ import (
 // the graphics drivers ebiten supports all allow.
 const maxImageSize = 16384
 
+// scratchIdle is how long a scratch texture outlives the draw that last
+// evaluated into it. An animation renders in some draws only, and the
+// draws between its frames must not cost the next frame its textures.
+const scratchIdle = time.Second
+
 var errOutsideDraw = errors.New("shaderdevice: Render outside a draw")
 
 // Theme is what a Device resolves colours with. Colours are premultiplied.
@@ -46,6 +52,10 @@ type Theme struct {
 	// Resolve returns the colour of c. Nil resolves ColorDefault to
 	// Background and other colours to their opaque RGB.
 	Resolve func(term.Color) color.RGBA
+	// ResolveCellBackground returns the colour of c as the window paints
+	// the background of a cell, which gshader.UniformInsideColor is. Nil
+	// resolves it as Resolve does.
+	ResolveCellBackground func(term.Color) color.RGBA
 }
 
 // Device is a gshader.Device that renders on the GPU. It must be used on
@@ -64,9 +74,14 @@ type Device struct {
 	targets  map[targetKey]*target
 	programs map[*gshader.Program]*program
 	pictures map[term.ImageID]*picture
+	// kept are the renderings of CellsNodes, by ID.
+	kept map[term.ImageID]*keptCells
 	// scratch are the textures nodes are evaluated into, free to acquire,
 	// by size.
 	scratch map[image.Point][]*scratchTexture
+	// blank is the transparent pixel that a ResourceNode without pixels
+	// stands for, nil until one is read.
+	blank *ebiten.Image
 
 	stats stats
 }
@@ -77,7 +92,7 @@ type CellRenderer func(dst *ebiten.Image, cells [][]term.Cell, images []term.Ima
 
 // stats count the work a Device did, for tests.
 type stats struct {
-	compiles, renders, uploads, passes, sources int
+	compiles, renders, uploads, passes, sources, allocs int
 }
 
 type targetKey struct {
@@ -101,6 +116,14 @@ type target struct {
 	cells     [][]term.Cell
 	images    []term.Image
 	used      bool
+	// area is the size in cells img was last rendered over.
+	area image.Point
+	// anim plays in img between draws while animated, which the last
+	// Animate of the target sets and a Render of it clears. played is
+	// the frame of anim that tree is.
+	anim     gshader.Animation
+	animated bool
+	played   int
 }
 
 type program struct {
@@ -116,13 +139,22 @@ type picture struct {
 	used    bool
 }
 
-type scratchTexture struct {
-	img *ebiten.Image
-	// busy is set while acquired, and used once acquired since Begin.
-	busy, used bool
+// keptCells is the rendering of a CellsNode, in the generation gen.
+type keptCells struct {
+	img  *ebiten.Image
+	gen  uint64
+	used bool
 }
 
-var _ gshader.Device = (*Device)(nil)
+type scratchTexture struct {
+	img *ebiten.Image
+	// busy is set while acquired, and used once acquired since the last
+	// End that saw it in use, which was at lastUsed.
+	busy, used bool
+	lastUsed   time.Time
+}
+
+var _ gshader.Animator = (*Device)(nil)
 
 // New returns a Device with nothing allocated, that renders Snapshots with
 // cells. A nil cells renders none.
@@ -132,6 +164,7 @@ func New(cells CellRenderer) *Device {
 		targets:  make(map[targetKey]*target),
 		programs: make(map[*gshader.Program]*program),
 		pictures: make(map[term.ImageID]*picture),
+		kept:     make(map[term.ImageID]*keptCells),
 		scratch:  make(map[image.Point][]*scratchTexture),
 	}
 }
@@ -151,9 +184,10 @@ func (d *Device) Begin(px cell.PixelSize, theme Theme) {
 // to the palette Theme.Resolve resolves.
 func (d *Device) Invalidate() { d.gen++ }
 
-// End ends a draw. It frees the renderings, programs and pictures that no
-// Render used since Begin.
-func (d *Device) End() {
+// End ends a draw, at now. It frees the renderings, programs and pictures
+// that no Render used since Begin, and the scratch textures that nothing
+// was evaluated into for scratchIdle.
+func (d *Device) End(now time.Time) {
 	d.active = false
 	for k, t := range d.targets {
 		if t.used {
@@ -179,11 +213,21 @@ func (d *Device) End() {
 		p.img.Deallocate()
 		delete(d.pictures, id)
 	}
+	for id, k := range d.kept {
+		if k.used {
+			k.used = false
+			continue
+		}
+		k.img.Deallocate()
+		delete(d.kept, id)
+	}
 	for size, free := range d.scratch {
 		kept := free[:0]
 		for _, s := range free {
 			if s.used {
-				s.used = false
+				s.used, s.lastUsed = false, now
+			}
+			if now.Sub(s.lastUsed) < scratchIdle {
 				kept = append(kept, s)
 				continue
 			}
@@ -213,11 +257,19 @@ func (d *Device) Close() {
 		p.img.Deallocate()
 		delete(d.pictures, id)
 	}
+	for id, k := range d.kept {
+		k.img.Deallocate()
+		delete(d.kept, id)
+	}
 	for size, free := range d.scratch {
 		for _, s := range free {
 			s.img.Deallocate()
 		}
 		delete(d.scratch, size)
+	}
+	if d.blank != nil {
+		d.blank.Deallocate()
+		d.blank = nil
 	}
 }
 
@@ -242,6 +294,9 @@ func (d *Device) Render(
 	d.markUsed(n)
 	k := targetKey{key: key, size: area}
 	t := d.targets[k]
+	if t != nil {
+		t.animated = false
+	}
 	if t != nil && t.tree != nil && t.gen == d.gen && gshader.Equal(t.tree, n) && t.renderedFrom(src) {
 		t.used = true
 		return t.frame(), nil
@@ -265,7 +320,7 @@ func (d *Device) Render(
 	if err := d.evalScaled(t.img, n, size); err != nil {
 		return gshader.Frame{}, err
 	}
-	t.tree, t.gen = n, d.gen
+	t.tree, t.gen, t.area = n, d.gen, size
 	t.keep(src)
 	t.version++
 	t.out.invalidate()
@@ -273,15 +328,90 @@ func (d *Device) Render(
 	return t.frame(), nil
 }
 
-// readsSource reports whether n has a SourceNode.
-func readsSource(n gshader.Node) bool {
-	reads := false
-	gshader.Walk(n, func(n gshader.Node) {
-		if _, ok := n.(gshader.SourceNode); ok {
-			reads = true
+// Animate satisfies gshader.Animator. Advance renders the frames that
+// follow.
+func (d *Device) Animate(
+	key term.ImageID, size image.Point, a gshader.Animation, now time.Time,
+) (gshader.Frame, error) {
+	frame, _, _ := a.At(now)
+	f, err := d.Render(key, size, nil, a.Shader.Shade(frame, a.Total, gshader.Source()))
+	if err != nil {
+		return gshader.Frame{}, err
+	}
+	t := d.targets[targetKey{key: key, size: d.pixels(size)}]
+	t.anim, t.animated, t.played = a, true, frame
+	return f, nil
+}
+
+// Playing reports whether the last draw left an animation for Advance to
+// play.
+func (d *Device) Playing() bool {
+	for _, t := range d.targets {
+		if t.animated {
+			return true
 		}
-	})
-	return reads
+	}
+	return false
+}
+
+// Advance renders, in place, the frame at now of each animation the last
+// draw left playing, outside a draw. It reports whether a rendering
+// changed, which the window must show; whether an animation stopped, by
+// its run ending or by failing, which a draw must see; and when the next
+// frame of those still playing is due, zero when none is.
+func (d *Device) Advance(now time.Time) (changed, stopped bool, next time.Time) {
+	for _, t := range d.targets {
+		// A rendering of another generation waits for the draw that
+		// follows what changed the theme or the cells' size.
+		if !t.animated || t.gen != d.gen {
+			continue
+		}
+		frame, due, over := t.anim.At(now)
+		if over {
+			t.animated, stopped = false, true
+			continue
+		}
+		if next.IsZero() || due.Before(next) {
+			next = due
+		}
+		if frame == t.played {
+			continue
+		}
+		t.played = frame
+		if n := t.anim.Shader.Shade(frame, t.anim.Total, gshader.Source()); !gshader.Equal(t.tree, n) {
+			if err := d.evalScaled(t.img, n, t.area); err != nil {
+				// The draw renders it again, and gets the error.
+				t.animated, t.tree, stopped = false, nil, true
+				continue
+			}
+			t.tree = n
+			t.version++
+			t.out.invalidate()
+			d.stats.renders++
+			changed = true
+		}
+	}
+	return changed, stopped, next
+}
+
+// readsSource reports whether evaluating n reads a SourceNode: one under
+// an input that its program does not read is never evaluated.
+func readsSource(n gshader.Node) bool {
+	switch n := n.(type) {
+	case gshader.SourceNode:
+		return true
+	case gshader.RunNode:
+		for i, in := range n.Inputs {
+			if n.Program.Reads(i) && readsSource(in) {
+				return true
+			}
+		}
+	case gshader.CropNode:
+		return readsSource(n.Node)
+	case gshader.PlaceNode:
+		return readsSource(n.Over) || readsSource(n.Under)
+	}
+	return false
 }
 
 // renderedFrom reports whether t was rendered from src: the same cells and
@@ -345,6 +475,14 @@ func (d *Device) markUsed(n gshader.Node) {
 			if p, ok := d.pictures[n.ID]; ok {
 				p.used = true
 			}
+		case gshader.ResourceNode:
+			if p, ok := d.pictures[n.ID]; ok {
+				p.used = true
+			}
+		case gshader.CellsNode:
+			if k, ok := d.kept[n.ID]; ok {
+				k.used = true
+			}
 		}
 	})
 }
@@ -398,6 +536,14 @@ func (d *Device) eval(dst *ebiten.Image, n gshader.Node, area image.Point) error
 		dst.Fill(d.resolve(n.Color))
 	case gshader.PictureNode:
 		return d.drawPicture(dst, n)
+	case gshader.ResourceNode:
+		return errors.New("shaderdevice: a resource is only an input of a run")
+	case gshader.CellsNode:
+		tex, err := d.keptCells(n)
+		if err != nil {
+			return err
+		}
+		copyScaled(dst, dst.Bounds(), tex, tex.Bounds())
 	case gshader.RunNode:
 		return d.run(dst, n, area)
 	case gshader.CropNode:
@@ -416,22 +562,61 @@ func (d *Device) run(dst *ebiten.Image, n gshader.RunNode, area image.Point) err
 		return err
 	}
 	size := dst.Bounds().Size()
-	values, err := n.Uniforms.Values(n.Program, d.defaults(size), d.resolve)
+	values, err := n.Uniforms.Values(n.Program, d.defaults(size),
+		gshader.Palette{Color: d.resolve, CellBackground: d.theme.ResolveCellBackground})
 	if err != nil {
 		return err
 	}
-	opts := ebiten.DrawRectShaderOptions{Uniforms: values, Blend: ebiten.BlendCopy}
+	var (
+		images    [gshader.MaxInputs]*ebiten.Image
+		resources bool
+	)
 	for i, in := range n.Inputs {
+		// An input the program cannot read, such as the source of a
+		// generator, gives the run its size alone: evaluating it would
+		// fill a texture as large as the run on every frame for nothing.
+		if !n.Program.Reads(i) {
+			continue
+		}
+		if r, ok := in.(gshader.ResourceNode); ok {
+			if images[i], err = d.resource(r); err != nil {
+				return err
+			}
+			resources = true
+			continue
+		}
 		tmp := d.acquire(size)
 		defer d.release(tmp)
 		if err := d.evalScaled(tmp, in, area); err != nil {
 			return err
 		}
-		opts.Images[i] = tmp
+		images[i] = tmp
 	}
-	dst.DrawRectShader(size.X, size.Y, shader, &opts)
+	if resources {
+		drawQuadShader(dst, shader, values, images)
+	} else {
+		dst.DrawRectShader(size.X, size.Y, shader, &ebiten.DrawRectShaderOptions{
+			Uniforms: values, Images: images, Blend: ebiten.BlendCopy,
+		})
+	}
 	d.stats.passes++
 	return nil
+}
+
+// drawQuadShader runs shader over all of dst, reading images at their own
+// sizes, which DrawRectShader does not allow. srcPos is dstPos, as it is
+// for DrawRectShader over images on textures of their own.
+func drawQuadShader(dst *ebiten.Image, shader *ebiten.Shader, uniforms map[string]any, images [gshader.MaxInputs]*ebiten.Image) {
+	w, h := float32(dst.Bounds().Dx()), float32(dst.Bounds().Dy())
+	vertex := func(x, y float32) ebiten.Vertex {
+		return ebiten.Vertex{DstX: x, DstY: y, SrcX: x, SrcY: y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
+	}
+	dst.DrawTrianglesShader(
+		[]ebiten.Vertex{vertex(0, 0), vertex(w, 0), vertex(0, h), vertex(w, h)},
+		[]uint16{0, 1, 2, 1, 2, 3},
+		shader,
+		&ebiten.DrawTrianglesShaderOptions{Uniforms: uniforms, Images: images, Blend: ebiten.BlendCopy},
+	)
 }
 
 // defaults returns the values of the built-in uniforms of a node of size
@@ -495,7 +680,7 @@ func (d *Device) place(dst *ebiten.Image, n gshader.PlaceNode, area image.Point)
 }
 
 func (d *Device) drawPicture(dst *ebiten.Image, n gshader.PictureNode) error {
-	tex, err := d.picture(n)
+	tex, err := d.picture(n.Src, n.ID, n.Version)
 	if err != nil {
 		return err
 	}
@@ -522,36 +707,86 @@ func (d *Device) drawPicture(dst *ebiten.Image, n gshader.PictureNode) error {
 	return nil
 }
 
-// picture returns the texture of n's pixels, uploading them once per ID
-// and Version, or nil when it has none.
-func (d *Device) picture(n gshader.PictureNode) (*ebiten.Image, error) {
-	if n.Src == nil || n.Src.Bounds().Empty() {
+// resource returns the texture of r's pixels, or a transparent pixel when
+// it has none.
+func (d *Device) resource(r gshader.ResourceNode) (*ebiten.Image, error) {
+	tex, err := d.picture(r.Src, r.ID, r.Version)
+	if err != nil || tex != nil {
+		return tex, err
+	}
+	if d.blank == nil {
+		d.blank = newTexture(image.Pt(1, 1))
+	}
+	return d.blank, nil
+}
+
+// keptCells returns the rendering of n's Snapshot at the size of its
+// cells, rendering it once per ID and generation.
+func (d *Device) keptCells(n gshader.CellsNode) (*ebiten.Image, error) {
+	if d.cells == nil {
+		return nil, gshader.ErrUnsupported
+	}
+	cells := n.Snapshot.Cells
+	cols := 0
+	if len(cells) > 0 {
+		cols = len(cells[0])
+	}
+	size := d.pixels(image.Pt(cols, len(cells)))
+	if err := checkSize(size); err != nil {
+		return nil, err
+	}
+	k := d.kept[n.ID]
+	if k != nil && k.gen == d.gen && k.img.Bounds().Size() == size {
+		k.used = true
+		return k.img, nil
+	}
+	if k == nil {
+		k = new(keptCells)
+		d.kept[n.ID] = k
+	} else if k.img.Bounds().Size() != size {
+		k.img.Deallocate()
+		k.img = nil
+	}
+	if k.img == nil {
+		k.img = newTexture(size)
+	}
+	d.cells(k.img, cells, n.Snapshot.Images)
+	k.gen, k.used = d.gen, true
+	d.stats.sources++
+	return k.img, nil
+}
+
+// picture returns the texture of the pixels of src, which id and version
+// identify, uploading them once per id and version, or nil when it has
+// none.
+func (d *Device) picture(src image.Image, id term.ImageID, version uint64) (*ebiten.Image, error) {
+	if src == nil || src.Bounds().Empty() {
 		return nil, nil
 	}
-	if tex, ok := Texture(n.Src); ok {
+	if tex, ok := Texture(src); ok {
 		return tex, nil
 	}
-	b := n.Src.Bounds()
+	b := src.Bounds()
 	if err := checkSize(b.Size()); err != nil {
 		return nil, err
 	}
-	p := d.pictures[n.ID]
-	if p != nil && p.version == n.Version && p.bounds == b {
+	p := d.pictures[id]
+	if p != nil && p.version == version && p.bounds == b {
 		p.used = true
 		return p.img, nil
 	}
 	if p == nil {
 		p = new(picture)
-		d.pictures[n.ID] = p
+		d.pictures[id] = p
 	} else if p.bounds.Size() != b.Size() {
 		p.img.Deallocate()
 		p.img = nil
 	}
 	if p.img == nil {
-		p.img = ebiten.NewImage(b.Dx(), b.Dy())
+		p.img = newTexture(b.Size())
 	}
-	p.img.WritePixels(rgbaPixels(n.Src))
-	p.version, p.bounds, p.used = n.Version, b, true
+	p.img.WritePixels(rgbaPixels(src))
+	p.version, p.bounds, p.used = version, b, true
 	d.stats.uploads++
 	return p.img, nil
 }
@@ -606,18 +841,20 @@ func (d *Device) acquire(size image.Point) *ebiten.Image {
 	}
 	s := &scratchTexture{img: newTexture(size), busy: true, used: true}
 	d.scratch[size] = append(free, s)
+	d.stats.allocs++
 	return s.img
 }
 
-// newTexture returns an image programs run into. It has a texture of its
-// own, where ebiten's atlas would shift the dstPos programs see by where
-// it put the image.
+// newTexture returns an image with a texture of its own, where ebiten's
+// atlas would shift the positions programs see by where it put the image:
+// dstPos in an image they run into, and the positions they read an image
+// at.
 func newTexture(size image.Point) *ebiten.Image {
 	return ebiten.NewImageWithOptions(image.Rectangle{Max: size}, &ebiten.NewImageOptions{Unmanaged: true})
 }
 
 // release returns a scratch texture acquire returned, for the next acquire
-// to reuse. End frees the textures no acquire took since Begin.
+// to reuse. End frees the textures no acquire took for scratchIdle.
 func (d *Device) release(img *ebiten.Image) {
 	for _, s := range d.scratch[img.Bounds().Size()] {
 		if s.img == img {

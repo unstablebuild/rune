@@ -28,8 +28,11 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -38,6 +41,7 @@ import (
 	"syscall"
 	"time"
 
+	"net/http/httptest"
 	_ "net/http/pprof"
 	"sync"
 	"testing"
@@ -76,15 +80,18 @@ import (
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
 	"unstable.build/rune/internal/component/fileexplorer/fileexplorertest"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/component/shader"
+	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/extension"
 	"unstable.build/rune/internal/extension/extensionv2"
 	thandler "unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/handlertest"
 	handlermarkdown "unstable.build/rune/internal/handler/markdown"
+	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/ide/ideacp/acpcmd"
 	"unstable.build/rune/internal/ide/ideauthorizer"
 	"unstable.build/rune/internal/ide/idehistory"
@@ -95,6 +102,7 @@ import (
 	"unstable.build/rune/internal/ide/vctrl/testgit"
 	"unstable.build/rune/internal/llm/llamaserver"
 	"unstable.build/rune/internal/localstorage"
+	"unstable.build/rune/internal/localstorage/writeasync"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
@@ -1164,6 +1172,18 @@ func TestWorkspaceBarShadesActiveWorkspaces(t *testing.T) {
 	require.NoError(t, m.Close())
 }
 
+func TestWorkspaceLanguageServersHearFileExplorerRenames(t *testing.T) {
+	m, slot := newActivityTestManager(t, defaultConfigWithWrap(false))
+
+	m.mu.Lock()
+	w := m.workspaces[slot]
+	require.NotNil(t, w.lspManager)
+	assert.Contains(t, w.ex.renameSubscribers, fileRenameSubscriber(w.lspManager))
+	m.mu.Unlock()
+
+	require.NoError(t, m.Close())
+}
+
 func TestWorkspaceBarNotificationBadge(t *testing.T) {
 	m, slot := newActivityTestManager(t, defaultConfigWithWrap(false))
 	chat, err := workspaceapi.ParseURI("rune-agent://model/rolling-fox")
@@ -1386,6 +1406,123 @@ func TestTabStatusNotifications(t *testing.T) {
 	m.mu.Unlock()
 
 	require.NoError(t, m.Close())
+}
+
+func TestWindowTitle(t *testing.T) {
+	tests := []struct {
+		name    string
+		uri     string
+		tabname string
+		want    string
+	}{
+		{name: "a local workspace is titled after its folder",
+			uri: "file:///home/me/src/api", want: "api"},
+		{name: "a folder keeps its spaces",
+			uri: "file:///home/me/My Projects", want: "My Projects"},
+		{name: "a trailing separator is not part of the folder",
+			uri: "file:///home/me/src/api/", want: "api"},
+		{name: "a remote workspace is titled after its folder",
+			uri: "ssh://me@build.example/srv/api", want: "api"},
+		{name: "the name of the workspace wins over its folder",
+			uri: "file:///home/me/src/api", tabname: "billing", want: "billing"},
+		{name: "a local root has no folder to be titled after",
+			uri: "file:///", want: "/"},
+		{name: "nor has the root of another scheme",
+			uri: "docs:///", want: "docs:///"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			uri, err := workspaceapi.ParseURI(tc.uri)
+			require.NoError(t, err)
+			h := &workspaceManagerHandler{userHome: "/home/me"}
+			h.workspaces[h.focus] = &workspaceHandler{uri: uri, tabname: tc.tabname}
+			assert.Equal(t, tc.want, h.windowTitle())
+		})
+	}
+
+	t.Run("no workspace has no title", func(t *testing.T) {
+		assert.Empty(t, new(workspaceManagerHandler).windowTitle())
+	})
+}
+
+func TestMakeWorkspaceTabName(t *testing.T) {
+	tests := []struct {
+		name    string
+		uri     string
+		tabname string
+		want    string
+	}{
+		{name: "a local workspace shortens the home directory",
+			uri: "file:///home/me/src/api", want: "~/src/api"},
+		{name: "a tailscale workspace elides the directories above its folder",
+			uri: "tailscale://ub-linux/home/me/src/blue", want: "tailscale://ub-linux/.../blue"},
+		{name: "a rune workspace elides the directories above its folder",
+			uri: "rune://laptop/home/me/src/blue", want: "rune://laptop/.../blue"},
+		{name: "an ssh workspace drops its user but keeps its port",
+			uri: "ssh://me@build.example:2222/srv/www/api", want: "ssh://build.example:2222/.../api"},
+		{name: "a trailing separator is not part of the folder",
+			uri: "ssh://build/home/me/api/", want: "ssh://build/.../api"},
+		{name: "a single directory above the folder is not elided",
+			uri: "ssh://build/srv/api", want: "ssh://build/srv/api"},
+		{name: "a folder at the root is named in full",
+			uri: "ssh://build/srv", want: "ssh://build/srv"},
+		{name: "a remote root is named in full",
+			uri: "ssh://me@build/", want: "ssh://build/"},
+		{name: "a remote workspace without a path is named after its host",
+			uri: "rune://laptop", want: "rune://laptop/"},
+		{name: "other schemes are named in full",
+			uri: "memory:///named/workspace/here", want: "memory:///named/workspace/here"},
+		{name: "the name of the workspace wins over its path",
+			uri: "ssh://build/home/me/api", tabname: "billing", want: "billing"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			uri, err := workspaceapi.ParseURI(tc.uri)
+			require.NoError(t, err)
+			h := &workspaceManagerHandler{userHome: "/home/me", workspaceBarKind: workspaceBarKindPaths}
+			w := &workspaceHandler{uri: uri, tabname: tc.tabname}
+			assert.Equal(t, tc.want, h.makeWorkspaceTabName(0, w))
+		})
+	}
+}
+
+func TestWindowTitleHook(t *testing.T) {
+	m, other := newActivityTestManager(t, defaultConfigWithWrap(false))
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var titles []string
+	m.windowTitleHook = func(title string) { titles = append(titles, title) }
+	last := func() string {
+		t.Helper()
+		require.NotEmpty(t, titles)
+		return titles[len(titles)-1]
+	}
+	focused := m.focus
+	folder := func(slot int) string { return path.Base(m.workspaces[slot].uri.Path()) }
+	focusedFolder, otherFolder := folder(focused), folder(other)
+	require.NotEqual(t, focusedFolder, otherFolder)
+
+	m.Resize(30, 9)
+	assert.Equal(t, focusedFolder, last(), "the focused workspace titles the window")
+
+	require.True(t, m.switchToWorkspace(other))
+	assert.Equal(t, otherFolder, last(), "the title follows the focus")
+
+	require.NoError(t, m.commandRenameWorkspace("billing"))
+	assert.Equal(t, "billing", last(), "and the name of the workspace")
+
+	m.workspaceBarKind = workspaceBarKindNumbers
+	m.Resize(30, 9)
+	assert.Equal(t, "billing", last(), "whatever the workspace bar shows")
+
+	_, _, err := m.closeWorkspace()
+	require.NoError(t, err)
+	assert.Empty(t, last(), "the slot a closed workspace leaves empty has no title")
+
+	require.True(t, m.switchToWorkspace(focused))
+	assert.Equal(t, focusedFolder, last())
 }
 
 func TestWorkspaceBarStatusProgress(t *testing.T) {
@@ -2643,6 +2780,14 @@ func (a statusTestACP) NewSession(context.Context, acpapi.NewSessionRequest) (ac
 	return nil, acpapi.ErrExists
 }
 
+func (a statusTestACP) ListSessions(context.Context, string) (sdkiterator.Iterator[acp.SessionInfo], error) {
+	return sdkiterator.Empty[acp.SessionInfo](), nil
+}
+
+func (a statusTestACP) LoadSession(context.Context, string, string, acp.SessionId) (acpapi.Session, error) {
+	return nil, acpapi.ErrNotFound
+}
+
 func (a statusTestACP) Sessions(context.Context) sdkiterator.Iterator[acpapi.SessionInfo] {
 	return sdkiterator.FromSlice([]acpapi.SessionInfo{a.s.Info()})
 }
@@ -3154,6 +3299,8 @@ func (p *statusTestProgram) Close() error {
 }
 
 func TestWorkspaceBarActiveTabAnimationConfig(t *testing.T) {
+	reveal, err := filepath.Abs("testdata/animation_reveal.kage")
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name       string
 		animations map[string]any
@@ -3168,6 +3315,12 @@ func TestWorkspaceBarActiveTabAnimationConfig(t *testing.T) {
 		name: "content disabled",
 		animations: map[string]any{
 			"active_content_tab": false,
+		},
+		running: true,
+	}, {
+		name: "workspace program without a cell effect",
+		animations: map[string]any{
+			"active_workspace_tab": map[string]any{"shader": reveal, "fallback": false},
 		},
 		running: true,
 	}} {
@@ -3547,6 +3700,66 @@ func TestEditFileURIRedirectsToWorkspaceWithOpenFile(t *testing.T) {
 	assert.Len(t, m.workspaces[1].ex.comp.Tabs(), 1)
 	_, ok = redirectedTab.Window()
 	assert.True(t, ok)
+}
+
+func TestOpenWorkspacePathAtExpandsWorkspaceVariables(t *testing.T) {
+	cases := []struct {
+		name       string
+		path       string
+		wantCursor term.Coordinates
+		wantErr    string
+	}{
+		{"a plain path is opened as written",
+			"data/etc/go.yaml", term.Coordinates{Y: 1}, ""},
+		{"$RUNE_DATADIR names the focused workspace's data directory",
+			"$RUNE_DATADIR/etc/go.yaml", term.Coordinates{Y: 1}, ""},
+		{"${RUNE_DATADIR} names it too",
+			"${RUNE_DATADIR}/etc/go.yaml", term.Coordinates{Y: 1}, ""},
+		{"$WORKSPACE_PATH names the workspace root",
+			"$WORKSPACE_PATH/data/etc/go.yaml", term.Coordinates{Y: 1}, ""},
+		{"a variable the workspace does not define stays literal",
+			"$HOME/data/etc/go.yaml", term.Coordinates{}, "open $HOME/data/etc/go.yaml"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			m := newTestWorkspaceManagerHandlerWithDir(t,
+				defaultConfigWithWrap(false), dir, nopShutdownShaderConfig())
+			t.Cleanup(func() { _ = m.Close() })
+			m.quiesce()
+
+			var err error
+			var wantURI workspaceapi.URI
+			m.locked(func() {
+				// An editor with no size refuses to move its cursor.
+				m.Resize(100, 30)
+				focused := m.workspaces[m.focus]
+				require.NotNil(t, focused)
+				ws := focused.ex.workspace
+				dataDir := ws.Join(ws.Root(), "data")
+				focused.installDir = dataDir
+				require.NoError(t, ws.MkdirAll(ws.Join(dataDir, "etc"), 0o755))
+				file := ws.Join(dataDir, "etc", "go.yaml")
+				writeTestFile(t, ws, file, "a: 1\nb: 2\n")
+				wantURI, err = ws.URI(file)
+				require.NoError(t, err)
+
+				err = m.openWorkspacePathAt(tc.path, 2, 0)
+			})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			m.locked(func() {
+				gotURI, h, ok := m.workspaces[m.focus].ex.handlerInFocus()
+				require.True(t, ok)
+				assert.Equal(t, wantURI.String(), gotURI.String())
+				assert.Equal(t, tc.wantCursor, h.CursorAtScroll())
+			})
+		})
+	}
 }
 
 // caseRuleWorkspace fixes the case rule of a workspace so tests do not
@@ -4853,6 +5066,74 @@ func TestWorkspaceExtensions(t *testing.T) {
 	})
 }
 
+func TestWorkspaceStartsExtensionsAfterItsDelay(t *testing.T) {
+	tests := []struct {
+		name  string
+		delay time.Duration
+		// closes closes the workspaces once they are installed.
+		closes      bool
+		wantStarted bool
+	}{
+		{
+			name:  "waits its delay before it starts its extensions",
+			delay: time.Hour,
+		},
+		{
+			name:        "starts its extensions once its delay passed",
+			delay:       50 * time.Millisecond,
+			wantStarted: true,
+		},
+		{
+			name:   "does not start the extensions of a workspace closed while it waits",
+			delay:  500 * time.Millisecond,
+			closes: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultCfg()
+			cfg.cfg = map[string]any{}
+			mu, sched, drain := buildTestSchedulerForCfg(t, &cfg)
+			manager := workspace.NewManager(cfg.workspace(), sched)
+			manager.RegisterScheme(workspace.MemoryScheme, workspace.NewMemoryScheme)
+			uri, err := workspaceapi.ParseURI("memory:///tmp")
+			require.NoError(t, err)
+
+			var started atomic.Int32
+			runner := FuncExtensionsRunner(
+				func(workspaceapi.URI, map[extensionapi.Permission]extension.ResourceRegistrar,
+					string, string, browser.Notifications, schemeapi.Executor, schemeapi.Executor,
+					extension.Grantor, text.Editor, ideauthorizer.PromptOpener, storageapi.Service,
+					func(func()) bool,
+				) (extension.Runner, error) {
+					return fnRunner{fn: func(string, string, config.Config) error {
+						started.Add(1)
+						return nil
+					}}, nil
+				})
+			extensions := map[string]Extension{"myID": {ID: "myID", CmdAndArgs: "myPath"}}
+			m := newTestWorkspaceManagerHandlerWithManagerMu(t, manager, mu, drain,
+				&uri, cfg, runner, extensions, t.TempDir(), nil, nopShutdownShaderConfig(),
+				func(h *workspaceManagerHandler) {
+					h.extensionStartDelay = func() time.Duration { return tt.delay }
+				})
+			if tt.closes {
+				require.NoError(t, m.Close())
+			} else {
+				defer m.Close()
+			}
+
+			if tt.wantStarted {
+				assert.Eventually(t, func() bool { return started.Load() == 1 },
+					5*time.Second, time.Millisecond)
+				return
+			}
+			assert.Never(t, func() bool { return started.Load() > 0 },
+				time.Second, 5*time.Millisecond, "the workspace started its extensions")
+		})
+	}
+}
+
 func TestWorkspaceManagerHandlerDraw(t *testing.T) {
 	fn := func(t *testing.T) tui.Handler {
 		m := newTestWorkspaceManagerHandler(t, defaultCfg(), nil, nopShutdownShaderConfig())
@@ -4882,7 +5163,7 @@ func TestWorkspaceManagerHandlerDraw(t *testing.T) {
 │workspaceWallpaper│
 ┌──────────────────┐
 │ edit▐            │
-│                  │
+│ editfileoncursor │
 └──────────────────┘`},
 		{":edit /tmp/12345aZZ>ihello<yyp",
 			`┌━━━━━━━━━━━───────┐
@@ -9364,6 +9645,414 @@ func TestPendingWorkspaceBuildFailureEvictsAndReopensFresh(t *testing.T) {
 	require.Equal(t, int32(1), first.closeCalls.Load())
 }
 
+// gatedStorage holds the gets, sets and updates hold picks, by operation
+// and document ID, until open is called, and closes entered when the
+// first one arrives. Its partitions are held the same way.
+type gatedStorage struct {
+	storageapi.Service
+	*storageGate
+}
+
+type storageGate struct {
+	hold      func(op, id string) bool
+	entered   chan struct{}
+	enterOnce sync.Once
+	release   chan struct{}
+	openOnce  sync.Once
+}
+
+func newGatedStorage(
+	s storageapi.Service, hold func(op, id string) bool,
+) *gatedStorage {
+	return &gatedStorage{Service: s, storageGate: &storageGate{
+		hold:    hold,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}}
+}
+
+func (g *storageGate) open() {
+	g.openOnce.Do(func() { close(g.release) })
+}
+
+func (g *storageGate) wait(op, id string) {
+	if g.hold(op, id) {
+		g.enterOnce.Do(func() { close(g.entered) })
+		<-g.release
+	}
+}
+
+func (s *gatedStorage) Partition(name string) (storageapi.Service, error) {
+	p, err := s.Service.Partition(name)
+	if err != nil {
+		return nil, err
+	}
+	return &gatedStorage{Service: p, storageGate: s.storageGate}, nil
+}
+
+func (s *gatedStorage) Get(ctx context.Context, id string, doc any) error {
+	s.wait("get", id)
+	return s.Service.Get(ctx, id, doc)
+}
+
+func (s *gatedStorage) Set(ctx context.Context, id string, doc any) error {
+	s.wait("set", id)
+	return s.Service.Set(ctx, id, doc)
+}
+
+func (s *gatedStorage) Update(
+	ctx context.Context, id string, updates []storageapi.Update,
+	preconditions ...storageapi.Precondition,
+) error {
+	s.wait("update", id)
+	return s.Service.Update(ctx, id, updates, preconditions...)
+}
+
+func TestAddWorkspaceLoadsStateOffTheEventLoop(t *testing.T) {
+	m := newHandlerWithDataDir(t, t.TempDir(), nil)
+	t.Cleanup(func() { _ = m.Close() })
+	m.quiesce()
+
+	gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+		return op == "get" && strings.HasPrefix(id, "workspace-state:")
+	})
+	t.Cleanup(gate.open)
+
+	uri := mustURI(t, "memory://"+t.TempDir())
+	m.mu.Lock()
+	m.state = idehistory.New(gate)
+	err := m.addWorkspace(uri, true, false, -1)
+	m.mu.Unlock()
+	require.NoError(t, err)
+
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("opening a workspace never read its persisted state")
+	}
+
+	loopFree := make(chan struct{})
+	go debug.CapturePanicReport(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		close(loopFree)
+	})
+	select {
+	case <-loopFree:
+	case <-time.After(3 * time.Second):
+		t.Error("the event loop was held while the workspace state was read")
+	}
+
+	gate.open()
+	m.waitForWorkspace(t, uri)
+}
+
+func TestAddWorkspaceReadsItsNoticeOffTheEventLoop(t *testing.T) {
+	m := newHandlerWithDataDir(t, t.TempDir(), nil)
+	t.Cleanup(func() { _ = m.Close() })
+	m.quiesce()
+
+	gate := newGatedStorage(storageapi.WithPartition(m.storage, "ide"), func(op, id string) bool {
+		return op == "get" && strings.HasPrefix(id, "workspace-notice:")
+	})
+	t.Cleanup(gate.open)
+
+	uri := mustURI(t, "memory://"+t.TempDir())
+	var err error
+	m.locked(func() {
+		reload := m.reloadConfig
+		m.reloadConfig = func() (ideConfig, error) {
+			cfg, err := reload()
+			cfg.cfg = maps.Clone(cfg.cfg)
+			workspaceCfg := maps.Clone(cfg.cfg["workspace"].(map[string]any))
+			workspaceCfg["notice"] = map[string]any{"literal": "# Hello"}
+			cfg.cfg["workspace"] = workspaceCfg
+			return cfg, err
+		}
+		m.asyncStorage = writeasync.New(gate)
+		err = m.addWorkspace(uri, false, false, -1)
+	})
+	require.NoError(t, err)
+
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("opening a workspace never read whether its notice was shown")
+	}
+	if !onLoopWhileGated(t, m, gate, func() {}) {
+		return
+	}
+
+	gate.open()
+	m.waitForWorkspace(t, uri)
+	assert.Equal(t, 1, floatingWindows(m), "the notice must be shown")
+}
+
+// newHandlerGatingStateWrites returns a handler showing the workspace it
+// also returns, and the gate that holds every write of workspace state
+// made from then on.
+func newHandlerGatingStateWrites(t *testing.T) (
+	*testWorkspaceManagerHandler, workspaceapi.URI, *gatedStorage,
+) {
+	t.Helper()
+	m := newHandlerWithDataDir(t, t.TempDir(), nil)
+	t.Cleanup(func() { _ = m.Close() })
+	m.quiesce()
+
+	var armed atomic.Bool
+	gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+		return armed.Load() && op == "set" && strings.HasPrefix(id, "workspace-state:")
+	})
+	t.Cleanup(gate.open)
+
+	uri := mustURI(t, "memory://"+t.TempDir())
+	m.mu.Lock()
+	m.state = idehistory.New(writeasync.New(gate))
+	err := m.addWorkspace(uri, false, false, -1)
+	m.mu.Unlock()
+	require.NoError(t, err)
+	m.waitForWorkspace(t, uri)
+	armed.Store(true)
+	return m, uri, gate
+}
+
+// onLoopWhileGated runs fn under the event-loop lock, and reports whether
+// it returned while gate still held the storage: the event loop waiting
+// for what gate holds fails the test.
+func onLoopWhileGated(
+	t *testing.T, m *testWorkspaceManagerHandler, gate *gatedStorage, fn func(),
+) bool {
+	t.Helper()
+	done := make(chan struct{})
+	go debug.CapturePanicReport(func() {
+		defer close(done)
+		m.locked(fn)
+	})
+	select {
+	case <-done:
+		return true
+	case <-time.After(3 * time.Second):
+		t.Error("the event loop waited for the storage")
+		gate.open()
+		<-done
+		return false
+	}
+}
+
+func TestCloseWorkspaceStoresStateOffTheEventLoop(t *testing.T) {
+	m, uri, gate := newHandlerGatingStateWrites(t)
+
+	var err error
+	if !onLoopWhileGated(t, m, gate, func() { err = m.commandReloadWorkspace() }) {
+		return
+	}
+	require.NoError(t, err)
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("closing a workspace never stored its state")
+	}
+	m.locked(func() {
+		_, installed := m.findInstalledSlot(uri)
+		assert.False(t, installed,
+			"a workspace must not reopen before the state its close stores is written")
+	})
+
+	gate.open()
+	m.waitForWorkspace(t, uri)
+}
+
+func TestOpeningWorkspacesFocusesTheLastOpened(t *testing.T) {
+	tests := []struct {
+		name string
+		// holdFirst holds back the build of the workspace opened first
+		// rather than the one opened last, so that it opens last.
+		holdFirst bool
+	}{
+		{name: "the first opened finishes first"},
+		{name: "the first opened finishes last", holdFirst: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			boot := mustURI(t, "memory://"+t.TempDir())
+			m := newHandlerWithDataDir(t, t.TempDir(), &boot)
+			t.Cleanup(func() { _ = m.Close() })
+			m.quiesce()
+
+			first := mustURI(t, "memory://"+t.TempDir())
+			last := mustURI(t, "memory://"+t.TempDir())
+			held, other := last, first
+			if tc.holdFirst {
+				held, other = first, last
+			}
+			gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+				return op == "get" && id == "workspace-state:"+url.QueryEscape(held.String())
+			})
+			t.Cleanup(gate.open)
+
+			var bootSlot int
+			var loading animation
+			m.locked(func() {
+				m.Resize(80, 24)
+				bootSlot = m.focus
+				m.shaderRunner.loadingShaderCfg = loadingShaderConfig{
+					shader: fakeLoadingShader(), fps: 30,
+				}
+				m.shaderRunner.openShaderCfg = openShaderConfig{
+					shader: func(attr term.Attributes, _ shader.Snapshot) shader.Shader {
+						return fakeLoadingShader()(attr)
+					},
+					fps: 30,
+				}
+				m.state = idehistory.New(gate)
+				require.NoError(t, m.addWorkspace(first, false, false, -1))
+				require.NoError(t, m.addWorkspace(last, false, false, -1))
+				loading = m.shaderRunner.shader
+			})
+			require.Eventually(t, func() bool {
+				var ok bool
+				m.locked(func() { _, ok = m.findInstalledSlot(other) })
+				return ok
+			}, 10*time.Second, 10*time.Millisecond)
+
+			var transition animation
+			m.locked(func() {
+				transition = m.shaderRunner.shader
+				if tc.holdFirst {
+					lastSlot, _ := m.findInstalledSlot(last)
+					assert.Equal(t, lastSlot, m.focus, "the last opened takes focus")
+					assert.NotSame(t, loading, transition, "taking focus, it plays the open transition")
+					return
+				}
+				assert.Equal(t, bootSlot, m.focus,
+					"a workspace opened before another still loading must not take focus")
+				assert.Same(t, loading, transition,
+					"the loading transition must go on while the last opened loads")
+			})
+
+			gate.open()
+			m.waitForWorkspace(t, held)
+			m.locked(func() {
+				lastSlot, _ := m.findInstalledSlot(last)
+				assert.Equal(t, lastSlot, m.focus, "the last opened has focus")
+				if tc.holdFirst {
+					assert.Same(t, transition, m.shaderRunner.shader,
+						"a workspace opening without focus must not restart the open transition")
+					return
+				}
+				assert.NotSame(t, loading, m.shaderRunner.shader,
+					"taking focus, the last opened plays the open transition")
+			})
+		})
+	}
+}
+
+func TestIndexDelays(t *testing.T) {
+	var h workspaceManagerHandler
+	first := h.indexDelays()
+	assert.Equal(t, 5*time.Second, first(), "the indexes of the first workspace")
+	later := h.indexDelays()
+	delays := map[time.Duration]bool{}
+	for range 100 {
+		d := later()
+		assert.GreaterOrEqual(t, d, 30*time.Second)
+		assert.Less(t, d, time.Minute)
+		delays[d] = true
+	}
+	assert.Greater(t, len(delays), 1, "the indexes of the workspaces after the first wait at random")
+}
+
+func TestExtensionStartDelay(t *testing.T) {
+	delays := map[time.Duration]bool{}
+	for range 100 {
+		d := randomExtensionStartDelay()
+		assert.GreaterOrEqual(t, d, time.Second)
+		assert.Less(t, d, 2*time.Second)
+		delays[d] = true
+	}
+	assert.Greater(t, len(delays), 1, "workspaces start their extensions at random")
+}
+
+func TestCloseReopeningWorkspaceClearsTheStateItsCloseStores(t *testing.T) {
+	m, uri, gate := newHandlerGatingStateWrites(t)
+
+	var reloadErr, closeErr error
+	if !onLoopWhileGated(t, m, gate, func() {
+		reloadErr = m.commandReloadWorkspace()
+		_, _, closeErr = m.closeWorkspace()
+	}) {
+		return
+	}
+	require.NoError(t, reloadErr)
+	require.NoError(t, closeErr)
+
+	gate.open()
+	m.quiesce()
+	var state idehistory.State
+	var err error
+	m.locked(func() {
+		state, err = m.state.LoadWorkspaceState(context.Background(), uri)
+	})
+	require.NoError(t, err)
+	assert.Equal(t, idehistory.State{}, state,
+		"closing a workspace that waits to reopen must discard the session "+
+			"its close was still storing")
+}
+
+func TestCommandPromptStoresItsHistoryOffTheEventLoop(t *testing.T) {
+	m := newHandlerWithDataDir(t, t.TempDir(), nil)
+	m.quiesce()
+	m.forceSyncCommandPrompt = true
+
+	storage := m.ideStorage
+	gate := newGatedStorage(storageapi.WithPartition(m.storage, "ide"), func(op, id string) bool {
+		return op == "update" && id == commandHistoryDocumentID
+	})
+	closed := false
+	t.Cleanup(func() {
+		gate.open()
+		if !closed {
+			_ = m.Close()
+		}
+	})
+
+	uri := mustURI(t, "memory://"+t.TempDir())
+	var err error
+	m.locked(func() {
+		m.asyncStorage = writeasync.New(gate)
+		err = m.addWorkspace(uri, false, false, -1)
+	})
+	require.NoError(t, err)
+	m.waitForWorkspace(t, uri)
+
+	keys, err := term.ParseKeys("<c-\\\\>workspacefocus<space>1<enter>")
+	require.NoError(t, err)
+	if !onLoopWhileGated(t, m, gate, func() {
+		for _, key := range keys {
+			m.Handle(term.Event{Type: term.EventKey, Ch: key.Ch, Mod: key.Mod, Key: key.Key})
+		}
+	}) {
+		return
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("running a command never stored the history")
+	}
+
+	// Closing waits for the history, so it returns once the gate opens.
+	opened := time.AfterFunc(200*time.Millisecond, gate.open)
+	defer opened.Stop()
+	closed = true
+	require.NoError(t, m.Close())
+	it, ok := search.NewHistory(storage, commandHistoryDocumentID, 1).
+		HistoryIterator(context.Background(), nil)
+	require.True(t, ok, "the history must be stored once the handler is closed")
+	stored, err := iterator.ToSlice(context.Background(), it)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"workspacefocus 1"}, stored)
+}
+
 type closeUnblocksOpenScheme struct {
 	schemeapi.Scheme
 	openStarted chan struct{}
@@ -10277,6 +10966,72 @@ func TestWorkspaceReadyCommand(t *testing.T) {
 		}, 2*time.Second, 10*time.Millisecond,
 			"extensionready must dispatch the follow-up command once it "+
 				"has been registered")
+	})
+
+	t.Run("follow-up commands of extensions", func(t *testing.T) {
+		cases := []struct {
+			name string
+			// extensions are those the workspaces run, which never
+			// complete their handshake.
+			extensions map[string]any
+			// wantErr is a substring of the result before extcmd is
+			// registered; empty means it waits for it.
+			wantErr string
+		}{
+			{
+				name:       "wait for an extension that is starting to register them",
+				extensions: map[string]any{"ext": map[string]any{"path": "ext-bin"}},
+			},
+			{
+				name:    "fail at once without extensions",
+				wantErr: "unknown command",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cc := defaultConfigWithWrap(false)
+				if tc.extensions != nil {
+					cc.cfg["extensions"] = tc.extensions
+				}
+				m := newTestWorkspaceManagerHandlerWithRunner(t, cc, t.TempDir(), newWaitReadyRunner())
+				t.Cleanup(func() { _ = m.Close() })
+				m.quiesce()
+				uri, err := workspaceapi.ParseURI("memory://" + t.TempDir())
+				require.NoError(t, err)
+
+				ctx, w := resultWaitCtx()
+				m.mu.Lock()
+				require.NoError(t, m.workspaceManagerHandler.addOrCreateWorkspace(uri))
+				require.NoError(t, m.commandWorkspaceReady(ctx, "extcmd", "a"))
+				m.mu.Unlock()
+
+				if tc.wantErr != "" {
+					require.ErrorContains(t, awaitWaiter(t, m, w), tc.wantErr)
+					return
+				}
+				// Not quiesce, which waits for the dispatch the command
+				// holds while it waits.
+				drive := func() {
+					m.pendingWG.Wait()
+					m.schedDrain()
+				}
+				require.Never(t, func() bool {
+					drive()
+					return len(w.Ch) > 0
+				}, 200*time.Millisecond, 10*time.Millisecond,
+					"the command must wait for the extension to register it")
+
+				var ran atomic.Value
+				require.NoError(t, m.subscribeCommand(
+					textapi.CommandManual{Name: "extcmd"},
+					text.FuncCommandHandler(func(_ context.Context, cmd textapi.Command) error {
+						ran.Store(cmd.Args)
+						return nil
+					}, nil)))
+				require.NoError(t, awaitWaiter(t, m, w))
+				assert.Equal(t, []string{"a"}, ran.Load())
+			})
+		}
 	})
 	t.Run("defers until pending workspace is installed", func(t *testing.T) {
 		dir1 := t.TempDir()
@@ -12807,16 +13562,13 @@ func newHandlerWithDataDir(
 
 // seedLastSession writes the last-session document a previous run would
 // have left behind in dataDir.
-func seedLastSession(
-	t *testing.T, dataDir string, workspaces ...idehistory.SessionWorkspace,
-) {
+func seedLastSession(t *testing.T, dataDir string, session idehistory.Session) {
 	t.Helper()
 	storage := localstorage.New(
 		context.Background(), dataDir, docbson.Marshaler())
 	defer func() { require.NoError(t, storage.Close()) }()
 	store := idehistory.New(storageapi.WithPartition(storage, "ide"))
-	require.NoError(t, store.StoreLastSession(context.Background(),
-		idehistory.Session{Workspaces: workspaces}))
+	require.NoError(t, store.StoreLastSession(context.Background(), session))
 }
 
 func loadLastSession(
@@ -12881,6 +13633,40 @@ func TestWorkspaceManagerPersistsLastSession(t *testing.T) {
 	require.NoError(t, m.Close())
 }
 
+func TestPersistLastSessionStoresOffTheEventLoop(t *testing.T) {
+	uri := mustURI(t, "memory:///session/moved")
+	m := newHandlerWithDataDir(t, t.TempDir(), &uri)
+	t.Cleanup(func() { _ = m.Close() })
+
+	gate := newGatedStorage(m.ideStorage, func(op, id string) bool {
+		return op == "set" && id == "last-session"
+	})
+	t.Cleanup(gate.open)
+	m.locked(func() { m.state = idehistory.New(writeasync.New(gate)) })
+
+	move := func() {
+		t.Helper()
+		var err error
+		if !onLoopWhileGated(t, m, gate, func() { err = m.moveWorkspace("right") }) {
+			t.FailNow()
+		}
+		require.NoError(t, err)
+	}
+	move()
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("moving a workspace never stored the session")
+	}
+	// The workspace keeps moving while the first write is held.
+	move()
+	move()
+
+	gate.open()
+	assert.Equal(t, []idehistory.SessionWorkspace{{URI: uri, Slot: 3}},
+		loadLastSession(t, m), "the session captured last must be the one stored last")
+}
+
 func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 	uriA := mustURI(t, "memory:///reopen/a")
 	uriB := mustURI(t, "memory:///reopen/b")
@@ -12902,9 +13688,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("prompt declined leaves only the launched workspace", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
 		m.quiesce()
@@ -12935,9 +13721,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("prompt accepted reopens the workspaces", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
 		m.quiesce()
@@ -12960,6 +13746,44 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 		require.NoError(t, m.Close())
 	})
 
+	uriC := mustURI(t, "memory:///reopen/c")
+	for _, tc := range []struct {
+		name      string
+		focusSlot int
+		want      workspaceapi.URI
+	}{
+		{name: "the workspace focused last session reopens with focus", focusSlot: 1, want: uriB},
+		{name: "the workspace focused last session keeps focus", focusSlot: 0, want: uriA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			seedLastSession(t, dataDir, idehistory.Session{
+				Workspaces: []idehistory.SessionWorkspace{
+					{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1}, {URI: uriC, Slot: 2},
+				},
+				FocusSlot: tc.focusSlot,
+			})
+			m := newHandlerWithDataDir(t, dataDir, &uriA)
+			t.Cleanup(func() { _ = m.Close() })
+			m.quiesce()
+			require.Equal(t, 1, floatingWindows(m), "a reopen prompt must be offered")
+
+			m.locked(func() {
+				m.Resize(80, 24)
+				m.workspaceManagerHandler.Handle(term.Event{Type: term.EventKey, Ch: 'y'})
+			})
+			m.quiesce()
+
+			m.locked(func() {
+				_, okB := m.findInstalledSlot(uriB)
+				_, okC := m.findInstalledSlot(uriC)
+				require.True(t, okB && okC, "the prompt must reopen the workspaces")
+				want, _ := m.findInstalledSlot(tc.want)
+				assert.Equal(t, want, m.focus)
+			})
+		})
+	}
+
 	t.Run("no previous session makes no offer", func(t *testing.T) {
 		dataDir := t.TempDir()
 		m := newHandlerWithDataDir(t, dataDir, &uriA)
@@ -12976,9 +13800,9 @@ func TestWorkspaceManagerReopensLastSession(t *testing.T) {
 
 	t.Run("a secondary window makes no offer", func(t *testing.T) {
 		dataDir := t.TempDir()
-		seedLastSession(t, dataDir,
-			idehistory.SessionWorkspace{URI: uriA, Slot: 0},
-			idehistory.SessionWorkspace{URI: uriB, Slot: 1})
+		seedLastSession(t, dataDir, idehistory.Session{Workspaces: []idehistory.SessionWorkspace{
+			{URI: uriA, Slot: 0}, {URI: uriB, Slot: 1},
+		}})
 
 		m := newHandlerWithDataDir(t, dataDir, &uriA,
 			func(h *workspaceManagerHandler) { h.sessionReopenDisabled = true })
@@ -13291,6 +14115,13 @@ func newHUDTestIDE(t *testing.T, cwd, configPath string, opts ...Option) (*IDE, 
 	return i, mu
 }
 
+// recordingProgress records each report as "done/total message".
+type recordingProgress []string
+
+func (r *recordingProgress) Report(done, total int64, message string) {
+	*r = append(*r, fmt.Sprintf("%d/%d %s", done, total, message))
+}
+
 func writeHUDTestPNG(t *testing.T, path string, c color.Color) {
 	t.Helper()
 	img := image.NewNRGBA(image.Rect(0, 0, 1, 1))
@@ -13326,26 +14157,28 @@ func TestLoadHUD(t *testing.T) {
 		writeHUDTestPNG(t, imgPath, color.White)
 		i, _ := newHUDTestIDE(t, "", configPath)
 		pixel := func(hud *HUD) color.Color {
-			require.Contains(t, hud.images, uri)
-			return color.NRGBAModel.Convert(hud.images[uri].At(0, 0))
+			require.Contains(t, hud.images.Images, uri)
+			return color.NRGBAModel.Convert(hud.images.Images[uri].Image.At(0, 0))
 		}
 
-		first, err := i.LoadHUD(ctx)
+		first, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, color.NRGBAModel.Convert(color.White), pixel(first))
 		assert.Empty(t, first.configErrs)
 
 		red := color.NRGBA{R: 255, A: 255}
 		writeHUDTestPNG(t, imgPath, red)
-		overwritten, err := i.LoadHUD(ctx)
+		overwritten, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, red, pixel(overwritten), "an image overwritten in place")
 		assert.Greater(t, overwritten.load, first.load)
 
 		require.NoError(t, os.Remove(imgPath))
-		missing, err := i.LoadHUD(ctx)
+		missing, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
-		assert.NotContains(t, missing.images, uri)
+		assert.NotContains(t, missing.images.Images, uri)
+		assert.Contains(t, missing.images.Specs, imageuri.Spec{URI: uri, TTL: template.DefaultImageTTL},
+			"installing it drops the image that did not load")
 	})
 
 	t.Run("status bar images are read again", func(t *testing.T) {
@@ -13360,26 +14193,49 @@ func TestLoadHUD(t *testing.T) {
 		writeHUDTestPNG(t, imgPath, color.White)
 		i, _ := newHUDTestIDE(t, "", configPath)
 		pixel := func(hud *HUD) color.Color {
-			require.Contains(t, hud.statusBarImages, uri)
-			return color.NRGBAModel.Convert(hud.statusBarImages[uri].At(0, 0))
+			require.Contains(t, hud.images.Images, uri)
+			return color.NRGBAModel.Convert(hud.images.Images[uri].Image.At(0, 0))
 		}
 
-		first, err := i.LoadHUD(ctx)
+		first, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Empty(t, first.configErrs)
 		assert.Equal(t, color.NRGBAModel.Convert(color.White), pixel(first))
-		assert.NotContains(t, first.images, uri, "status bar images are cached apart")
 
 		red := color.NRGBA{R: 255, A: 255}
 		writeHUDTestPNG(t, imgPath, red)
-		overwritten, err := i.LoadHUD(ctx)
+		overwritten, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, red, pixel(overwritten), "an image overwritten in place")
 
 		require.NoError(t, os.Remove(imgPath))
-		missing, err := i.LoadHUD(ctx)
+		missing, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
-		assert.NotContains(t, missing.statusBarImages, uri)
+		assert.NotContains(t, missing.images.Images, uri)
+	})
+
+	t.Run("the images read are reported", func(t *testing.T) {
+		dir := tempDir(t)
+		frame, ornament := filepath.Join(dir, "tl.png"), filepath.Join(dir, "ornament.png")
+		writeHUDTestPNG(t, frame, color.White)
+		writeHUDTestPNG(t, ornament, color.White)
+		configPath := filepath.Join(dir, "rune.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte("clipboard: memory\n"+
+			"workspace:\n  home: "+dir+"\n"+
+			"browser:\n  window_manager:\n    frame_charset:\n      graphics:\n"+
+			"        topleft: file://"+frame+"\n"+
+			"editor:\n  status_bar:\n"+
+			"    layout: '{{ .Status }}{{ .Image | src \"file://"+ornament+"\" }}'\n"),
+			0o644))
+		i, _ := newHUDTestIDE(t, "", configPath)
+		var progress recordingProgress
+		_, err := i.LoadHUD(ctx, &progress)
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"0/2 0 of 2 images read",
+			"1/2 1 of 2 images read",
+			"2/2 2 of 2 images read",
+		}, []string(progress))
 	})
 
 	t.Run("config errors", func(t *testing.T) {
@@ -13390,12 +14246,12 @@ func TestLoadHUD(t *testing.T) {
 
 		writeConfig(t, configPath, dir,
 			"    frame_charset:\n      graphics:\n        topleft: ftp://example.com/tl.png\n")
-		hud, err := i.LoadHUD(ctx)
+		hud, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Contains(t, hud.configErrs, "window_manager.frame_charset")
 
 		require.NoError(t, os.WriteFile(configPath, []byte("browser: ["), 0o644))
-		hud, err = i.LoadHUD(ctx)
+		hud, err = i.LoadHUD(ctx, nil)
 		assert.Error(t, err)
 		assert.Nil(t, hud)
 	})
@@ -13416,7 +14272,7 @@ func TestLoadHUD(t *testing.T) {
 		uri := w.uri.String()
 
 		writeConfig(t, configPath, home, topLeft("╔"))
-		hud, err := i.LoadHUD(ctx)
+		hud, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		base := hud.base.browser.WindowManager
 		assert.Equal(t, '╔', base.FrameCharSet.TopLeft)
@@ -13430,7 +14286,7 @@ func TestLoadHUD(t *testing.T) {
 		mu.Lock()
 		w.configOverlay = []byte("browser: [")
 		mu.Unlock()
-		hud, err = i.LoadHUD(ctx)
+		hud, err = i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.NotContains(t, hud.workspaces, uri)
 		assert.Contains(t, hud.skip, uri, "an overlay that fails to decode")
@@ -13448,7 +14304,7 @@ func TestLoadHUD(t *testing.T) {
 		assert.Nil(t, w.configOverlay, "the old contents would undo edits")
 
 		writeConfig(t, configPath, dir, topLeft("╔"))
-		hud, err := i.LoadHUD(ctx)
+		hud, err := i.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		assert.Equal(t, '╔', hud.base.browser.WindowManager.FrameCharSet.TopLeft)
 		assert.Empty(t, hud.workspaces)
@@ -13585,7 +14441,7 @@ func TestTabBarGraphicsIntegration(t *testing.T) {
 
 	writeHUDTestPNG(t, strings.TrimPrefix(focus, "file://"), color.Gray{Y: 40})
 	writeHUDTestPNG(t, strings.TrimPrefix(wsFocus, "file://"), color.Gray{Y: 230})
-	hud, err := i.LoadHUD(ctx)
+	hud, err := i.LoadHUD(ctx, nil)
 	require.NoError(t, err)
 	mu.Lock()
 	applied, _ := i.ApplyHUD(hud)
@@ -13781,7 +14637,7 @@ func TestStatusInboxGraphicsIntegration(t *testing.T) {
                          AAAAA`)
 
 	writeHUDTestPNG(t, selected, color.Gray{Y: 40})
-	hud, err := i.LoadHUD(ctx)
+	hud, err := i.LoadHUD(ctx, nil)
 	require.NoError(t, err)
 	mu.Lock()
 	applied, _ := i.ApplyHUD(hud)
@@ -13957,7 +14813,7 @@ func TestNotificationGraphicsIntegration(t *testing.T) {
 └─────━━━──────────────────────────────┘`)
 
 	current.Store(&reloadedCfg)
-	hud, err := m.loadHUD(context.Background())
+	hud, err := m.loadHUD(context.Background(), nil)
 	require.NoError(t, err)
 	m.locked(func() { m.applyHUD(hud) })
 	assert.Equal(t, `┌────────────────────────_______________
@@ -13981,6 +14837,132 @@ func TestNotificationGraphicsIntegration(t *testing.T) {
 │1 1  2 2                              │
 └─────━━━──────────────────────────────┘`, draw(),
 		"a notification posted afterwards draws the reloaded images")
+}
+
+// frameImageConfig returns the test config whose window frames draw uri
+// at their top left corner.
+func frameImageConfig(uri string) ideConfig {
+	cfg := defaultConfigWithWrap(false)
+	wm := cfg.cfg["browser"].(map[string]any)["window_manager"].(map[string]any)
+	wm["frame_charset"] = map[string]any{"graphics": map[string]any{"topleft": uri}}
+	return cfg
+}
+
+// drawFirstFrame draws m once at width by height and returns what it drew.
+func drawFirstFrame(t *testing.T, m *testWorkspaceManagerHandler, width, height int) *imageRecorder {
+	t.Helper()
+	h := newSafeHandler(m)
+	h.Resize(width, height)
+	w := &imageRecorder{Writer: term.NewStringWriter(width, height)}
+	h.Draw(w)
+	return w
+}
+
+func TestWorkspaceOpenedAfterAReloadDrawsItsHUDImagesOnItsFirstFrame(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	frame := filepath.Join(dir, "frame.png")
+	gray := color.Gray{Y: 128}
+	writeHUDTestPNG(t, frame, gray)
+	m := newTestWorkspaceManagerHandlerWithDir(t, defaultConfigWithWrap(false), dir,
+		nopShutdownShaderConfig())
+	t.Cleanup(func() { _ = m.Close() })
+	reloaded := frameImageConfig("file://" + frame)
+	m.reloadConfig = func() (ideConfig, error) {
+		ret := reloaded
+		ret.errors = map[string]error{}
+		return ret, nil
+	}
+	hud, err := m.loadHUD(context.Background(), nil)
+	require.NoError(t, err)
+	m.locked(func() { m.applyHUD(hud) })
+	// Only the image the reload read can draw from here on.
+	require.NoError(t, os.Remove(frame))
+
+	wsURI, err := workspaceapi.ParseURI("file://" + dir)
+	require.NoError(t, err)
+	require.NoError(t, m.addOrCreateWorkspace(wsURI))
+	m.waitForWorkspace(t, wsURI)
+	assert.True(t, drawFirstFrame(t, m, 40, 8).drew(gray),
+		"the workspace draws the reloaded frame image on its first frame")
+}
+
+func TestWorkspaceBuildWaitsForItsHUDImages(t *testing.T) {
+	gray := color.Gray{Y: 128}
+	spritePath := filepath.Join(t.TempDir(), "frame.png")
+	writeHUDTestPNG(t, spritePath, gray)
+	sprite, err := os.ReadFile(spritePath)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		// arrives reports whether the image is served once the build
+		// waits for it.
+		arrives  bool
+		wantDrew bool
+	}{
+		{name: "installs once the images land", timeout: time.Minute, arrives: true, wantDrew: true},
+		{name: "installs at the timeout without them", timeout: 100 * time.Millisecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gate := make(chan struct{})
+			var release sync.Once
+			open := func() { release.Do(func() { close(gate) }) }
+			requested := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case requested <- struct{}{}:
+				default:
+				}
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "image/png")
+				_, _ = w.Write(sprite)
+			}))
+			t.Cleanup(srv.Close)
+			// Before srv.Close, which waits for the request in flight.
+			t.Cleanup(open)
+
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			m := newTestWorkspaceManagerHandlerWithDir(t, defaultConfigWithWrap(false), dir,
+				nopShutdownShaderConfig())
+			t.Cleanup(func() { _ = m.Close() })
+			m.workspaceImagesTimeout = tt.timeout
+			withImage := frameImageConfig(srv.URL + "/frame.png")
+			m.reloadConfig = func() (ideConfig, error) {
+				ret := withImage
+				ret.errors = map[string]error{}
+				return ret, nil
+			}
+
+			wsURI, err := workspaceapi.ParseURI("file://" + dir)
+			require.NoError(t, err)
+			require.NoError(t, m.addOrCreateWorkspace(wsURI))
+			select {
+			case <-requested:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the build did not fetch its HUD images")
+			}
+			if tt.arrives {
+				time.Sleep(200 * time.Millisecond)
+				m.mu.Lock()
+				_, installed := m.findInstalledSlot(wsURI)
+				pending := m.isPending(wsURI)
+				m.mu.Unlock()
+				assert.False(t, installed, "the workspace waits for its images")
+				assert.True(t, pending, "the loading animation keeps playing")
+				open()
+			}
+			m.waitForWorkspace(t, wsURI)
+			assert.Equal(t, tt.wantDrew, drawFirstFrame(t, m, 40, 8).drew(gray))
+		})
+	}
 }
 
 // hudTestStyle is the HUD style of a config whose window frames start with
@@ -14017,7 +14999,12 @@ func TestApplyHUD(t *testing.T) {
 
 	base, overlaid := hudTestStyle("╭", "┳"), hudTestStyle("┏", "┳")
 	base.bellSound, overlaid.bellSound = "base-bell", "overlay-bell"
-	base.commandShowManual, overlaid.commandShowManual = true, true
+	base.commandOverlay.ShowManual, overlaid.commandOverlay.ShowManual = true, true
+	base.commandOverlay.ElementAttr.Bg = term.ColorNavy
+	overlaid.commandOverlay.ElementAttr.Bg = term.ColorTeal
+	base.commandPromptShader.cycles, overlaid.commandPromptShader.cycles = 7, 9
+	untouchedElement := skipped.ex.config.CommandOverlay.ElementAttr
+	untouchedCycles := skipped.ex.commandPromptCfg.shader.cycles
 	base.notifyStatus = idestatus.NotifyConfig{
 		Sounds: map[programstatus.State]string{programstatus.Working: "tick"},
 	}
@@ -14045,6 +15032,16 @@ func TestApplyHUD(t *testing.T) {
 	assert.True(t, m.empty.config.CommandOverlay.ShowManual)
 	assert.True(t, focused.ex.config.CommandOverlay.ShowManual)
 	assert.False(t, skipped.ex.config.CommandOverlay.ShowManual)
+	assert.Equal(t, term.ColorNavy, m.empty.config.CommandOverlay.ElementAttr.Bg,
+		"the home workspace's command prompt takes the base colours")
+	assert.Equal(t, term.ColorTeal, focused.ex.config.CommandOverlay.ElementAttr.Bg,
+		"a workspace's command prompt takes its overlay's colours")
+	assert.Equal(t, untouchedElement, skipped.ex.config.CommandOverlay.ElementAttr)
+	assert.Equal(t, 7, m.empty.commandPromptCfg.shader.cycles,
+		"the home workspace's command prompt takes the base animation")
+	assert.Equal(t, 9, focused.ex.commandPromptCfg.shader.cycles,
+		"a workspace's command prompt takes its overlay's animation")
+	assert.Equal(t, untouchedCycles, skipped.ex.commandPromptCfg.shader.cycles)
 	assert.Equal(t, base.browser.WindowManager.FocusBackground, m.empty.config.FocusBackground,
 		"the home workspace's focused window takes the focus background")
 	assert.Nil(t, focused.ex.config.FocusBackground, "an overlay without one draws none")
@@ -14077,6 +15074,92 @@ func TestApplyHUD(t *testing.T) {
 	assert.Equal(t, '╔', topLeft(focused.ex))
 	assert.Equal(t, untouched, topLeft(skipped.ex),
 		"a workspace whose overlay the HUD did not read keeps its style")
+}
+
+func TestApplyHUDReplacesTheIDEAnimations(t *testing.T) {
+	m, _ := newActivityTestManager(t, defaultConfigWithWrap(false))
+	t.Cleanup(func() { _ = m.Close() })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.shaderRunner
+	opened := 0
+	r.builtInOpenShaderCfg = openShaderConfig{
+		shader: func(term.Attributes, shader.Snapshot) shader.Shader {
+			opened++
+			return shader.Nop()
+		},
+		duration: time.Second,
+	}
+	r.builtInLoadingShaderCfg = loadingShaderConfig{
+		shader: func(term.Attributes) shader.Shader { return shader.Nop() },
+	}
+	load := uint64(1)
+	apply := func(animations map[string]any) {
+		t.Helper()
+		c := ideConfig{cfg: map[string]any{"animations": animations}, errors: map[string]error{}}
+		hud := &HUD{load: load, base: hudTestStyle("╭", "┳"), animations: c.ideAnimations()}
+		require.Empty(t, c.errors)
+		load++
+		applied, _ := m.applyHUD(hud)
+		require.True(t, applied)
+	}
+
+	apply(map[string]any{
+		"open_workspace": map[string]any{"shader": "burn", "duration": "3s"},
+		"screensaver":    map[string]any{"shaders": []any{"rain"}},
+	})
+	require.True(t, r.openShaderCfg.plays())
+	_ = r.openShaderCfg.shader(term.Attributes{}, shader.Snapshot{})
+	assert.Zero(t, opened, "the config's open shader replaces the host's")
+	assert.Equal(t, 3*time.Second, r.openShaderCfg.duration)
+	assert.True(t, r.loadingShaderCfg.plays())
+	assert.Equal(t, []animationShaderSpec{{name: "rain"}}, r.screensaverCfg.shaders)
+
+	apply(map[string]any{"loading_workspace": false, "open_workspace": false})
+	assert.False(t, r.loadingShaderCfg.plays())
+	assert.False(t, r.openShaderCfg.plays())
+
+	apply(map[string]any{})
+	require.True(t, r.openShaderCfg.plays())
+	_ = r.openShaderCfg.shader(term.Attributes{}, shader.Snapshot{})
+	assert.Equal(t, 1, opened, "without a shader of its own, the host's plays again")
+	assert.Equal(t, time.Second, r.openShaderCfg.duration)
+	assert.True(t, r.loadingShaderCfg.plays())
+}
+
+func TestApplyHUDRestylesTheEffectsOverWorkingTabs(t *testing.T) {
+	m, slot := newActivityTestManager(t, defaultConfigWithWrap(false))
+	t.Cleanup(func() { _ = m.Close() })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w := m.workspaces[slot]
+	chat, err := workspaceapi.ParseURI("rune-agent://model/hud")
+	require.NoError(t, err)
+	_, err = w.ex.comp.Tab(chat, 'x', "hud", browsertest.NewTestHandler())
+	require.NoError(t, err)
+	require.NoError(t, w.ex.comp.SetTabStatus(chat, workingStatus()))
+	require.True(t, m.shadedBar.Running())
+	require.Equal(t, defaultActiveTabShader, w.ex.config.ActiveTab.Shader)
+
+	style := func(animations map[string]any) hudStyle {
+		return ideConfig{cfg: map[string]any{"animations": animations}, errors: map[string]error{}}.hudStyle()
+	}
+	applied, _ := m.applyHUD(&HUD{load: 1, base: style(map[string]any{
+		"active_content_tab": false, "active_workspace_tab": false,
+	})})
+	require.True(t, applied)
+	assert.False(t, m.shadedBar.Running(), "the workspace bar stops the effect turned off")
+	assert.Empty(t, w.ex.config.ActiveTab.Shader, "the content tabs run no effect")
+	assert.Nil(t, w.ex.config.ActiveTab.Kage)
+
+	applied, _ = m.applyHUD(&HUD{load: 2, base: style(map[string]any{
+		"active_content_tab":   map[string]any{"shader": "shine", "fps": 7},
+		"active_workspace_tab": map[string]any{"shader": "shine"},
+	})})
+	require.True(t, applied)
+	assert.True(t, m.shadedBar.Running(), "the workspace bar starts the effect over the working workspace")
+	assert.Equal(t, "shine", w.ex.config.ActiveTab.Shader)
+	assert.Equal(t, 7, w.ex.config.ActiveTab.FPS)
 }
 
 // capturedServices is a registrar that keeps the services registered on it.
@@ -14485,7 +15568,7 @@ func TestACPChatsRestyleWhenTheConfigReloads(t *testing.T) {
 	require.Contains(t, c.screen(), "chat @@")
 
 	require.NoError(t, os.WriteFile(c.configPath, acpChatConfig(t, nil, chat("##", "╓")), 0o600))
-	hud, err := c.i.workspaceHandler.loadHUD(context.Background())
+	hud, err := c.i.workspaceHandler.loadHUD(context.Background(), nil)
 	require.NoError(t, err)
 	c.mu.Lock()
 	c.i.workspaceHandler.applyHUD(hud)

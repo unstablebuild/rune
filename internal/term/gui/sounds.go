@@ -54,6 +54,12 @@ const (
 	// volumeStep is how much IncreaseVolume and DecreaseVolume change
 	// the volume.
 	volumeStep = 0.1
+	// soundStopDelay is how long a sound cut short by the next one
+	// keeps playing muted before it is paused. Muting a playing sound
+	// ramps it to silence over the next device buffer, tens of
+	// milliseconds, instead of stopping it mid-wave, which pops; pausing
+	// it before that ramp has played would pop all the same.
+	soundStopDelay = 200 * time.Millisecond
 )
 
 // Sounds plays resolved sounds through the system's default audio
@@ -131,10 +137,12 @@ func (o *Sounds) audibleVolume() float64 {
 	return o.Volume()
 }
 
-// Play starts s unless the output is muted, its volume is 0, or the same
-// sound is still playing. A file is decoded when it is first played and
-// again after it changes; if it cannot be played, the built-in tone of
-// s.BuiltIn plays instead. Play does not block.
+// Play starts s unless the output is muted or its volume is 0. Starting
+// s quickly fades out the sound still playing, even if it is s itself,
+// so what is heard always reflects the latest event. A file is decoded
+// when it is first played and again after it changes; if it cannot be
+// played, the built-in tone of s.BuiltIn plays instead. Play does not
+// block.
 func (o *Sounds) Play(s sounds.Sound) {
 	if o.audibleVolume() == 0 {
 		return
@@ -153,16 +161,11 @@ func (o *Sounds) run() {
 		ctx     *oto.Context
 		failed  bool
 		cache   = make(soundCache)
-		playing = make(map[sounds.Sound]*oto.Player)
+		current *oto.Player
 	)
 	for s := range o.queue {
-		for playingSound, player := range playing {
-			if !player.IsPlaying() {
-				delete(playing, playingSound)
-			}
-		}
 		volume := o.audibleVolume()
-		if failed || volume == 0 || playing[s] != nil {
+		if failed || volume == 0 {
 			continue
 		}
 		pcm := cache.pcm(s)
@@ -177,11 +180,20 @@ func (o *Sounds) run() {
 				continue
 			}
 		}
-		player := ctx.NewPlayer(bytes.NewReader(pcm))
-		player.SetVolume(volume)
-		player.Play()
-		playing[s] = player
+		if current != nil && current.IsPlaying() {
+			stopSound(current)
+		}
+		current = ctx.NewPlayer(bytes.NewReader(pcm))
+		current.SetVolume(volume)
+		current.Play()
 	}
+}
+
+func stopSound(player *oto.Player) {
+	player.SetVolume(0)
+	time.AfterFunc(soundStopDelay, func() {
+		debug.CapturePanicReport(player.Pause)
+	})
 }
 
 func newSoundContext() (*oto.Context, error) {

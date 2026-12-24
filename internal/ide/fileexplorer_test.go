@@ -21,12 +21,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
@@ -35,6 +37,7 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	fileexplorercomp "unstable.build/rune/internal/component/fileexplorer"
+	"unstable.build/rune/internal/component/fileexplorer/fileexplorertest"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/vi"
@@ -1350,10 +1353,13 @@ type testFileExplorerHost struct {
 	errs        []error
 	promptCalls int
 	frame       bool
+	prompt      handler.PromptHandler
+	renamed     [][]semanticapi.FileRename
 }
 
 func (h *testFileExplorerHost) Prompt(message string, options []string, bindings []term.KeyComb, promptHandler handler.PromptHandler) browser.Window {
 	h.promptCalls++
+	h.prompt = promptHandler
 	return &testExplorerWindow{id: 99}
 }
 
@@ -1387,6 +1393,10 @@ func (h *testFileExplorerHost) SetError(err error) {
 
 func (h *testFileExplorerHost) FrameEnabled() bool {
 	return h.frame
+}
+
+func (h *testFileExplorerHost) FilesRenamed(renames []semanticapi.FileRename) {
+	h.renamed = append(h.renamed, renames)
 }
 
 type testExplorerWindow struct {
@@ -1524,4 +1534,157 @@ func explorerRootURI() workspaceapi.URI {
 		panic(err)
 	}
 	return u
+}
+
+type explorerDiskFS struct{}
+
+func (explorerDiskFS) URI(path string) (workspaceapi.URI, error) {
+	return workspaceapi.ParseURI("file://" + path)
+}
+func (explorerDiskFS) OpenFile(path string, flag int, perm os.FileMode) (workspaceapi.File, error) {
+	return os.OpenFile(path, flag, perm)
+}
+func (explorerDiskFS) Remove(path string) error                   { return os.Remove(path) }
+func (explorerDiskFS) Rename(oldpath, newpath string) error       { return os.Rename(oldpath, newpath) }
+func (explorerDiskFS) Stat(path string) (os.FileInfo, error)      { return os.Stat(path) }
+func (explorerDiskFS) ReadDir(path string) ([]os.DirEntry, error) { return os.ReadDir(path) }
+func (explorerDiskFS) MkdirAll(path string, perm os.FileMode) error {
+	return os.MkdirAll(path, perm)
+}
+
+// newDiskFileExplorerHandler roots an explorer at a fresh directory
+// seeded with files (see fileexplorertest.WriteTree) and returns that
+// directory, so applied change sets really touch the filesystem.
+func newDiskFileExplorerHandler(
+	t *testing.T, files map[string]string,
+) (*fileExplorerHandler, *testFileExplorerHost, string) {
+	t.Helper()
+	root := t.TempDir()
+	fileexplorertest.WriteTree(t, root, files)
+	rootURI, err := workspaceapi.ParseURI("file://" + root)
+	require.NoError(t, err)
+	buf := cell.NewBuffer()
+	comp, err := fileexplorercomp.New(buf, explorerDiskFS{}, rootURI, fileexplorercomp.Config{})
+	require.NoError(t, err)
+	ed := vi.Editor(
+		vi.WithStatusBarConfig(false, text.StatusBarConfig{}),
+		vi.WithAuxiliaryBar(false, text.AuxBarConfig{}),
+		vi.WithGitBar(false, text.IconsBarConfig{}),
+	)
+	host := &testFileExplorerHost{focus: &testExplorerWindow{id: 1}}
+	uri, err := workspaceapi.ParseURI("memory:///fexplorer-disk")
+	require.NoError(t, err)
+	edh, err := ed.Edit(context.Background(), uri, buf, false, false)
+	require.NoError(t, err)
+	h, err := newFileExplorerHandler(host, comp, buf, edh, uri, host.focus,
+		testFileExplorerConfig())
+	require.NoError(t, err)
+	h.readOnly = false
+	h.SetWindow(&testExplorerWindow{id: 2})
+	h.SetTargetWindow(host.focus)
+	h.Resize(40, 10)
+	return h, host, root
+}
+
+func replaceExplorerRow(h *fileExplorerHandler, y int, line string) {
+	cols := h.buf.View().Columns(y)
+	h.buf.Edit(context.Background(),
+		term.Coordinates{Y: y}, term.Coordinates{Y: y, X: cols}, line)
+}
+
+func TestFileExplorerReportsAppliedRenames(t *testing.T) {
+	fileURI := func(root, rel string) string { return "file://" + filepath.Join(root, rel) }
+	tests := []struct {
+		name  string
+		files map[string]string
+		edit  func(t *testing.T, h *fileExplorerHandler, root string)
+		// answer is the option chosen in the confirmation prompt.
+		answer  string
+		want    func(root string) [][]semanticapi.FileRename
+		wantErr bool
+	}{
+		{
+			name:   "rename",
+			files:  map[string]string{"util.lua": "u"},
+			edit:   func(_ *testing.T, h *fileExplorerHandler, _ string) { replaceExplorerRow(h, 0, "  helpers.lua") },
+			answer: yesOpt,
+			want: func(root string) [][]semanticapi.FileRename {
+				return [][]semanticapi.FileRename{{{
+					OldURI: fileURI(root, "util.lua"), NewURI: fileURI(root, "helpers.lua"),
+				}}}
+			},
+		},
+		{
+			name:   "directory rename",
+			files:  map[string]string{"pkg/a.lua": "a"},
+			edit:   func(_ *testing.T, h *fileExplorerHandler, _ string) { replaceExplorerRow(h, 0, "  lib/") },
+			answer: yesOpt,
+			want: func(root string) [][]semanticapi.FileRename {
+				return [][]semanticapi.FileRename{{{
+					OldURI: fileURI(root, "pkg"), NewURI: fileURI(root, "lib"),
+				}}}
+			},
+		},
+		{
+			name:  "move",
+			files: map[string]string{"lib/": "", "util.lua": "u"},
+			// Rows: lib/, util.lua. Indenting util.lua nests it in lib.
+			edit:   func(_ *testing.T, h *fileExplorerHandler, _ string) { h.buf.ShiftRowRight(1) },
+			answer: yesOpt,
+			want: func(root string) [][]semanticapi.FileRename {
+				return [][]semanticapi.FileRename{{{
+					OldURI: fileURI(root, "util.lua"), NewURI: fileURI(root, "lib/util.lua"),
+				}}}
+			},
+		},
+		{
+			name:   "declined",
+			files:  map[string]string{"util.lua": "u"},
+			edit:   func(_ *testing.T, h *fileExplorerHandler, _ string) { replaceExplorerRow(h, 0, "  helpers.lua") },
+			answer: noOpt,
+		},
+		{
+			name:  "create",
+			files: map[string]string{"util.lua": "u"},
+			edit: func(_ *testing.T, h *fileExplorerHandler, _ string) {
+				cols := h.buf.View().Columns(0)
+				h.buf.Edit(context.Background(),
+					term.Coordinates{X: cols}, term.Coordinates{X: cols}, "\n  new.lua")
+			},
+			answer: yesOpt,
+		},
+		{
+			name:   "delete",
+			files:  map[string]string{"util.lua": "u"},
+			edit:   func(_ *testing.T, h *fileExplorerHandler, _ string) { h.buf.DeleteRow(0) },
+			answer: yesOpt,
+		},
+		{
+			name:  "failed flush",
+			files: map[string]string{"util.lua": "u"},
+			edit: func(t *testing.T, h *fileExplorerHandler, root string) {
+				replaceExplorerRow(h, 0, "  helpers.lua")
+				require.NoError(t, os.Remove(filepath.Join(root, "util.lua")))
+			},
+			answer:  yesOpt,
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, host, root := newDiskFileExplorerHandler(t, tt.files)
+			tt.edit(t, h, root)
+			require.NoError(t, h.flush())
+			require.NotNil(t, host.prompt, "applying edits must ask for confirmation")
+
+			host.prompt.OnSelect(0, tt.answer)
+
+			var want [][]semanticapi.FileRename
+			if tt.want != nil {
+				want = tt.want(root)
+			}
+			require.Equal(t, want, host.renamed)
+			require.Equal(t, tt.wantErr, len(host.errs) > 0, "errors: %v", host.errs)
+		})
+	}
 }

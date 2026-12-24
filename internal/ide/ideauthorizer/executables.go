@@ -117,6 +117,32 @@ func (r *executableResolver) resolve(
 	return r.search(name, dir, pathList)
 }
 
+// subdir returns the directory rel, a clean path below dir, or below the
+// root when dir is "", when each of its parts is a directory and none a
+// symbolic link, so that a name relative to it resolves where the path
+// says. The error tells which part is not.
+func (r *executableResolver) subdir(dir, rel string) (string, error) {
+	if dir == "" {
+		dir = r.root
+	}
+	walked := ""
+	for part := range strings.SplitSeq(rel, "/") {
+		walked = path.Join(walked, part)
+		info, err := r.host.Lstat(path.Join(dir, walked))
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return "", fmt.Errorf("%s does not exist", walked)
+		case err != nil:
+			return "", fmt.Errorf("%s cannot be checked: %w", walked, err)
+		case info.Mode()&fs.ModeSymlink != 0:
+			return "", fmt.Errorf("%s is a symbolic link", walked)
+		case !info.IsDir():
+			return "", fmt.Errorf("%s is not a directory", walked)
+		}
+	}
+	return path.Join(dir, rel), nil
+}
+
 func (r *executableResolver) search(name, dir string, pathList []string) (string, error) {
 	for _, d := range pathList {
 		if d == "" {

@@ -28,6 +28,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -178,31 +179,113 @@ func (m *Manager) OpenSession(_ context.Context, name string) (acpapi.Session, e
 
 // NewSession satisfies acpapi.Service.
 func (m *Manager) NewSession(ctx context.Context, req acpapi.NewSessionRequest) (acpapi.Session, error) {
+	if req.Session.Cwd == "" {
+		req.Session.Cwd = m.root.Path()
+	}
+	return m.open(ctx, req.Agent, req.Name, func(a acpapi.Agent) (acpapi.Session, string, error) {
+		s, err := a.NewSession(ctx, req.Session)
+		if err != nil {
+			return nil, "", fmt.Errorf("start %s session: %w", req.Agent, err)
+		}
+		return s, req.Session.Cwd, nil
+	})
+}
+
+// ListSessions lists all saved sessions without a cwd filter. Agents that cannot
+// both list and load sessions have no discoverable sessions. Close the iterator
+// if stopping early; later page errors are available through its Err method.
+func (m *Manager) ListSessions(ctx context.Context, agent string) (iterator.Iterator[acp.SessionInfo], error) {
 	m.mu.Lock()
+	p, err := m.processLocked(agent)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.waitReady(ctx); err != nil {
+		return nil, err
+	}
+	if !canLoadListed(p.agent) {
+		return iterator.Empty[acp.SessionInfo](), nil
+	}
+	return p.agent.ListSessions(ctx, acp.ListSessionsRequest{}), nil
+}
+
+func canLoadListed(a acpapi.Agent) bool {
+	caps := a.Info().AgentCapabilities
+	return caps.LoadSession && caps.SessionCapabilities.List != nil
+}
+
+// LoadSession loads an exact saved ID in its server-reported directory. A missing
+// ID returns acpapi.ErrNotFound; a failed lookup or load never creates a session.
+func (m *Manager) LoadSession(ctx context.Context, agent, name string, id acp.SessionId) (acpapi.Session, error) {
+	return m.open(ctx, agent, name, func(a acpapi.Agent) (acpapi.Session, string, error) {
+		if !canLoadListed(a) {
+			return nil, "", fmt.Errorf("agent %q does not support listing and loading saved sessions", agent)
+		}
+		info, err := findSavedSession(ctx, a, id)
+		if err != nil {
+			return nil, "", err
+		}
+		if !filepath.IsAbs(info.Cwd) || strings.ContainsRune(info.Cwd, 0) {
+			return nil, "", fmt.Errorf("session %q has unusable cwd %q", id, info.Cwd)
+		}
+		s, err := a.LoadSession(ctx, acp.LoadSessionRequest{SessionId: id, Cwd: info.Cwd})
+		if err != nil {
+			return nil, "", fmt.Errorf("load %s session %q: %w", agent, id, err)
+		}
+		return s, info.Cwd, nil
+	})
+}
+
+func findSavedSession(ctx context.Context, a acpapi.Agent, id acp.SessionId) (acp.SessionInfo, error) {
+	it := a.ListSessions(ctx, acp.ListSessionsRequest{})
+	defer it.Close()
+	for info, ok := it.Next(ctx); ok; info, ok = it.Next(ctx) {
+		if info.SessionId == id {
+			return info, ctx.Err()
+		}
+	}
+	if err := cmp.Or(it.Err(), ctx.Err()); err != nil {
+		return acp.SessionInfo{}, err
+	}
+	return acp.SessionInfo{}, fmt.Errorf("saved session %q: %w", id, acpapi.ErrNotFound)
+}
+
+func (m *Manager) processLocked(agent string) (*agentProc, error) {
 	if m.closed {
-		m.mu.Unlock()
 		return nil, acpapi.ErrClosed
 	}
-	cfg, ok := m.cfg.Agents[req.Agent]
+	cfg, ok := m.cfg.Agents[agent]
 	if !ok {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("acp agent %q: %w", req.Agent, acpapi.ErrNotFound)
+		return nil, fmt.Errorf("acp agent %q: %w", agent, acpapi.ErrNotFound)
 	}
-	name := req.Name
+	if p := m.procs[agent]; p != nil {
+		return p, nil
+	}
+	return m.startLocked(agent, cfg), nil
+}
+
+func (m *Manager) open(ctx context.Context, agent, name string, connect func(acpapi.Agent) (acpapi.Session, string, error)) (acpapi.Session, error) {
+	m.mu.Lock()
 	if name == "" {
 		name = m.freeNameLocked()
 	} else if m.sessions[name] != nil || m.reserved[name] {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("acp session %q: %w", name, acpapi.ErrExists)
 	}
-	m.reserved[name] = true
-	p := m.procs[req.Agent]
-	if p == nil {
-		p = m.startLocked(req.Agent, cfg)
+	p, err := m.processLocked(agent)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
 	}
+	m.reserved[name] = true
 	m.mu.Unlock()
 
-	s, err := m.open(ctx, p, name, req.Session)
+	var inner acpapi.Session
+	var cwd string
+	if err = p.waitReady(ctx); err == nil {
+		inner, cwd, err = connect(p.agent)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.reserved, name)
@@ -210,35 +293,22 @@ func (m *Manager) NewSession(ctx context.Context, req acpapi.NewSessionRequest) 
 		return nil, err
 	}
 	if m.closed || p.isDone() {
-		_ = s.Session.Close()
+		_ = inner.Close()
 		return nil, cmp.Or(p.doneErr(), acpapi.ErrClosed)
 	}
+	s := &session{Session: inner, m: m, proc: p, cwd: cwd,
+		info: acpapi.SessionInfo{Name: name, Agent: agent, ID: inner.Info().ID}}
 	m.sessions[name] = s
 	return s, nil
 }
 
-func (m *Manager) open(ctx context.Context, p *agentProc, name string, req acp.NewSessionRequest) (*session, error) {
+func (p *agentProc) waitReady(ctx context.Context) error {
 	select {
 	case <-p.ready:
+		return cmp.Or(ctx.Err(), p.err)
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	}
-	if p.err != nil {
-		return nil, p.err
-	}
-	if req.Cwd == "" {
-		req.Cwd = m.root.Path()
-	}
-	s, err := p.agent.NewSession(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("start %s session: %w", p.name, err)
-	}
-	return &session{
-		Session: s,
-		m:       m,
-		proc:    p,
-		info:    acpapi.SessionInfo{Name: name, Agent: p.name, ID: s.Info().ID},
-	}, nil
 }
 
 // freeNameLocked returns a petname no session uses.
@@ -512,12 +582,15 @@ func (p *agentProc) exitErr(werr error) error {
 // session is a named session that leaves the registry when closed.
 type session struct {
 	acpapi.Session
+	cwd  string
 	m    *Manager
 	proc *agentProc
 	info acpapi.SessionInfo
 }
 
 func (s *session) Info() acpapi.SessionInfo { return s.info }
+
+func (s *session) Cwd() string { return s.cwd }
 
 // Close ends the session; the agent process keeps running.
 func (s *session) Close() error {

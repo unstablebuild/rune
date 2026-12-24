@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -200,12 +201,14 @@ func (r closeRecorder) OnClose(reason string) {
 
 // startFakeDAPAdapter listens on an ephemeral port and speaks just
 // enough DAP to satisfy the client handshake: every request is
-// answered with a success response. Received requests are published
-// on the returned channel so tests can assert on the wire payloads.
-// The returned stop function closes the client connection, simulating
-// a remote adapter going away.
+// answered with a success response, except the commands listed in
+// failing, which get an error response. Received requests are
+// published on the returned channel so tests can assert on the wire
+// payloads. The connection stays open after a disconnect, like an
+// adapter that keeps running. The returned stop function closes the
+// client connection, simulating a remote adapter going away.
 func startFakeDAPAdapter(
-	t *testing.T,
+	t *testing.T, failing ...string,
 ) (addr string, requests <-chan dap.RequestMessage, stop func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -250,9 +253,14 @@ func startFakeDAPAdapter(
 				Success:    true,
 			}
 			var out dap.Message
-			if req.GetRequest().Command == "initialize" {
+			switch {
+			case slices.Contains(failing, resp.Command):
+				resp.Success = false
+				resp.Message = resp.Command + " failed"
+				out = &dap.ErrorResponse{Response: resp}
+			case resp.Command == "initialize":
 				out = &dap.InitializeResponse{Response: resp}
-			} else {
+			default:
 				out = &resp
 			}
 			if err := dap.WriteProtocolMessage(c, out); err != nil {
@@ -398,6 +406,68 @@ func TestCreateSessionConnect(t *testing.T) {
 			"nohostport", debugapi.ClientCapabilities{}, fakeSubscriber{})
 		require.ErrorContains(t, err, "connect address")
 	})
+}
+
+func TestDisconnectEndsSession(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		failing []string
+		wantErr string
+	}{
+		{name: "adapter keeps running after disconnect"},
+		{
+			name:    "disconnect request fails",
+			failing: []string{"disconnect"},
+			wantErr: "disconnect failed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			addr, requests, stop := startFakeDAPAdapter(t, tt.failing...)
+			defer stop()
+
+			uri, err := workspaceapi.ParseURI("file:///tmp/test")
+			require.NoError(t, err)
+			m := New(uri, nil, nil, Config{
+				InitializeTimeout: 5 * time.Second,
+				Adapters: map[string]AdapterConfig{
+					"python": {Command: []string{"python", "-m", "debugpy.adapter"}},
+				},
+			})
+			t.Cleanup(func() { _ = m.Close() })
+
+			closed := closeRecorder{ch: make(chan string, 1)}
+			sid, _, err := m.CreateSessionConnect(context.Background(), "python",
+				addr, debugapi.ClientCapabilities{}, closed)
+			require.NoError(t, err)
+			srv, err := m.sessionFor(sid)
+			require.NoError(t, err)
+			_, ok := (<-requests).(*dap.InitializeRequest)
+			require.True(t, ok, "first request must be initialize")
+
+			err = m.Disconnect(context.Background(), sid, &dap.DisconnectArguments{})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			_, ok = (<-requests).(*dap.DisconnectRequest)
+			require.True(t, ok, "adapter must receive the disconnect request")
+
+			_, err = m.Threads(context.Background(), sid)
+			require.ErrorIs(t, err, debugapi.ErrSessionNotFound)
+			require.Error(t, srv.ctx.Err(), "disconnect must cancel the server ctx")
+			select {
+			case reason := <-closed.ch:
+				assert.NotEmpty(t, reason)
+			case <-time.After(2 * time.Second):
+				t.Fatal("OnClose not called after Disconnect")
+			}
+		})
+	}
 }
 
 func TestSubstituteAddr(t *testing.T) {
@@ -632,6 +702,75 @@ func TestLaunchArgs(t *testing.T) {
 			"noDebug":     false,
 		}, args)
 	})
+
+	t.Run("extra overrides the template", func(t *testing.T) {
+		t.Parallel()
+		cfg := debugConfig{
+			langID:  "go",
+			command: "dlv",
+			launchArgs: map[string]string{
+				"mode":       "debug",
+				"outputMode": "remote",
+			},
+		}
+		_, args := captureRequestArgs(t, cfg,
+			launchReq(debugapi.LaunchRequestArguments{
+				Program: "/tmp/pkg",
+				Extra:   map[string]any{"mode": "test", "buildFlags": "-tags=e2e"},
+			}))
+		assert.Equal(t, map[string]any{
+			"mode":        "test",
+			"outputMode":  "remote",
+			"buildFlags":  "-tags=e2e",
+			"program":     "/tmp/pkg",
+			"stopOnEntry": false,
+			"noDebug":     false,
+		}, args)
+	})
+
+	t.Run("typed fields override extra", func(t *testing.T) {
+		t.Parallel()
+		_, args := captureRequestArgs(t, debugConfig{langID: "go", command: "dlv"},
+			launchReq(debugapi.LaunchRequestArguments{
+				Program: "/tmp/app",
+				Cwd:     "/work",
+				Extra:   map[string]any{"program": "/other", "cwd": "/elsewhere"},
+			}))
+		assert.Equal(t, map[string]any{
+			"program":     "/tmp/app",
+			"cwd":         "/work",
+			"stopOnEntry": false,
+			"noDebug":     false,
+		}, args)
+	})
+
+	t.Run("extra supplies args when typed args are empty", func(t *testing.T) {
+		t.Parallel()
+		_, args := captureRequestArgs(t, debugConfig{langID: "go", command: "dlv"},
+			launchReq(debugapi.LaunchRequestArguments{
+				Program: "/tmp/app",
+				Extra:   map[string]any{"args": []any{"-v"}},
+			}))
+		assert.Equal(t, []any{"-v"}, args["args"])
+	})
+
+	t.Run("nested extra objects merge key by key", func(t *testing.T) {
+		t.Parallel()
+		cfg := debugConfig{
+			langID:     "python",
+			command:    "python",
+			launchArgs: map[string]string{"connect.host": "127.0.0.1"},
+		}
+		extra := map[string]any{"connect": map[string]any{"port": 5678}}
+		_, args := captureRequestArgs(t, cfg,
+			launchReq(debugapi.LaunchRequestArguments{Program: "/tmp/main.py", Extra: extra}))
+		assert.Equal(t, map[string]any{
+			"host": "127.0.0.1",
+			"port": float64(5678),
+		}, args["connect"])
+		assert.Equal(t, map[string]any{"connect": map[string]any{"port": 5678}}, extra,
+			"the caller's Extra must not be mutated")
+	})
 }
 
 func TestAttachArgs(t *testing.T) {
@@ -753,5 +892,23 @@ func TestAttachArgs(t *testing.T) {
 			"subProcess": true,
 			"pathToken":  "false-positive",
 		}, args)
+	})
+
+	t.Run("extra overrides the template and pid still sets processId", func(t *testing.T) {
+		t.Parallel()
+		cfg := debugConfig{
+			langID:     "go",
+			command:    "dlv",
+			attachArgs: map[string]string{"mode": "local"},
+		}
+		extra := map[string]any{"mode": "remote", "processId": 1}
+		_, args := captureRequestArgs(t, cfg,
+			attachReq(debugapi.AttachRequestArguments{PID: 4321, Extra: extra}))
+		assert.Equal(t, map[string]any{
+			"mode":      "remote",
+			"processId": float64(4321),
+		}, args)
+		assert.Equal(t, map[string]any{"mode": "remote", "processId": 1}, extra,
+			"the caller's Extra must not be mutated")
 	})
 }

@@ -54,6 +54,11 @@ step-by-step plan, and waits for your approval before making any changes.
 If you ask for changes, it revises the plan and presents it again. Once
 you accept, it executes and shows a live checklist as it goes.
 
+To change the plan yourself, pick **Edit plan**: the plan opens as a file
+in an editor tab, and the chat shows it as you last saved it. Close the
+tab when you're done, then approve your edited plan or pick **Send
+review** to have the agent review your edits first.
+
 ### Adding your own sub-agents
 
 `explore` and `plan` are just skills. A sub-agent is a skill whose

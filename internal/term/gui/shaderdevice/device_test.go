@@ -17,17 +17,23 @@
 package shaderdevice
 
 import (
+	"context"
 	"image"
 	"image/color"
 	"testing"
+	"time"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/benchdraw"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/cell"
+	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
 
 const generatorSrc = `//kage:unit pixels
@@ -60,15 +66,23 @@ var (
 	gen     = gshader.MustProgram("generator.kage", []byte(generatorSrc))
 	blend   = gshader.MustProgram("blend.kage", []byte(blendSrc))
 	tintRed = gshader.Uniforms{"Tint": term.ColorRed, "Progress": float32(1)}
+	// drawTime is when the draws of frame end.
+	drawTime = time.Unix(100, 0)
 )
 
 // frame runs fn between a Begin and End of d, in a benchdraw frame.
 func frame(t testing.TB, d *Device, px cell.PixelSize, theme Theme, fn func()) {
 	t.Helper()
+	frameAt(t, d, px, theme, drawTime, fn)
+}
+
+// frameAt is frame for a draw that ends at now.
+func frameAt(t testing.TB, d *Device, px cell.PixelSize, theme Theme, now time.Time, fn func()) {
+	t.Helper()
 	benchdraw.BeginFrame(t)
 	defer benchdraw.EndFrame(t)
 	d.Begin(px, theme)
-	defer d.End()
+	defer d.End(now)
 	fn()
 }
 
@@ -150,7 +164,7 @@ func TestDeviceRerenders(t *testing.T) {
 func TestDeviceEndFreesWhatADrawDidNotUse(t *testing.T) {
 	d := newDevice(t)
 	kept, dropped := term.NewImageID(), term.NewImageID()
-	other := gshader.MustProgram("other.kage", []byte(generatorSrc))
+	other := gshader.MustProgram("other.kage", []byte(blendSrc))
 	pic := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	var keptFrame, droppedFrame gshader.Frame
 	frame(t, d, px, black, func() {
@@ -172,10 +186,39 @@ func TestDeviceEndFreesWhatADrawDidNotUse(t *testing.T) {
 	assert.False(t, ok, "a freed rendering has no texture")
 	assert.Equal(t, color.RGBA{}, droppedFrame.Src.At(0, 0), "and reads as transparent")
 
-	frame(t, d, px, black, func() {})
+	frameAt(t, d, px, black, drawTime.Add(scratchIdle), func() {})
 	assert.Empty(t, d.targets)
 	assert.Empty(t, d.programs)
-	assert.Empty(t, d.scratch, "unused scratch textures are freed")
+	assert.Empty(t, d.scratch, "idle scratch textures are freed")
+}
+
+func TestDeviceKeepsScratchTexturesBetweenRenders(t *testing.T) {
+	tree := func(tint term.Color) gshader.Node {
+		return gshader.Run(blend, nil,
+			gshader.Run(gen, gshader.Uniforms{"Tint": tint, "Progress": float32(1)}), gshader.Source())
+	}
+	const frameEvery = 30 * time.Millisecond
+	steps := []struct {
+		name        string
+		at          time.Duration
+		tint        term.Color
+		wantAllocs  int
+		wantScratch int
+	}{
+		{name: "a render allocates one per input", tint: term.ColorRed, wantAllocs: 2, wantScratch: 2},
+		{name: "a draw that reuses the rendering keeps them", at: frameEvery, tint: term.ColorRed, wantAllocs: 2, wantScratch: 2},
+		{name: "for the next render", at: 2 * frameEvery, tint: term.ColorBlue, wantAllocs: 2, wantScratch: 2},
+		{name: "and while they are not idle", at: 2*frameEvery + scratchIdle - 1, tint: term.ColorBlue, wantAllocs: 2, wantScratch: 2},
+		{name: "idle ones are freed", at: 2*frameEvery + scratchIdle, tint: term.ColorBlue, wantAllocs: 2},
+		{name: "and allocated again", at: 2 * scratchIdle, tint: term.ColorGreen, wantAllocs: 4, wantScratch: 2},
+	}
+	d := newDevice(t)
+	key := term.NewImageID()
+	for _, s := range steps {
+		frameAt(t, d, px, black, drawTime.Add(s.at), func() { render(t, d, key, area, tree(s.tint)) })
+		assert.Equal(t, s.wantAllocs, d.stats.allocs, "%s: allocs", s.name)
+		assert.Len(t, d.scratch[image.Pt(80, 80)], s.wantScratch, "%s: scratch", s.name)
+	}
 }
 
 func TestDeviceErrors(t *testing.T) {
@@ -198,6 +241,16 @@ func TestDeviceErrors(t *testing.T) {
 		{name: "a huge area", size: image.Pt(2000, 1), tree: gshader.Source(), wantErr: "20000x20 pixels is larger than 16384x16384"},
 		{name: "an empty crop", size: area, tree: gshader.Crop(gshader.Source(), image.Rect(2, 2, 2, 3)), wantErr: "cannot render 0x20 pixels"},
 		{name: "a source with nothing to render it", size: area, src: &gshader.Snapshot{}, tree: gshader.Source(), wantIs: gshader.ErrUnsupported},
+		{
+			name: "a resource outside a run", size: area,
+			tree:    gshader.Crop(gshader.Resource(image.NewRGBA(image.Rect(0, 0, 2, 2)), 1, 1), image.Rect(0, 0, 1, 1)),
+			wantErr: "a resource is only an input of a run",
+		},
+		{
+			name: "a huge resource", size: area,
+			tree:    gshader.Run(blend, nil, gshader.Resource(image.NewRGBA(image.Rect(0, 0, 16385, 1)), 1, 1)),
+			wantErr: "16385x1 pixels is larger than 16384x16384",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -254,6 +307,13 @@ func TestDeviceRendersSnapshots(t *testing.T) {
 		{
 			name:  "not rendered for a tree that does not read it",
 			steps: []step{{src: &gshader.Snapshot{Cells: cells('a')}, tree: gshader.Run(gen, tintRed), wantRenders: 1}},
+		},
+		{
+			name: "not rendered for a program that does not read the input it is",
+			steps: []step{
+				{src: &gshader.Snapshot{Cells: cells('a')}, tree: gshader.Run(gen, tintRed, gshader.Source()), wantRenders: 1},
+				{src: &gshader.Snapshot{Cells: cells('z')}, tree: gshader.Run(gen, tintRed, gshader.Source()), wantRenders: 1},
+			},
 		},
 		{
 			name: "equal cells and pictures reuse the rendering",
@@ -319,6 +379,50 @@ func TestDeviceKeepsACopyOfTheSnapshot(t *testing.T) {
 	assert.Equal(t, 2, d.stats.sources, "a writer reusing its cells changes them under the device")
 }
 
+func TestDeviceRendersKeptCellsOncePerID(t *testing.T) {
+	type rendering struct {
+		ch     rune
+		bounds image.Rectangle
+	}
+	var rendered []rendering
+	d := New(func(dst *ebiten.Image, cells [][]term.Cell, _ []term.Image) {
+		rendered = append(rendered, rendering{cells[0][0].Ch, dst.Bounds()})
+	})
+	t.Cleanup(d.Close)
+	kept := &gshader.Snapshot{Cells: [][]term.Cell{{{Ch: 'k'}, {Ch: 'k'}, {Ch: 'k'}}}}
+	id := term.NewImageID()
+	tree := func(progress float32) gshader.Node {
+		return gshader.Run(blend, gshader.Uniforms{"Progress": progress}, gshader.Source(), gshader.Cells(kept, id))
+	}
+	live := &gshader.Snapshot{Cells: [][]term.Cell{{{Ch: 'l'}, {Ch: 'l'}}, {{Ch: 'l'}, {Ch: 'l'}}}}
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(0))
+		require.NoError(t, err)
+		_, err = d.Render(1, image.Pt(2, 2), live, tree(0.5))
+		require.NoError(t, err)
+	})
+	source, keptCells := rendering{'l', image.Rect(0, 0, 20, 40)}, rendering{'k', image.Rect(0, 0, 30, 20)}
+	assert.Equal(t, []rendering{source, keptCells, source}, rendered,
+		"the source at the size of the area every render, the kept cells at their own once")
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(1))
+		require.NoError(t, err)
+	})
+	assert.Equal(t, []rendering{source, keptCells, source, source}, rendered, "nor again in later draws")
+	require.Len(t, d.kept, 1)
+
+	d.Invalidate()
+	frame(t, d, px, black, func() {
+		_, err := d.Render(1, image.Pt(2, 2), live, tree(1))
+		require.NoError(t, err)
+	})
+	assert.Equal(t, []rendering{source, keptCells, source, source, source, keptCells}, rendered,
+		"until the theme changes")
+
+	frame(t, d, px, black, func() {})
+	assert.Empty(t, d.kept, "a draw that does not use them frees them")
+}
+
 func TestDeviceRenderOutsideADraw(t *testing.T) {
 	d := newDevice(t)
 	_, err := d.Render(1, area, nil, gshader.Source())
@@ -330,6 +434,7 @@ func TestDeviceRenderOutsideADraw(t *testing.T) {
 
 func TestDeviceEvaluatesEveryNode(t *testing.T) {
 	pic := image.NewRGBA(image.Rect(0, 0, 3, 5))
+	logo := image.NewRGBA(image.Rect(0, 0, 400, 7))
 	small := image.Rect(1, 1, 4, 3)
 	tests := []struct {
 		name       string
@@ -356,6 +461,21 @@ func TestDeviceEvaluatesEveryNode(t *testing.T) {
 			tree:       gshader.Run(blend, nil, gshader.Run(gen, tintRed), gshader.Run(gen, tintRed, gshader.Crop(gshader.Source(), small))),
 			wantPasses: 3,
 		},
+		{
+			name:       "resources of other sizes than the run and each other",
+			tree:       gshader.Run(blend, nil, gshader.Resource(pic, 1, 1), gshader.Resource(logo, 2, 1)),
+			wantPasses: 1,
+		},
+		{
+			name:       "a resource without pixels",
+			tree:       gshader.Run(blend, nil, gshader.Resource(nil, 1, 1), gshader.Resource(pic, 2, 1)),
+			wantPasses: 1,
+		},
+		{
+			name:       "a resource beside an input scaled to the run",
+			tree:       gshader.Run(blend, nil, gshader.Run(gen, tintRed, gshader.Crop(gshader.Source(), small)), gshader.Resource(logo, 1, 1)),
+			wantPasses: 2,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -366,6 +486,195 @@ func TestDeviceEvaluatesEveryNode(t *testing.T) {
 				assert.Equal(t, image.Rect(0, 0, 80, 80), f.Src.Bounds(), "a root of another size is scaled to the area")
 			})
 			assert.Equal(t, tt.wantPasses, d.stats.passes)
+		})
+	}
+}
+
+// shaderFunc is a gshader.Shader of the frames a function makes.
+type shaderFunc func(frame, total int) gshader.Node
+
+func (f shaderFunc) Shade(frame, total int, _ gshader.Node) gshader.Node { return f(frame, total) }
+
+// advance runs d.Advance at now in a benchdraw frame, outside a draw of d.
+func advance(t *testing.T, d *Device, now time.Time) (changed, stopped bool, next time.Time) {
+	t.Helper()
+	benchdraw.BeginFrame(t)
+	defer benchdraw.EndFrame(t)
+	return d.Advance(now)
+}
+
+func TestDeviceAnimatePlaysBetweenDraws(t *testing.T) {
+	d := newDevice(t)
+	key := term.NewImageID()
+	start := time.Unix(100, 0)
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	var shaded []int
+	anim := gshader.Animation{
+		Shader: shaderFunc(func(frame, total int) gshader.Node {
+			shaded = append(shaded, frame)
+			return gshader.Run(gen, gshader.Uniforms{"Progress": gshader.Progress(frame, total)})
+		}),
+		Start: start, FPS: 10, Total: 10, Loop: true,
+	}
+	animate := func(now time.Time) (f gshader.Frame) {
+		frame(t, d, px, black, func() {
+			var err error
+			f, err = d.Animate(key, area, anim, now)
+			require.NoError(t, err)
+		})
+		return f
+	}
+
+	require.False(t, d.Playing())
+	first := animate(at(0))
+	assert.Equal(t, uint64(1), first.Version)
+	assert.True(t, d.Playing())
+	target := d.targets[targetKey{key: key, size: image.Pt(80, 80)}]
+
+	changed, stopped, next := advance(t, d, at(50))
+	assert.False(t, changed, "a frame that is not due yet")
+	assert.False(t, stopped)
+	assert.Equal(t, at(100), next)
+	assert.Equal(t, []int{0}, shaded, "is not asked for")
+
+	changed, _, next = advance(t, d, at(120))
+	assert.True(t, changed, "a frame that is due")
+	assert.Equal(t, at(200), next)
+	assert.Equal(t, []int{0, 1}, shaded)
+	assert.Equal(t, first, gshader.Frame{Src: target.out, ID: target.id, Version: 1}, "is rendered into the same picture")
+	assert.Equal(t, uint64(2), target.version)
+	assert.Equal(t, 2, d.stats.renders)
+
+	again := animate(at(130))
+	assert.Equal(t, uint64(2), again.Version, "a draw at the frame it plays renders nothing")
+	assert.Equal(t, 2, d.stats.renders)
+	changed, _, _ = advance(t, d, at(1010))
+	assert.True(t, changed, "and it keeps playing, around the loop")
+	assert.Equal(t, 0, shaded[len(shaded)-1])
+
+	frame(t, d, px, black, func() { render(t, d, key, area, gshader.Run(gen, tintRed)) })
+	assert.False(t, d.Playing(), "a draw that renders it stops it")
+	renders := d.stats.renders
+	changed, stopped, next = advance(t, d, at(2000))
+	assert.Equal(t, []any{false, false, time.Time{}}, []any{changed, stopped, next})
+	assert.Equal(t, renders, d.stats.renders)
+}
+
+func TestDeviceAnimateStops(t *testing.T) {
+	start := time.Unix(100, 0)
+	progress := func(frame, total int) gshader.Node {
+		return gshader.Run(gen, gshader.Uniforms{"Progress": gshader.Progress(frame, total)})
+	}
+	tests := []struct {
+		name string
+		loop bool
+		sh   shaderFunc
+		// between runs after the draw that animates, before Advance.
+		between     func(t *testing.T, d *Device)
+		wantChanged bool
+		wantStopped bool
+		wantPlaying bool
+		wantErr     string
+	}{
+		{name: "playing", loop: true, sh: progress, wantChanged: true, wantPlaying: true},
+		{name: "a run that is over asks for a draw", sh: progress, wantStopped: true},
+		{
+			name: "a draw that does not place it", loop: true, sh: progress,
+			between: func(t *testing.T, d *Device) { frame(t, d, px, black, func() {}) },
+		},
+		{
+			// The draw that follows renders it for the new theme.
+			name: "a theme that changed waits for a draw", loop: true, sh: progress,
+			between:     func(_ *testing.T, d *Device) { d.Invalidate() },
+			wantPlaying: true,
+		},
+		{
+			name: "a frame that fails asks for a draw, which gets the error", loop: true,
+			sh: func(frame, total int) gshader.Node {
+				if frame == 0 {
+					return progress(frame, total)
+				}
+				return gshader.Run(gen, gshader.Uniforms{"Tint": float32(1)})
+			},
+			wantStopped: true,
+			wantErr:     "generator.kage: uniform Tint",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newDevice(t)
+			anim := gshader.Animation{Shader: tt.sh, Start: start, FPS: 10, Total: 10, Loop: tt.loop}
+			frame(t, d, px, black, func() {
+				_, err := d.Animate(1, area, anim, start)
+				require.NoError(t, err)
+			})
+			if tt.between != nil {
+				tt.between(t, d)
+			}
+			later := start.Add(1500 * time.Millisecond)
+			changed, stopped, _ := advance(t, d, later)
+			assert.Equal(t, tt.wantChanged, changed, "changed")
+			assert.Equal(t, tt.wantStopped, stopped, "stopped")
+			assert.Equal(t, tt.wantPlaying, d.Playing(), "playing")
+			if tt.wantErr != "" {
+				frame(t, d, px, black, func() {
+					_, err := d.Animate(1, area, anim, later)
+					require.ErrorContains(t, err, tt.wantErr)
+				})
+			}
+		})
+	}
+}
+
+func TestDeviceSkipsInputsAProgramDoesNotRead(t *testing.T) {
+	pic := image.NewRGBA(image.Rect(0, 0, 3, 5))
+	small := image.Rect(1, 1, 4, 3)
+	tests := []struct {
+		name        string
+		tree        gshader.Node
+		wantPasses  int
+		wantUploads int
+		wantScratch int
+	}{
+		{name: "the source of a generator", tree: gshader.Run(gen, tintRed, gshader.Source()), wantPasses: 1},
+		{name: "a run", tree: gshader.Run(gen, tintRed, gshader.Run(gen, tintRed)), wantPasses: 1},
+		{name: "a picture", tree: gshader.Run(gen, tintRed, gshader.Picture(pic, 1, 1, term.ImageFitFill)), wantPasses: 1},
+		{name: "a resource", tree: gshader.Run(gen, tintRed, gshader.Resource(pic, 1, 1)), wantPasses: 1},
+		{
+			name:       "an input that only gives the run its size",
+			tree:       gshader.Run(gen, tintRed, gshader.Crop(gshader.Source(), small)),
+			wantPasses: 1,
+			// The run is the size of the crop, and is scaled to the area.
+			wantScratch: 1,
+		},
+		{
+			name:        "an input it reads is still evaluated",
+			tree:        gshader.Run(blend, nil, gshader.Run(gen, tintRed), gshader.Picture(pic, 1, 1, term.ImageFitFill)),
+			wantPasses:  2,
+			wantUploads: 1,
+			wantScratch: 2,
+		},
+		{
+			name:        "a resource it reads is uploaded, and never scaled",
+			tree:        gshader.Run(blend, nil, gshader.Run(gen, tintRed), gshader.Resource(pic, 1, 1)),
+			wantPasses:  2,
+			wantUploads: 1,
+			wantScratch: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newDevice(t)
+			scratch := 0
+			frame(t, d, px, black, func() {
+				render(t, d, 1, area, tt.tree)
+				for _, free := range d.scratch {
+					scratch += len(free)
+				}
+			})
+			assert.Equal(t, tt.wantPasses, d.stats.passes, "passes")
+			assert.Equal(t, tt.wantUploads, d.stats.uploads, "uploads")
+			assert.Equal(t, tt.wantScratch, scratch, "textures inputs were evaluated into")
 		})
 	}
 }
@@ -390,12 +699,86 @@ func TestDeviceUploadsPicturesOnce(t *testing.T) {
 		render(t, d, 4, area, gshader.Picture(gpu.Src, gpu.ID, gpu.Version, term.ImageFitFill))
 	})
 	assert.Equal(t, 2, d.stats.uploads, "a rendering is drawn from the GPU")
+
+	frame(t, d, px, black, func() {
+		render(t, d, 5, area, gshader.Picture(pic, id, 3, term.ImageFitFill))
+		render(t, d, 6, area, gshader.Run(blend, nil, gshader.Resource(pic, id, 3)))
+	})
+	assert.Equal(t, 3, d.stats.uploads, "a resource shares the pixels of the picture of its id")
+	renders := d.stats.renders
+	frame(t, d, px, black, func() {
+		render(t, d, 6, area, gshader.Run(blend, nil, gshader.Resource(pic, id, 3)))
+	})
+	assert.Equal(t, renders, d.stats.renders, "the rendering is reused")
+	assert.Contains(t, d.pictures, id, "a rendering that is reused keeps its resources")
+}
+
+func TestDeviceAnimatesAShaderFrameOncePerTick(t *testing.T) {
+	const edge, width, height = "file:///edge.kage", 202, 6
+	program := gshader.MustProgram("edge.kage", []byte(`//kage:unit pixels
+
+package main
+
+var Progress float
+var InsideColor vec4
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	return InsideColor * Progress
+}
+`))
+	cfg := tcomponent.DefaultWindowManagerConfig()
+	cfg.WindowBar = false
+	// A window Rune paints inside its frame's lines would read the
+	// picture of each line.
+	cfg.Background = tcomponent.WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+	cfg.FrameCharSet.Graphics = component.FrameCharSetGraphics{HorizontalTop: edge}
+	cfg.FrameGraphicsImages = imageuritest.NewAssetCache(map[string]imageuri.Asset{edge: {Program: program}})
+	cfg.Interrupter = term.NopInterrupter()
+	wm, _ := tcomponent.NewWindowManager(&component.TestComponent{Ch: 'x'}, cfg)
+	t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+	wm.Resize(width, height)
+
+	d := newDevice(t)
+	w := &placements{
+		Writer: term.NewStringWriter(width, height),
+		ctx:    cell.ContextWithPixelSize(gshader.ContextWithDevice(context.Background(), d), px),
+	}
+	frame(t, d, px, black, func() { wm.Draw(w) })
+	// The window's colour goes under the text, and the line over it.
+	require.Len(t, w.images, 2*(width-2), "the edge covers every cell between the corners")
+	assert.Len(t, d.targets, 2, "one rendering of each for every cell of the edge")
+	// Past every frame the draw went through, which follows the clock.
+	ticks := time.Now().Add(time.Second)
+	renders := d.stats.renders
+	for i := 1; i <= 5; i++ {
+		changed, _, _ := advance(t, d, ticks.Add(time.Duration(i)*time.Second/gshader.DefaultFPS))
+		assert.True(t, changed, "tick %d", i)
+		assert.Equal(t, renders+2*i, d.stats.renders, "tick %d renders each once", i)
+	}
+	for _, img := range w.images {
+		require.IsType(t, &Image{}, img.Src)
+		assert.Zero(t, img.Src.(*Image).reads, "nothing reads the rendering back from the GPU")
+	}
+}
+
+// placements records the pictures placed on it, in the context ctx.
+type placements struct {
+	term.Writer
+	ctx    context.Context
+	images []term.Image
+}
+
+func (w *placements) Context() context.Context { return w.ctx }
+
+func (w *placements) DrawImage(img term.Image) bool {
+	w.images = append(w.images, img)
+	return true
 }
 
 func TestDeviceDefaults(t *testing.T) {
 	d := newDevice(t)
 	d.Begin(px, black)
-	d.End()
+	d.End(drawTime)
 	assert.Equal(t, gshader.Defaults{
 		Resolution: [2]float32{80, 60}, CellSize: [2]float32{10, 20},
 		Background: black.Background, Foreground: black.Foreground,
@@ -405,14 +788,14 @@ func TestDeviceDefaults(t *testing.T) {
 func TestDeviceResolve(t *testing.T) {
 	d := newDevice(t)
 	d.Begin(px, black)
-	d.End()
+	d.End(drawTime)
 	assert.Equal(t, black.Background, d.resolve(term.ColorDefault))
 	assert.Equal(t, color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 0xff}, d.resolve(term.NewHexColor(0x123456)))
 
 	themed := black
 	themed.Resolve = func(term.Color) color.RGBA { return color.RGBA{G: 1} }
 	d.Begin(px, themed)
-	d.End()
+	d.End(drawTime)
 	assert.Equal(t, color.RGBA{G: 1}, d.resolve(term.ColorRed))
 }
 

@@ -17,6 +17,8 @@
 package handlerrpc
 
 import (
+	"context"
+	"fmt"
 	"image"
 	"os"
 	"path/filepath"
@@ -27,6 +29,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/handler/handlerrpc"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/handler/handlerrpc/handlerrpctest"
 )
 
@@ -350,4 +357,299 @@ func TestImageStoreDrawsFills(t *testing.T) {
 	assert.True(t, masked.Fill)
 	assert.Equal(t, term.ColorTeal, masked.FillColor)
 	assert.Equal(t, handlerrpctest.Gradient(2, 2, 1).Pix, w.Images[1].Pix)
+}
+
+func TestImageStoreDrawsShaderImages(t *testing.T) {
+	const uri = "file:///frame.kage#Glow=1"
+	program := gshader.MustProgram("frame.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+
+		"var InsideColor vec4\nvar OutsideSides int\nvar Glow float\n\n"+
+		"func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn InsideColor\n}\n"))
+	navy, teal := term.ColorNavy, term.ColorTeal
+	// placed is where the extension placed the shader image: one cell of
+	// a corner two cells wide, laid out in cells of 8x16 pixels.
+	placed := term.Image{
+		Crop: image.Rect(8, 0, 16, 16), Pos: term.Coordinates{X: 3, Y: 1}, Width: 1, Height: 1,
+		Clip: image.Rect(0, 0, 6, 4), VerticalRenderOffset: true,
+	}
+	shader := func(uri string, layer term.ImageLayer, uniforms map[string]any) *handlerrpc.ImagePlacement {
+		img := placed
+		img.Layer = layer
+		img.Src = &term.ShaderImage{URI: uri, Uniforms: uniforms, Canvas: image.Pt(2, 1), Size: image.Pt(16, 16)}
+		return handlerrpc.NewImagePlacement(img)
+	}
+	sides := map[string]any{gshader.UniformOutsideSides: 1}
+	inside := map[string]any{gshader.UniformOutsideSides: 1, gshader.UniformInsideColor: navy}
+	tests := []struct {
+		name      string
+		noShaders bool
+		placement *handlerrpc.ImagePlacement
+		// cell is the host's cell size in pixels, 8x16 when zero.
+		cell image.Point
+		// answers are those of the host's writer.
+		answers gshader.Uniforms
+		// wantLayers are the layers of the pictures placed, in order.
+		wantLayers []term.ImageLayer
+		wantCrop   image.Rectangle
+		// wantInside is the InsideColor the full picture renders with.
+		wantInside any
+	}{
+		{
+			name: "where the extension placed it", placement: shader(uri, term.ImageLayerAboveText, sides),
+			wantLayers: []term.ImageLayer{term.ImageLayerAboveText}, wantCrop: placed.Crop,
+		},
+		{
+			name: "cut from the host's pixels", placement: shader(uri, term.ImageLayerAboveText, sides),
+			cell:       image.Pt(16, 32),
+			wantLayers: []term.ImageLayer{term.ImageLayerAboveText}, wantCrop: image.Rect(16, 0, 32, 32),
+		},
+		{
+			name: "the inside of its line under the text", placement: shader(uri, term.ImageLayerAboveText, inside),
+			wantLayers: []term.ImageLayer{term.ImageLayerBelowText, term.ImageLayerAboveText},
+			wantCrop:   placed.Crop, wantInside: navy,
+		},
+		{
+			name: "all of it under the text", placement: shader(uri, term.ImageLayerBelowText, inside),
+			wantLayers: []term.ImageLayer{term.ImageLayerBelowText, term.ImageLayerBelowText},
+			wantCrop:   placed.Crop, wantInside: navy,
+		},
+		{
+			name: "with none of the answers of the host's own window", placement: shader(uri, term.ImageLayerAboveText, sides),
+			answers:    gshader.Uniforms{gshader.UniformInsideColor: teal},
+			wantLayers: []term.ImageLayer{term.ImageLayerAboveText}, wantCrop: placed.Crop,
+		},
+		{name: "not a URL", placement: shader("https://example.com/frame.kage", term.ImageLayerAboveText, sides)},
+		{name: "not a shader", placement: shader("file:///frame.png", term.ImageLayerAboveText, sides)},
+		{name: "by a host that draws none", noShaders: true, placement: shader(uri, term.ImageLayerAboveText, sides)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := tcomponent.NewFrameGraphics(imageuritest.NewAssetCache(map[string]imageuri.Asset{
+				uri: {Program: program}, "https://example.com/frame.kage": {Program: program},
+			}), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
+			st := &imageStore{enabled: true, log: func(log.Level, string, ...any) {}}
+			if !tt.noShaders {
+				st.cfg.Shaders = g.Image
+			}
+			assert.Equal(t, !tt.noShaders, st.graphics(pixelSize{width: 8, height: 16}).GetShaders(),
+				"advertises the shaders it draws")
+			cell := tt.cell
+			if cell == (image.Point{}) {
+				cell = image.Pt(8, 16)
+			}
+			dev := &gshadertest.Device{CellSize: cell}
+			ctx := dev.Context(context.Background())
+			if tt.answers != nil {
+				ctx = imageuri.ContextWithAnswers(ctx, imageuri.Answers{Uniforms: tt.answers})
+			}
+			w := &handlerrpctest.ImageRecorder{Ctx: ctx}
+			st.beginDraw()
+			st.draw(w, []*handlerrpc.ImagePlacement{tt.placement, {Fill: true, Width: 1, Height: 1}})
+
+			require.Len(t, w.Images, len(tt.wantLayers)+1, "the placements after it are drawn")
+			assert.Zero(t, w.Cells)
+			if len(tt.wantLayers) == 0 {
+				assert.Empty(t, dev.Calls)
+				return
+			}
+			for i, layer := range tt.wantLayers {
+				img := w.Images[i].Image
+				assert.True(t, gshader.IsRendering(img.Src), "picture %d is a rendering", i)
+				want := placed
+				want.Src, want.ID, want.Version = img.Src, img.ID, img.Version
+				want.Crop, want.Layer = tt.wantCrop, layer
+				assert.Equal(t, want, img, "picture %d", i)
+			}
+			full := dev.Calls[0].Node
+			if len(tt.wantLayers) > 1 {
+				run, ok := full.(gshader.RunNode)
+				require.True(t, ok)
+				full = run.Inputs[0]
+			}
+			assert.Equal(t, image.Pt(2, 1), dev.Calls[0].Size, "over its canvas")
+			assert.Equal(t, 1, gshadertest.Uniform(t, full, gshader.UniformOutsideSides))
+			assert.Equal(t, []float32{1}, gshadertest.Uniform(t, full, "Glow"), "with its URI's uniforms")
+			assert.Equal(t, tt.wantInside, gshadertest.Uniform(t, full, gshader.UniformInsideColor))
+		})
+	}
+}
+
+func TestImageStoreDrawsEachShaderImageWithItsUniforms(t *testing.T) {
+	const uri = "file:///frame.kage"
+	program := gshader.MustProgram("frame.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+
+		"var OutsideSides int\n\n"+
+		"func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn vec4(1)\n}\n"))
+	shader := func(uri string, sides int) *handlerrpc.ImagePlacement {
+		return handlerrpc.NewImagePlacement(term.Image{
+			Src: &term.ShaderImage{
+				URI: uri, Size: image.Pt(8, 16), Uniforms: map[string]any{gshader.UniformOutsideSides: sides},
+			},
+			Width: 1, Height: 1, Layer: term.ImageLayerAboveText,
+		})
+	}
+	var many []*handlerrpc.ImagePlacement
+	var manySides []any
+	for i := range 2 * (maxHostShaders + 1) {
+		sides := i % (maxHostShaders + 1)
+		many, manySides = append(many, shader(uri, sides)), append(manySides, sides)
+	}
+	tests := []struct {
+		name string
+		// draws are the placements of each draw, which is on a writer and
+		// a device of its own.
+		draws [][]*handlerrpc.ImagePlacement
+		// want are the OutsideSides the device of each draw renders with,
+		// in order.
+		want [][]any
+	}{
+		{
+			name:  "among images alike",
+			draws: [][]*handlerrpc.ImagePlacement{{shader(uri, 1), shader(uri, 1), shader(uri, 1)}},
+			want:  [][]any{{1, 1, 1}},
+		},
+		{
+			name:  "among images that differ",
+			draws: [][]*handlerrpc.ImagePlacement{{shader(uri, 1), shader(uri, 2), shader(uri, 1), shader(uri, 2)}},
+			want:  [][]any{{1, 2, 1, 2}},
+		},
+		{
+			name: "among images the host does not draw",
+			draws: [][]*handlerrpc.ImagePlacement{{
+				shader("file:///frame.png", 1), shader(uri, 1),
+				shader("https://example.com/frame.kage", 2), shader(uri, 2), shader("file:///frame.png", 1),
+			}},
+			want: [][]any{{1, 2}},
+		},
+		{
+			name:  "among more images than it remembers",
+			draws: [][]*handlerrpc.ImagePlacement{many},
+			want:  [][]any{manySides},
+		},
+		{
+			name: "on the writer of each draw",
+			draws: [][]*handlerrpc.ImagePlacement{
+				{shader(uri, 1), shader(uri, 2)}, {shader(uri, 1), shader(uri, 2)},
+			},
+			want: [][]any{{1, 2}, {1, 2}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := tcomponent.NewFrameGraphics(imageuritest.NewAssetCache(map[string]imageuri.Asset{
+				uri: {Program: program},
+			}), term.NopInterrupter())
+			t.Cleanup(func() { assert.NoError(t, g.Close()) })
+			st := &imageStore{
+				cfg: GraphicsConfig{Shaders: g.Image}, enabled: true, log: func(log.Level, string, ...any) {},
+			}
+			for i, placements := range tt.draws {
+				dev := &gshadertest.Device{CellSize: image.Pt(8, 16)}
+				w := &handlerrpctest.ImageRecorder{Ctx: dev.Context(context.Background())}
+				st.beginDraw()
+				st.draw(w, placements)
+
+				var got []any
+				for _, call := range dev.Calls {
+					got = append(got, gshadertest.Uniform(t, call.Node, gshader.UniformOutsideSides))
+				}
+				assert.Equal(t, tt.want[i], got, "draw %d", i)
+				assert.Len(t, w.Images, len(tt.want[i]), "draw %d places each", i)
+			}
+		})
+	}
+}
+
+func TestImageStoreParsesAShaderURIOnce(t *testing.T) {
+	const uri = "file://$RUNE_DATADIR/lib/frame.kage"
+	type drawKey struct{}
+	const draws = 10
+	// AllocsPerRun runs once more, to warm up: that draw parses the URI.
+	parents := make([]context.Context, draws+1)
+	for i := range parents {
+		parents[i] = context.WithValue(context.Background(), drawKey{}, i)
+	}
+	st := &imageStore{enabled: true, log: func(log.Level, string, ...any) {}}
+	draw := 0
+	allocs := testing.AllocsPerRun(draws, func() {
+		_, drawn := st.shaderContext(parents[draw], uri, image.Pt(2, 1), nil)
+		assert.True(t, drawn)
+		draw++
+	})
+	assert.LessOrEqual(t, allocs, 4.0, "a draw only makes the context of the image")
+
+	for i := range 2 * maxHostShaders {
+		other := fmt.Sprintf("file://$RUNE_DATADIR/lib/%d.png", i)
+		_, drawn := st.shaderContext(parents[0], other, image.Pt(2, 1), nil)
+		assert.False(t, drawn, "%s is no shader", other)
+	}
+	assert.LessOrEqual(t, len(st.drawnURIs), maxHostShaders, "it remembers no more URIs than shader images")
+	_, drawn := st.shaderContext(parents[1], uri, image.Pt(2, 1), nil)
+	assert.True(t, drawn, "a URI it forgot is parsed again")
+}
+
+func BenchmarkImageStoreDrawShaders(b *testing.B) {
+	program := gshader.MustProgram("pane.kage", []byte("//kage:unit pixels\n\npackage main\n\n"+
+		"var InsideColor vec4\nvar OutsideSides int\n\n"+
+		"func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n\treturn InsideColor\n}\n"))
+	// frame is the frame an extension draws around width x height cells
+	// with one shader that paints the inside of its line: an image in each
+	// cell of the line, a side at a time and then the corners, which is
+	// the order a FrameGraphics draws a border in.
+	frame := func(uri string, width, height int) []*handlerrpc.ImagePlacement {
+		var placements []*handlerrpc.ImagePlacement
+		place := func(x, y int, sides tcomponent.Sides) {
+			placements = append(placements, handlerrpc.NewImagePlacement(term.Image{
+				Src: &term.ShaderImage{URI: uri, Size: image.Pt(8, 16), Uniforms: map[string]any{
+					gshader.UniformOutsideSides: int(sides), gshader.UniformInsideColor: term.ColorNavy,
+				}},
+				Pos: term.Coordinates{X: x, Y: y}, Width: 1, Height: 1, Layer: term.ImageLayerAboveText,
+			}))
+		}
+		right, bottom := width-1, height-1
+		for x := 1; x < right; x++ {
+			place(x, 0, tcomponent.SideTop)
+		}
+		for x := 1; x < right; x++ {
+			place(x, bottom, tcomponent.SideBottom)
+		}
+		for y := 1; y < bottom; y++ {
+			place(0, y, tcomponent.SideLeft)
+		}
+		for y := 1; y < bottom; y++ {
+			place(right, y, tcomponent.SideRight)
+		}
+		place(0, 0, tcomponent.SideTop|tcomponent.SideLeft)
+		place(right, 0, tcomponent.SideTop|tcomponent.SideRight)
+		place(0, bottom, tcomponent.SideBottom|tcomponent.SideLeft)
+		place(right, bottom, tcomponent.SideBottom|tcomponent.SideRight)
+		return placements
+	}
+	tests := []struct{ name, uri string }{
+		// datadir is as the config of a package names its shaders, which
+		// extensions send as written.
+		{name: "datadir", uri: "file://$RUNE_DATADIR/lib/example.com/theme/assets/frame/pane.kage"},
+		{name: "absolute", uri: "file:///usr/share/theme/assets/frame/pane.kage"},
+	}
+	for _, tt := range tests {
+		b.Run(tt.name, func(b *testing.B) {
+			g := tcomponent.NewFrameGraphics(imageuritest.NewAssetCache(map[string]imageuri.Asset{
+				tt.uri: {Program: program},
+			}), term.NopInterrupter())
+			b.Cleanup(func() { assert.NoError(b, g.Close()) })
+			st := &imageStore{
+				cfg: GraphicsConfig{Shaders: g.Image}, enabled: true, log: func(log.Level, string, ...any) {},
+			}
+			placements := frame(tt.uri, 64, 26)
+			dev := &gshadertest.Device{CellSize: image.Pt(8, 16)}
+			w := new(handlerrpctest.ImageRecorder)
+			b.ReportAllocs()
+			for b.Loop() {
+				// Every frame is drawn in a context of its own.
+				w.Ctx, w.Images, dev.Calls = dev.Context(context.Background()), w.Images[:0], dev.Calls[:0]
+				st.beginDraw()
+				st.draw(w, placements)
+			}
+			require.Len(b, w.Images, 2*len(placements), "the inside and the line of each")
+		})
+	}
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/retry"
 	"unstable.build/rune/internal/handler/locationpicker"
+	"unstable.build/rune/internal/localstorage/writeasync"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/workspace"
 )
@@ -280,27 +281,31 @@ func (h *handler) load(ctx context.Context) error {
 	return nil
 }
 
+// persistState and persistIndex update a document of their own: the store
+// may write behind the caller, while the event loop changes h.doc.
 func (h *handler) persistState(ctx context.Context) error {
 	entries := append([]location(nil), h.doc.Entries...)
 	index := h.doc.Index
-	return storageapi.ConsistentUpdate(ctx, h.store, h.docID, &h.doc, retryStrategy,
+	var doc historyDocument
+	return writeasync.ConsistentUpdate(ctx, h.store, h.docID, &doc, retryStrategy,
 		func() ([]storageapi.Update, []storageapi.Precondition) {
 			return []storageapi.Update{
 				{FieldPath: []string{"Entries"}, Value: entries},
 				{FieldPath: []string{"Index"}, Value: index},
-				{FieldPath: []string{"Version"}, Value: h.doc.Version + 1},
-			}, []storageapi.Precondition{{FieldPath: []string{"Version"}, Value: h.doc.Version}}
+				{FieldPath: []string{"Version"}, Value: doc.Version + 1},
+			}, []storageapi.Precondition{{FieldPath: []string{"Version"}, Value: doc.Version}}
 		})
 }
 
 func (h *handler) persistIndex(ctx context.Context) error {
 	index := h.doc.Index
-	return storageapi.ConsistentUpdate(ctx, h.store, h.docID, &h.doc, retryStrategy,
+	var doc historyDocument
+	return writeasync.ConsistentUpdate(ctx, h.store, h.docID, &doc, retryStrategy,
 		func() ([]storageapi.Update, []storageapi.Precondition) {
 			return []storageapi.Update{
 				{FieldPath: []string{"Index"}, Value: index},
-				{FieldPath: []string{"Version"}, Value: h.doc.Version + 1},
-			}, []storageapi.Precondition{{FieldPath: []string{"Version"}, Value: h.doc.Version}}
+				{FieldPath: []string{"Version"}, Value: doc.Version + 1},
+			}, []storageapi.Precondition{{FieldPath: []string{"Version"}, Value: doc.Version}}
 		})
 }
 

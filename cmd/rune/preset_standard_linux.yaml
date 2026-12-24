@@ -6,7 +6,7 @@
 # Rune ships a catalog of themes:
 #   furman, romero, carmack, reynolds, brevik, thompson, pike, hopper,
 #   kernighan, wozniak, auge, ritchie, kelleher, sanfilippo, greig, mullen
-# Run `:guitheme` to preview live.
+# The guithemecolors command previews them live.
 # ---------------------------------------------------------------------------
 gui:
   default_theme: romero
@@ -99,6 +99,16 @@ terminal:
 #     animation: "⠃⠅⠆⠘⠨⠰⠉⠒⠤⠑⠡⠢⠊⠌⠔⠇⠸⠎⠱⠣⠜⠪⠕⠋⠙⠓⠚⠍⠩⠥⠬⠖⠲⠦⠴⠏⠹⠧⠼⠫⠝⠮⠵⠺⠗⠞⠳⠛⠭⠶⠟⠻⠷⠾⠯⠽⠿"
 
 # ---------------------------------------------------------------------------
+# Search
+#
+# <meta-o> opens searchfile, so the file finder recalls previous searches
+# with it too.
+# ---------------------------------------------------------------------------
+search:
+  file:
+    history_key: "<meta-o>"
+
+# ---------------------------------------------------------------------------
 # Command prompt
 #
 # `key` opens the command prompt; `history_key` toggles between the command
@@ -126,6 +136,8 @@ command:
     "<meta-s>": "write"
     "<shift-meta-s>": "writeall"
     "<meta-o>": "searchfile"
+    "<meta-p>": "searchfile"
+    "<meta-\\\\>": "searchtext"
     "<shift-meta-o>": "fexplorer"
     "<shift-meta-;>": "history"
     "<meta-/>": "cheatsheet"
@@ -204,8 +216,8 @@ command:
     "<shift-meta-r>": "echo {prompt}lsp<space>references<space>"
     "<meta-d>": "lsp definition"
     "<shift-meta-d>": "echo {prompt}lsp<space>definition<space>"
-    # Spelled as fuzzy_search spells its searchfile chord so this wins.
-    "<m-p>": "lsp implementation"
+    # <meta-p> opens searchfile, as in the other presets.
+    "<ctrl-meta-p>": "lsp implementation"
     "<shift-meta-p>": "echo {prompt}lsp<space>implementation<space>"
     "<meta-c>": "lsp declaration"
     "<shift-meta-c>": "echo {prompt}lsp<space>declaration<space>"
@@ -243,6 +255,7 @@ command:
 #     duration: 10s                       # one loop of an animated shader
 #     seed:     random                    # or a whole number
 #     uniforms: {Strength: 0.5}
+#     images:   {imageSrc1: ~/Pictures/paper.png}  # for a .kage that reads them
 #   wallpaper_image:
 #     path:   ~/Pictures/wallpaper.png
 #     width:  100%                        # cells, or a percentage of the window
@@ -267,6 +280,7 @@ command:
 # `open_workspace` plays any shader of :shaderrun. The reveals uncover the
 # workspace from the screen it takes over: burn, beams, binaryPath, decrypt,
 # expand, matrix, middleOut, pour, print, rain and slide.
+# By default, the GUI plays a shockwave from the center, and a terminal burn.
 # ---------------------------------------------------------------------------
 # animations:
 #   intro: true

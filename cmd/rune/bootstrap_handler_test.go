@@ -23,24 +23,34 @@ import (
 	"image/color"
 	"image/png"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/unstablebuild/rune-go-sdk/clipboard"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/tcell/v3"
+	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/handler/quickmenu"
 	"unstable.build/rune/internal/ide"
+	"unstable.build/rune/internal/ide/hostenv"
+	"unstable.build/rune/internal/ide/idepkg/pkgtrust"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/gui"
-	"unstable.build/rune/internal/term/gui/glassbar"
+	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/textrpc"
 )
 
@@ -228,55 +238,10 @@ func TestBootstrapHandlerResizesAfterSwap(t *testing.T) {
 	require.Equal(t, 40, post.lastResizeH)
 }
 
-func TestAttachGUIInstallsQuickMenu(t *testing.T) {
-	var published []term.Event
-	bh := &bootstrapHandler{
-		inner: &fakeHandler{},
-		publishEvent: func(ev term.Event) bool {
-			published = append(published, ev)
-			return true
-		},
-		quickMenu: []ide.QuickMenuButton{
-			{Symbol: "plus", Title: "Open Project", Command: []string{"workspaceopen"}},
-		},
-	}
-
-	bh.attachGUI(nil, false)
-	require.Len(t, published, 1)
-	require.Equal(t, term.EventInterrupt, published[0].Type)
-	require.NotNil(t, published[0].UserFunc,
-		"attachGUI must publish a quick menu install without waiting for a Resize")
-}
-
 func TestQuickMenuCellsWithoutButtons(t *testing.T) {
 	b := &bootstrapHandler{}
 	require.Zero(t, b.quickMenuCells(),
 		"an empty quick menu must not reserve a grid column")
-}
-
-func TestQuickMenuToggleCollapsesReservedColumn(t *testing.T) {
-	if !glassbar.Supported() {
-		t.Skip("no native quick menu on this platform")
-	}
-	b := &bootstrapHandler{
-		publishEvent: func(term.Event) bool { return true },
-		quickMenu: []ide.QuickMenuButton{
-			{Symbol: "plus", Title: "Open Project", Command: []string{"workspaceopen"}},
-		},
-	}
-
-	require.True(t, b.quickMenuVisible())
-	require.Equal(t, quickMenuColumnCells, b.quickMenuCells())
-	require.Len(t, b.quickMenuButtons(), 1)
-
-	b.setQuickMenuVisible(false)
-	require.False(t, b.quickMenuVisible())
-	require.Zero(t, b.quickMenuCells(), "hiding must give the column back")
-	require.Empty(t, b.quickMenuButtons(), "hiding must clear the native buttons")
-
-	b.setQuickMenuVisible(true)
-	require.True(t, b.quickMenuVisible())
-	require.Equal(t, quickMenuColumnCells, b.quickMenuCells())
 }
 
 func TestQuickMenuUnavailableWithoutButtons(t *testing.T) {
@@ -289,7 +254,10 @@ func TestQuickMenuUnavailableWithoutButtons(t *testing.T) {
 }
 
 func TestReadQuickMenuKeepsValidEntries(t *testing.T) {
-	terminal := `{"symbol": "terminal", "title": "New Terminal", "command": "terminalnew"}`
+	const idle = "file:///terminal.png"
+	terminal := `{"sprite": {"idle": "` + idle + `"}, "title": "New Terminal", "command": "terminalnew"}`
+	wantButtons := []ide.QuickMenuButton{{Title: "New Terminal", Command: []string{"terminalnew"},
+		Sprite: ide.QuickMenuSprite{Idle: idle, Hover: idle, Pressed: idle}}}
 	tests := []struct {
 		name        string
 		config      string
@@ -299,18 +267,16 @@ func TestReadQuickMenuKeepsValidEntries(t *testing.T) {
 		{
 			name: "invalid buttons are dropped",
 			config: `config["gui"]["quick_menu"] = [` + terminal + `, ` +
-				`{"symbol": "not a symbol", "command": "help"}]`,
-			wantButtons: []ide.QuickMenuButton{{Symbol: "terminal",
-				Title: "New Terminal", Command: []string{"terminalnew"}}},
+				`{"command": "help"}]`,
+			wantButtons: wantButtons,
 		},
 		{
 			name: "a sound from sounds is kept and an unknown one plays none",
 			config: `config["gui"]["quick_menu"] = [` + terminal + `]` + "\n" +
 				`config["sounds"]["tick"] = "/tick.wav"` + "\n" +
 				`config["gui"]["quick_menu_sounds"] = {"hover": "tick", "click": "tikc"}`,
-			wantButtons: []ide.QuickMenuButton{{Symbol: "terminal",
-				Title: "New Terminal", Command: []string{"terminalnew"}}},
-			wantSounds: quickmenu.Sounds{Hover: "tick"},
+			wantButtons: wantButtons,
+			wantSounds:  quickmenu.Sounds{Hover: "tick"},
 		},
 	}
 	for _, tt := range tests {
@@ -330,7 +296,7 @@ func TestNewQuickMenuBarPlaysTheConfiguredSounds(t *testing.T) {
 		Sprite: ide.QuickMenuSprite{Idle: idle, Hover: idle, Pressed: idle}}}
 	var played, activated []string
 	bar := newQuickMenuBar(menu, quickmenu.Sounds{Hover: "tick", Click: "clack"},
-		nil, storagestub.NewInMemoryService(), func(term.Event) bool { return true },
+		imageuri.NewCache(storagestub.NewInMemoryService()), func(term.Event) bool { return true },
 		sounds.PlayerFunc(func(name string) { played = append(played, name) }),
 		func(id string) { activated = append(activated, id) })
 	t.Cleanup(func() { assert.NoError(t, bar.Close()) })
@@ -347,7 +313,113 @@ func TestNewQuickMenuBarPlaysTheConfiguredSounds(t *testing.T) {
 	assert.Equal(t, []string{"help"}, activated)
 }
 
-func TestQuickMenuSpritesHaveRuneDrawTheBar(t *testing.T) {
+type quickMenuImageWriter struct {
+	term.Writer
+	img image.Image
+}
+
+func (w *quickMenuImageWriter) DrawImage(img term.Image) bool {
+	w.img = img.Src
+	return true
+}
+
+func TestQuickMenuKeepsStockArtworkAcrossThemes(t *testing.T) {
+	original := tcell.GetColorValues()
+	t.Cleanup(func() { tcell.SetColorValues(original) })
+	cfg := mustLoadConfig(t, filepath.Join(t.TempDir(), "config.star"))
+	guiCfg, err := cfg.GetConfig("gui")
+	require.NoError(t, err)
+	themes := getGUIColorThemes(nil, guiCfg)
+	buttons := ide.QuickMenuButtons(cfg)
+	require.NotEmpty(t, buttons)
+	menu := buttons[:1]
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
+	idle := menu[0].Sprite.Idle
+	read := images.Refresh(t.Context(), []imageuri.Spec{{URI: idle}}, nil)
+	images.Install(read)
+	b := &bootstrapHandler{inner: &fakeHandler{}}
+	b.quickMenuBar = newQuickMenuBar(menu, quickmenu.Sounds{}, images,
+		func(term.Event) bool { return true }, nil, nil)
+	t.Cleanup(func() { assert.NoError(t, b.quickMenuBar.Close()) })
+	g, err := gui.New(b, gui.WithColorThemes("", themes))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+	b.Resize(80, 24)
+	draw := func() image.Image {
+		w := &quickMenuImageWriter{Writer: term.NewStringWriter(80, 24)}
+		b.Draw(w)
+		require.NotNil(t, w.img)
+		return w.img
+	}
+	stock := read.Images[idle].Image
+	require.NotNil(t, stock)
+	require.Same(t, stock, draw())
+	for name := range themes {
+		_, err := g.SetTheme(name)
+		require.NoError(t, err)
+		assert.Same(t, stock, draw(), name)
+	}
+}
+
+func TestQuickMenuHidesWhileTheIDELoadsItsImages(t *testing.T) {
+	red := color.NRGBA{R: 255, A: 255}
+	img := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, red)
+	var spritePNG bytes.Buffer
+	require.NoError(t, png.Encode(&spritePNG, img))
+	gate := make(chan struct{})
+	var release sync.Once
+	open := func() { release.Do(func() { close(gate) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The frame image keeps the IDE loading; the sprite is at hand.
+		if r.URL.Path == "/frame.png" {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(spritePNG.Bytes())
+	}))
+	t.Cleanup(srv.Close)
+	// Before srv.Close, which waits for the requests in flight.
+	t.Cleanup(open)
+
+	spriteURI := srv.URL + "/open.png"
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n"+
+		"browser:\n  window_manager:\n    frame_charset:\n      graphics:\n"+
+		"        topleft: "+srv.URL+"/frame.png\n"+
+		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
+		"sprite: {idle: "+spriteURI+"}}\n", t.TempDir())
+	// draw reports whether the frame drew the sprite, and whether the IDE
+	// covered the screen.
+	draw := func() (sprite, loading bool) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.Resize(80, 24)
+		w := &quickMenuImageWriter{Writer: term.NewStringWriter(80, 24)}
+		b.Draw(w)
+		sprite = w.img != nil && color.NRGBAModel.Convert(w.img.At(0, 0)) == red
+		return sprite, b.realIDE.LoadingImages()
+	}
+
+	b.images.Prefetch(t.Context(), []imageuri.Spec{{URI: spriteURI}})
+	// The bar's own wait for the sprite wakes along with Prefetch's.
+	time.Sleep(100 * time.Millisecond)
+	drew, loading := draw()
+	assert.True(t, loading, "the IDE covers the screen while its images load")
+	assert.False(t, drew, "the quick menu hides under the cover")
+
+	open()
+	require.Eventually(t, func() bool {
+		sprite, loading := draw()
+		return sprite && !loading
+	}, 10*time.Second, 10*time.Millisecond, "the quick menu shows once the images are in")
+}
+
+func TestQuickMenuToggleReservesColumnAndRoutesClicks(t *testing.T) {
 	stub := stubOpenPanel(t)
 	b := newConfiguredBootstrapForEnvTest(t, configStarFilename,
 		`config["gui"]["quick_menu"] = [`+
@@ -357,7 +429,12 @@ func TestQuickMenuSpritesHaveRuneDrawTheBar(t *testing.T) {
 	require.NotNil(t, b.quickMenuBar)
 	assert.True(t, b.quickMenuVisible(), "Rune draws the bar on every platform")
 	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
-	assert.Empty(t, b.quickMenuButtons(), "the native bar must stay empty")
+	require.NoError(t, b.subscribeQuickMenuCommand(b.realIDE))
+	toggle := func() error {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.realIDE.DispatchCommand(cmdQuickMenu)
+	}
 
 	handle := func(key term.Key, x, y int) bool {
 		b.mu.Lock()
@@ -375,13 +452,49 @@ func TestQuickMenuSpritesHaveRuneDrawTheBar(t *testing.T) {
 	require.Len(t, stub.opts, 1, "the click must run the button's command")
 	assert.Equal(t, appMenuPanelCommands["workspaceopen"], stub.opts[0])
 
-	b.mu.Lock()
-	b.setQuickMenuVisible(false)
-	b.mu.Unlock()
+	require.NoError(t, toggle())
 	assert.Zero(t, b.realIDE.RightInset())
 	handle(term.MouseLeft, 76, 4)
 	handle(term.MouseRelease, 76, 4)
 	assert.Len(t, stub.opts, 1, "a hidden bar must not take clicks")
+
+	require.NoError(t, toggle())
+	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	require.True(t, handle(term.MouseLeft, 76, 4))
+	require.True(t, handle(term.MouseRelease, 76, 4))
+	require.Len(t, stub.opts, 2)
+	assert.Equal(t, appMenuPanelCommands["workspaceopen"], stub.opts[1])
+}
+
+func TestQuickMenuPanelCommandPrefillsPromptWithoutOpenPanel(t *testing.T) {
+	stub := stubOpenPanel(t)
+	stub.unavailable = true
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n"+
+		"animations:\n  intro: false\n  loading_workspace: false\n  open_workspace: false\n"+
+		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
+		"sprite: {idle: file:///nonexistent/open.png}}\n", t.TempDir())
+	render := func() string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.Resize(80, 24)
+		w := term.NewStringWriter(80, 24)
+		b.Draw(w)
+		require.NoError(t, w.Flush())
+		return w.String()
+	}
+	require.NotContains(t, render(), "workspaceopen")
+
+	b.mu.Lock()
+	_, pressed := b.Handle(term.Event{Type: term.EventMouse, Key: term.MouseLeft, MouseX: 76, MouseY: 4})
+	_, released := b.Handle(term.Event{Type: term.EventMouse, Key: term.MouseRelease, MouseX: 76, MouseY: 4})
+	b.mu.Unlock()
+	require.True(t, pressed && released, "the click must land on the button")
+
+	assert.Empty(t, stub.opts, "there is no native panel to show")
+	require.Eventually(t, func() bool {
+		return strings.Contains(render(), "workspaceopen ")
+	}, 10*time.Second, 10*time.Millisecond,
+		"the command prompt must open pre-typed with the command")
 }
 
 // pointingHandler shows the text pointer for every mouse event.
@@ -397,14 +510,13 @@ func TestQuickMenuBarRoutesTheMouse(t *testing.T) {
 	idle := "file:///nonexistent/help.png"
 	menu := []ide.QuickMenuButton{{Title: "Help", Command: []string{"help"},
 		Sprite: ide.QuickMenuSprite{Idle: idle, Hover: idle, Pressed: idle}}}
-	storage := storagestub.NewInMemoryService()
 	publish := func(term.Event) bool { return true }
 	b := &bootstrapHandler{
 		inner:        inner,
-		storage:      storage,
+		storage:      storagestub.NewInMemoryService(),
 		publishEvent: publish,
 		quickMenu:    menu,
-		quickMenuBar: newQuickMenuBar(menu, quickmenu.Sounds{}, nil, storage, publish,
+		quickMenuBar: newQuickMenuBar(menu, quickmenu.Sounds{}, nil, publish,
 			sounds.Silent, func(string) {}),
 	}
 	t.Cleanup(func() { assert.NoError(t, b.Close()) })
@@ -508,7 +620,7 @@ func TestBootstrapIDEsFetchSponsorsFromAPI(t *testing.T) {
 				}
 				_, _ = w.Write([]byte(`{"sponsor_url":"https://example.com/sponsor","tiers":[]}`))
 			})
-			b := newBootstrapForTest(t, configFilename, tc.configBody, t.TempDir(), api)
+			b := newBootstrapForTest(t, configFilename, tc.configBody, t.TempDir(), api, nil)
 			i := tc.ide(b)
 			require.NotNil(t, i)
 
@@ -642,6 +754,16 @@ func TestConfigChangeHookAppliesThemes(t *testing.T) {
 	}
 }
 
+func TestConfigChangeHookAfterCloseAppliesNothing(t *testing.T) {
+	b := newConfiguredBootstrapForEnvTest(t, configFilename,
+		"editor:\n  mode: modal\n", t.TempDir())
+	require.NoError(t, b.Close())
+
+	result, err := b.configChangeHook(configChange(t, "gui:\n  quick_menu: []\n"))
+	require.NoError(t, err)
+	assert.Empty(t, result.LivePaths, "a closed IDE has no HUD to reload")
+}
+
 // reloadHUD runs the reload that runectl screenshot asks for, and waits
 // for the tick that applies it.
 func reloadHUD(t *testing.T, b *bootstrapHandler) {
@@ -657,20 +779,12 @@ func reloadHUD(t *testing.T, b *bootstrapHandler) {
 }
 
 func TestReloadHUDAppliesQuickMenu(t *testing.T) {
-	const (
-		none   = "gui:\n  quick_menu: []\n"
-		native = "gui:\n  quick_menu:\n" +
-			"    - {symbol: plus, title: Open Project, command: workspaceopen}\n"
-	)
+	const none = "gui:\n  quick_menu: []\n"
 	sprite := func(uri string) string {
 		return "gui:\n  quick_menu:\n" +
 			"    - {title: Open Project, command: workspaceopen, sprite: {idle: " + uri + "}}\n"
 	}
 	const spriteA, spriteB = "file:///nonexistent/a.png", "file:///nonexistent/b.png"
-	nativeInset, nativeButtons := 0, 0
-	if glassbar.Supported() {
-		nativeInset, nativeButtons = quickMenuColumnCells, 1
-	}
 	tests := []struct {
 		name          string
 		before, after string
@@ -678,13 +792,8 @@ func TestReloadHUDAppliesQuickMenu(t *testing.T) {
 		wantDrawn     bool
 		wantIdle      string
 		wantInset     int
-		wantNative    int
 		wantSounds    quickmenu.Sounds
 	}{
-		{name: "sprites replace the native bar", before: native, after: sprite(spriteA),
-			wantDrawn: true, wantIdle: spriteA, wantInset: quickMenuColumnCells},
-		{name: "the native bar replaces sprites", before: sprite(spriteA), after: native,
-			wantInset: nativeInset, wantNative: nativeButtons},
 		{name: "new sprites", before: sprite(spriteA), after: sprite(spriteB),
 			wantDrawn: true, wantIdle: spriteB, wantInset: quickMenuColumnCells},
 		{name: "a new menu reserves its column", before: none, after: sprite(spriteA),
@@ -725,22 +834,16 @@ func TestReloadHUDAppliesQuickMenu(t *testing.T) {
 				assert.Nil(t, b.quickMenuBar)
 			}
 			assert.Equal(t, tt.wantInset, b.realIDE.RightInset())
-			assert.Len(t, b.quickMenuButtons(), tt.wantNative)
 			assert.Equal(t, tt.hide, b.quickMenuOff)
 			assert.Equal(t, tt.wantSounds, b.quickMenuSounds)
 		})
 	}
 }
 
-func TestReadQuickMenuImagesReadsOverwrittenSprites(t *testing.T) {
-	ctx := context.Background()
+func TestReloadHUDDrawsOverwrittenQuickMenuSprites(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	path := filepath.Join(dir, "open.png")
-	uri := "file://" + path
-	menu := []ide.QuickMenuButton{{Title: "Open Project", Command: []string{"workspaceopen"},
-		Sprite: ide.QuickMenuSprite{Idle: uri, Hover: uri, Pressed: uri}}}
-	storage := storagestub.NewInMemoryService()
 	writePNG := func(c color.Color) {
 		img := image.NewNRGBA(image.Rect(0, 0, 1, 1))
 		img.Set(0, 0, c)
@@ -748,23 +851,25 @@ func TestReadQuickMenuImagesReadsOverwrittenSprites(t *testing.T) {
 		require.NoError(t, png.Encode(&buf, img))
 		require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o644))
 	}
-	pixel := func(images map[string]image.Image) color.Color {
-		require.Contains(t, images, uri)
-		return color.NRGBAModel.Convert(images[uri].At(0, 0))
-	}
-
 	writePNG(color.White)
-	assert.Equal(t, color.NRGBAModel.Convert(color.White),
-		pixel(readQuickMenuImages(ctx, menu, storage)))
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n"+
+		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
+		"sprite: {idle: file://"+path+"}}\n", t.TempDir())
+	firstFrame := func() color.Color {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NotNil(t, b.quickMenuBar)
+		b.quickMenuBar.Resize(80, 24)
+		w := &quickMenuImageWriter{Writer: term.NewStringWriter(80, 24)}
+		b.quickMenuBar.Draw(w)
+		require.NotNil(t, w.img, "the sprite must draw on the bar's first frame")
+		return color.NRGBAModel.Convert(w.img.At(0, 0))
+	}
 
 	red := color.NRGBA{R: 255, A: 255}
 	writePNG(red)
-	assert.Equal(t, red, pixel(readQuickMenuImages(ctx, menu, storage)),
-		"a sprite overwritten in place")
-
-	require.NoError(t, os.Remove(path))
-	assert.Empty(t, readQuickMenuImages(ctx, menu, storage))
-	assert.Empty(t, readQuickMenuImages(ctx, menu, nil))
+	reloadHUD(t, b)
+	assert.Equal(t, red, firstFrame(), "a sprite overwritten in place")
 }
 
 func TestQuickMenuCommandWorksOnceAReloadAddsSprites(t *testing.T) {
@@ -789,27 +894,50 @@ func TestQuickMenuCommandWorksOnceAReloadAddsSprites(t *testing.T) {
 	assert.Zero(t, b.realIDE.RightInset())
 }
 
-func TestThemeReloadCommandAppliesHUD(t *testing.T) {
+func TestConfigReloadCommandAppliesHUD(t *testing.T) {
 	b := newConfiguredBootstrapForEnvTest(t, configFilename,
 		"editor:\n  mode: modal\ngui:\n  quick_menu: []\n", t.TempDir())
-	require.NoError(t, b.subscribeThemeReloadCommand(b.realIDE))
+	require.NoError(t, b.subscribeConfigReloadCommand(b.realIDE))
 	const sprite = "file:///nonexistent/open.png"
 	require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
 		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
 		"sprite: {idle: "+sprite+"}}\n"), 0o644))
+	reload := func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NoError(t, b.realIDE.DispatchCommand(cmdConfigReload))
+	}
+	bar := func() any {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.quickMenuBar
+	}
 
-	b.mu.Lock()
-	require.NoError(t, b.realIDE.DispatchCommand(cmdThemeReload))
-	b.mu.Unlock()
-
+	reload()
 	require.Eventually(t, func() bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		return len(b.quickMenu) == 1 && b.quickMenu[0].Sprite.Idle == sprite
-	}, 10*time.Second, 10*time.Millisecond, "themereload must apply the config's HUD")
+	}, 10*time.Second, 10*time.Millisecond, "configreload must apply the config's HUD")
+	b.mu.Lock()
+	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	b.mu.Unlock()
+
+	// The watcher saw the save too, and its reload may still be applying.
+	var before any
+	require.Eventually(t, func() bool {
+		prev := before
+		before = bar()
+		return before == prev
+	}, 10*time.Second, 500*time.Millisecond)
+	reload()
+	require.Eventually(t, func() bool { return bar() != before },
+		10*time.Second, 10*time.Millisecond,
+		"configreload must apply the HUD again, rebuilding the bar, when nothing changed")
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	require.Len(t, b.quickMenu, 1)
+	assert.Equal(t, sprite, b.quickMenu[0].Sprite.Idle)
 }
 
 func TestScreenshotCommand(t *testing.T) {
@@ -978,7 +1106,7 @@ func TestPreviewThemeHandsTheThemeColorsOver(t *testing.T) {
 	before, err := b.g.SetTheme("liveb")
 	require.NoError(t, err)
 	b.realIDE.SetThemeColors(themeColors(before))
-	_, restore, ok := b.previewTheme(cmdSetTheme, "livea")
+	_, restore, ok := b.previewTheme(cmdThemeColors, "livea")
 	require.True(t, ok)
 	assert.Equal(t, "livea", b.g.Theme())
 	assert.Equal(t, themeColors(themes["livea"]).Default, b.realIDE.DefaultAttributes(),
@@ -989,8 +1117,17 @@ func TestPreviewThemeHandsTheThemeColorsOver(t *testing.T) {
 	assert.Equal(t, themeColors(before).Default, b.realIDE.DefaultAttributes(),
 		"the end of the preview hands the colours before back")
 
-	_, _, ok = b.previewTheme(cmdSetTheme, "missing")
+	restore, ok = b.previewColorTheme("livea")
+	require.True(t, ok)
+	assert.Equal(t, "livea", b.g.Theme(), "a package's color theme previews as guithemecolors does")
+	restore()
+	restore()
+	assert.Equal(t, "liveb", b.g.Theme(), "restoring again shows the same theme")
+
+	_, _, ok = b.previewTheme(cmdThemeColors, "missing")
 	assert.False(t, ok, "a theme the GUI doesn't have previews nothing")
+	_, ok = b.previewColorTheme("missing")
+	assert.False(t, ok)
 }
 
 func TestReloadHUDAppliesAppIcon(t *testing.T) {
@@ -1033,6 +1170,122 @@ func TestReloadHUDAppliesAppIcon(t *testing.T) {
 	}
 }
 
+func TestReloadHUDAppliesCursorEffect(t *testing.T) {
+	dir := t.TempDir()
+	shaderPath := filepath.Join(dir, "cursor.kage")
+	require.NoError(t, os.WriteFile(shaderPath, gui.CursorTrailShader, 0o644))
+	const base = "editor:\n  mode: modal\n"
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, base, t.TempDir())
+	g, err := gui.New(b)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+
+	steps := []struct {
+		name         string
+		config       string
+		wantSrc      []byte
+		wantDuration time.Duration
+	}{
+		{name: "turned on, the built-in trail plays",
+			config:  base + "animations:\n  cursor: {enabled: true, duration: 400ms}\n",
+			wantSrc: gui.CursorTrailShader, wantDuration: 400 * time.Millisecond},
+		{name: "a shader file plays in its place",
+			config:  base + "animations:\n  cursor: {enabled: true, shader: " + shaderPath + "}\n",
+			wantSrc: gui.CursorTrailShader, wantDuration: defaultCursorEffectDuration},
+		{name: "turned off, nothing plays", config: base + "animations:\n  cursor: false\n"},
+	}
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(b.configPath, []byte(step.config), 0o644))
+			reloadHUD(t, b)
+
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			assert.Equal(t, step.wantSrc, b.cursorEffect)
+			assert.Equal(t, step.wantDuration, b.cursorEffectDuration)
+		})
+	}
+}
+
+func TestSetWindowTitle(t *testing.T) {
+	var ticks []func()
+	publish := func(ev term.Event) bool {
+		ticks = append(ticks, ev.UserFunc)
+		return true
+	}
+
+	t.Run("without a GUI there is no window to title", func(t *testing.T) {
+		b := &bootstrapHandler{publishEvent: publish}
+		b.setWindowTitle("api")
+		assert.Empty(t, ticks)
+	})
+
+	b := &bootstrapHandler{g: new(gui.GUI), publishEvent: publish}
+	steps := []struct {
+		name      string
+		workspace string
+		wantTicks int
+		want      string
+	}{
+		{name: "a workspace titles the window on a later tick",
+			workspace: "api", wantTicks: 1, want: "api"},
+		{name: "the title the window has costs no tick",
+			workspace: "api", want: "api"},
+		{name: "no workspace titles the window after Rune",
+			workspace: "", wantTicks: 1, want: defaultWindowTitle},
+	}
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			before := b.g.WindowTitle()
+			b.setWindowTitle(step.workspace)
+			require.Len(t, ticks, step.wantTicks)
+			assert.Equal(t, before, b.g.WindowTitle(), "the GUI is only told on the tick")
+			for _, tick := range ticks {
+				tick()
+			}
+			ticks = nil
+			assert.Equal(t, step.want, b.g.WindowTitle())
+		})
+	}
+}
+
+func TestWindowTitleFollowsTheFocusedWorkspace(t *testing.T) {
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n",
+		t.TempDir())
+	g, err := gui.New(b)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+
+	dir := filepath.Join(t.TempDir(), "My Project")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	dispatch := func(cmd string, args ...string) {
+		t.Helper()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NoError(t, b.realIDE.DispatchCommand(cmd, args...))
+	}
+	requireTitle := func(want string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.g.WindowTitle() == want
+		}, 10*time.Second, 10*time.Millisecond, "the window is not titled %q", want)
+	}
+
+	dispatch("workspaceopen", dir)
+	b.realIDE.WaitWorkspaces()
+	requireTitle("My Project")
+
+	dispatch("workspacerename", "billing")
+	requireTitle("billing")
+
+	dispatch("workspaceclose")
+	requireTitle(defaultWindowTitle)
+}
+
 func TestApplyHUDIgnoresTheGUIConfigOfAnOlderHUD(t *testing.T) {
 	ctx := context.Background()
 	b := newConfiguredBootstrapForEnvTest(t, configFilename,
@@ -1040,7 +1293,7 @@ func TestApplyHUDIgnoresTheGUIConfigOfAnOlderHUD(t *testing.T) {
 	load := func(volume string) *ide.HUD {
 		require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
 			"gui:\n  sound_volume: "+volume+"\n"), 0o644))
-		hud, err := b.realIDE.LoadHUD(ctx)
+		hud, err := b.realIDE.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		return hud
 	}
@@ -1089,6 +1342,252 @@ func TestQueueScreenshotWaitsForSignalledExtensions(t *testing.T) {
 			require.NotNil(t, pending)
 			pending()
 			assert.Equal(t, 1, queued)
+		})
+	}
+}
+
+// newBootstrapForWorkspace builds a bootstrap handler whose workspace is
+// the given directory, and the URLs it opens in the browser.
+func newBootstrapForWorkspace(
+	t *testing.T, workspace string,
+) (*bootstrapHandler, *[]string) {
+	t.Helper()
+
+	dataDir := t.TempDir()
+	configPath := filepath.Join(dataDir, "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(
+		"editor:\n  mode: modal\nupgrade:\n  auto_check_enabled: false\n"), 0o644))
+
+	restoreFlags := overrideBootstrapFlags(t, bootstrapFlagOverrides{
+		dataPath:       dataDir,
+		configPath:     configPath,
+		websiteAddress: "https://rune.test",
+	})
+	t.Cleanup(restoreFlags)
+
+	mu := new(sync.Mutex)
+	// b is set under mu, which the pump holds when it handles a key.
+	var b *bootstrapHandler
+	pump, stopPump := newBootstrapPublishPump(mu, func(ev term.Event) {
+		if b != nil {
+			b.Handle(ev)
+		}
+	})
+	// The host loop does not run scheduled callbacks during ide.New;
+	// hold them until construction returns, as runGUI's guiPublisher does.
+	var publisher guiPublisher
+	publishEvent := publisher.publish
+
+	rootCfg, err := ide.Config(configPath, runeDefaultConfig())
+	require.NoError(t, err)
+
+	var opened []string
+	soundOutput := gui.NewSounds()
+	soundOutput.SetMuted(true)
+	built, err := newBootstrapHandler(
+		dataDir, configPath, workspace, "", /* shellRCDir */
+		hostenv.New(dataDir, ""), nil, nil,
+		ide.FuncExtensionsRunner(testE2EExtensionsRunner),
+		mu, publishEvent, nil, /* cellPixelSize */
+		func(u *url.URL) error {
+			opened = append(opened, u.String())
+			return nil
+		},
+		clipboard.NewInMemory(), soundOutput,
+		dataDir, rootCfg, pkgtrust.NewStore(),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = built.Close() })
+	t.Cleanup(stopPump)
+	require.NotNil(t, built.realIDE, "the workspace must give the handler a real IDE")
+	mu.Lock()
+	b = built
+	mu.Unlock()
+	publisher.attach(pumpPublisher(pump))
+	built.realIDE.WaitWorkspaces()
+	return built, &opened
+}
+
+type pumpPublisher func(term.Event) bool
+
+func (p pumpPublisher) PublishEvent(ev term.Event) bool { return p(ev) }
+
+// tabLister is the part of the browser the link test needs.
+type tabLister interface {
+	Tabs() []*browser.Tab
+}
+
+// tabsOf returns the URIs of the tabs the browser holds.
+func tabsOf(t *testing.T, b *bootstrapHandler) []workspaceapi.URI {
+	t.Helper()
+	lister, ok := b.browser().(tabLister)
+	require.True(t, ok, "the browser must list its tabs")
+	var uris []workspaceapi.URI
+	for _, tab := range lister.Tabs() {
+		uris = append(uris, tab.URI())
+	}
+	return uris
+}
+
+// cursorOf returns the editor cursor of the tab holding the given URI.
+// It fails when no tab holds the URI or when the tab is not an editor.
+func cursorOf(t *testing.T, b *bootstrapHandler, uri workspaceapi.URI) term.Coordinates {
+	t.Helper()
+	lister, ok := b.browser().(tabLister)
+	require.True(t, ok, "the browser must list its tabs")
+	for _, tab := range lister.Tabs() {
+		if tab.URI() != uri {
+			continue
+		}
+		h, ok := tab.Handler().(text.Handler)
+		require.True(t, ok, "the tab must hold an editor")
+		return h.CursorAtScroll()
+	}
+	t.Fatalf("no tab holds %s", uri)
+	return term.Coordinates{}
+}
+
+func TestBootstrapLinkObserverOpensBarePaths(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "a"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a", "b.go"),
+		[]byte("one\ntwo\nthree\n"), 0o644))
+
+	b, _ := newBootstrapForWorkspace(t, root)
+
+	// The IDE runs on the event loop, which holds its mutex.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// A bare path opens the file the path names.
+	require.NoError(t, b.openLink(gui.Link{Path: "a/b.go", Line: 3, Col: 2}))
+
+	uri, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "a", "b.go"))
+	require.NoError(t, err)
+	assert.Contains(t, tabsOf(t, b), uri,
+		"the linked file must be open in a tab")
+	// The position is 1-based, so line 3 and column 2 land the cursor on
+	// row 2, column 1.
+	assert.Equal(t, term.Coordinates{Y: 2, X: 1}, cursorOf(t, b, uri),
+		"the link's line and column must place the cursor")
+
+	// A link with a line but no column starts at the first column.
+	require.NoError(t, b.openLink(gui.Link{Path: "a/b.go", Line: 2}))
+	assert.Equal(t, term.Coordinates{Y: 1, X: 0}, cursorOf(t, b, uri),
+		"a link with no column must start at the first column")
+
+	// A link with no position leaves the cursor where it was.
+	require.NoError(t, b.openLink(gui.Link{Path: "a/b.go"}))
+	assert.Equal(t, term.Coordinates{Y: 1, X: 0}, cursorOf(t, b, uri),
+		"a link with no position must not move the cursor")
+
+	// A path that names no file is reported and opens no tab.
+	err = b.openLink(gui.Link{Path: "missing.go", Line: 1})
+	require.Error(t, err, "a path that names no file must be reported")
+
+	missing, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "missing.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, tabsOf(t, b), missing,
+		"a path that names no file must open no tab")
+
+	// linkObserver, which the GUI calls, has no caller to return the
+	// error to, so it raises it as a notification instead.
+	notes := &recordingNotifications{}
+	b.notifications = notes
+	b.linkObserver(gui.Link{Path: "missing.go", Line: 1})
+	b.linkObserver(gui.Link{URL: mustParseURL(t, missing.String())})
+	assert.NotContains(t, tabsOf(t, b), missing,
+		"linkObserver must not open a tab for a missing file")
+	require.Len(t, notes.notes, 2, "each missing file must raise one notification")
+	for _, note := range notes.notes {
+		assert.Equal(t, browserapi.LevelError, note.level)
+		assert.Contains(t, note.msg, "missing.go")
+	}
+}
+
+func TestBootstrapLinkObserverOpensURLs(t *testing.T) {
+	root := t.TempDir()
+	b, opened := newBootstrapForWorkspace(t, root)
+
+	// The IDE runs on the event loop, which holds its mutex.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// An http link opens in the browser, not in the editor. Go through
+	// linkObserver, which is what the GUI calls, so the notification
+	// wrapper is exercised too.
+	b.linkObserver(gui.Link{URL: mustParseURL(t, "https://example.com")})
+	assert.Equal(t, []string{"https://example.com/"}, *opened)
+	assert.Empty(t, tabsOf(t, b), "a url link must open no tab")
+
+	// A file link opens in the editor, and opening it again at a
+	// position reuses the tab and moves the cursor.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.go"),
+		[]byte("package main\n\nfunc main() {\n\tprintln()\n}\n"), 0o644))
+	uri, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "a.go"))
+	require.NoError(t, err)
+	link := gui.Link{URL: mustParseURL(t, uri.String()), Path: uri.Path()}
+	require.NoError(t, b.openLink(link))
+	assert.Equal(t, []workspaceapi.URI{uri}, tabsOf(t, b),
+		"a file link must open the file in a tab")
+
+	link.Line, link.Col = 3, 2
+	require.NoError(t, b.openLink(link))
+	assert.Equal(t, []workspaceapi.URI{uri}, tabsOf(t, b),
+		"re-opening the same file at a position must keep a single tab")
+	assert.Equal(t, term.Coordinates{Y: 2, X: 1}, cursorOf(t, b, uri),
+		"the link's line and column must place the cursor")
+
+	// A file link that names no file is reported rather than opening an
+	// empty buffer, the way a bare path is.
+	missing, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "gone.go"))
+	require.NoError(t, err)
+	assert.Error(t, b.openLink(gui.Link{URL: mustParseURL(t, missing.String())}),
+		"a file link to a missing file must be reported")
+	assert.NotContains(t, tabsOf(t, b), missing,
+		"a missing file must open no tab")
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	require.NoError(t, err)
+	return u
+}
+
+func TestMetaPromptMessage(t *testing.T) {
+	for _, tc := range []struct {
+		goos, editor string
+		contains     []string
+		excludes     []string
+	}{
+		{
+			goos: "linux", editor: editorStandard,
+			contains: []string{"Linux desktops", "**alt**"},
+		},
+		{
+			goos: "linux", editor: editorEmacs,
+			contains: []string{"Linux desktops", "**ctrl+super**", "**alt+super**"},
+		},
+		{
+			goos: "windows", editor: editorVim,
+			contains: []string{"Windows key chords", "**alt** is the default"},
+			excludes: []string{"Linux"},
+		},
+		{
+			goos: "windows", editor: editorEmacs,
+			contains: []string{"Windows key chords", "**alt+super**", "**ctrl+super**"},
+			excludes: []string{"Linux"},
+		},
+	} {
+		t.Run(tc.goos+"/"+tc.editor, func(t *testing.T) {
+			msg := metaPromptMessage(tc.goos, tc.editor)
+			for _, s := range tc.contains {
+				require.Contains(t, msg, s)
+			}
+			for _, s := range tc.excludes {
+				require.NotContains(t, msg, s)
+			}
 		})
 	}
 }

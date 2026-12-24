@@ -51,6 +51,13 @@ func (c *LiveConfig) Set(cfg map[string]any) {
 	c.cfg = cfg
 }
 
+// Config returns what is served now, which must not be modified.
+func (c *LiveConfig) Config() map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg
+}
+
 // forCaller returns the config the extension with id sees.
 func (c *LiveConfig) forCaller(id string) map[string]any {
 	c.mu.Lock()

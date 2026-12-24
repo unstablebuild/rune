@@ -291,8 +291,30 @@ func (s *memDialogueStore) List(
 }
 
 func (s *memDialogueStore) ArchiveAndReplace(
-	context.Context, dialoguemanager.ArchiveAndReplaceParams,
+	_ context.Context, p dialoguemanager.ArchiveAndReplaceParams,
 ) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	archived := p.Dialogue
+	archived.ID = p.ArchivedDialogueID
+	s.dialogues[archived.ID] = archived
+	replaced := p.Dialogue
+	replaced.Messages = slices.Clone(p.Messages)
+	replaced.ApprovedPlan = p.ApprovedPlan
+	replaced.TurnState = p.TurnState
+	s.dialogues[replaced.ID] = replaced
+	return nil
+}
+
+func (s *memDialogueStore) SetTurnState(_ context.Context, id string, ts dialoguemanager.TurnState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.dialogues[id]
+	if !ok {
+		return storageapi.ErrNotFound
+	}
+	d.TurnState = ts
+	s.dialogues[id] = d
 	return nil
 }
 
@@ -449,6 +471,10 @@ type promptHandlerOpts struct {
 	// to install a RequiresInput option that ask_user_question itself
 	// never produces.
 	extraPrompt *dialoguetui.MessageEvent
+	// toolName is the tool the scripted llmapi.Service calls with
+	// toolArgs; ask_user_question when empty. exit_plan_mode is
+	// registered too, saving plans in a temporary directory.
+	toolName string
 }
 
 // newPromptHandler wires a stub llmapi.Service through agent.Agent →
@@ -460,6 +486,10 @@ func newPromptHandler(t *testing.T, opts promptHandlerOpts) tui.Handler {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	toolName := opts.toolName
+	if toolName == "" {
+		toolName = "ask_user_question"
+	}
 	// Stub llmapi.Service: one scripted tool-call response, followed by
 	// a stop reply so the agent loop terminates after the tool returns
 	// "prompt dismissed".
@@ -470,7 +500,7 @@ func newPromptHandler(t *testing.T, opts promptHandlerOpts) tui.Handler {
 				ID:   "call-1",
 				Type: llmapi.ToolTypeFunction,
 				Function: llmapi.FunctionCall{
-					Name:      "ask_user_question",
+					Name:      toolName,
 					Arguments: opts.toolArgs,
 				},
 			}},
@@ -503,7 +533,7 @@ func newPromptHandler(t *testing.T, opts promptHandlerOpts) tui.Handler {
 
 	prompter := &tuiPrompter{tx: tx, chat: syncComp}
 	askUser := agentools.NewAskUser(prompter)
-	registry := agent.NewRegistry(askUser)
+	registry := agent.NewRegistry(askUser, agentools.NewExitPlan(t.TempDir(), prompter, nil))
 	skillReg := skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil)
 	store := newMemDialogueStore()
 	ag := agent.NewAgent(svc, registry, skillReg, store, agent.NoMemory(), agent.Config{
@@ -570,6 +600,9 @@ func mustJSON(t *testing.T, v any) string {
 const (
 	frameWidth  = 40
 	frameHeight = 10
+	// promptFrameHeight leaves room for a selection prompt's key hint, so
+	// the prompt's title stays on screen.
+	promptFrameHeight = frameHeight + 3
 )
 
 // blanks builds a row of trailing spaces of frameWidth length.

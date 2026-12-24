@@ -229,14 +229,18 @@ func (r *renderer) deallocate() {
 
 // shaderTheme returns the colours shaders resolve: the default colours as
 // the frame paints them, translucent with the window, and other colours
-// opaque, as a shader's alpha already composites over the window.
+// opaque, as a shader's alpha already composites over the window, but for
+// the backgrounds of cells, which match the frame's fills of them.
 func (r *renderer) shaderTheme() shaderdevice.Theme {
-	bg := r.bgColor
+	bg, opacity := r.bgColor, r.bgOpacity
 	return shaderdevice.Theme{
 		Background: bg,
 		Foreground: r.fgColor,
 		Resolve: func(c term.Color) color.RGBA {
 			return tcellToColor(c, bg, 1)
+		},
+		ResolveCellBackground: func(c term.Color) color.RGBA {
+			return tcellToColor(c, bg, opacity)
 		},
 	}
 }

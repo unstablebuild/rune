@@ -162,6 +162,15 @@ type WindowManager struct {
 	// defAttr holds the live theme default attributes so the grayscale
 	// dim writer can resolve a ColorDefault foreground before graying it.
 	defAttr term.Attributes
+	// drawn is the writer the window being drawn is drawn through, and
+	// dimmed the one that de-emphasizes what goes through it, made for
+	// dimmedBW and dimmedAttr. They are kept because a writer escapes to
+	// the window's content, which would allocate them for every window,
+	// so a draw must not start another of the same WindowManager.
+	drawn      focusWriter
+	dimmed     term.Writer
+	dimmedBW   bool
+	dimmedAttr term.Attributes
 }
 
 // WindowSubscriber wraps the OnFocus callback used
@@ -775,11 +784,11 @@ func (wm *WindowManager) Draw(w term.Writer) {
 	focusWin, styled := wm.focus.Window, wm.styled
 	ctxs := wm.focusContexts(w)
 	wm.comp.DrawWindows(w, func(win component.Window, w term.Writer) term.Writer {
-		w = focusWriter{Writer: w, ctx: ctxs[b2i(win == styled)]}
+		ctx := ctxs[b2i(win == styled)]
 		if dim && win != focusWin {
-			return wm.dimmedWriter(w)
+			return wm.dimmedWriter(ctx, w)
 		}
-		return w
+		return wm.writer(ctx, w)
 	})
 }
 
@@ -811,23 +820,37 @@ func (w focusWriter) Context() context.Context {
 	return w.ctx
 }
 
+// writer returns w with ctx as its context, to draw a window through
+// until it is called again.
+func (wm *WindowManager) writer(ctx context.Context, w term.Writer) *focusWriter {
+	wm.drawn = focusWriter{Writer: w, ctx: ctx}
+	return &wm.drawn
+}
+
 // dimmedWriter returns the writer used to de-emphasize unfocused
-// windows: a grayscale writer when BW is set, otherwise a brightness
-// dimming writer.
-func (wm *WindowManager) dimmedWriter(w term.Writer) term.Writer {
-	if wm.config.BW {
-		return tterm.BWWriter(w, wm.defAttr)
+// windows, over the one writer returns for ctx and w: a grayscale
+// writer when BW is set, otherwise a brightness dimming writer.
+func (wm *WindowManager) dimmedWriter(ctx context.Context, w term.Writer) term.Writer {
+	drawn := wm.writer(ctx, w)
+	if wm.dimmed != nil && wm.dimmedBW == wm.config.BW && wm.dimmedAttr == wm.defAttr {
+		return wm.dimmed
 	}
-	return tterm.DimWriter(w)
+	wm.dimmedBW, wm.dimmedAttr = wm.config.BW, wm.defAttr
+	if wm.config.BW {
+		wm.dimmed = tterm.BWWriter(drawn, wm.defAttr)
+	} else {
+		wm.dimmed = tterm.DimWriter(drawn)
+	}
+	return wm.dimmed
 }
 
 // DrawWindow draws target with the given term.Writer, with the focus
 // context Draw draws it with.
 func (wm *WindowManager) DrawWindow(target Window, w term.Writer) {
-	ctxs := wm.focusContexts(w)
 	wm.comp.Iterate(func(win component.Window) {
 		if win == target.Window {
-			wm.comp.DrawWindow(win, focusWriter{Writer: w, ctx: ctxs[b2i(win == wm.styled)]})
+			ctx := term.ContextWithWindowFocus(w.Context(), win == wm.styled)
+			wm.comp.DrawWindow(win, wm.writer(ctx, w))
 		}
 	})
 }

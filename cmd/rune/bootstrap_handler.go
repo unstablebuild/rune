@@ -17,10 +17,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"image"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -45,6 +45,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"unstable.build/rune/cmd/rune/ide/apiclient"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/quickmenu"
 	"unstable.build/rune/internal/ide"
@@ -55,7 +56,6 @@ import (
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/gui"
 	"unstable.build/rune/internal/term/gui/appmenu"
-	"unstable.build/rune/internal/term/gui/glassbar"
 	"unstable.build/rune/internal/term/gui/openpanel"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/textrpc"
@@ -63,8 +63,8 @@ import (
 )
 
 const (
-	cmdThemeReload = "themereload"
-	cmdScreenshot  = "screenshot"
+	cmdConfigReload = "configreload"
+	cmdScreenshot   = "screenshot"
 )
 
 type bootstrapPrompter interface {
@@ -72,9 +72,12 @@ type bootstrapPrompter interface {
 }
 
 type bootstrapHandler struct {
-	inner             tui.Handler
-	dataDir           string
-	storage           storageapi.Service
+	inner   tui.Handler
+	dataDir string
+	storage storageapi.Service
+	// images holds the images of the HUD, shared by the quick menu and by
+	// every IDE.
+	images            *imageuri.Cache
 	configPath        string
 	workspace         string
 	shellRCDir        string
@@ -87,6 +90,7 @@ type bootstrapHandler struct {
 	publishEvent      func(term.Event) bool
 	cellPixelSize     func() (int, int)
 	openBrowser       func(*url.URL) error
+	notifications     browserapi.Notifications
 	clip              clipboard.Register
 	soundOutput       *gui.Sounds
 	installBackupDir  string
@@ -120,8 +124,7 @@ type bootstrapHandler struct {
 	quickMenu []ide.QuickMenuButton
 	// quickMenuSounds are the sounds quickMenuBar plays.
 	quickMenuSounds quickmenu.Sounds
-	// quickMenuBar draws quickMenu in place of the native bar when its
-	// buttons have sprites, and is nil otherwise.
+	// quickMenuBar is nil when no buttons are configured.
 	quickMenuBar *quickmenu.Bar
 	// quickMenuOff is set while the user has toggled the bar off with
 	// the quickmenu command.
@@ -132,8 +135,15 @@ type bootstrapHandler struct {
 	// picked since.
 	soundVolume  float64
 	defaultTheme string
+	// cursorEffect and cursorEffectDuration are the animations.cursor
+	// shader and duration handed the GUI last, which a HUD reload hands
+	// it again only when they change, so that a jump playing plays on.
+	cursorEffect         []byte
+	cursorEffectDuration time.Duration
 	// afterFunc runs f after d, off the event loop.
 	afterFunc func(d time.Duration, f func())
+	// windowTitle is the title setWindowTitle handed the GUI last.
+	windowTitle string
 }
 
 func newBootstrapHandler(
@@ -173,9 +183,11 @@ func newBootstrapHandler(
 			time.AfterFunc(d, func() { debug.CapturePanicReport(f) })
 		},
 	}
+	bh.notifications = bootstrapNotifications{b: bh}
 	bh.recent = newRecentWorkspaces(bh.storage)
+	bh.images = ide.NewImageCache(bh.storage)
 	bh.quickMenu, bh.quickMenuSounds = readQuickMenu(configPath)
-	bh.quickMenuBar = newQuickMenuBar(bh.quickMenu, bh.quickMenuSounds, nil, bh.storage,
+	bh.quickMenuBar = newQuickMenuBar(bh.quickMenu, bh.quickMenuSounds, bh.images,
 		publishEvent, sounds.PlayerFunc(bh.playSound), bh.activateQuickMenuButton)
 	bh.rootCfg = rootCfg
 
@@ -237,6 +249,7 @@ func (b *bootstrapHandler) buildPreIDE() (*ide.IDE, error) {
 		ide.WithTabsClickCallback(b.handleTabsClick),
 		ide.WithClipboard(b.clip),
 		ide.WithSystemURLOpener(b.openBrowser),
+		ide.WithImageCache(b.images),
 		sponsorsOption(),
 	}
 	preIDE, err := ide.New("", b.configPath, b.dataDir, b.trust, b.storage, opts...)
@@ -253,10 +266,11 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 ) (*ide.IDE, error) {
 	opts := []ide.Option{
 		ide.WithExtensionsRunner(b.runner),
-		ide.WithLogo(makeRuneLogo(b.wallpaperTheme, b.cellPixelSize)),
+		ide.WithLogo(makeRuneLogo()),
 		ide.WithShutdownShader(shutdownShader, shutdownShaderFPS, shutdownShaderDuration),
 		ide.WithLoadingShader(loadingShader, loadingShaderFPS, loadingShaderDuration),
 		ide.WithOpenShader(openShader, openShaderFPS, openShaderDuration),
+		ide.WithOpenKageShader(openKageShader),
 		ide.WithStreamingOpen(true),
 		ide.WithLocker(b.mu),
 		ide.WithConfigFilename(workspaceConfigFilename),
@@ -279,8 +293,12 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithScheme(workspace.DocsScheme, newDocsSchemeFunc(b.configPath)),
 		ide.WithTrustedWorkspaceConfig(docsConfigYAML),
 		ide.WithTabsClickCallback(b.handleTabsClick),
+		ide.WithWindowTitleHook(b.setWindowTitle),
 		ide.WithConfigChangeHook(b.configChangeHook),
-		ide.WithDispatchOnPreview(cmdSetTheme, b.previewTheme),
+		ide.WithDispatchOnPreview(cmdThemeColors, b.previewTheme),
+		ide.WithColorThemePreview(b.previewColorTheme),
+		ide.WithImageCache(b.images),
+		ide.WithStartupCover(),
 	}
 	opts = append(opts, embeddedTutorialOptions()...)
 	if startingTutorial {
@@ -312,7 +330,6 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 func (b *bootstrapHandler) attachGUI(g *gui.GUI, transparentWindow bool) {
 	b.g = g
 	b.transparentWindow = transparentWindow
-	b.publishQuickMenuInstall()
 }
 
 // setupPreIDE registers the GUI command family on the pre-config IDE
@@ -328,21 +345,12 @@ func (b *bootstrapHandler) setupPreIDE() error {
 	)
 }
 
-// wallpaperTheme reports the live GUI theme name for the themed wallpaper.
-// It returns "" before the GUI is attached, which selects the default logo.
-func (b *bootstrapHandler) wallpaperTheme() string {
-	if b.g == nil {
-		return ""
-	}
-	return b.g.Theme()
-}
-
-// previewTheme shows the theme the guitheme command cmd names while the
-// command prompt previews it, and returns the func that restores the
+// previewTheme shows the theme the guithemecolors command cmd names while
+// the command prompt previews it, and returns the func that restores the
 // theme shown before. It previews nothing, returning false, without a
 // GUI or for a theme the GUI doesn't have.
 func (b *bootstrapHandler) previewTheme(cmd string, args ...string) (component.Responsive, func(), bool) {
-	if cmd != cmdSetTheme || b.g == nil || len(args) == 0 {
+	if cmd != cmdThemeColors || b.g == nil || len(args) == 0 {
 		return nil, nil, false
 	}
 	prev := b.g.Theme()
@@ -351,7 +359,7 @@ func (b *bootstrapHandler) previewTheme(cmd string, args ...string) (component.R
 		return nil, nil, false
 	}
 	// The window manager draws the theme's focus background, so the
-	// preview hands the theme's colours over as guitheme does.
+	// preview hands the theme's colours over as guithemecolors does.
 	if b.realIDE != nil {
 		b.realIDE.SetThemeColors(themeColors(theme))
 	}
@@ -361,6 +369,13 @@ func (b *bootstrapHandler) previewTheme(cmd string, args ...string) (component.R
 			b.realIDE.SetThemeColors(themeColors(theme))
 		}
 	}, true
+}
+
+// previewColorTheme shows the color theme name as a guithemecolors
+// preview does, and returns the func that shows the one shown before.
+func (b *bootstrapHandler) previewColorTheme(name string) (func(), bool) {
+	_, restore, ok := b.previewTheme(cmdThemeColors, name)
+	return restore, ok
 }
 
 // applyInitialThemeColors must run before Ready(): Ready() captures
@@ -410,27 +425,31 @@ func (b *bootstrapHandler) dragObserver(ev gui.DragEvent) {
 	}
 }
 
-// linkObserver shows a URL the user meta-clicked in the rendered frame.
-func (b *bootstrapHandler) linkObserver(u *url.URL) {
-	uri, err := workspaceapi.ParseURI(u.String())
-	if err != nil {
-		b.notifyError("open link", err)
-		return
-	}
-	if err := b.currentIDE().Show(uri); err != nil {
+func (b *bootstrapHandler) linkObserver(link gui.Link) {
+	if err := b.openLink(link); err != nil {
 		b.notifyError("open link", err)
 	}
 }
 
-func (b *bootstrapHandler) notifications() browserapi.Notifications {
-	return bootstrapNotifications{b: b}
+func (b *bootstrapHandler) openLink(link gui.Link) error {
+	if link.URL == nil {
+		return b.currentIDE().OpenWorkspacePathAt(link.Path, link.Line, link.Col)
+	}
+	uri, err := workspaceapi.ParseURI(link.URL.String())
+	if err != nil {
+		return err
+	}
+	if uri.Scheme() != "file" {
+		return b.currentIDE().Show(uri)
+	}
+	return b.currentIDE().OpenAt(uri, link.Line, link.Col)
 }
 
 // notifyError surfaces a bootstrap-flow failure to the user. The
 // bootstrap UI has no log pane, so log-only reporting is invisible.
 func (b *bootstrapHandler) notifyError(context string, err error) {
 	log.Errorf("bootstrap %s: %v", context, err)
-	_, nerr := b.notifications().Notify(browserapi.LevelError, "%s: %v", context, err)
+	_, nerr := b.notifications.Notify(browserapi.LevelError, "%s: %v", context, err)
 	if nerr != nil {
 		log.Warnf("bootstrap %s: notify: %v", context, nerr)
 	}
@@ -484,8 +503,9 @@ func (b *bootstrapHandler) applyGUIThemes(guiCfg config.Config) {
 // configChangeHook applies to this process what the IDE cannot of a
 // config change: the gui.env, which the extensions the IDE starts next
 // inherit, and the HUD, whose install also restyles the GUI and tells
-// the running extensions to fetch their config again. It runs off the
-// event loop.
+// the running extensions to fetch their config again. The HUD is left
+// alone once the IDE is closed or the event loop stops accepting ticks.
+// It must not run on the event loop.
 func (b *bootstrapHandler) configChangeHook(change ide.ConfigChange) (
 	ide.ConfigChangeResult, error,
 ) {
@@ -496,8 +516,17 @@ func (b *bootstrapHandler) configChangeHook(change ide.ConfigChange) (
 			result.LivePaths = append(result.LivePaths, []string{"gui", "env"})
 		}
 	}
-	i := b.currentIDE()
-	hud, assets, loadErr := b.loadHUD(i)
+	// The swap to the configured IDE and Close assign it off the locker,
+	// so only the event loop reads it safely.
+	current := make(chan *ide.IDE, 1)
+	if !b.scheduleNextTick(func() { current <- b.currentIDE() }) {
+		return result, err
+	}
+	i := <-current
+	if i == nil {
+		return result, err
+	}
+	hud, assets, loadErr := b.loadHUD(i, change.Progress)
 	if b.scheduleNextTick(func() { b.installHUD(i, hud, assets, loadErr) }) && loadErr == nil {
 		result.LivePaths = append(result.LivePaths, ide.HUDLivePaths...)
 	}
@@ -526,10 +555,7 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 	}
 	b.g.SetKeyMapping(getGUIKeyMapping(i.Browser(), guiCfg))
 	b.g.SetAltModifier(getGUIAltModifier(i.Browser(), guiCfg))
-	if err := b.g.SetCursorEffect(getCursorEffect(i.Browser(), i.Config())); err != nil {
-		_, _ = i.Browser().Notify(browserapi.LevelError,
-			"Could not compile 'animations.cursor.shader': %v", err)
-	}
+	b.applyCursorEffect(i.Browser(), i.Config())
 
 	if err := subscribeCommands(b.g, b.soundOutput, client, i,
 		b.transparentWindow, b.configPath, b.launchCmd); err != nil {
@@ -538,8 +564,8 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 	if err := b.subscribeQuickMenuCommand(i); err != nil {
 		errs = append(errs, fmt.Errorf("subscribe quick menu command: %w", err))
 	}
-	if err := b.subscribeThemeReloadCommand(i); err != nil {
-		errs = append(errs, fmt.Errorf("subscribe theme reload command: %w", err))
+	if err := b.subscribeConfigReloadCommand(i); err != nil {
+		errs = append(errs, fmt.Errorf("subscribe config reload command: %w", err))
 	}
 	if err := b.subscribeScreenshotCommand(i); err != nil {
 		errs = append(errs, fmt.Errorf("subscribe screenshot command: %w", err))
@@ -571,8 +597,30 @@ func (b *bootstrapHandler) scheduleNextTick(fn func()) bool {
 	return b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: fn})
 }
 
+// defaultWindowTitle titles the OS window while no workspace is focused.
+const defaultWindowTitle = "Rune"
+
+// setWindowTitle titles the OS window after workspace, the name of the
+// focused workspace, or defaultWindowTitle when it is empty, so that the
+// desktop tells several Rune windows apart. The IDE reports the name with
+// the UI lock held but not always on the event loop, where the GUI wants
+// its title set, so a title that changed is handed over on a later tick.
+func (b *bootstrapHandler) setWindowTitle(workspace string) {
+	title := workspace
+	if title == "" {
+		title = defaultWindowTitle
+	}
+	if b.g == nil || title == b.windowTitle {
+		return
+	}
+	if b.scheduleNextTick(func() { b.g.SetWindowTitle(title) }) {
+		b.windowTitle = title
+	}
+}
+
 // hudLoadTimeout leaves the screenshot time to land within the 5s that
-// runectl waits for it.
+// runectl waits for it. Images still being read then keep showing what
+// they showed, and change once read.
 const hudLoadTimeout = 3 * time.Second
 
 // extensionReloadSettle is how long a screenshot waits for the extensions
@@ -611,7 +659,7 @@ func (b *bootstrapHandler) takeScreenshot(reload bool, done func(path string, er
 // and reports it to done, as screenshot does. i is left as it is if it is
 // no longer the current IDE. It must not run on the event loop.
 func (b *bootstrapHandler) reloadHUDAndScreenshot(i *ide.IDE, done func(path string, err error)) {
-	hud, assets, err := b.loadHUD(i)
+	hud, assets, err := b.loadHUD(i, nil)
 	ok := b.scheduleNextTick(func() {
 		b.queueScreenshot(b.installHUD(i, hud, assets, err), done)
 	})
@@ -621,17 +669,19 @@ func (b *bootstrapHandler) reloadHUDAndScreenshot(i *ide.IDE, done func(path str
 }
 
 // loadHUD reads the HUD of the config file for i and the files its gui
-// section names, for installHUD to install. It must not run on the event
-// loop.
-func (b *bootstrapHandler) loadHUD(i *ide.IDE) (*ide.HUD, guiAssets, error) {
+// section names, for installHUD to install, reporting the images it read
+// to progress, which may be nil. It must not run on the event loop.
+func (b *bootstrapHandler) loadHUD(
+	i *ide.IDE, progress ide.Progress,
+) (*ide.HUD, guiAssets, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), hudLoadTimeout)
 	defer cancel()
-	hud, err := i.LoadHUD(ctx)
+	hud, err := i.LoadHUD(ctx, progress)
 	if err != nil {
 		log.Errorf("reload the HUD: %v", err)
 		return nil, guiAssets{}, err
 	}
-	return hud, readGUIAssets(ctx, hud.Config(), b.storage), nil
+	return hud, readGUIAssets(hud.Config()), nil
 }
 
 // installHUD installs in i what loadHUD returned, or notifies loadErr. i
@@ -642,7 +692,7 @@ func (b *bootstrapHandler) installHUD(
 	i *ide.IDE, hud *ide.HUD, assets guiAssets, loadErr error,
 ) int {
 	if loadErr != nil {
-		_, err := b.notifications().Notify(browserapi.LevelError,
+		_, err := b.notifications.Notify(browserapi.LevelError,
 			"Could not reload the HUD: %v", loadErr)
 		if err != nil {
 			log.Warnf("notify HUD reload: %v", err)
@@ -655,30 +705,21 @@ func (b *bootstrapHandler) installHUD(
 	return b.applyHUD(i, hud, assets)
 }
 
-// subscribeThemeReloadCommand registers on i the command that applies the
-// HUD of the config file without a screenshot.
-func (b *bootstrapHandler) subscribeThemeReloadCommand(i *ide.IDE) error {
+// subscribeConfigReloadCommand registers on i the command that applies
+// the config file as saving it does, even when it did not change.
+func (b *bootstrapHandler) subscribeConfigReloadCommand(i *ide.IDE) error {
 	man := textapi.CommandManual{
-		Name: cmdThemeReload,
-		Summary: "Reads the config file again and restyles every open workspace " +
-			"without reopening it: window frames, scroll bars and window bars; " +
-			"frame unions; prompts and their buttons; the command prompt frame, " +
-			"separator and manual; the editor and extension status bars; the " +
-			"wallpaper; sounds, the terminal bell and program status sounds; and " +
-			"the GUI quick menu, themes and app icon, and its default theme and " +
-			"sound volume when they changed. Images those keys name are read " +
-			"again. Other settings need workspacereload or a restart.",
+		Name: cmdConfigReload,
+		Summary: "Reads the config file and the files it includes again and applies " +
+			"what changed that the running Rune can, as saving the config does: the " +
+			"appearance of every open workspace, `gui.env`, sounds, agents, and new " +
+			"extensions and tutorials. It reads again every image the config names, " +
+			"even when nothing changed, and a notification shows how many it read " +
+			"until it is done. Another then lists the changes in effect and those " +
+			"that take workspacereload or a restart.",
 	}
 	handler := func(context.Context, textapi.Command) error {
-		go debug.CapturePanicReport(func() {
-			hud, assets, err := b.loadHUD(i)
-			ok := b.scheduleNextTick(func() {
-				b.installHUD(i, hud, assets, err)
-			})
-			if !ok {
-				log.Errorf("%s: could not queue UI event", cmdThemeReload)
-			}
-		})
+		go debug.CapturePanicReport(i.ReloadConfig)
 		return nil
 	}
 	return i.SubscribeCommand(man, text.FuncCommandHandler(handler, nil))
@@ -690,9 +731,10 @@ func (b *bootstrapHandler) subscribeScreenshotCommand(i *ide.IDE) error {
 	man := textapi.CommandManual{
 		Name: cmdScreenshot,
 		Summary: fmt.Sprintf("Takes a screenshot and saves it to %s. With --reload, it "+
-			"first reads the config file again and applies what themereload does, "+
-			"and a caller that waits on the command, such as an alias, waits for "+
-			"the screenshot.", filepath.Join(b.dataDir, "screenshots")),
+			"first reads the config file again and applies its appearance keys, "+
+			"reading again every image they name. A caller that waits on the "+
+			"command, such as an alias, waits for the screenshot.",
+			filepath.Join(b.dataDir, "screenshots")),
 		Synopsis: "[--reload]",
 	}
 	handler := func(ctx context.Context, cmd textapi.Command) error {
@@ -743,8 +785,6 @@ func (b *bootstrapHandler) queueScreenshot(signalled int, done func(path string,
 // guiAssets are the files a HUD reload reads for applyGUIConfig, off the
 // event loop because reading them is slow.
 type guiAssets struct {
-	// menuImages are the quick menu's sprites.
-	menuImages map[string]image.Image
 	// appIcon is the icon of gui.app_icon, nil for the default one, and
 	// appIconErr why its image did not load.
 	appIcon    *gui.AppIcon
@@ -752,10 +792,8 @@ type guiAssets struct {
 }
 
 // readGUIAssets reads the files the gui section of cfg names.
-func readGUIAssets(ctx context.Context, cfg config.Config, storage storageapi.Service) guiAssets {
-	assets := guiAssets{
-		menuImages: readQuickMenuImages(ctx, ide.QuickMenuButtons(cfg), storage),
-	}
+func readGUIAssets(cfg config.Config) guiAssets {
+	var assets guiAssets
 	// applyGUIConfig reports a gui that is not a section.
 	if guiCfg, ok, err := getGUIConfig(cfg); err == nil && ok {
 		assets.appIcon, assets.appIconErr = loadGUIAppIcon(guiCfg)
@@ -776,13 +814,13 @@ func (b *bootstrapHandler) applyHUD(i *ide.IDE, hud *ide.HUD, assets guiAssets) 
 	return signalled
 }
 
-// applyGUIConfig applies the quick menu, sound volume, app icon and color
-// themes of cfg, with the assets read from it already. The volume and
-// default theme are applied only when they differ from the ones read
-// last. It must run on the event loop.
+// applyGUIConfig applies the quick menu, sound volume, app icon, cursor
+// effect and color themes of cfg, with the assets read from it already.
+// The volume, cursor effect and default theme are applied only when they
+// differ from the ones read last. It must run on the event loop.
 func (b *bootstrapHandler) applyGUIConfig(cfg config.Config, assets guiAssets) {
 	menu, menuSounds := quickMenuConfig(cfg)
-	b.setQuickMenu(menu, menuSounds, assets.menuImages)
+	b.setQuickMenu(menu, menuSounds)
 
 	guiCfg, ok, err := getGUIConfig(cfg)
 	if err != nil {
@@ -803,6 +841,7 @@ func (b *bootstrapHandler) applyGUIConfig(cfg config.Config, assets guiAssets) {
 	}
 	notifyGUIAppIconErr(browser, assets.appIconErr)
 	b.g.SetAppIcon(assets.appIcon)
+	b.applyCursorEffect(browser, cfg)
 	b.applyGUIThemes(guiCfg)
 	name := getGUIDefaultColorTheme(browser, guiCfg)
 	if name == b.defaultTheme {
@@ -816,6 +855,21 @@ func (b *bootstrapHandler) applyGUIConfig(cfg config.Config, assets guiAssets) {
 		return
 	}
 	b.currentIDE().SetThemeColors(themeColors(theme))
+}
+
+// applyCursorEffect hands the GUI the cursor effect of animations.cursor
+// in cfg, unless it is the one handed it last. It must run on the event
+// loop, with a GUI.
+func (b *bootstrapHandler) applyCursorEffect(browser browser.Browser, cfg config.Config) {
+	src, duration := getCursorEffect(browser, cfg)
+	if bytes.Equal(src, b.cursorEffect) && duration == b.cursorEffectDuration {
+		return
+	}
+	b.cursorEffect, b.cursorEffectDuration = src, duration
+	if err := b.g.SetCursorEffect(src, duration); err != nil {
+		_, _ = browser.Notify(browserapi.LevelError,
+			"Could not compile 'animations.cursor.shader': %v", err)
+	}
 }
 
 // screenshot captures the last frame the GUI drew and reports its path, or
@@ -833,7 +887,7 @@ func (b *bootstrapHandler) notifyScreenshot(path string, err error) {
 		log.Errorf("take screenshot: %v", err)
 		return
 	}
-	_, err = b.notifications().Notify(browserapi.LevelInfo,
+	_, err = b.notifications.Notify(browserapi.LevelInfo,
 		"Screenshot saved to %s", path)
 	if err != nil {
 		log.Warnf("notify screenshot: %v", err)
@@ -865,23 +919,15 @@ func (b *bootstrapHandler) Resize(w, h int) {
 	if b.quickMenuBar != nil {
 		b.quickMenuBar.Resize(w, h)
 	}
-	b.positionQuickMenu(w)
-}
-
-// positionQuickMenu keeps the native quick menu aligned with the grid
-// column browser.Config.RightInset reserves for it. GUI resizes run on
-// the main thread, which is where AppKit requires the frame change.
-func (b *bootstrapHandler) positionQuickMenu(width int) {
-	cells := b.quickMenuCells()
-	if cells == 0 || width <= cells || !b.hasWindow() {
-		return
-	}
-	x, y, w, _ := b.g.CellRect(width-cells, quickMenuTopCell, cells, 1)
-	glassbar.SetFrame(x, y, w)
 }
 
 func (b *bootstrapHandler) Draw(w term.Writer) {
 	b.inner.Draw(w)
+	// Drawn after the IDE, which takes its loading cover down as it draws
+	// once the images it waits for are in.
+	if i := b.currentIDE(); i != nil && i.LoadingImages() {
+		return
+	}
 	if bar := b.visibleQuickMenuBar(); bar != nil {
 		bar.Draw(w)
 	}
@@ -953,7 +999,6 @@ func (b *bootstrapHandler) performSwap() error {
 		b.preIDE = nil
 	}
 	b.publishAppMenuInstall()
-	b.publishQuickMenuInstall()
 	return errors.Join(setupErr, closeErr)
 }
 
@@ -992,7 +1037,7 @@ func (b *bootstrapHandler) appMenuModels() []string {
 }
 
 // hasWindow reports whether there is a GUI window for native platform UI
-// such as the menu bar and the native quick menu.
+// such as the application menu bar.
 func (b *bootstrapHandler) hasWindow() bool {
 	return b.g != nil && !b.g.Offscreen()
 }
@@ -1028,22 +1073,6 @@ func (b *bootstrapHandler) publishAppMenuInstall() {
 	b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: b.installAppMenu})
 }
 
-// publishQuickMenuInstall installs the native quick menu on the main
-// thread, once the application window exists. Installing also replays
-// the last frame, and repositioning here covers the install landing
-// before the first Resize, which would otherwise leave the bar
-// invisible until the window was resized.
-func (b *bootstrapHandler) publishQuickMenuInstall() {
-	b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: func() {
-		if !b.hasWindow() {
-			return
-		}
-		glassbar.Install(quickMenuGlassButtons(b.quickMenuButtons()),
-			b.activateQuickMenuButton)
-		b.positionQuickMenu(b.lastResizeW)
-	}})
-}
-
 func (b *bootstrapHandler) activateQuickMenuButton(id string) {
 	for _, button := range b.quickMenu {
 		if button.ID() != id {
@@ -1069,10 +1098,18 @@ func (b *bootstrapHandler) activateAppMenuCommand(cmd appmenu.Command) {
 	}
 	// The panel table otherwise takes precedence over chord replay: a
 	// menu click must open the native panel even when the command is
-	// bound.
+	// bound. Without a native panel, which cannot tell its absence from
+	// a cancel, the command prompt collects the path instead.
 	if opts, ok := appMenuPanelCommands[cmd.Command]; ok {
-		b.activateOpenPanel(cmd, opts)
-		return
+		if openPanelAvailable() {
+			b.activateOpenPanel(cmd, opts)
+			return
+		}
+		cmd = appmenu.Command{
+			Title:   cmd.Title,
+			Command: "echo",
+			Args:    []string{"{prompt}" + cmd.Command + "<space>"},
+		}
 	}
 	// Replaying the chord runs the command through the full handler
 	// chain, so authorization, macros, tutorials and the confirm-exit
@@ -1090,7 +1127,7 @@ func (b *bootstrapHandler) activateAppMenuCommand(cmd appmenu.Command) {
 		if b.realIDE == nil {
 			// The wizard is still writing the configuration this
 			// command would act on.
-			_, _ = b.notifications().Notify(browserapi.LevelWarn,
+			_, _ = b.notifications.Notify(browserapi.LevelWarn,
 				"%s is not available during setup", cmd.Title)
 			return
 		}
@@ -1104,7 +1141,7 @@ func (b *bootstrapHandler) activateAppMenuCommand(cmd appmenu.Command) {
 func (b *bootstrapHandler) activateRecentCommand(cmd appmenu.Command) {
 	b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: func() {
 		if b.realIDE == nil {
-			_, _ = b.notifications().Notify(browserapi.LevelWarn,
+			_, _ = b.notifications.Notify(browserapi.LevelWarn,
 				"%s is not available during setup", cmd.Title)
 			return
 		}
@@ -1124,7 +1161,7 @@ func (b *bootstrapHandler) activateOpenPanel(cmd appmenu.Command, opts openpanel
 		// The wizard is still writing the configuration this
 		// command would act on.
 		b.publishEvent(term.Event{Type: term.EventInterrupt, UserFunc: func() {
-			_, _ = b.notifications().Notify(browserapi.LevelWarn,
+			_, _ = b.notifications.Notify(browserapi.LevelWarn,
 				"%s is not available during setup", cmd.Title)
 		}})
 		return
@@ -1152,7 +1189,7 @@ func (b *bootstrapHandler) activateOpenPanel(cmd appmenu.Command, opts openpanel
 func (b *bootstrapHandler) dispatchAppMenuCommand(cmd appmenu.Command, args ...string) error {
 	_ = b.realIDE.CloseCommandPrompt()
 	if err := b.realIDE.DispatchCommand(cmd.Command, args...); err != nil {
-		_, _ = b.notifications().Notify(browserapi.LevelError,
+		_, _ = b.notifications.Notify(browserapi.LevelError,
 			"%s: %v", cmd.Title, err)
 		return err
 	}
@@ -1274,7 +1311,7 @@ const (
 const (
 	optVimYes   = "    vim    "
 	optHelix    = "   helix   "
-	optStandard = " standard "
+	optStandard = "   standard   "
 	optEmacs    = "   emacs   "
 )
 
@@ -1289,12 +1326,12 @@ var (
 )
 
 const (
-	optWelcomeGo = " Let's go "
+	optWelcomeGo = "   Let's go   "
 )
 
 const (
-	optTelemetryYes = " yes "
-	optTelemetryNo  = " no thanks "
+	optTelemetryYes = "   yes   "
+	optTelemetryNo  = "   no thanks   "
 )
 
 var (
@@ -1310,14 +1347,14 @@ var (
 )
 
 const (
-	optCapsLockYes = " yes "
-	optCapsLockNo  = " no "
+	optCapsLockYes = "   yes   "
+	optCapsLockNo  = "   no   "
 )
 
 const (
-	optAltLeft  = " left \u2325 "
-	optAltRight = " right \u2325 "
-	optAltNone  = " neither "
+	optAltLeft  = "   left \u2325   "
+	optAltRight = "   right \u2325   "
+	optAltNone  = "   neither   "
 )
 
 func (b *bootstrapHandler) openBootstrapFlow() {
@@ -1463,10 +1500,41 @@ func (b *bootstrapHandler) metaOptions() []keymeta.Meta {
 	return keymeta.Options(b.hostOS(), mode)
 }
 
-// metaOptionLabel is the prompt label of m, such as " ctrl+super ". Its
-// first letter is the option's key.
+// metaOptionLabel returns the padded prompt label for m. Its first letter
+// is the option's key.
 func metaOptionLabel(m keymeta.Meta) string {
-	return " " + strings.ToLower(m.Name()) + " "
+	return "   " + strings.ToLower(m.Name()) + "   "
+}
+
+// metaPromptMessage explains the <meta> choices offered to editor on goos.
+// It names the desktop that competes for the keys: on Windows the Windows
+// key chords, elsewhere the Super chords of Linux desktops.
+func metaPromptMessage(goos, editor string) string {
+	msg := "## Choose your `<meta>` key\n\n" +
+		"Rune keeps its own commands, such as windows, tabs, workspaces and " +
+		"pickers, on one `<meta>` layer. Your editor and terminal keep their " +
+		"own keys, and they still get every key first.\n\n"
+	switch {
+	case goos == "windows" && editor == editorEmacs:
+		msg += "Emacs already uses Alt as its Meta. Windows reserves many " +
+			"Windows key chords, alone or with Alt or Ctrl, such as `L`, `D` " +
+			"or the arrows. Pick **alt+super** or **ctrl+super**, whichever " +
+			"clashes least with the Windows shortcuts you use.\n\n"
+	case goos == "windows":
+		msg += "Windows reserves most Windows key chords, such as the digits, " +
+			"`L`, `D` or the arrows, so **alt** is the default: Rune then " +
+			"takes the Alt chords your editor leaves free.\n\n"
+	case editor == editorEmacs:
+		msg += "Emacs already uses Alt as its Meta. Many Linux desktops grab " +
+			"Super with the digits, `L` or the arrows, so if yours does, pick " +
+			"**ctrl+super** or **alt+super** to move Rune out of their way.\n\n"
+	default:
+		msg += "Many Linux desktops grab Super with the digits, `L` or the " +
+			"arrows. If yours does, pick **alt**: Rune then takes the Alt " +
+			"chords your editor leaves free.\n\n"
+	}
+	return msg + "You can change this later with `gui.meta_key` in your config.\n\n" +
+		"**Which key should `<meta>` be?**"
 }
 
 func (b *bootstrapHandler) openMetaPrompt() {
@@ -1477,24 +1545,9 @@ func (b *bootstrapHandler) openMetaPrompt() {
 		labels[i] = metaOptionLabel(m)
 		keys[i] = term.KeyComb{Ch: rune(strings.TrimSpace(labels[i])[0])}
 	}
-	msg := "## Choose your `<meta>` key\n\n" +
-		"Rune keeps its own commands, such as windows, tabs, workspaces and " +
-		"pickers, on one `<meta>` layer. Your editor and terminal keep their " +
-		"own keys, and they still get every key first.\n\n"
-	if b.chosenEditor == editorEmacs {
-		msg += "Emacs already uses Alt as its Meta. Many Linux desktops grab " +
-			"Super with the digits, `L` or the arrows, so if yours does, pick " +
-			"**ctrl+super** or **alt+super** to move Rune out of their way.\n\n"
-	} else {
-		msg += "Many Linux desktops grab Super with the digits, `L` or the " +
-			"arrows. If yours does, pick **alt**: Rune then takes the Alt " +
-			"chords your editor leaves free.\n\n"
-	}
-	msg += "You can change this later with `gui.meta_key` in your config.\n\n" +
-		"**Which key should `<meta>` be?**"
 	guard := b.promptGuard()
 	b.prompt(
-		msg,
+		metaPromptMessage(b.hostOS(), b.chosenEditor),
 		labels,
 		keys,
 		sdkhandler.FuncPromptHandler(

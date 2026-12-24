@@ -1,0 +1,11 @@
+cc_binary(
+    name = "app",
+    srcs = ["src/main.c"],
+    deps = [":answer"],
+)
+
+cc_library(
+    name = "answer",
+    hdrs = ["include/answer.h"],
+    includes = ["include"],
+)

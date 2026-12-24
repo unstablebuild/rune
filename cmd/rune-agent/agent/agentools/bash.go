@@ -50,15 +50,12 @@ type bashArgs struct {
 	WorkingDir  string `json:"working_dir"`
 }
 
-// newBash builds a bash tool. The guard intercepts bare grep
-// invocations: it reads force_builtin_tools from cfg, asks the user
-// (via agent.PrompterFromContext) when the key is absent, and
-// persists "Always"/"Never" choices back into cfg so subsequent
-// resolves observe the new value in the same session.
+// newBash builds a bash tool. The guard rejects bare grep invocations
+// unless force_builtin_tools is false in cfg.
 func newBash(
 	exec workspaceapi.Executor,
 	cwd workspaceapi.URI,
-	cfg configedit.Config,
+	cfg configedit.Getter,
 ) agent.Tool {
 	return &bashTool{
 		exec:  exec,
@@ -166,7 +163,7 @@ func (t *bashTool) Execute(ctx context.Context, arguments string) agent.ToolResu
 	}
 
 	if isGrepInvocation(args.Command) {
-		if rejected, decided := t.guard.decideGrep(ctx); decided && rejected {
+		if t.guard.rejectGrep(ctx) {
 			return agent.ToolResult{
 				Content: builtinToolsErrorMessage("anthropic"),
 				IsError: true,

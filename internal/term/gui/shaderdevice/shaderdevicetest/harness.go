@@ -32,6 +32,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/benchdraw"
@@ -177,7 +178,7 @@ func (h *Harness) Draw(fn func()) {
 		defer benchdraw.EndFrame(h.t)
 	}
 	h.Device.Begin(h.PixelSize, h.Theme)
-	defer h.Device.End()
+	defer h.Device.End(time.Now())
 	fn()
 }
 

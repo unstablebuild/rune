@@ -1,0 +1,16 @@
+//kage:unit pixels
+
+package main
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	full := imageSrc0At(srcPos)
+	over := imageSrc1At(srcPos)
+	// Nothing shows under an opaque pixel, and under a nearly opaque one
+	// the division would only bring out the rounding of the two.
+	rest := 1 - over.a
+	if rest < 1.0/255 {
+		return vec4(0)
+	}
+	under := clamp((full-over)/rest, vec4(0), vec4(1))
+	return vec4(min(under.rgb, vec3(under.a)), under.a)
+}

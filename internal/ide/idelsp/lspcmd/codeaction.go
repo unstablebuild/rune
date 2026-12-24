@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -272,6 +273,64 @@ func (h *codeActionCmd) Complete(_ context.Context, _ string, _ []string) (
 	iterator.Iterator[string], error,
 ) {
 	return iterator.Empty[string](), nil
+}
+
+// diagnosticContextLSP gives a code-action request that wants quick
+// fixes the known diagnostics overlapping its range. Servers such as
+// LuaLS and tsgo build quick fixes only from the diagnostics a request
+// carries, and the code-action commands send none.
+type diagnosticContextLSP struct {
+	semanticapi.LSP
+	src DiagnosticsSource
+}
+
+func (l diagnosticContextLSP) CodeAction(
+	ctx context.Context, params semanticapi.CodeActionParams,
+) ([]semanticapi.CodeActionResult, error) {
+	if l.src != nil && len(params.Context.Diagnostics) == 0 && wantsQuickFixes(params.Context.Only) {
+		params.Context.Diagnostics = overlapping(
+			diagnosticsFor(l.src.Diagnostics(), params.TextDocument.URI), params.Range)
+	}
+	return l.LSP.CodeAction(ctx, params)
+}
+
+// diagnosticsFor looks uri up in all, whose keys are the URIs as each
+// server spelled them, so a key that differs only in encoding still
+// matches.
+func diagnosticsFor(all map[string][]semanticapi.Diagnostic, uri string) []semanticapi.Diagnostic {
+	if diags, ok := all[uri]; ok {
+		return diags
+	}
+	want, err := workspaceapi.ParseURI(uri)
+	if err != nil {
+		return nil
+	}
+	for k, diags := range all {
+		if got, err := workspaceapi.ParseURI(k); err == nil && got.Path() == want.Path() {
+			return diags
+		}
+	}
+	return nil
+}
+
+func wantsQuickFixes(only []semanticapi.CodeActionKind) bool {
+	return len(only) == 0 || slices.Contains(only, semanticapi.CodeActionKind("quickfix"))
+}
+
+// overlapping returns the diagnostics whose range touches rng; a
+// diagnostic ending exactly at a collapsed cursor counts.
+func overlapping(diags []semanticapi.Diagnostic, rng semanticapi.Range) []semanticapi.Diagnostic {
+	out := []semanticapi.Diagnostic{}
+	for _, d := range diags {
+		if !posLess(rng.End, d.Range.Start) && !posLess(d.Range.End, rng.Start) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func posLess(a, b semanticapi.Position) bool {
+	return a.Line < b.Line || (a.Line == b.Line && a.Character < b.Character)
 }
 
 // CodeActionPicker is the floating handler CodeActionHandler shows when

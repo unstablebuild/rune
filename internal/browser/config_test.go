@@ -25,6 +25,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/imageuri"
 	thandler "unstable.build/rune/internal/handler"
 )
 
@@ -32,7 +33,7 @@ func TestConfigRestyled(t *testing.T) {
 	red := term.Attributes{Fg: term.ColorRed}
 	blue := term.Attributes{Fg: term.ColorBlue}
 	plus := component.FrameCharSet{TopLeft: '+', HorizontalTop: '-', VerticalLeft: '|'}
-	storage := storagestub.NewInMemoryService()
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
 
 	c := DefaultConfig()
 	c.FocusTabAttr = red
@@ -42,7 +43,7 @@ func TestConfigRestyled(t *testing.T) {
 	c.WindowBar = true
 	c.NoMaxSize = true
 	c.Dim = true
-	c.FrameGraphicsStorage = storage
+	c.FrameGraphicsImages = images
 	c.FloatingBar = thandler.NopFloatingBarHandler{}
 	c.PromptConfig.MinWidth = 42
 	c.PromptConfig.Images = PromptImages{Idle: PromptButtonImage{Middle: "file:///old.png"}}
@@ -129,7 +130,7 @@ func TestConfigRestyled(t *testing.T) {
 }
 
 func TestTabImagesImages(t *testing.T) {
-	g := tcomponent.NewFrameGraphics(storagestub.NewInMemoryService(), term.NopInterrupter())
+	g := tcomponent.NewFrameGraphics(imageuri.NewCache(storagestub.NewInMemoryService()), term.NopInterrupter())
 	t.Cleanup(func() { assert.NoError(t, g.Close()) })
 	button := func(name string) PromptButtonImage {
 		return PromptButtonImage{

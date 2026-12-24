@@ -239,8 +239,7 @@ func validateAliases(c *ideConfig, cfg map[string]any) (err error) {
 }
 
 // validateQuickMenu drops malformed `gui.quick_menu` entries from the
-// raw config so nothing downstream — including the native bar's cgo
-// bridge — can observe them, and reports what was rejected.
+// raw config and reports what was rejected.
 func validateQuickMenu(cfg map[string]any) error {
 	guiCfg, ok := cfg[keyGUI].(map[string]any)
 	if !ok {
@@ -275,16 +274,11 @@ func quickMenuEntries(buttons []QuickMenuButton) []any {
 		entry := map[string]any{
 			"title":   button.Title,
 			"command": strings.Join(button.Command, " "),
-		}
-		if button.Symbol != "" {
-			entry["symbol"] = button.Symbol
-		}
-		if button.HasSprite() {
-			entry["sprite"] = map[string]any{
+			"sprite": map[string]any{
 				"idle":    button.Sprite.Idle,
 				"hover":   button.Sprite.Hover,
 				"pressed": button.Sprite.Pressed,
-			}
+			},
 		}
 		entries = append(entries, entry)
 	}

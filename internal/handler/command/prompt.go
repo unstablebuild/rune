@@ -41,6 +41,7 @@ import (
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/search"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 // NewPrompt allocates storage for a new Prompt and initializes it.
@@ -110,6 +111,7 @@ type Prompt struct {
 	completionCtx         context.Context // children of ctx
 	completionCancel      func()
 	completingWithHistory atomic.Bool
+	onlyCompletions       bool
 }
 
 var _ component.Floating = (*Prompt)(nil)
@@ -351,12 +353,18 @@ func (h *Prompt) drawArgHint(w term.Writer, wrapWidth int) {
 	if !ok {
 		return
 	}
+	attr := h.config.ArgHintAttr
+	// SetCell replaces the whole cell, so without this the hint punches
+	// a hole in a themed prompt background.
+	if attr.Bg == term.ColorDefault {
+		attr.Bg = h.config.ElementAttr.Bg
+	}
 	x := pos.X
 	for _, ch := range hint {
 		if x >= wrapWidth {
 			return
 		}
-		w.SetCell(term.Coordinates{X: x, Y: pos.Y}, term.NewCell(ch, 1, h.config.ArgHintAttr))
+		w.SetCell(term.Coordinates{X: x, Y: pos.Y}, term.NewCell(ch, 1, attr))
 		x++
 	}
 }
@@ -479,8 +487,11 @@ func (h *Prompt) dispatchCommand() (
 			if man.RawArgs {
 				historyArgs[i+1] = a
 			} else {
-				historyArgs[i+1] = ShellQuote(
-					TrimPartialCandidateSuffix(UnquoteToken(a)))
+				arg := UnquoteToken(a)
+				if !h.onlyCompletions || i+2 != len(historyArgs) {
+					arg = TrimPartialCandidateSuffix(arg)
+				}
+				historyArgs[i+1] = ShellQuote(arg)
 			}
 		}
 		commandAndArgsString = strings.Join(historyArgs, " ")
@@ -993,14 +1004,12 @@ func (h *Prompt) completeTopList() (completed, partial bool) {
 		return false, false
 	}
 	candidate := string(match.Data())
-	if h.mode != modeCommandPromptCommand && IsPartialCandidate(candidate) {
+	if h.mode != modeCommandPromptCommand && !h.onlyCompletions && IsPartialCandidate(candidate) {
 		h.list.Buffer().Replace(candidate)
 		h.buf.Replace(strings.Join(h.commandAndArgs, " ") + " " + candidate)
 		return true, true
 	}
-	// could have completed multiple arguments
-	parts := SplitCommandLine(candidate)
-	h.commandAndArgs = append(h.commandAndArgs, parts...)
+	h.commandAndArgs = append(h.commandAndArgs, SplitCommandLine(candidate)...)
 	newCmdAndArgs := strings.Join(h.commandAndArgs, " ")
 	h.buf.Replace(newCmdAndArgs + " ")
 
@@ -1139,20 +1148,28 @@ func (h *Prompt) setCompletionList(
 		}
 	}
 
-	if sync {
+	mode := h.mode
+	commandsBackup := h.commandsBackup
+	_, only := it.(onlyCompletions)
+	h.onlyCompletions = only
+	withManualFallback := func(it iterator.Iterator[string]) iterator.Iterator[string] {
+		if only {
+			return it
+		}
 		it, isEmpty := iterator.IsEmpty(ctx, it)
 		if isEmpty {
-			it = h.manualCompleter(ctx, cmdAndArgs[0], cmdAndArgs[1:]...)
+			return manualCompleter(ctx, commandsBackup, mode, cmdAndArgs[0], cmdAndArgs[1:]...)
 		}
+		return it
+	}
+	if sync {
 		h.list.Wait()
 		h.list.DataReset()
-		h.pushCompletionListSync(ctx, cancel, cmdAndArgs, it)
+		h.pushCompletionListSync(ctx, cancel, cmdAndArgs, withManualFallback(it))
 	} else {
 		h.list.Cancel()
 		h.list.DataReset()
 		ch := h.list.Push(ctx)
-		mode := h.mode
-		commandsBackup := h.commandsBackup
 		history := append([]string(nil), h.history.Slice()...)
 		// IsEmpty could be performing I/O under the hood
 		// via Next, so do not block
@@ -1162,7 +1179,7 @@ func (h *Prompt) setCompletionList(
 			if h.config.ShowProgressHint {
 				// draw progress animation while iterator is still returning results
 				frames, seq := component.ProgressAnimationFrames()
-				anim := component.NewAnimation(h.interrupter, frames, seq, 10)
+				anim := component.NewAnimation(animframe.Interrupter(h.interrupter), frames, seq, 10)
 				virtual = &component.Virtual[tui.Component]{C: anim}
 				animationCloser = anim
 				h.animation.Store(virtual)
@@ -1178,14 +1195,8 @@ func (h *Prompt) setCompletionList(
 				_ = h.interrupter.Interrupt(ctx)
 			}()
 
-			it, isEmpty := iterator.IsEmpty(ctx, it)
-			if isEmpty {
-				it = manualCompleter(ctx,
-					commandsBackup, mode,
-					cmdAndArgs[0], cmdAndArgs[1:]...)
-			}
 			pushCompletionList(ctx, h.log, &h.completingWithHistory,
-				history, mode, ch, cancel, cmdAndArgs, it)
+				history, mode, ch, cancel, cmdAndArgs, withManualFallback(it))
 		})
 	}
 }
@@ -1212,7 +1223,8 @@ func (h *Prompt) pushCompletionListSync(
 		return len(els) != 0
 	}
 
-	if push(it) {
+	_, only := it.(onlyCompletions)
+	if push(it) || only {
 		return
 	}
 	// push args history if default completion iterator is empty
@@ -1262,7 +1274,7 @@ func pushCompletionList(
 	}
 
 	push(it)
-	if i != 0 {
+	if _, only := it.(onlyCompletions); i != 0 || only || ctx.Err() != nil {
 		return
 	}
 
@@ -1802,12 +1814,6 @@ func (h *Prompt) manualForCommandInFocus() (man Manual, ok bool) {
 
 func (h *Prompt) getManualForCommand(cmd string) (Manual, bool) {
 	return getManualForCommand(cmd, h.commandsBackup)
-}
-
-func (h *Prompt) manualCompleter(
-	ctx context.Context, cmd string, args ...string,
-) iterator.Iterator[string] {
-	return manualCompleter(ctx, h.commandsBackup, h.mode, cmd, args...)
 }
 
 func (h *Prompt) getSeparatorHeight() int {

@@ -21,6 +21,7 @@ package idelsp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -584,6 +585,24 @@ func TestE2EZig(t *testing.T) {
 						{Text: string(orig)},
 					},
 				}))
+			},
+		},
+		{
+			// No file the build reaches imports integration.zig, which
+			// zls still analyzes, so the tools answer from that seed.
+			name: "SymbolToolsAnswerFromUnbuiltSeed",
+			fn: func(t *testing.T, mgr *Manager) {
+				src := filepath.Dir(strings.TrimPrefix(mainURI, "file://"))
+				add := locateIn(t, filepath.Join(src, "main.zig"), "pub fn add(", "add")
+				assertSymbolToolsAnswer(t, ctx, mgr, filepath.Dir(src), []string{"zig"},
+					"main.add", filepath.Join("src", "integration.zig"), []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("src/main.zig:%d", add.Line+1)}},
+						{tool: "find_implementations", want: []string{fmt.Sprintf("src/main.zig:%d", add.Line+1)}},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("src/main.zig:%d:pub fn add(a: i32, b: i32) i32 {", add.Line+1),
+						}},
+						{tool: "describe_symbol", want: []string{"fn add(a: i32, b: i32) i32"}},
+					})
 			},
 		},
 	}

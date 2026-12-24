@@ -452,3 +452,78 @@ func TestPaintPicturesOnRaggedScreens(t *testing.T) {
 	assert.Equal(t, term.NewRGBColor(255, 0, 0), cells[2][2].Bg)
 	assert.NotPanics(t, func() { paintPictures(nil, []term.Image{img}) })
 }
+
+// handedPicture hands over its pixels at once, as the renderings of the
+// GUI's shader device do, and counts the pixels read one at a time.
+type handedPicture struct {
+	pixels *image.RGBA
+	reads  *int
+}
+
+func (p handedPicture) ColorModel() color.Model { return color.RGBAModel }
+func (p handedPicture) Bounds() image.Rectangle { return p.pixels.Rect }
+func (p handedPicture) RGBAPixels() *image.RGBA { return p.pixels }
+
+func (p handedPicture) At(x, y int) color.Color {
+	*p.reads++
+	return p.pixels.At(x, y)
+}
+
+func TestPicturesThatHandOverTheirPixelsAreReadAtOnce(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 4, 2))
+	for i := range src.Pix {
+		src.Pix[i] = uint8(40 + i*5)
+	}
+	cells := func() [][]term.Cell {
+		out := make([][]term.Cell, 3)
+		for y := range out {
+			out[y] = make([]term.Cell, 4)
+			for x := range out[y] {
+				out[y][x] = term.NewCell('x', 1, term.Attributes{Fg: term.ColorWhite})
+			}
+		}
+		return out
+	}
+	picture := func(src image.Image) term.Image {
+		return term.Image{
+			Src: src, ID: 7, Pos: term.Coordinates{X: 1, Y: 1}, Width: 2, Height: 1,
+			Crop: image.Rect(1, 0, 4, 2),
+		}
+	}
+	tests := []struct {
+		name string
+		// shade returns what the screen shows of img once shaded.
+		shade func(img term.Image) any
+	}{
+		{
+			name: "copies of a snapshot",
+			shade: func(img term.Image) any {
+				return copyImages([]term.Image{img})[0].Src.(*image.RGBA).Pix
+			},
+		},
+		{
+			name: "gray fade",
+			shade: func(img term.Image) any {
+				fade := GrayFade(GrayFadeParams{FadeFrames: 3}, term.Attributes{})
+				shaded := fade.ShadeImages(1, 10, cells(), []term.Image{img})
+				return shaded[len(shaded)-1].Src.(*image.RGBA).Pix
+			},
+		},
+		{
+			name: "pictures painted onto the cells",
+			shade: func(img term.Image) any {
+				painted := cells()
+				paintPictures(painted, []term.Image{img})
+				return painted
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reads := 0
+			got := tt.shade(picture(handedPicture{pixels: src, reads: &reads}))
+			assert.Equal(t, tt.shade(picture(src)), got)
+			assert.Zero(t, reads, "the pixels are read at once, not one at a time")
+		})
+	}
+}

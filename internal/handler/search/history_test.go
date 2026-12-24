@@ -18,13 +18,19 @@ package search
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/blue/iterator"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/localstorage/writeasync"
 )
 
 func TestHistory(t *testing.T) {
@@ -165,4 +171,145 @@ func TestHistoryAddNormalizesPersistedDuplicates(t *testing.T) {
 	got, err := iterator.ToSlice(context.Background(), it)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"delta", "beta", "alpha", "gamma"}, got)
+}
+
+// heldStore holds the updates made to it until release is closed, and
+// closes entered when the first one arrives.
+type heldStore struct {
+	storageapi.Service
+	entered chan struct{}
+	enter   sync.Once
+	release chan struct{}
+}
+
+func (s *heldStore) Update(
+	ctx context.Context, id string, updates []storageapi.Update,
+	preconditions ...storageapi.Precondition,
+) error {
+	s.enter.Do(func() { close(s.entered) })
+	<-s.release
+	return s.Service.Update(ctx, id, updates, preconditions...)
+}
+
+// storedHistory returns the entries store holds as id, newest first.
+func storedHistory(t *testing.T, store storageapi.Service) []string {
+	t.Helper()
+	it, ok := NewHistory(store, "id", 4).HistoryIterator(context.Background(), nil)
+	if !ok {
+		return nil
+	}
+	got, err := iterator.ToSlice(context.Background(), it)
+	require.NoError(t, err)
+	return got
+}
+
+func TestHistoryChangesAStoreWritingBehindIt(t *testing.T) {
+	add := func(h *History, queries ...string) error {
+		var err error
+		for _, q := range queries {
+			err = errors.Join(err, h.Add(q))
+		}
+		return err
+	}
+	tests := []struct {
+		name string
+		// stored is the history before change, oldest first, and
+		// meanwhile what another process adds to it once it is loaded.
+		stored, meanwhile []string
+		change            func(h *History) error
+		// want is the history after change, newest first, and wantStored
+		// what the store holds then.
+		want, wantStored []string
+	}{
+		{
+			name:   "an addition",
+			stored: []string{"a"},
+			change: func(h *History) error { return h.Add("b") },
+			want:   []string{"b", "a"},
+		},
+		{
+			name:   "additions, in the order made",
+			change: func(h *History) error { return add(h, "a", "b", "a", "c") },
+			want:   []string{"c", "a", "b"},
+		},
+		{
+			name:   "an addition to a full history",
+			stored: []string{"a", "b", "c", "d"},
+			change: func(h *History) error { return h.Add("e") },
+			want:   []string{"e", "d", "c", "b"},
+		},
+		{
+			name:   "a removal",
+			stored: []string{"a", "b"},
+			change: func(h *History) error { return h.Remove("a") },
+			want:   []string{"b"},
+		},
+		{
+			name:   "an addition, then its removal",
+			stored: []string{"a"},
+			change: func(h *History) error {
+				return errors.Join(h.Add("b"), h.Remove("b"))
+			},
+			want: []string{"a"},
+		},
+		{
+			name:       "an addition to what another process added",
+			stored:     []string{"a"},
+			meanwhile:  []string{"x"},
+			change:     func(h *History) error { return h.Add("b") },
+			want:       []string{"b", "a"},
+			wantStored: []string{"b", "x", "a"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backing := storagestub.NewInMemoryService()
+			seed := NewHistory(backing, "id", 4)
+			require.NoError(t, seed.Load())
+			require.NoError(t, add(seed, tt.stored...))
+
+			held := &heldStore{
+				Service: backing,
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			store := writeasync.New(held)
+			h := NewHistory(store, "id", 4)
+			require.NoError(t, h.Load())
+			require.NoError(t, add(seed, tt.meanwhile...))
+			before := storedHistory(t, backing)
+
+			changed := make(chan error, 1)
+			go debug.CapturePanicReport(func() { changed <- tt.change(h) })
+			select {
+			case err := <-changed:
+				require.NoError(t, err)
+			case <-time.After(3 * time.Second):
+				close(held.release)
+				t.Fatal("the change waited for the store")
+			}
+			assert.Equal(t, tt.want, h.Slice())
+			<-held.entered
+			assert.Equal(t, before, storedHistory(t, backing))
+
+			other := NewHistory(store, "id", 4)
+			loaded := make(chan error, 1)
+			go debug.CapturePanicReport(func() { loaded <- other.Load() })
+			var err error
+			select {
+			case err = <-loaded:
+				t.Error("the history was read before the change was stored")
+				close(held.release)
+			case <-time.After(20 * time.Millisecond):
+				close(held.release)
+				err = <-loaded
+			}
+			require.NoError(t, err)
+			wantStored := tt.wantStored
+			if wantStored == nil {
+				wantStored = tt.want
+			}
+			assert.Equal(t, wantStored, other.Slice())
+		})
+	}
 }

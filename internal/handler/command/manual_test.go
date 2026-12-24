@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
@@ -73,6 +75,63 @@ func wrappedManualHeight(t *testing.T, man Manual, width int) int {
 		t.Fatalf("build manual markdown: %v", err)
 	}
 	return md.Height(width)
+}
+
+func TestManualTakesThePromptBackground(t *testing.T) {
+	elementBg := term.NewRGBColor(0x1c, 0x1c, 0x1f)
+	tsuite := []struct {
+		desc        string
+		elementAttr term.Attributes
+		want        term.Color
+	}{
+		{desc: "default background", want: term.ColorDefault},
+		{
+			desc:        "themed background",
+			elementAttr: term.Attributes{Fg: term.ColorWhite, Bg: elementBg},
+			want:        elementBg,
+		},
+	}
+	for _, tcase := range tsuite {
+		t.Run(tcase.desc, func(t *testing.T) {
+			cfg := testDefaultConfig()
+			cfg.NoMarkdown = false
+			p := &Prompt{config: cfg}
+			man := Manual{
+				Name:     "chatattach",
+				Synopsis: "<dialogue_id>",
+				Summary:  "Open another tab on a running agent chat.",
+			}
+			comp := p.makeManualComponent(man, component.FrameCharSet{}, tcase.elementAttr)
+
+			const width = 60
+			height := comp.Height(width)
+			comp.Resize(width, height)
+			w := term.NewStringWriter(width, height)
+			comp.Draw(w)
+			require.NoError(t, w.Flush())
+
+			cells := w.Cells()
+			rows := map[string]bool{}
+			for y := range height {
+				row := cells[y*width : (y+1)*width]
+				var line strings.Builder
+				for _, c := range row {
+					line.WriteRune(max(c.Ch, ' '))
+				}
+				text := strings.TrimSpace(line.String())
+				if text == "" || strings.HasPrefix(text, man.Name) {
+					// The synopsis is inline code, on a background of its own.
+					continue
+				}
+				rows[text] = true
+				first := strings.IndexFunc(line.String(), func(r rune) bool { return r != ' ' })
+				for x := first; x < first+len(text); x++ {
+					assert.Equal(t, tcase.want, row[x].Bg, "background of %q at column %d", text, x)
+				}
+			}
+			assert.Equal(t, map[string]bool{"Usage": true, "Description": true, man.Summary: true}, rows)
+		})
+	}
 }
 
 func TestManualDoesNotOverlapCommandList(t *testing.T) {

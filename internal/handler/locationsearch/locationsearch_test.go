@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -46,12 +47,14 @@ import (
 	rhandlertest "unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/ide/vctrl/testgit"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/workspace"
 )
 
 func TestParseLocationLine(t *testing.T) {
 	fs := testFS(fileContent{
 		"/main.go":      "x",
+		"/data.csv":     "x",
 		"/C:\\foo\\bar": "x",
 	})
 	tests := []struct {
@@ -80,6 +83,23 @@ func TestParseLocationLine(t *testing.T) {
 			name:     "grep -n line only with content",
 			in:       "main.go:42:matched line content",
 			wantPath: "/main.go", wantY: 41, wantOK: true,
+		},
+		{
+			// The matched text starts with a digit, so the column is
+			// not a column: grep -n prints the line and then the match.
+			name:     "grep -n line only with a numeric match",
+			in:       "data.csv:3:100,200",
+			wantPath: "/data.csv", wantY: 2, wantOK: true,
+		},
+		{
+			name:     "grep -n line only before a space",
+			in:       "main.go:42:5 apples",
+			wantPath: "/main.go", wantY: 41, wantOK: true,
+		},
+		{
+			name:     "grep -n line only before a hex literal",
+			in:       "main.go:7:0x10 := 1",
+			wantPath: "/main.go", wantY: 6, wantOK: true,
 		},
 		{name: "empty", in: "", wantOK: false},
 	}
@@ -589,13 +609,17 @@ func TestHandlerScanSpinnerAnimates(t *testing.T) {
 		context.Background(), config.NopConfig(), uri)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = scheme.Close() })
+	var sawFrame atomic.Bool
 	clients := finder.Clients{
 		ResourceOpener: stubResourceOpener{},
 		WindowManager:  stubWindowManager{},
-		Interrupter:    term.NopInterrupter(),
-		Notifications:  stubNotifications{},
-		FileSystem:     scheme,
-		Executor:       schemeExecutor{scheme: scheme},
+		Interrupter: term.FuncInterrupter(func(ctx context.Context) error {
+			sawFrame.CompareAndSwap(false, animframe.FromContext(ctx))
+			return nil
+		}),
+		Notifications: stubNotifications{},
+		FileSystem:    scheme,
+		Executor:      schemeExecutor{scheme: scheme},
 	}
 	cfg := DefaultConfig()
 	cfg.PreviewContextLines = 1
@@ -645,6 +669,8 @@ func TestHandlerScanSpinnerAnimates(t *testing.T) {
 
 	// Wait for the command to finish and the scan to drain.
 	waitForScan(t, h)
+	assert.True(t, sawFrame.Load(),
+		"the spinner asks for draws that show nothing new but its next frame")
 	deadline := time.Now().Add(time.Second)
 	for h.scanRunning.Load() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)

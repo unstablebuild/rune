@@ -24,6 +24,8 @@ import (
 const LLMProvider = "codex"
 
 const (
+	// GPT6Dot3Astra is the GPT-6.3 Astra Codex model.
+	GPT6Dot3Astra = "gpt-6.3-astra"
 	// GPT6Dot2Astra is the GPT-6.2 Astra Codex model.
 	GPT6Dot2Astra = "gpt-6.2-astra"
 	// GPT6Dot2Sol is the GPT-6.2 Sol Codex model.
@@ -59,6 +61,7 @@ func AvailableModels() map[string]int {
 	// codex-rs/models-manager/models.json, which can exceed the smaller
 	// default plan budget it also lists.
 	return map[string]int{
+		GPT6Dot3Astra:   872000,
 		GPT6Dot2Astra:   872000,
 		GPT6Dot2Sol:     872000,
 		GPT6Astra:       872000,
@@ -94,7 +97,7 @@ func ModelEntries() []llmapi.ModelEntry {
 // FlagshipModel returns the provider's top model identifier. It is
 // deterministic, unlike iterating ModelEntries() whose order is
 // map-random.
-func FlagshipModel() string { return GPT6Dot2Astra }
+func FlagshipModel() string { return GPT6Dot3Astra }
 
 // UpstreamModelName returns the Codex backend model slug for a given
 // catalog name. The rune-side codex catalog stores the upstream slug
@@ -119,7 +122,7 @@ func SupportsSpeed(model string, speed llmapi.Speed) bool {
 		return ok
 	case llmapi.SpeedUltrafast:
 		switch model {
-		case GPT6Dot2Astra, GPT6Dot2Sol, GPT6Astra, GPT6Dot1Sol:
+		case GPT6Dot3Astra, GPT6Dot2Astra, GPT6Dot2Sol, GPT6Astra, GPT6Dot1Sol:
 			return true
 		}
 	}

@@ -57,6 +57,7 @@ func TestNewModelsCatalog(t *testing.T) {
 		{ClaudeOpus46, 1_000_000, 128000},
 		// Bedrock caps Sonnet 4.6 lower than the Claude API does.
 		{ClaudeSonnet46, 1_000_000, 64000},
+		{GPT63Astra, 1_050_000, 128000},
 		{GPT62Astra, 1_050_000, 128000},
 		{GPT62Sol, 1_050_000, 128000},
 		{GPT6Astra, 1_050_000, 128000},

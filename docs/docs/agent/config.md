@@ -35,12 +35,16 @@ extensions:
 | `mcpServers` | map | none | [MCP servers](./mcp.md) to connect in every workspace, in the same format as `.mcp.json`. A workspace server with the same name takes precedence. |
 | `max_line_bytes` | integer | `500` | Truncation limit, in bytes, for a single line of `read_file` output. |
 | `max_tool_output_bytes` | integer | `40000` | Truncation limit, in bytes, for a single tool's output before it is trimmed in the transcript. |
-| `auto_compact_ratio` | float | `0.85` | Fraction of the model's context window that must be filled before the agent automatically compacts the conversation. |
+| `auto_compact_ratio` | float | `0.85` | Fraction of the context window that triggers proactive compaction. If the provider rejects a request as too large before that threshold, the agent also compacts any prior conversation and retries the turn. |
 | `review_context_lines` | integer | `3` | How many surrounding lines of code to show around each hunk when you [review a chat's changes](./intro.md#reviewing-changes). Set it to `0` to show only the lines the agent actually changed. |
 | `pinned_user_msg_max_lines` | integer | `2` | How many lines of your last message stay pinned over the top of the chat once it scrolls out of sight. Longer messages are cut short with an ellipsis, and clicking the pin scrolls back to the message. Set it to `0` to disable the pin. |
 | `editor_modal_start_insert` | boolean | `true` | When the modal (vi-style) composer opens, start in insert mode so the first keystroke types instead of requiring `i`. Set to `false` to open in normal mode. Only affects the modal composer. |
 | `audit_enabled` | boolean | `false` | Record a per-request LLM token audit log you can review with `chatlog` or `agent chats export --audit`. |
-| `force_builtin_tools` | boolean | prompt | When set, decides up front whether bare `grep`-style shell commands are rejected in favor of the agent's built-in search tools. Left unset, the agent asks you the first time and remembers your choice. |
+| `force_builtin_tools` | boolean | `true` | Reject bare `grep`-style shell commands so the agent uses its built-in search tools instead. Set to `false` to let the agent run them. |
+| `policies` | list | `.rune/policies`, `~/.rune/policies` | Ordered list of directories holding [turn policies](#turn-policies), one `<name>.star` file each. The first directory holding a name wins. |
+| `policy.author` | string | `tool` | Who writes a chat's [turn policy](#turn-policies): `tool` (the agent, with its `policy` tool), `side` (the `policy` model, outside the conversation) or `off` (only you). |
+| `policy.file` | string | unset | The turn policy every chat starts with: a name from `policies`, or a path. Left unset, chats start with the default policy. |
+| `policy.rules` | map | none | Properties every turn policy must have before it loads. See [Rules](#rules). |
 | `web_search.provider` | string | unset | Gives the agent a `web_search` tool that sends its search queries to a search API instead of opening a search engine in headless Chrome. The only provider is `keenable` ([Keenable](https://docs.keenable.ai)), which needs no account; set `KEENABLE_API_KEY` in Rune's environment for higher rate limits. Left unset, the agent has no `web_search` tool. `web_browser` is not affected. |
 
 ## Too many permission prompts?
@@ -75,9 +79,96 @@ they run a command. See [Verified publishers](../develop/extensions.md#verified-
 for the full trust model.
 
 Models are configured host-side rather than in this block. Point the
-`default`, `query`, `compact`, and `dream` aliases at real models with the
+`default`, `query`, `compact`, `dream`, and `policy` aliases at real models with the
 `models alias` command (see [Model aliases](./intro.md#model-aliases)), and
 set the output token budget with `agent max_tokens`.
+
+## Turn policies
+
+A turn policy decides how a chat manages its own turns: when it compacts,
+which tool calls survive a compaction verbatim, how large tool outputs are
+shortened before the agent reads them, which reasoning effort each request
+uses, and whether the agent may stop. Rune Agent does the work; the policy
+only decides. Without one, chats compact once at `auto_compact_ratio` and
+shorten tool outputs over about 1000 tokens.
+
+Policies are small [Starlark](https://github.com/bazelbuild/starlark)
+functions, without loops, that read the state of the turn. The agent can
+write and revise its own with its `policy` tool, which also gives it the
+reference for every hook. You can also keep policies in a policies directory
+and load one:
+
+```python
+def should_compact(s):
+    # Compact early once a subtask is done.
+    return s.ctx_tokens * 100 >= s.window * 70 and s.marks_since_compact > 0
+
+def output_action(o, s):
+    return TRIM if o.tokens > 6000 else KEEP
+```
+
+A shortened tool output ends with a note that names its call, and the agent
+reads the rest with its `read_output` tool. It can also `pin` a tool call that a
+compaction must keep, and `mark_subtask` to tell finished work apart.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `chatpolicy` or `chatpolicy show` | Show the focused chat's policy, its version and who wrote it. |
+| `chatpolicy load <name>` | Load a policy from `policies`, or a path, into the focused chat. Hooks it does not define keep their current definition. |
+| `chatpolicy off` | Return the focused chat to the default policy. |
+| `chatpolicy reflect [<name>]` | Have the `policy` model study your latest chats in this workspace and write `.rune/policies/<name>.star` (`reflected` by default). |
+
+Inside a chat, `/policy` takes the same arguments. A policy applies from the
+chat's next request, and the chat keeps it across restarts.
+
+### Guarantees
+
+Every policy is checked before it loads, and Rune Agent enforces the same
+guarantees while it runs, whatever the policy returns:
+
+- A turn whose context reaches 95% of the window compacts, unless it
+  already did.
+- Pinned tool calls and the two most recent ones survive compaction. Your
+  task, an approved plan and loaded skills always do.
+- The agent is sent back to work at most twice per turn after it tries to
+  stop.
+- A policy can lower the reasoning effort but never raise it above the
+  chat's.
+- A shortened output keeps at least 500 tokens, and the full output stays
+  readable.
+- Below 75% of the window, a chat compacts again only after its context
+  grew by a third.
+
+A policy that breaks one is rejected with an example input it fails on, so
+the agent can fix it. If a policy fails while running, the default policy
+decides in its place and the chat shows a warning.
+
+### Rules
+
+`policy.rules` adds properties of your own. Each rule is a Starlark
+expression over `s` (the turn), `b` (a tool call in a compaction) and `o` (a
+tool output) that may call the policy's hooks and use `implies`, `and_`,
+`or_` and `not_`:
+
+```yaml
+policy:
+  rules:
+    keep-failures:
+      expr: implies(b.is_error and b.age < 10, compact_action(b, s) != DROP)
+      doc: recent failed tool calls are never dropped
+```
+
+A rule that the default policy itself breaks is ignored with a warning.
+
+### Workspace policies
+
+A policy file inside the workspace, such as `.rune/policies/long-task.star`
+named by `policy.file`, can steer the agent like project instructions can.
+Rune asks before chats start with it, and asks again whenever the file
+changes. Policies that `chatpolicy reflect` writes are trusted, since you
+asked for them.
 
 ## Hooks
 
@@ -328,7 +419,7 @@ an optional `fg` (foreground color), `bg` (background color), and `flags`
 | `input_box_attr` | The composer's text content. |
 | `input_box_placeholder_attr` | The composer's placeholder text. |
 | `input_box_frame_attr` | The composer's border. |
-| `input_box_frame_charset` | The character set used to draw the composer's border. Slots it leaves out keep the default border's. Its `graphics` table names images the GUI draws over the border, as window frame charsets do, and `themereload` or `runectl screenshot` applies it to open chats. |
+| `input_box_frame_charset` | The character set used to draw the composer's border. Slots it leaves out keep the default border's. Its `graphics` table names images the GUI draws over the border, as window frame charsets do, and saving the config applies it to open chats. |
 | `input_background_color` | The composer's background color. |
 | `focus` | The chat's style while its window is in focus and more than one window is open. It takes `status_bar`, `input_box_frame_charset`, `input_box_frame_attr`, `input_box_attr`, `input_background_color` and `background_attr`, laid over the keys above. See [Focus styles](../appearance/styling.md#focus-styles). |
 | `completion_matched_text_attr` | The matched substring in `#` context completion results. |
@@ -481,7 +572,7 @@ pictures, the `alt` text is drawn instead.
 
 | Directive | Default | What it does |
 | --- | --- | --- |
-| `src` | required | The `file://`, `http://` or `https://` URI of the picture. |
+| `src` | required | The `file://`, `http://` or `https://` URI of the picture, or the `file://` URI of a [shader](../appearance/styling.md#shader-images), whose path ends in `.kage`. |
 | `width` | `2` | Cells wide, or a percentage of the bar such as `"100%"`. |
 | `height` | `1` | Rows tall. |
 | `reserve` | the width | Cells the element takes up in the row: the width in cells, or `0` for a percentage. |

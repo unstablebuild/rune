@@ -50,6 +50,17 @@ type Crier struct {
 	onLinkClick      func(*url.URL) bool
 	cfg              Config
 	store            *store
+	// preloaded is what Preload read, until Show takes it.
+	preloaded *notice
+}
+
+// notice is the outcome of reading the configured notice.
+type notice struct {
+	content     string
+	fingerprint string
+	// due is whether the notice is to be shown.
+	due bool
+	err error
 }
 
 // New returns a Crier that loads the notice via fs and displays it
@@ -75,37 +86,58 @@ func New(
 	}
 }
 
+// Preload reads the configured notice, and whether it is due, for the
+// next Show to use: that Show then reads neither the workspace nor the
+// storage, and reports the error the read failed with. Unlike Show,
+// Preload may run off the event loop, where waiting for either of them
+// holds up nothing. It must not run concurrently with Show.
+func (c *Crier) Preload(ctx context.Context) {
+	n := c.read(ctx)
+	c.preloaded = &n
+}
+
 // Show resolves the configured notice and opens a floating window.
 // It is a no-op when no notice is configured, and under ShowOnce
 // it is also a no-op when the same fingerprint was already shown.
 func (c *Crier) Show(ctx context.Context) error {
-	content, err := c.resolveContent()
-	if err != nil {
-		return err
+	var n notice
+	if c.preloaded != nil {
+		n, c.preloaded = *c.preloaded, nil
+	} else {
+		n = c.read(ctx)
 	}
-	if content == "" {
+	if n.err != nil {
+		return n.err
+	}
+	if !n.due {
 		return nil
 	}
-	fp := fingerprint(content)
-	uri := c.cfg.WorkspaceURI.String()
-	if c.cfg.effectiveShow() == ShowOnce {
-		shown, err := c.store.Shown(ctx, uri, fp)
-		if err != nil {
-			return err
-		}
-		if shown {
-			return nil
-		}
-	}
-	if err := c.openFloating(content); err != nil {
+	if err := c.openFloating(n.content); err != nil {
 		return err
 	}
 	if c.cfg.effectiveShow() == ShowOnce {
-		if err := c.store.MarkShown(ctx, uri, fp); err != nil {
+		uri := c.cfg.WorkspaceURI.String()
+		if err := c.store.MarkShown(ctx, uri, n.fingerprint); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (c *Crier) read(ctx context.Context) notice {
+	content, err := c.resolveContent()
+	if err != nil || content == "" {
+		return notice{err: err}
+	}
+	n := notice{content: content, fingerprint: fingerprint(content), due: true}
+	if c.cfg.effectiveShow() == ShowOnce {
+		shown, err := c.store.Shown(ctx, c.cfg.WorkspaceURI.String(), n.fingerprint)
+		if err != nil {
+			return notice{err: err}
+		}
+		n.due = !shown
+	}
+	return n
 }
 
 func (c *Crier) resolveContent() (string, error) {

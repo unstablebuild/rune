@@ -38,6 +38,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/markdown"
 )
 
@@ -1040,10 +1042,10 @@ func TestComponentToolCallBreaksTextStream(t *testing.T) {
 
 func TestComponentToolCallInsertedBeforeActivePrompt(t *testing.T) {
 	comp := NewComponent(ComponentConfig{})
-	comp.Resize(40, 12)
+	comp.Resize(40, 15)
 
 	resultCh := make(chan []string, 1)
-	w := term.NewStringWriter(41, 13)
+	w := term.NewStringWriter(41, 16)
 	tests := []comptest.TestCase{
 		{
 			Action: func() {
@@ -1066,6 +1068,9 @@ func TestComponentToolCallInsertedBeforeActivePrompt(t *testing.T) {
 				"                                         \n" +
 				"> Postgres                               \n" +
 				"  SQLite                                 \n" +
+				"                                         \n" +
+				" <up/down> <c-j/k> move · <enter> submit \n" +
+				"                            <esc> cancel \n" +
 				"                                         \n" +
 				"   ┌───────────────────────────────┐     \n" +
 				"   │                               │     \n" +
@@ -5256,20 +5261,20 @@ func TestComponentInputBoxFrameGraphics(t *testing.T) {
 	gray.Set(0, 0, color.Gray{Y: 128})
 
 	tests := []struct {
-		name      string
-		noStorage bool
-		expected  string
+		name     string
+		noImages bool
+		expected string
 	}{
 		{
-			name: "a reloaded image draws over the frame",
+			name: "an image installed in the cache draws over the frame",
 			expected: "                        \n" +
 				"  a──────────────────┐  \n" +
 				"  │                  │  \n" +
 				"  └──────────────────┘  ",
 		},
 		{
-			name:      "without storage the frame shows its runes alone",
-			noStorage: true,
+			name:     "without a cache the frame shows its runes alone",
+			noImages: true,
 			expected: "                        \n" +
 				"  ╓──────────────────┐  \n" +
 				"  │                  │  \n" +
@@ -5278,11 +5283,10 @@ func TestComponentInputBoxFrameGraphics(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := ComponentConfig{InputBox: InputBoxConfig{
-				GraphicsStorage: storagestub.NewInMemoryService(),
-			}}
-			if tt.noStorage {
-				cfg.InputBox.GraphicsStorage = nil
+			images := imageuri.NewCache(storagestub.NewInMemoryService())
+			cfg := ComponentConfig{InputBox: InputBoxConfig{Images: images}}
+			if tt.noImages {
+				cfg.InputBox.Images = nil
 			}
 			comp := NewComponent(cfg)
 			t.Cleanup(func() { assert.NoError(t, comp.Close()) })
@@ -5290,9 +5294,13 @@ func TestComponentInputBoxFrameGraphics(t *testing.T) {
 			defer close(tx)
 			h.Resize(width, height)
 
-			comp.SetInputBoxFrameCharSet(cs, nil)
+			comp.SetInputBoxFrameCharSet(cs)
 			h.Draw(term.NewStringWriter(width, height))
-			comp.SetInputBoxFrameCharSet(cs, map[string]image.Image{uri: gray})
+			images.Install(imageuri.Refreshed{
+				Specs:  []imageuri.Spec{{URI: uri, TTL: time.Hour}},
+				Images: map[string]imageuri.Asset{uri: {Image: gray}},
+			})
+			comp.SetInputBoxFrameCharSet(cs)
 			w := asciiart.NewStringWriter(width, height, asciiart.DefaultConfig())
 			h.Draw(w)
 			require.NoError(t, w.Flush())
@@ -5344,17 +5352,16 @@ func TestComponentInputBoxFrameInside(t *testing.T) {
 				BackgroundColor:      term.ColorNavy,
 				InputBackgroundColor: tt.inputBg,
 				InputBox: InputBoxConfig{
-					FrameAttr:       tt.frame,
-					GraphicsStorage: storagestub.NewInMemoryService(),
+					FrameAttr: tt.frame,
+					Images:    imageuritest.NewCache(map[string]image.Image{uri: line}),
 				},
 			})
 			t.Cleanup(func() { assert.NoError(t, comp.Close()) })
 			h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp, term.NopInterrupter())
 			defer close(tx)
 			h.Resize(width, height)
-			comp.SetInputBoxFrameCharSet(tt.cs, nil)
+			comp.SetInputBoxFrameCharSet(tt.cs)
 			h.Draw(term.NewStringWriter(width, height))
-			comp.SetInputBoxFrameCharSet(tt.cs, map[string]image.Image{uri: line})
 
 			w := &fillRecorder{StringWriter: term.NewStringWriter(width, height)}
 			h.Draw(w)
@@ -5438,6 +5445,105 @@ func TestComponentSetInputBoxColors(t *testing.T) {
 			require.Equal(t, 'h', typed.Ch)
 			assert.Equal(t, tt.wantInputBg, typed.Bg, "the input")
 			assert.Equal(t, tt.content, comp.cfg.InputBox.ContentAttr, "the feedback inputboxes")
+		})
+	}
+}
+
+func TestComponentSetSendMessageStringConfig(t *testing.T) {
+	const width, height = 20, 14
+	opened := component.StringConfig{
+		Attributes:           term.Attributes{Fg: term.ColorYellow, Bg: term.ColorGray},
+		BackgroundAttributes: term.Attributes{Bg: term.ColorGray},
+	}
+	restyled := component.StringConfig{
+		Attributes:           term.Attributes{Fg: term.ColorLime, Bg: term.ColorNavy},
+		BackgroundAttributes: term.Attributes{Bg: term.ColorNavy},
+	}
+	tests := []struct {
+		name string
+		// before runs before the restyle and after after it.
+		before, after func(c *Component)
+		find          string
+		pinned        bool
+		want          term.Attributes
+	}{
+		{
+			name:   "a sent message shown",
+			before: func(c *Component) { c.AddSendMessage("hello") },
+			find:   "hello",
+			want:   restyled.Attributes,
+		},
+		{
+			name:  "a message sent later",
+			after: func(c *Component) { c.AddSendMessage("hello") },
+			find:  "hello",
+			want:  restyled.Attributes,
+		},
+		{
+			name: "the attachments sent with a message",
+			before: func(c *Component) {
+				c.AddSendMessageAttachments("hello", []Attachment{{Name: "main.go"}})
+			},
+			find: "main.go",
+			want: restyled.Attributes,
+		},
+		{
+			name: "the pinned message",
+			before: func(c *Component) {
+				c.AddSendMessage("pinned")
+				for i := range 20 {
+					c.AddReceiveMessage(fmt.Sprintf("reply %d", i))
+				}
+				for range 16 {
+					c.SeekUp()
+				}
+			},
+			find:   "pinned",
+			pinned: true,
+			want:   restyled.Attributes,
+		},
+		{
+			name:   "a sent message shown as markdown keeps the markdown's style",
+			before: func(c *Component) { c.AddSendMessageMarkdown("hello") },
+			find:   "hello",
+			want:   term.Attributes{},
+		},
+		{
+			name: "a message sent after the transcript was reset",
+			before: func(c *Component) {
+				c.AddSendMessage("gone")
+				c.Reset()
+				c.AddSendMessage("hello")
+			},
+			find: "hello",
+			want: restyled.Attributes,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			comp := NewComponent(ComponentConfig{
+				PinnedMessageMaxRows:    2,
+				SendMessageStringConfig: opened,
+			})
+			t.Cleanup(func() { assert.NoError(t, comp.Close()) })
+			comp.Resize(width, height)
+			if tt.before != nil {
+				tt.before(comp)
+			}
+			comp.Draw(term.NewStringWriter(width, height))
+
+			comp.SetSendMessageStringConfig(restyled)
+			if tt.after != nil {
+				tt.after(comp)
+			}
+			w := term.NewStringWriter(width, height)
+			comp.Draw(w)
+			require.NoError(t, w.Flush())
+			pos := findText(t, w, width, tt.find)
+			offset := comp.MessagesPosition()
+			at := term.Coordinates{X: pos.X - offset.X, Y: pos.Y - offset.Y}
+			require.Equal(t, tt.pinned, comp.PinnedMessageAt(at), "pinned")
+			assert.Equal(t, tt.want, w.Cells()[pos.Y*width+pos.X].Attributes())
 		})
 	}
 }

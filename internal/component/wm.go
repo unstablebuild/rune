@@ -20,11 +20,14 @@ import (
 	"context"
 	"image"
 	"slices"
+	"unicode/utf8"
 
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
+	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/imageuri"
 )
 
 // WindowManagerConfig represents the configuration for a WindowManager
@@ -64,12 +67,12 @@ type WindowManagerConfig struct {
 	// Window.SetBackground gives none of its own.
 	Background WindowBackground
 
-	// FrameGraphicsStorage caches the images of FrameCharSet.Graphics,
+	// FrameGraphicsImages holds the images of FrameCharSet.Graphics,
 	// ScrollBarCharSet.Graphics, WindowBarCharSet.Graphics and the
 	// windows' background graphics. Without it, or without Interrupter,
 	// frames and window bars draw their runes only, and backgrounds their
 	// colour only.
-	FrameGraphicsStorage storageapi.Service
+	FrameGraphicsImages *imageuri.Cache
 	// Interrupter is signalled each time an image of the frames'
 	// graphics loads, so the host repaints with it.
 	Interrupter term.Interrupter
@@ -91,6 +94,13 @@ type WindowBarCharSet struct {
 type WindowBarGraphics struct {
 	Left, Horizontal, Right string
 
+	// CornerWidth is how many cells of the bar each end's image covers,
+	// from the end inward, in place of the Horizontal images there,
+	// which an end that names no image or does not draw leaves to them.
+	// The close icon keeps its cell under the left end, and the title
+	// stays out of both. Outset reaches past those cells. 0 means 1.
+	CornerWidth int
+
 	// Outset stretches the Left and Right images past their cells.
 	Outset WindowBarOutset
 
@@ -101,8 +111,8 @@ type WindowBarGraphics struct {
 	Overlay bool
 }
 
-// Empty reports whether g names no image, whatever its Outset and
-// Overlay.
+// Empty reports whether g names no image, whatever its CornerWidth,
+// Outset and Overlay.
 func (g WindowBarGraphics) Empty() bool {
 	return g.Left == "" && g.Horizontal == "" && g.Right == ""
 }
@@ -165,6 +175,20 @@ type WindowManager struct {
 	// barText are the images under the text of the window bar being
 	// drawn, which drawWindowBar leaves to drawBarText.
 	barText []deferredImage
+	// barTextWriter is kept so that drawing through it allocates nothing.
+	barTextWriter barTextWriter
+	// The writers a draw goes through and the cells of a bar's text are
+	// kept for the same reason: overflow holds back the tiles'
+	// overflowing images, window is the area the minimized windows
+	// leave, frame is a tile's, and bar draws a window bar's images. So
+	// are the tiles being drawn. A draw must not start another of the
+	// same WindowManager.
+	overflow overflowDeferWriter
+	window   component.VirtualWriter
+	frame    component.VirtualWriter
+	bar      cellImageWriter
+	barCells []windowBarCell
+	tiles    []*TileNode
 }
 
 // Draw satisfies tui.Component
@@ -179,19 +203,36 @@ func (wm *WindowManager) Draw(w term.Writer) {
 func (wm *WindowManager) DrawWindows(
 	w term.Writer, style func(win Window, w term.Writer) term.Writer,
 ) {
-	tiles := &overflowDeferWriter{Writer: w}
-	wm.Iterate(func(win Window) {
-		var target term.Writer = tiles
-		if win.IsFloating() {
-			tiles.flush()
-			target = w
+	wm.overflow = overflowDeferWriter{Writer: w, images: wm.overflow.images}
+	// The tiles are listed before any is drawn: one that closes another
+	// as it is drawn moves those left in the tree.
+	wm.tiles = wm.tree.root.appendTiles(wm.tiles[:0])
+	for _, t := range wm.tiles {
+		if !t.Closed() {
+			wm.drawStyled(wm.nodeToWindow(t), &wm.overflow, style)
 		}
-		if style != nil {
-			target = style(win, target)
+	}
+	clear(wm.tiles)
+	wm.overflow.flush()
+	wm.overflow.Writer = nil
+	for i := 0; i < len(wm.float); {
+		fw := wm.float[i]
+		wm.drawStyled(wm.nodeToWindow(fw), w, style)
+		// A window that closes as it is drawn leaves its place to the
+		// next.
+		if i < len(wm.float) && wm.float[i] == fw {
+			i++
 		}
-		wm.DrawWindow(win, target)
-	})
-	tiles.flush()
+	}
+}
+
+func (wm *WindowManager) drawStyled(
+	win Window, w term.Writer, style func(win Window, w term.Writer) term.Writer,
+) {
+	if style != nil {
+		w = style(win, w)
+	}
+	wm.DrawWindow(win, w)
 }
 
 // FloatingWindows return a slice of all the open floating windows.
@@ -340,14 +381,11 @@ type backgroundTarget struct {
 	backdrop bool
 }
 
-type frameBackdropKey struct{}
-
-// FrameBackdropFromContext reports whether the writer of ctx draws the
-// content of a tiled window whose frame, one cell thick, shows the
-// pictures the content draws under the frame's cells.
-func FrameBackdropFromContext(ctx context.Context) bool {
-	ok, _ := ctx.Value(frameBackdropKey{}).(bool)
-	return ok
+// insides reports whether the window paints the inside of the lines its
+// border's images draw with its colour. The default background is what
+// a tile's border shows outside its lines already.
+func (t backgroundTarget) insides() bool {
+	return t.bg.Attr.Bg != term.ColorDefault || t.under
 }
 
 func (wm *WindowManager) backgroundTarget(win Window) (backgroundTarget, bool) {
@@ -401,10 +439,10 @@ func (wm *WindowManager) drawBackground(t backgroundTarget) {
 	wm.bgBare = bare
 	// The bar's text keeps what is under the window, which a writer
 	// shows under the text along with the images drawn over it after.
-	wm.drawBarText(&wm.bgWriter)
-	// The default background is what a tile's border shows outside its
-	// lines already, unless a picture of the content goes under it.
-	insides := bg.Attr.Bg != term.ColorDefault || t.under
+	wm.barTextWriter = barTextWriter{backgroundWriter: &wm.bgWriter, inside: bg.Attr.Bg, bare: bare}
+	wm.drawBarText(&wm.barTextWriter)
+	// Unless a picture of the content goes under it.
+	insides := t.insides()
 	if insides || wm.bgWriter.backdrops {
 		wm.fillBorderInsides(bg.Attr.Bg, insides, area, bare)
 		wm.fillSpills(area, bare)
@@ -427,8 +465,8 @@ func (wm *WindowManager) drawBackground(t backgroundTarget) {
 			}
 			p := image.Pt(x, y)
 			// The window's colour would cover the picture the content
-			// drew under the cell.
-			if slices.ContainsFunc(bare, p.In) && d&cellBackdrop == 0 {
+			// drew under the cell, or what the bar's text keeps under it.
+			if slices.ContainsFunc(bare, p.In) && d&(cellBackdrop|cellMasked) == 0 {
 				attr.Bg = bg.Attr.Bg
 			}
 			if attr != (term.Attributes{}) {
@@ -443,6 +481,12 @@ func (wm *WindowManager) fillBorderInsides(c term.Color, insides bool, area imag
 	for _, s := range w.sprites {
 		i := s.i
 		if w.cells[i]&(cellSprite|cellMasked) != cellSprite {
+			continue
+		}
+		if gshader.IsRendering(s.img.Src) {
+			// The shader paints the inside of its line itself, or the
+			// outside over a picture of the content.
+			w.cells[i] |= cellMasked
 			continue
 		}
 		backdrop := w.cells[i]&cellBackdrop != 0
@@ -539,6 +583,9 @@ const (
 	cellShiftedUp
 	cellFilled
 	cellSprite
+	// cellMasked without cellSprite is a cell of a window bar's text over
+	// an image whose inside is painted, which keeps what is under the
+	// window but takes the window's foreground.
 	cellMasked
 	cellUnder
 	cellKept
@@ -562,7 +609,10 @@ func shiftFlags(prev cellDefaults, attrs term.AttrMask) cellDefaults {
 // border takes it. The images are kept in a slice reused across windows
 // because a map would put each of these large values on the heap. Its
 // context tells the content when it may draw a picture under that border,
-// as FrameBackdropFromContext reports.
+// as cell.FrameBackdropFromContext reports, and answers shader images
+// the colour the window paints inside the border's lines, or, once the
+// content drew a picture under the border, as imageuri.Answers.Backdrop
+// tells, that the border's shaders show it inside their lines.
 type backgroundWriter struct {
 	term.Writer
 	area   image.Rectangle
@@ -579,9 +629,100 @@ type backgroundWriter struct {
 	// backdrops reports that the content drew a picture under a cell of
 	// the border.
 	backdrops bool
-	ctx       context.Context
-	// parent is the context backdropCtx was last derived from.
-	parent, backdropCtx context.Context
+	// notBorder reports that the images being drawn are not the border's,
+	// though they go over its cells, as the parts of a window bar's images
+	// past its row and those over its text in the bar's colours are: they
+	// take neither the place of the border's images nor the window's
+	// colour out of their cells.
+	notBorder bool
+	// ctx is the context of the window being drawn with style, derived
+	// when it is first asked for, so that a window whose content and
+	// images ask for none costs none.
+	ctx      context.Context
+	style    contextStyle
+	contexts windowContexts
+}
+
+// contextStyle is what the context of a backgroundWriter tells of a
+// window: that it has a backdrop, and that it paints inside inside the
+// lines of its border when insides, or a picture of its content when
+// drawn.
+type contextStyle struct {
+	backdrop, drawn, insides bool
+	inside                   term.Color
+}
+
+// windowContexts derives the contexts of a backgroundWriter: one for
+// each parent and style, so that the windows drawn alike in a frame
+// share it, and carrying the same answers frame after frame, which a
+// shader image tells it has looked at already. A frame draws in contexts
+// of its own, so each costs the frame an allocation, or two with a
+// backdrop.
+type windowContexts struct {
+	styles []styleAnswers
+	ctxs   []derivedContext
+	// next is the context to replace once ctxs holds maxWindowContexts.
+	next int
+}
+
+// maxWindowContexts bounds the contexts and the styles a windowContexts
+// keeps, which are those of the frames drawn last.
+const maxWindowContexts = 16
+
+type styleAnswers struct {
+	style   contextStyle
+	answers imageuri.Answerer
+}
+
+type derivedContext struct {
+	parent context.Context
+	style  contextStyle
+	ctx    context.Context
+}
+
+// context returns parent with a backdrop, or without, and answering
+// shader images the colour inside a border's lines: s.inside when
+// s.insides, and transparent otherwise, and that a picture shows under
+// the border when s.drawn.
+func (c *windowContexts) context(parent context.Context, s contextStyle) context.Context {
+	for i := range c.ctxs {
+		if d := &c.ctxs[i]; d.parent == parent && d.style == s {
+			return d.ctx
+		}
+	}
+	ctx := parent
+	if s.backdrop {
+		ctx = cell.ContextWithFrameBackdrop(ctx)
+	}
+	d := derivedContext{parent: parent, style: s, ctx: c.answers(s).Context(ctx)}
+	if len(c.ctxs) < maxWindowContexts {
+		c.ctxs = append(c.ctxs, d)
+		return d.ctx
+	}
+	c.ctxs[c.next] = d
+	c.next = (c.next + 1) % len(c.ctxs)
+	return d.ctx
+}
+
+func (c *windowContexts) answers(s contextStyle) *imageuri.Answerer {
+	for i := range c.styles {
+		if c.styles[i].style == s {
+			return &c.styles[i].answers
+		}
+	}
+	if len(c.styles) >= maxWindowContexts {
+		clear(c.styles)
+		c.styles = c.styles[:0]
+	}
+	var color any = [4]float32{}
+	if s.insides {
+		color = s.inside
+	}
+	c.styles = append(c.styles, styleAnswers{style: s, answers: imageuri.Answerer{Answers: imageuri.Answers{
+		Uniforms: gshader.Uniforms{gshader.UniformInsideColor: color},
+		Backdrop: s.drawn,
+	}}})
+	return &c.styles[len(c.styles)-1].answers
 }
 
 type spriteAt struct {
@@ -592,12 +733,9 @@ type spriteAt struct {
 func (w *backgroundWriter) begin(dst term.Writer, t backgroundTarget, masks *FrameMasks) {
 	w.Writer, w.area, w.framed, w.masks, w.backdrop = dst, t.area, t.framed, masks, t.backdrop
 	w.backdrops = false
-	w.ctx = dst.Context()
-	if t.backdrop {
-		if w.ctx != w.parent {
-			w.parent, w.backdropCtx = w.ctx, context.WithValue(w.ctx, frameBackdropKey{}, true)
-		}
-		w.ctx = w.backdropCtx
+	w.ctx, w.style = nil, contextStyle{backdrop: t.backdrop, insides: t.insides()}
+	if w.style.insides {
+		w.style.inside = t.bg.Attr.Bg
 	}
 	n := t.area.Dx() * t.area.Dy()
 	w.cells = slices.Grow(w.cells[:0], n)[:n]
@@ -627,6 +765,15 @@ func (w *backgroundWriter) begin(dst term.Writer, t backgroundTarget, masks *Fra
 			i, _ := w.index(term.Coordinates{X: x, Y: y})
 			w.cells[i] = ring
 		}
+	}
+}
+
+// beginBorder makes the context answer the shader images of the border,
+// drawn after the content, that the content drew a picture under it,
+// when it did.
+func (w *backgroundWriter) beginBorder() {
+	if w.backdrops {
+		w.ctx, w.style = nil, contextStyle{backdrop: w.backdrop, drawn: true}
 	}
 }
 
@@ -675,7 +822,12 @@ func (w *backgroundWriter) SetCell(pos term.Coordinates, c term.Cell) {
 	w.Writer.SetCell(pos, c)
 }
 
-func (w *backgroundWriter) Context() context.Context { return w.ctx }
+func (w *backgroundWriter) Context() context.Context {
+	if w.ctx == nil {
+		w.ctx = w.contexts.context(w.Writer.Context(), w.style)
+	}
+	return w.ctx
+}
 
 func (w *backgroundWriter) UnionAttributes(pos term.Coordinates, attr term.Attributes) {
 	if i, ok := w.index(pos); ok {
@@ -698,14 +850,12 @@ func (w *backgroundWriter) UnionAttributes(pos term.Coordinates, attr term.Attri
 
 func (w *backgroundWriter) DrawImage(img term.Image) bool {
 	var ring Sides
-	if w.framed && img.Width == 1 && img.Height == 1 {
+	if w.framed && !w.notBorder && img.Width == 1 && img.Height == 1 {
 		ring = RingSides(image.Pt(img.Pos.X, img.Pos.Y), w.area)
 	}
 	if ring != 0 && !img.Fill && img.Layer == term.ImageLayerAboveText {
-		if i, _ := w.index(img.Pos); w.cells[i]&cellUnder != 0 {
-			if _, ok := w.masks.Inside(img, ring, term.ColorDefault); ok {
-				w.SetCell(img.Pos, term.NewCell(' ', 1, term.Attributes{Attrs: term.AttrKeepBackground}))
-			}
+		if i, _ := w.index(img.Pos); w.cells[i]&cellUnder != 0 && w.parts(img, ring) {
+			w.SetCell(img.Pos, term.NewCell(' ', 1, term.Attributes{Attrs: term.AttrKeepBackground}))
 		}
 	}
 	ok := w.Writer.DrawImage(img)
@@ -753,20 +903,71 @@ func (w *backgroundWriter) DrawImage(img term.Image) bool {
 	return ok
 }
 
+// parts reports whether the line that img, drawn over a cell of the ring
+// whose outside sides are ring, draws parts the cell's inside from its
+// outside. A shader paints its inside itself, so its picture is taken to
+// part them without being read.
+func (w *backgroundWriter) parts(img term.Image, ring Sides) bool {
+	if gshader.IsRendering(img.Src) {
+		return true
+	}
+	_, ok := w.masks.Inside(img, ring, term.ColorDefault)
+	return ok
+}
+
+// barTextWriter draws through a backgroundWriter the images under a
+// window bar's text. Each image of a single cell of the border whose cell
+// keeps what is under the window, and whose line parts the cell's inside
+// from its outside, gets its inside painted with inside first, as the
+// border's own images do, unless it is a shader, which paints it itself,
+// so that the window's colour stays out of the cell. Only the cells in
+// bare get it, as no picture of the window's background covers them.
+type barTextWriter struct {
+	*backgroundWriter
+	inside term.Color
+	bare   []image.Rectangle
+}
+
+// DrawImage satisfies term.Writer.
+func (w barTextWriter) DrawImage(img term.Image) bool {
+	i, ok := w.index(img.Pos)
+	p := image.Pt(img.Pos.X, img.Pos.Y)
+	ring := RingSides(p, w.area)
+	if !ok || ring == 0 || img.Width != 1 || img.Height != 1 || w.cells[i]&cellKept == 0 {
+		return w.backgroundWriter.DrawImage(img)
+	}
+	masked := gshader.IsRendering(img.Src)
+	if !masked && slices.ContainsFunc(w.bare, p.In) {
+		if fill, ok := w.masks.Inside(img, ring, w.inside); ok {
+			masked = w.Writer.DrawImage(fill)
+		}
+	}
+	if !w.backgroundWriter.DrawImage(img) {
+		return false
+	}
+	if masked {
+		w.cells[i] |= cellMasked
+	}
+	return true
+}
+
 func (wm *WindowManager) drawWindow(win Window, w term.Writer) {
-	nonMinimizedW := wm.nonMinimized(w)
+	wm.window = wm.nonMinimized(w)
 
 	f, ok := win.node.(*floatingNode)
 	if !ok {
-		wm.tree.DrawTile(win.node.(*TileNode), &nonMinimizedW)
-		wm.drawFrameGraphics(win, &nonMinimizedW)
+		wm.tree.DrawTile(win.node.(*TileNode), &wm.window)
+		if bw, ok := w.(*backgroundWriter); ok {
+			bw.beginBorder()
+		}
+		wm.drawFrameGraphics(win, &wm.window)
 		return
 	}
 
 	if f.minimized == 0 {
-		f.Draw(&nonMinimizedW)
-		wm.drawFloatingBorder(f, &nonMinimizedW)
-		wm.drawWindowBar(f, &nonMinimizedW)
+		f.Draw(&wm.window)
+		wm.drawFloatingBorder(f, &wm.window)
+		wm.drawWindowBar(f, &wm.window)
 		return
 	}
 
@@ -808,12 +1009,12 @@ func (wm *WindowManager) drawFrameGraphics(win Window, w term.Writer) {
 		return
 	}
 	width, height := win.node.Width(), win.node.Height()
-	vw := &component.VirtualWriter{
+	wm.frame = component.VirtualWriter{
 		Writer: w, Offset: win.node.Position(), Width: width, Height: height,
 	}
 	frame := win.node.Content().(*component.Frame)
-	wm.graphics.Draw(vw, frame, width, height)
-	wm.graphics.DrawScrollBar(vw, frame, width, height, wm.config.ScrollBarOutset)
+	wm.graphics.Draw(&wm.frame, frame, width, height)
+	wm.graphics.DrawScrollBar(&wm.frame, frame, width, height, wm.config.ScrollBarOutset)
 }
 
 func (wm *WindowManager) drawFloatingBorder(f *floatingNode, w term.Writer) {
@@ -833,7 +1034,7 @@ func (wm *WindowManager) drawFloatingBorder(f *floatingNode, w term.Writer) {
 
 // FrameGraphics returns the images that the frames' graphics are drawn
 // with, to draw the same images elsewhere. It is nil when the config
-// has no FrameGraphicsStorage or Interrupter, which draws no images.
+// has no FrameGraphicsImages or Interrupter, which draws no images.
 func (wm *WindowManager) FrameGraphics() *FrameGraphics {
 	return wm.graphics
 }
@@ -864,8 +1065,8 @@ func (wm *WindowManager) Init(
 	wm.minimizedDirty = true
 	wm.config = config
 	wm.minimizedPos = make(map[uint64]windowPos)
-	if config.FrameGraphicsStorage != nil && config.Interrupter != nil {
-		wm.graphics = NewFrameGraphics(config.FrameGraphicsStorage, config.Interrupter)
+	if config.FrameGraphicsImages != nil && config.Interrupter != nil {
+		wm.graphics = NewFrameGraphics(config.FrameGraphicsImages, config.Interrupter)
 	}
 
 	if wm.config.Frame {
@@ -1251,7 +1452,7 @@ func (wm *WindowManager) FloatingWindow(
 // window bar attributes and charsets, ScrollBarOutset, close icon,
 // Background and whether floating windows draw the window bar, which
 // takes their top frame row either way. What changes the layout or how
-// images load, Frame, NoMaxSize, FrameGraphicsStorage and Interrupter,
+// images load, Frame, NoMaxSize, FrameGraphicsImages and Interrupter,
 // stays c's.
 func (c WindowManagerConfig) Restyled(s WindowManagerConfig) WindowManagerConfig {
 	c.FrameAttr = s.FrameAttr
@@ -1348,66 +1549,190 @@ func (wm *WindowManager) hasWindowBar(f *floatingNode) bool {
 // frame, which drawFloatingBorder leaves to it: the close icon and the
 // window title over the bar's images, and each other cell's image over
 // whatever is drawn under the window, or its rune. It leaves the images
-// under the text to drawBarText.
+// under the text to drawBarText. Each image goes a cell at a time, its
+// picture cut into the cells it covers as a frame's corners are, so that
+// those on the bar's row part their cells as the border's images do.
 func (wm *WindowManager) drawWindowBar(f *floatingNode, w term.Writer) {
 	if !wm.hasWindowBar(f) || f.realWidth < 3 || f.realHeight < 3 {
 		return
 	}
-	frame := f.Content().(*component.Frame)
-	text := wm.windowBarText(f, frame.Attributes)
-	gr := wm.windowBarCharSet(f).Graphics
+	wm.bar = cellImageWriter{Writer: w, deferred: &wm.barText}
+	b := windowBar{
+		wm: wm, w: w, f: f, frame: f.Content().(*component.Frame),
+		gr: wm.windowBarCharSet(f).Graphics, limitX: f.realWidth - 1,
+		cw: &wm.bar,
+	}
 	if wm.graphics == nil {
-		gr = WindowBarGraphics{}
+		b.gr = WindowBarGraphics{}
 	}
-	limitX := f.realWidth - 1
-	// cw escapes, so it is allocated by the first image only.
-	var cw *cellImageWriter
-	draw := func(uri string, ch rune, x int, area image.Rectangle) {
-		at := term.Coordinates{X: f.realOffset.X + x, Y: f.realOffset.Y}
-		area = area.Add(image.Pt(at.X, at.Y))
-		cell := term.NewCell(ch, 1, frame.Attributes)
-		i := slices.IndexFunc(text, func(c windowBarCell) bool { return c.x == x })
-		if uri != "" && cw == nil {
-			cw = &cellImageWriter{Writer: w, deferred: &wm.barText}
-		}
-		switch {
-		case uri == "" && i >= 0:
-			w.SetCell(at, text[i].solid)
-		case uri == "":
-			w.SetCell(at, cell)
-		case i >= 0:
-			cw.under, cw.fallback = text[i].onImage, text[i].solid
-			if gr.Overlay {
-				cw.under = text[i].solid
-			}
-			cw.keep = false
-			cw.layer = term.ImageLayerBelowText
-			if !wm.graphics.drawArea(cw, uri, at, area) {
-				w.SetCell(at, text[i].solid)
-			}
-		default:
-			if gr.Overlay {
-				under := cell
-				under.Attrs |= term.AttrKeepBackground
-				w.SetCell(at, under)
-			}
-			cw.keep = true
-			cw.layer = term.ImageLayerAboveText
-			if !wm.graphics.drawArea(cw, uri, at, area) && !gr.Overlay {
-				w.SetCell(at, cell)
-			}
-		}
-	}
-	o := gr.Outset
+	b.left, b.right = b.gr.corners()
+	b.text = wm.windowBarText(f, b.frame.Attributes, b.left, b.right)
+	o := b.gr.Outset
 	column := image.Rect(0, -max(0, o.HorizontalTop), 1, 1)
-	for x := 1; x < limitX; x++ {
-		draw(gr.Horizontal, frame.HorizontalTop, x, column)
+	for x := 1; x < b.limitX; x++ {
+		if !b.inLeft(x) && !b.inRight(x) {
+			b.drawImage(b.gr.Horizontal, b.frame.HorizontalTop, x, column, false)
+			continue
+		}
+		// A corner's cell takes what the strip leaves under its image,
+		// for the end to go over.
+		at := b.at(x, 0)
+		switch i := b.textAt(x); {
+		case i >= 0 && b.gr.Overlay:
+			w.SetCell(at, b.text[i].solid)
+		case i >= 0:
+			w.SetCell(at, b.text[i].onImage)
+		case b.gr.Overlay:
+			under := term.NewCell(b.frame.HorizontalTop, 1, b.frame.Attributes)
+			under.Attrs |= term.AttrKeepBackground
+			w.SetCell(at, under)
+		}
 	}
-	// The ends go last so that no cell of the bar covers their outsets.
+	// The ends go last so that no cell of the bar covers their outsets,
+	// and over the text of their cells.
 	top, bottom := max(0, o.Top), max(0, o.Bottom)
 	sides, inward := max(0, o.Sides), max(0, o.Inward)
-	draw(gr.Left, frame.TopLeft, 0, image.Rect(-sides, -top, 1+inward, 1+bottom))
-	draw(gr.Right, frame.TopRight, limitX, image.Rect(-inward, -top, 1+sides, 1+bottom))
+	leftDrawn := b.drawImage(b.gr.Left, b.frame.TopLeft, 0,
+		image.Rect(-sides, -top, b.left+inward, 1+bottom), true)
+	rightDrawn := b.drawImage(b.gr.Right, b.frame.TopRight, b.limitX,
+		image.Rect(1-b.right-inward, -top, 1+sides, 1+bottom), true)
+	for x := 1; x < b.limitX; x++ {
+		left, right := b.inLeft(x), b.inRight(x)
+		if (left || right) && !(left && leftDrawn) && !(right && rightDrawn) {
+			b.drawImage(b.gr.Horizontal, b.frame.HorizontalTop, x, column, false)
+		}
+	}
+}
+
+// windowBar is the bar of floating window f that drawWindowBar draws
+// through w with gr, whose left and right ends cover that many cells of
+// it, and the cells of its close icon and title.
+type windowBar struct {
+	wm     *WindowManager
+	w      term.Writer
+	f      *floatingNode
+	frame  *component.Frame
+	gr     WindowBarGraphics
+	text   []windowBarCell
+	limitX int
+
+	left, right int
+	// cw draws the bar's images, and is the window manager's because it
+	// escapes to them.
+	cw *cellImageWriter
+}
+
+func (b *windowBar) inLeft(x int) bool { return x < b.left }
+
+func (b *windowBar) inRight(x int) bool { return b.limitX-x < b.right }
+
+// at returns where the cell x cells right of the bar's first and y rows
+// below it is.
+func (b *windowBar) at(x, y int) term.Coordinates {
+	return term.Coordinates{X: b.f.realOffset.X + x, Y: b.f.realOffset.Y + y}
+}
+
+// textAt returns the index in text of the bar's cell x, or -1 for a cell
+// with no text.
+func (b *windowBar) textAt(x int) int {
+	return slices.IndexFunc(b.text, func(c windowBarCell) bool { return c.x == x })
+}
+
+// drawImage draws the picture of uri stretched over area, in cells from
+// the bar's cell x, and ch in that cell where it draws none, as drawCell
+// does for each cell of the bar's row. The cells past the bar's row or
+// the window take their part over whatever is there, without parting the
+// cells of the border under them. It reports whether it drew any cell of
+// the bar's row.
+func (b *windowBar) drawImage(uri string, ch rune, x int, area image.Rectangle, end bool) (drawn bool) {
+	if uri == "" {
+		return b.drawCell(uri, ch, x, image.Point{}, image.Point{}, end)
+	}
+	size := area.Size()
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		for dx := area.Min.X; dx < area.Max.X; dx++ {
+			cell := image.Pt(dx-area.Min.X, y-area.Min.Y)
+			if bx := x + dx; y != 0 || bx < 0 || bx > b.limitX {
+				b.cw.cell, b.cw.size, b.cw.keep, b.cw.layer = cell, size, true, term.ImageLayerAboveText
+				b.drawPart(uri, b.at(bx, y), true)
+				continue
+			}
+			var c rune
+			if dx == 0 {
+				c = ch
+			}
+			drawn = b.drawCell(uri, c, x+dx, cell, size, end) || drawn
+		}
+	}
+	return drawn
+}
+
+// drawCell draws over the bar's cell x the part at cell of the picture of
+// uri cut into size cells, under the cell's text unless the picture is an
+// end's, and ch where it draws none, unless ch is 0.
+func (b *windowBar) drawCell(uri string, ch rune, x int, cell, size image.Point, end bool) bool {
+	at := b.at(x, 0)
+	c := term.NewCell(ch, 1, b.frame.Attributes)
+	i := -1
+	if !end {
+		i = b.textAt(x)
+	}
+	if uri == "" {
+		if i >= 0 {
+			c = b.text[i].solid
+		}
+		b.w.SetCell(at, c)
+		return false
+	}
+	b.cw.cell, b.cw.size = cell, size
+	if i >= 0 {
+		b.cw.under, b.cw.fallback = b.text[i].onImage, b.text[i].solid
+		if b.gr.Overlay {
+			b.cw.under = b.text[i].solid
+		}
+		b.cw.keep, b.cw.layer = false, term.ImageLayerBelowText
+		drawn := b.drawPart(uri, at, false)
+		if !drawn {
+			b.w.SetCell(at, b.text[i].solid)
+		}
+		return drawn
+	}
+	if b.gr.Overlay && ch != 0 {
+		under := c
+		under.Attrs |= term.AttrKeepBackground
+		b.w.SetCell(at, under)
+	}
+	b.cw.keep, b.cw.layer = true, term.ImageLayerAboveText
+	// An overlay's text under an end keeps the bar's colours.
+	drawn := b.drawPart(uri, at, end && b.gr.Overlay && b.textAt(x) >= 0)
+	if !drawn && !b.gr.Overlay && ch != 0 {
+		b.w.SetCell(at, c)
+	}
+	return drawn
+}
+
+// drawPart draws through cw the image of uri over the cell at at, and
+// reports whether it drew it. notBorder tells the window's background
+// that the image is not one of the border's, though it goes over a cell
+// of it.
+func (b *windowBar) drawPart(uri string, at term.Coordinates, notBorder bool) bool {
+	b.wm.bgWriter.notBorder = notBorder
+	drawn := b.wm.graphics.drawCell(b.cw, uri, at)
+	b.wm.bgWriter.notBorder = false
+	return drawn
+}
+
+// corners returns how many cells of the bar its left and right ends
+// cover: CornerWidth for an end that names an image, and 1 otherwise.
+func (g WindowBarGraphics) corners() (left, right int) {
+	left, right = 1, 1
+	if g.Left != "" {
+		left = max(1, g.CornerWidth)
+	}
+	if g.Right != "" {
+		right = max(1, g.CornerWidth)
+	}
+	return left, right
 }
 
 // drawBarText draws through w the images drawWindowBar left under the
@@ -1438,46 +1763,52 @@ type windowBarCell struct {
 }
 
 // windowBarText returns the cells of f's close icon and title, from left
-// to right.
+// to right, the title out of the left and right cells of the bar that
+// its ends cover. They are valid until it is called again.
 func (wm *WindowManager) windowBarText(
-	f *floatingNode, barAttr term.Attributes,
-) (ret []windowBarCell) {
+	f *floatingNode, barAttr term.Attributes, left, right int,
+) []windowBarCell {
+	wm.barCells = wm.barCells[:0]
 	if wm.config.CloseIcon != 0 {
 		solid, onImage := wm.config.CloseIconAttr, wm.config.CloseIconAttr
 		solid.Bg = barAttr.Fg
 		onImage.Bg, onImage.Attrs = term.ColorDefault, onImage.Attrs|term.AttrKeepBackground
-		ret = append(ret, windowBarCell{
-			x:       WindowBarCloseIconX,
-			solid:   term.NewCell(wm.config.CloseIcon, 1, solid),
-			onImage: term.NewCell(wm.config.CloseIcon, 1, onImage),
-		})
+		wm.barCells = append(wm.barCells,
+			newWindowBarCell(WindowBarCloseIconX, wm.config.CloseIcon, solid, onImage))
 	}
 	if f.title == "" {
-		return ret
+		return wm.barCells
 	}
 	// interior bar cells span [1, realWidth-2]; keep one bar cell
 	// after the close icon so the icon stays distinguishable.
-	minX := WindowBarCloseIconX + 2
-	maxX := f.realWidth - 2
+	minX := max(WindowBarCloseIconX+2, left)
+	maxX := f.realWidth - 1 - right
 	avail := maxX - minX + 1
 	if avail < 3 {
-		return ret
+		return wm.barCells
 	}
-	title := []rune(" " + f.title + " ")
-	if len(title) > avail {
-		title = title[:avail]
-	}
+	// The title goes between two spaces, cut to the cells there are.
+	n := min(utf8.RuneCountInString(f.title)+2, avail)
 	solid := term.Attributes{Fg: barAttr.Bg, Bg: barAttr.Fg}
 	onImage := term.Attributes{Fg: barAttr.Fg, Attrs: term.AttrKeepBackground}
-	start := minX + (avail-len(title))/2
-	for i, r := range title {
-		ret = append(ret, windowBarCell{
-			x:       start + i,
-			solid:   term.NewCell(r, 1, solid),
-			onImage: term.NewCell(r, 1, onImage),
-		})
+	start := minX + (avail-n)/2
+	wm.barCells = append(wm.barCells, newWindowBarCell(start, ' ', solid, onImage))
+	i := 1
+	for _, r := range f.title {
+		if i == n {
+			break
+		}
+		wm.barCells = append(wm.barCells, newWindowBarCell(start+i, r, solid, onImage))
+		i++
 	}
-	return ret
+	if i < n {
+		wm.barCells = append(wm.barCells, newWindowBarCell(start+i, ' ', solid, onImage))
+	}
+	return wm.barCells
+}
+
+func newWindowBarCell(x int, r rune, solid, onImage term.Attributes) windowBarCell {
+	return windowBarCell{x: x, solid: term.NewCell(r, 1, solid), onImage: term.NewCell(r, 1, onImage)}
 }
 
 // MoveWindow moves a floating window so its top-left corner sits at

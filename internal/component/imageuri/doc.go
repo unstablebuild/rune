@@ -15,10 +15,10 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 // Package imageuri provides a tui.Component that displays the image
-// behind a file, http or https URI, or at a path in a workspace file
+// behind a builtin, file, http or https URI, or at a path in a workspace file
 // system.
 //
-// For URIs, the encoded bytes are cached in a storageapi.Service so
+// For non-builtin URIs, the encoded bytes are cached in a storageapi.Service so
 // that components showing the same URI share a single download while
 // the entry is younger than its TTL. An expired entry is still served
 // when refreshing it fails. The image is loaded on Start or the first

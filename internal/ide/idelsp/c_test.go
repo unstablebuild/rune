@@ -21,6 +21,7 @@ package idelsp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,14 +31,18 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
+	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/agent/agentools"
+	"unstable.build/rune/internal/workspace"
 )
 
 // pinnedClangdMajor is the LLVM major the ccpp package distributes, kept
 // in sync with rune-language-ccpp. The expectations below hold for it; a
 // host clangd of another major must fail loudly rather than validate
 // behavior the package does not ship.
-const pinnedClangdMajor = "21"
+const pinnedClangdMajor = "22"
 
 // findClangd resolves clangd the way extension_ccpp does, LLVM installs
 // before the system toolchain, skipping when none is present and failing
@@ -102,6 +107,35 @@ func locateIn(t *testing.T, path, marker, ident string) semanticapi.Position {
 	return semanticapi.Position{}
 }
 
+// writeCompileCommands writes a compile_commands.json in dir compiling
+// each of its C and C++ sources. clangd requires absolute directories,
+// so the database cannot be checked in with the fixture.
+func writeCompileCommands(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var commands []map[string]any
+	for _, e := range entries {
+		var compiler []string
+		switch filepath.Ext(e.Name()) {
+		case ".c":
+			compiler = []string{"cc"}
+		case ".cpp":
+			compiler = []string{"c++", "-std=c++17"}
+		default:
+			continue
+		}
+		commands = append(commands, map[string]any{
+			"directory": dir,
+			"file":      e.Name(),
+			"arguments": append(compiler, "-c", e.Name()),
+		})
+	}
+	data, err := json.Marshal(commands)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "compile_commands.json"), data, 0o644))
+}
+
 // ccppInitParams mirrors extension_ccpp's bring-up: langID "ccpp" so one
 // clangd serves c and cpp, the bare clangd path as the command (idelsp
 // tokenizes it on spaces) and code-action literal support, without which
@@ -134,13 +168,16 @@ func ccppInitParams(t *testing.T, rootURI, clangdBin string) semanticapi.Initial
 // setupCcppManager drives a real clangd through the Manager against the
 // mixed C/C++ fixture: every file, .c, .cpp and .h alike, is opened with
 // the language id the IDE derives from its extension and must land on
-// the one ccpp server.
+// the one ccpp server. The fixture gets the compilation database `ccpp
+// compdb generate` would write, so clangd's background index covers the
+// files no test opens, as it does in a configured project.
 func setupCcppManager(
 	t *testing.T, ctx context.Context, cb *testCallback,
 ) (*Manager, ccppFixture) {
 	t.Helper()
 	clangdBin := findClangd(t)
 	tmpDir := setupTestWorkspace(t, filepath.Join("testdata", "ccpp"))
+	writeCompileCommands(t, tmpDir)
 	uri := makeURI(t, "file://"+tmpDir)
 	scheme := newTestScheme()
 
@@ -195,11 +232,18 @@ func setupCcppManager(
 }
 
 // waitForClangdReady polls clangd until it resolves the cross-file
-// definition and its dynamic index knows the opened files, so the
-// subtests do not race its asynchronous preamble builds.
+// definition, its dynamic index knows the opened files and its
+// background index knows the files no test opens, so the subtests do
+// not race its asynchronous preamble builds and indexing.
 func waitForClangdReady(t *testing.T, ctx context.Context, mgr *Manager, fx ccppFixture) {
 	t.Helper()
 	mainURI := fx.uris["main.cpp"]
+	indexed := func(query string) func() bool {
+		return func() bool {
+			syms, err := mgr.WorkspaceSymbol(ctx, semanticapi.WorkspaceSymbolParams{Query: query})
+			return err == nil && len(syms) > 0
+		}
+	}
 	probes := []func() bool{
 		func() bool {
 			res, err := mgr.Definition(ctx, semanticapi.DefinitionParams{
@@ -208,10 +252,9 @@ func waitForClangdReady(t *testing.T, ctx context.Context, mgr *Manager, fx ccpp
 			})
 			return err == nil && len(zigLocations(res)) > 0
 		},
-		func() bool {
-			syms, err := mgr.WorkspaceSymbol(ctx, semanticapi.WorkspaceSymbolParams{Query: "Greeter"})
-			return err == nil && len(syms) > 0
-		},
+		indexed("Greeter"),
+		indexed("shapes::Shape"),
+		indexed("compat_add"),
 	}
 	deadline := time.Now().Add(90 * time.Second)
 	next := 0
@@ -551,6 +594,40 @@ func TestE2ECcpp(t *testing.T) {
 				assert.True(t, strings.HasSuffix(target, "/mathutil.c"), target)
 			},
 		},
+		{
+			// integration.cpp uses shapes::Shape only when
+			// RUNE_INTEGRATION is defined, so clangd has no AST for
+			// that seed.
+			name: "SymbolToolsSkipInactiveSeed",
+			fn: func(t *testing.T) {
+				shapes := filepath.Join(fx.dir, "shapes.hpp")
+				shape := locateIn(t, shapes, "struct Shape {", "Shape")
+				square := locateIn(t, shapes, "struct Square : Shape {", "Square")
+				assertSymbolToolsAnswer(t, ctx, mgr, fx.dir, []string{"c", "cpp"},
+					"shapes.Shape", "integration.cpp", []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("shapes.hpp:%d", shape.Line+1)}},
+						{tool: "find_implementations", want: []string{fmt.Sprintf("shapes.hpp:%d", square.Line+1)}},
+						{tool: "find_references", want: []string{
+							fmt.Sprintf("shapes.hpp:%d:struct Square : Shape {", square.Line+1),
+						}},
+						{tool: "describe_symbol", want: []string{"struct Shape"}},
+					})
+			},
+		},
+		{
+			// compat.h declares compat_add only when RUNE_INTEGRATION is
+			// defined, so clangd has no AST for that seed.
+			name: "SymbolToolsSkipInactiveCSeed",
+			fn: func(t *testing.T) {
+				def := locateIn(t, filepath.Join(fx.dir, "compat.c"), "int compat_add(", "compat_add")
+				assertSymbolToolsAnswer(t, ctx, mgr, fx.dir, []string{"c", "cpp"},
+					"compat.compat_add", "compat.h", []symbolToolCase{
+						{tool: "find_definition", want: []string{fmt.Sprintf("compat.c:%d", def.Line+1)}},
+						{tool: "find_references", want: []string{fmt.Sprintf("compat.c:%d:int compat_add(", def.Line+1)}},
+						{tool: "describe_symbol", want: []string{"int compat_add(int a, int b)"}},
+					})
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -558,4 +635,81 @@ func TestE2ECcpp(t *testing.T) {
 			tc.fn(t)
 		})
 	}
+}
+
+// TestE2ECcppCheckFileErrors runs the agent's check_file_errors against
+// a real clangd behind a Manager wired as the IDE wires it, whose
+// callback handler tracks what clangd published and which edit it
+// caught up with. clangd only pushes diagnostics, so every answer comes
+// from what it published.
+func TestE2ECcppCheckFileErrors(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	clangdBin := findClangd(t)
+	dir := setupTestWorkspace(t, filepath.Join("testdata", "ccpp"))
+	writeCompileCommands(t, dir)
+	rootURI := makeURI(t, "file://"+dir)
+	handler := NewCallbackHandler(nil, nil, nil, nil, caseFS{}, rootURI.String(),
+		CallbackHandlerConfig{ScheduleNextTick: func(func()) bool { return true }})
+	scheme := newTestScheme()
+	mgr := New(rootURI, scheme, scheme, &stubPkgManager{bin: clangdBin}, nil, nil, Config{
+		Callback:           handler,
+		MaxRetries:         1,
+		NoInitializeServer: true,
+		InitializeTimeout:  30 * time.Second,
+	})
+	t.Cleanup(func() { _ = mgr.Close() })
+	_, err := mgr.Initialize(ctx, ccppInitParams(t, rootURI.String(), clangdBin))
+	require.NoError(t, err)
+
+	fs, err := workspace.NewFileScheme(ctx, config.NopConfig(), rootURI)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fs.Close() })
+	var check agent.Tool
+	for _, tool := range agentools.LSPTools(mgr, fs, nil, rootURI, agentools.NewFileTracker()) {
+		if tool.Definition().Function.Name == "check_file_errors" {
+			check = tool
+		}
+	}
+	require.NotNil(t, check)
+	checkFile := func(t *testing.T, path string) string {
+		t.Helper()
+		res := check.Execute(ctx, fmt.Sprintf(`{"path":%q}`, path))
+		require.False(t, res.IsError, res.Content)
+		return res.Content
+	}
+
+	t.Run("an open file is checked as of its latest edit", func(t *testing.T) {
+		path := filepath.Join(dir, "mathutil.c")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		orig := string(data)
+		uri := "file://" + path
+		require.NoError(t, mgr.DidOpen(ctx, semanticapi.DidOpenTextDocumentParams{
+			TextDocument: semanticapi.TextDocumentItem{URI: uri, LanguageID: "c", Version: 1, Text: orig},
+		}))
+		change := func(version int32, text string) {
+			require.NoError(t, mgr.DidChange(ctx, semanticapi.DidChangeTextDocumentParams{
+				TextDocument:   semanticapi.VersionedTextDocumentIdentifier{URI: uri, Version: version},
+				ContentChanges: []semanticapi.TextDocumentContentChangeEvent{{Text: text}},
+			}))
+		}
+
+		// Checked right after each edit: the check waits for clangd to
+		// publish for that version rather than answer from the last.
+		change(2, orig+"\nint broken = ;\n")
+		brokenLine := strings.Count(orig, "\n") + 2
+		assert.Contains(t, checkFile(t, "mathutil.c"),
+			fmt.Sprintf("mathutil.c:%d:error:Expected expression [clang]", brokenLine))
+		change(3, orig)
+		assert.Equal(t, "no errors or warnings", checkFile(t, "mathutil.c"))
+	})
+
+	t.Run("an unopened file is analyzed for the check", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "unopened_broken.c"), []byte("int unopened = ;\n"), 0o644))
+		assert.Contains(t, checkFile(t, "unopened_broken.c"), "unopened_broken.c:1:error:Expected expression [clang]")
+		assert.Equal(t, "no errors or warnings", checkFile(t, "compat.c"))
+	})
 }

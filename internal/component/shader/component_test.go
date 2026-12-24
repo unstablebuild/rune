@@ -19,6 +19,7 @@ package shader
 import (
 	"context"
 	"image"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -31,7 +32,31 @@ import (
 	"go.uber.org/goleak"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/term/animframe"
 )
+
+func TestShaderInterruptsForAnimationFrames(t *testing.T) {
+	var mu sync.Mutex
+	var frames []bool
+	interrupter := term.FuncInterrupter(func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		frames = append(frames, animframe.FromContext(ctx))
+		return nil
+	})
+	s := New(&component.TestComponent{Ch: 'A'}, &testShader{}, interrupter, 100, 50*time.Millisecond)
+	t.Cleanup(func() { _ = s.Close() })
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(frames) == s.Total()
+	}, 5*time.Second, time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, slices.Repeat([]bool{true}, s.Total()), frames,
+		"each frame, and the draw of the root once the shader is done, shows nothing new but the time")
+}
 
 func TestShader(t *testing.T) {
 	defer goleak.VerifyNone(t)

@@ -35,6 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/browser/browsertest"
+	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vsh/vshtest"
 	"unstable.build/rune/internal/term/vte"
@@ -261,6 +262,55 @@ func TestFacility(t *testing.T) {
 		f.Resize(10, 10)
 		wg.Wait()
 	})
+
+	// Pins the event loop freezing behind the reservoir: Resize runs
+	// on it, and waited for the lock Get held while starting a shell.
+	for _, tc := range []struct {
+		name string
+		// drained is whether the pool is empty when Get is called,
+		// which then starts the shell it returns.
+		drained bool
+	}{
+		{name: "Resize does not wait for the shell Get refills the pool with"},
+		{name: "Resize does not wait for the shell Get starts from scratch", drained: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			starting, release := make(chan struct{}), make(chan struct{})
+			var warmed atomic.Bool
+			f := newTestFacility(1, func(f *Facility) (vte.View, error) {
+				if warmed.Load() {
+					close(starting)
+					<-release
+				}
+				return newRecordingVTE(), nil
+			})
+			warmed.Store(true)
+			if tc.drained {
+				require.NoError(t, f.Reset())
+			}
+
+			got := make(chan error, 1)
+			go debug.CapturePanicReport(func() {
+				_, err := f.Get()
+				got <- err
+			})
+			<-starting
+
+			resized := make(chan struct{})
+			go debug.CapturePanicReport(func() {
+				defer close(resized)
+				f.Resize(10, 10)
+			})
+			select {
+			case <-resized:
+			case <-time.After(3 * time.Second):
+				t.Error("Resize waited for the shell Get was starting")
+			}
+			close(release)
+			require.NoError(t, <-got)
+		})
+	}
 
 	t.Run("put does not resurrect the pool after Close", func(t *testing.T) {
 		t.Parallel()

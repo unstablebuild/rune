@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -145,6 +146,182 @@ func capLocations(locs []semanticapi.Location) ([]semanticapi.Location, bool, er
 	return locs, false, nil
 }
 
+type seedResult[T any] struct {
+	seed   semanticapi.Location
+	result T
+}
+
+type seedFailure struct {
+	seed semanticapi.Location
+	err  error
+}
+
+type seedKey struct {
+	uri string
+	pos semanticapi.Position
+}
+
+// querySeeds runs query from every resolved seed location. The
+// resolver may pick a seed the language server cannot analyze: a Go
+// file excluded by build constraints fails, while a Rust module or a
+// C++ region disabled by cfg or #ifdef answers with nothing. Such a
+// seed is replaced by the next untried alternate location of the
+// symbol until one answers with something, and left out when none
+// does. The results are the answers in seed order, or the first empty
+// answer when no location answered with something; failures holds
+// every attempt that returned an error.
+func querySeeds[T any](
+	ctx context.Context, lsp semanticapi.LSP, symbol string,
+	seeds []semanticapi.Location,
+	query func(semanticapi.Location) (T, error),
+	empty func(T) bool,
+) (results []seedResult[T], failures []seedFailure) {
+	used := make(map[seedKey]bool, len(seeds))
+	for _, s := range seeds {
+		used[seedKey{s.URI, s.Range.Start}] = true
+	}
+	var alternates []semanticapi.Location
+	fetched := false
+	nextAlternate := func() (semanticapi.Location, bool) {
+		if !fetched {
+			fetched = true
+			alternates = alternateSeeds(ctx, lsp, symbol)
+		}
+		for len(alternates) > 0 {
+			alt := alternates[0]
+			alternates = alternates[1:]
+			if key := (seedKey{alt.URI, alt.Range.Start}); !used[key] {
+				used[key] = true
+				return alt, true
+			}
+		}
+		return semanticapi.Location{}, false
+	}
+	var emptyAnswer *seedResult[T]
+	for _, seed := range seeds {
+		for loc, ok := seed, true; ok; loc, ok = nextAlternate() {
+			result, err := query(loc)
+			if err != nil {
+				failures = append(failures, seedFailure{seed: loc, err: err})
+				if ctx.Err() != nil {
+					return results, failures
+				}
+				continue
+			}
+			if !empty(result) {
+				results = append(results, seedResult[T]{seed: loc, result: result})
+				break
+			}
+			if emptyAnswer == nil {
+				emptyAnswer = &seedResult[T]{seed: loc, result: result}
+			}
+		}
+	}
+	if len(results) == 0 && emptyAnswer != nil {
+		results = append(results, *emptyAnswer)
+	}
+	return results, failures
+}
+
+// alternateSeeds returns the locations the language server reports as
+// workspace symbols named symbol; it only reports symbols from files it
+// has loaded, so these are queryable where an indexed seed may not be.
+// Servers scope a workspace-symbol query by its container in different
+// ways, so three queries are tried in order until one matches:
+//   - the dotted name, which gopls answers with qualified names;
+//   - the name joined with "::", which rust-analyzer and clangd scope by
+//     module or namespace and answer with bare names;
+//   - the bare name, matched only in a file named after the qualifier,
+//     the way most languages derive a module from its file.
+func alternateSeeds(
+	ctx context.Context, lsp semanticapi.LSP, symbol string,
+) []semanticapi.Location {
+	type symbolQuery struct {
+		query string
+		match func(semanticapi.SymbolInformation) bool
+	}
+	queries := []symbolQuery{{symbol, func(s semanticapi.SymbolInformation) bool {
+		return symbolNameMatches(s.Name, symbol)
+	}}}
+	if i := strings.LastIndex(symbol, "."); i >= 0 {
+		qualifier, name := symbol[:i], symbol[i+1:]
+		queries = append(queries,
+			symbolQuery{strings.ReplaceAll(symbol, ".", "::"), func(s semanticapi.SymbolInformation) bool {
+				return s.Name == name || symbolNameMatches(s.Name, symbol)
+			}},
+			symbolQuery{name, func(s semanticapi.SymbolInformation) bool {
+				return s.Name == name && fileNamedAfter(s.Location.URI, qualifier)
+			}},
+		)
+	}
+	for _, q := range queries {
+		syms, err := lsp.WorkspaceSymbol(ctx, semanticapi.WorkspaceSymbolParams{Query: q.query})
+		if err != nil {
+			return nil
+		}
+		var locs []semanticapi.Location
+		for _, s := range syms {
+			if !q.match(s) {
+				continue
+			}
+			locs = append(locs, s.Location)
+			if len(locs) == maxSymbolMatches {
+				break
+			}
+		}
+		if len(locs) > 0 {
+			return locs
+		}
+	}
+	return nil
+}
+
+// symbolNameMatches reports whether a workspace-symbol name denotes
+// symbol. Names may carry a longer qualifier than symbol (gopls
+// reports "signals.Puller" or "example.com/signals.Puller"), but a
+// dotted symbol never matches a bare name, which could belong to any
+// package.
+func symbolNameMatches(name, symbol string) bool {
+	name = strings.NewReplacer("::", ".", "/", ".").Replace(name)
+	return name == symbol || strings.HasSuffix(name, "."+symbol)
+}
+
+// fileNamedAfter reports whether the file at uri has the last segment
+// of qualifier as its stem or as its directory, as in shapes.py,
+// shapes/__init__.py or signals/puller.go for the qualifier shapes.
+func fileNamedAfter(uri, qualifier string) bool {
+	parsed, err := workspaceapi.ParseURI(uri)
+	if err != nil {
+		return false
+	}
+	module := qualifier[strings.LastIndex(qualifier, ".")+1:]
+	p := parsed.Path()
+	return strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)) == module ||
+		filepath.Base(filepath.Dir(p)) == module
+}
+
+func formatSeedFailures(cwd workspaceapi.URI, failures []seedFailure) string {
+	var sb strings.Builder
+	for i, f := range failures {
+		if i > 0 {
+			sb.WriteString("; ")
+		}
+		fmt.Fprintf(&sb, "%s: %v", formatLocation(f.seed, cwd), f.err)
+	}
+	return sb.String()
+}
+
+// withSkippedSeeds appends a note naming the seeds the language
+// server could not analyze, so a partial answer is not mistaken for a
+// complete one.
+func withSkippedSeeds(content string, cwd workspaceapi.URI, failures []seedFailure) string {
+	if len(failures) == 0 {
+		return content
+	}
+	return content + "\n\n(skipped locations the language server could not analyze: " +
+		formatSeedFailures(cwd, failures) + ")"
+}
+
 func renderMultiLocation(
 	cwd workspaceapi.URI, locs []semanticapi.Location, blocks []string,
 	truncated bool, totalBefore int,
@@ -224,6 +401,12 @@ func formatLocations(result semanticapi.LocationResult, cwd workspaceapi.URI) st
 	}
 	return sb.String()
 }
+
+func emptyLocationResult(result semanticapi.LocationResult) bool {
+	return result.Location == nil && len(result.Locations) == 0 && len(result.LocationLinks) == 0
+}
+
+func emptyLocations(locs []semanticapi.Location) bool { return len(locs) == 0 }
 
 // pathsFromLocationResult extracts unique absolute file paths from a LocationResult.
 func pathsFromLocationResult(result semanticapi.LocationResult) []string {
@@ -396,23 +579,31 @@ func (t *findDefinitionTool) Execute(ctx context.Context, arguments string) agen
 	if truncated {
 		totalBefore = -1
 	}
-	blocks := make([]string, 0, len(locs))
-	var discovered []string
-	for _, loc := range locs {
-		result, err := t.lsp.Definition(ctx, semanticapi.DefinitionParams{
-			TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
-			Position:     loc.Range.Start,
-		})
-		if err != nil {
-			return agent.ToolResult{Content: fmt.Sprintf("error: definition: %v", err), IsError: true}
+	results, failures := querySeeds(ctx, t.lsp, args.Symbol, locs,
+		func(loc semanticapi.Location) (semanticapi.LocationResult, error) {
+			return t.lsp.Definition(ctx, semanticapi.DefinitionParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
+				Position:     loc.Range.Start,
+			})
+		}, emptyLocationResult)
+	if len(results) == 0 {
+		return agent.ToolResult{
+			Content: "error: definition: " + formatSeedFailures(t.cwd, failures), IsError: true,
 		}
-		discovered = append(discovered, pathsFromLocationResult(result)...)
-		blocks = append(blocks, formatLocations(result, t.cwd))
+	}
+	seeds := make([]semanticapi.Location, 0, len(results))
+	blocks := make([]string, 0, len(results))
+	var discovered []string
+	for _, r := range results {
+		seeds = append(seeds, r.seed)
+		discovered = append(discovered, pathsFromLocationResult(r.result)...)
+		blocks = append(blocks, formatLocations(r.result, t.cwd))
 	}
 	t.tracker.TrackDiscovery(ctx, dedupPaths(discovered))
 	return agent.ToolResult{
-		Content: withHint(unqualifiedNameHint(args.Symbol),
-			renderMultiLocation(t.cwd, locs, blocks, truncated, max(totalBefore, len(locs)))),
+		Content: withHint(unqualifiedNameHint(args.Symbol), withSkippedSeeds(
+			renderMultiLocation(t.cwd, seeds, blocks, truncated, max(totalBefore, len(locs))),
+			t.cwd, failures)),
 	}
 }
 
@@ -474,23 +665,31 @@ func (t *findImplementationsTool) Execute(ctx context.Context, arguments string)
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
-	blocks := make([]string, 0, len(locs))
-	var discovered []string
-	for _, loc := range locs {
-		result, err := t.lsp.Implementation(ctx, semanticapi.ImplementationParams{
-			TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
-			Position:     loc.Range.Start,
-		})
-		if err != nil {
-			return agent.ToolResult{Content: fmt.Sprintf("error: implementation: %v", err), IsError: true}
+	results, failures := querySeeds(ctx, t.lsp, args.Symbol, locs,
+		func(loc semanticapi.Location) (semanticapi.LocationResult, error) {
+			return t.lsp.Implementation(ctx, semanticapi.ImplementationParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
+				Position:     loc.Range.Start,
+			})
+		}, emptyLocationResult)
+	if len(results) == 0 {
+		return agent.ToolResult{
+			Content: "error: implementation: " + formatSeedFailures(t.cwd, failures), IsError: true,
 		}
-		discovered = append(discovered, pathsFromLocationResult(result)...)
-		blocks = append(blocks, formatLocations(result, t.cwd))
+	}
+	seeds := make([]semanticapi.Location, 0, len(results))
+	blocks := make([]string, 0, len(results))
+	var discovered []string
+	for _, r := range results {
+		seeds = append(seeds, r.seed)
+		discovered = append(discovered, pathsFromLocationResult(r.result)...)
+		blocks = append(blocks, formatLocations(r.result, t.cwd))
 	}
 	t.tracker.TrackDiscovery(ctx, dedupPaths(discovered))
 	return agent.ToolResult{
-		Content: withHint(unqualifiedNameHint(args.Symbol),
-			renderMultiLocation(t.cwd, locs, blocks, truncated, len(locs))),
+		Content: withHint(unqualifiedNameHint(args.Symbol), withSkippedSeeds(
+			renderMultiLocation(t.cwd, seeds, blocks, truncated, len(locs)),
+			t.cwd, failures)),
 	}
 }
 
@@ -551,26 +750,34 @@ func (t *findReferencesTool) Execute(ctx context.Context, arguments string) agen
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
-	blocks := make([]string, 0, len(locs))
+	results, failures := querySeeds(ctx, t.lsp, args.Symbol, locs,
+		func(loc semanticapi.Location) ([]semanticapi.Location, error) {
+			return t.lsp.References(ctx, semanticapi.ReferenceParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
+				Position:     loc.Range.Start,
+				Context:      semanticapi.ReferenceContext{IncludeDeclaration: true},
+			})
+		}, emptyLocations)
+	if len(results) == 0 {
+		return agent.ToolResult{
+			Content: "error: references: " + formatSeedFailures(t.cwd, failures), IsError: true,
+		}
+	}
+	seeds := make([]semanticapi.Location, 0, len(results))
+	blocks := make([]string, 0, len(results))
 	var discovered []string
 	fileCache := make(map[string][]string) // URI -> lines, shared across locations.
-	for _, loc := range locs {
-		locations, err := t.lsp.References(ctx, semanticapi.ReferenceParams{
-			TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
-			Position:     loc.Range.Start,
-			Context:      semanticapi.ReferenceContext{IncludeDeclaration: true},
-		})
-		if err != nil {
-			return agent.ToolResult{Content: fmt.Sprintf("error: references: %v", err), IsError: true}
-		}
-		blocks = append(blocks, formatReferences(t.fs, t.cwd, locations, fileCache))
-		limit := min(len(locations), maxSearchResults)
-		discovered = append(discovered, pathsFromLocations(locations[:limit])...)
+	for _, r := range results {
+		seeds = append(seeds, r.seed)
+		blocks = append(blocks, formatReferences(t.fs, t.cwd, r.result, fileCache))
+		limit := min(len(r.result), maxSearchResults)
+		discovered = append(discovered, pathsFromLocations(r.result[:limit])...)
 	}
 	t.tracker.TrackDiscovery(ctx, dedupPaths(discovered))
 	return agent.ToolResult{
-		Content: withHint(unqualifiedNameHint(args.Symbol),
-			renderMultiLocation(t.cwd, locs, blocks, symTruncated, len(locs))),
+		Content: withHint(unqualifiedNameHint(args.Symbol), withSkippedSeeds(
+			renderMultiLocation(t.cwd, seeds, blocks, symTruncated, len(locs)),
+			t.cwd, failures)),
 	}
 }
 
@@ -977,28 +1184,38 @@ func (t *describeSymbolTool) Execute(ctx context.Context, arguments string) agen
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
-	blocks := make([]string, 0, len(locs))
-	for _, loc := range locs {
-		hover, err := t.lsp.Hover(ctx, semanticapi.HoverParams{
-			TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
-			Position:     loc.Range.Start,
-		})
-		if err != nil {
-			return agent.ToolResult{Content: fmt.Sprintf("error: hover: %v", err), IsError: true}
+	results, failures := querySeeds(ctx, t.lsp, args.Symbol, locs,
+		func(loc semanticapi.Location) (*semanticapi.Hover, error) {
+			return t.lsp.Hover(ctx, semanticapi.HoverParams{
+				TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
+				Position:     loc.Range.Start,
+			})
+		}, func(h *semanticapi.Hover) bool { return hoverContent(h) == noHoverInformation })
+	if len(results) == 0 {
+		return agent.ToolResult{
+			Content: "error: hover: " + formatSeedFailures(t.cwd, failures), IsError: true,
 		}
-		blocks = append(blocks, hoverContent(hover))
+	}
+	seeds := make([]semanticapi.Location, 0, len(results))
+	blocks := make([]string, 0, len(results))
+	for _, r := range results {
+		seeds = append(seeds, r.seed)
+		blocks = append(blocks, hoverContent(r.result))
 	}
 	return agent.ToolResult{
-		Content: withHint(unqualifiedNameHint(args.Symbol),
-			renderMultiLocation(t.cwd, locs, blocks, truncated, len(locs))),
+		Content: withHint(unqualifiedNameHint(args.Symbol), withSkippedSeeds(
+			renderMultiLocation(t.cwd, seeds, blocks, truncated, len(locs)),
+			t.cwd, failures)),
 	}
 }
+
+const noHoverInformation = "no information available"
 
 // hoverContent extracts the most useful content from a Hover result,
 // matching the precedence used by the original describe_symbol tool.
 func hoverContent(hover *semanticapi.Hover) string {
 	if hover == nil {
-		return "no information available"
+		return noHoverInformation
 	}
 	switch {
 	case hover.Contents.Value != "":
@@ -1015,7 +1232,7 @@ func hoverContent(hover *semanticapi.Hover) string {
 		}
 		return sb.String()
 	default:
-		return "no information available"
+		return noHoverInformation
 	}
 }
 

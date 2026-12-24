@@ -43,6 +43,7 @@ import (
 	handler "unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/handlerrpc"
 	"unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/workspace/processctx"
 )
@@ -523,6 +524,23 @@ func TestServerPublish(t *testing.T) {
 		res, err := s.Publish(ctx, &req)
 		require.Error(t, err)
 		assert.Nil(t, res)
+	})
+
+	// The frame an extension shows is the one it renders, which only a
+	// draw that asks it for one gets.
+	t.Run("publishes the animation frame of an extension as an interrupt", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		var mu sync.Mutex
+		s, mock := newTestServer(ctrl, &mu)
+		payload, _ := term.PayloadFromContext(animframe.NewContext(ctx))
+		req := browserrpc.PublishRequest{Ev: &termrpc.Event{Type: termrpc.Event_TypeInterrupt, Raw: payload}}
+
+		mock.EXPECT().PublishEvent(gomock.Eq(term.Event{Type: term.EventInterrupt})).Times(1)
+
+		res, err := s.Publish(ctx, &req)
+		require.NoError(t, err)
+		assert.NotNil(t, res)
 	})
 }
 

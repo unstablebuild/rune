@@ -46,9 +46,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
@@ -66,13 +68,16 @@ import (
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/extension"
 	thandler "unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/ide/console/ideconsole"
+	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/idehistory"
 	"unstable.build/rune/internal/ide/idenotice"
 	"unstable.build/rune/internal/ide/plugin"
@@ -85,6 +90,7 @@ import (
 	"unstable.build/rune/internal/text/helix"
 	"unstable.build/rune/internal/text/registerset"
 	"unstable.build/rune/internal/text/standard"
+	"unstable.build/rune/internal/text/textrpc"
 	"unstable.build/rune/internal/text/texttest"
 	"unstable.build/rune/internal/text/vi"
 	"unstable.build/rune/internal/workspace"
@@ -423,6 +429,110 @@ func TestReadfileCommandReadsFileInOtherWorkspace(t *testing.T) {
 	_, h, ok := b.ex.handlerInFocus()
 	require.True(t, ok)
 	assert.Equal(t, "current\nforeign contents\n", term.CellsToString(h.CellView().RawCells()))
+}
+
+func TestEditFileOnCursor(t *testing.T) {
+	uri, err := workspaceapi.ParseURI("memory:///")
+	require.NoError(t, err)
+
+	cases := []struct {
+		name       string
+		line       string
+		cursorX    int
+		wantURI    string
+		wantCursor *term.Coordinates
+		wantErr    string
+	}{
+		{"relative to the file's directory wins over the root",
+			"open sibling.go\n", 5,
+			"memory:///dir/sibling.go", nil, ""},
+		{"relative to the workspace root",
+			"open root_only.go\n", 5,
+			"memory:///root_only.go", nil, ""},
+		{"absolute path",
+			"open /root_only.go\n", 5,
+			"memory:///root_only.go", nil, ""},
+		{"path:line:col moves the cursor",
+			"open dir/sibling.go:2:3\n", 5,
+			"memory:///dir/sibling.go", &term.Coordinates{X: 2, Y: 1}, ""},
+		{"path:1 moves the cursor to the first line",
+			"open dir/main.go:1\n", 5,
+			"memory:///dir/main.go", &term.Coordinates{X: 0, Y: 0}, ""},
+		{"path:1:1 moves the cursor to the first column",
+			"open dir/main.go:1:1\n", 5,
+			"memory:///dir/main.go", &term.Coordinates{X: 0, Y: 0}, ""},
+		{"a compiler message names a line and a column",
+			"dir/sibling.go:2:3: undefined: foo\n", 3,
+			"memory:///dir/sibling.go", &term.Coordinates{X: 2, Y: 1}, ""},
+		{"a grep line only names a line",
+			"dir/sibling.go:2:lorem ipsum\n", 3,
+			"memory:///dir/sibling.go", &term.Coordinates{X: 0, Y: 1}, ""},
+		{"$RUNE_DATADIR names the workspace's data directory",
+			"include $RUNE_DATADIR/etc/go.yaml:2\n", 12,
+			"memory:///data/etc/go.yaml", &term.Coordinates{X: 0, Y: 1}, ""},
+		{"a variable the workspace does not define stays literal",
+			"open $HOME/root_only.go\n", 7,
+			"", nil, `can't find file "$HOME/root_only.go"`},
+		{"missing file errors",
+			"open missing.go\n", 5,
+			"", nil, `can't find file "missing.go"`},
+		{"no token errors",
+			"\n", 0,
+			"", nil, "no file name under cursor"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme, err := workspace.NewMemoryScheme(
+				context.Background(), config.NopConfig(), uri)
+			require.NoError(t, err)
+			require.NoError(t, scheme.MkdirAll("/dir", 0o755))
+			writeTestFile(t, scheme, "/dir/main.go", tc.line)
+			writeTestFile(t, scheme, "/dir/sibling.go", "package dir\nlorem ipsum\n")
+			touchTestFile(t, scheme, "/sibling.go")
+			touchTestFile(t, scheme, "/root_only.go")
+			require.NoError(t, scheme.MkdirAll("/data/etc", 0o755))
+			writeTestFile(t, scheme, "/data/etc/go.yaml", "a: 1\nb: 2\n")
+			env := func(name string) (string, bool) {
+				return "/data", name == hostenv.DataDirVar
+			}
+
+			b := newExForTestingWithWorkspace(t,
+				workspace.NewSchemeWorkspace(uri, scheme, inlineSchedule),
+				vi.Editor(vi.WithWorkspaceCommandRegistry(
+					uri, texttest.NopWorkspaceRegistry())),
+				vte.DefaultConfig(), nopPublishEvent,
+				clipboard.NewInMemory(), text.WithCommandKey(testCommandKey),
+				text.WithCommandOverlayConfig(testCommandOverlayConfig()),
+				text.WithEnvSource(env))
+			defer b.Close()
+			b.Resize(100, 30)
+
+			mainURI, err := b.ex.workspace.URI("/dir/main.go")
+			require.NoError(t, err)
+			_, err = b.ex.editFileURI(mainURI, b.ex.invokeWindow(), false)
+			require.NoError(t, err)
+
+			_, h, ok := b.ex.handlerInFocus()
+			require.True(t, ok)
+			if tc.cursorX > 0 {
+				require.True(t, h.SetCursorAtScroll(term.Coordinates{X: tc.cursorX}))
+			}
+
+			err = b.ex.editFileOnCursor(context.Background())
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			gotURI, gotH, ok := b.ex.handlerInFocus()
+			require.True(t, ok)
+			assert.Equal(t, tc.wantURI, gotURI.String())
+			if tc.wantCursor != nil {
+				assert.Equal(t, *tc.wantCursor, gotH.CursorAtScroll())
+			}
+		})
+	}
 }
 
 func TestFileExplorerOpenFile(t *testing.T) {
@@ -914,6 +1024,35 @@ func TestFileExplorerTabSwitchNoOp(t *testing.T) {
 	contentIsExplorer()
 
 	require.NotNil(t, b.fileExplorerWin, "explorer window should still be open")
+}
+
+func TestFileExplorerRenamesReachSubscribers(t *testing.T) {
+	renames := []semanticapi.FileRename{{OldURI: "file:///ws/util.lua", NewURI: "file:///ws/helpers.lua"}}
+	for _, subscribers := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("%d subscribers", subscribers), func(t *testing.T) {
+			b := newExForTesting(t, texttest.NopEditor())
+			defer b.Close()
+			recorders := make([]*fileRenameRecorder, subscribers)
+			for i := range recorders {
+				recorders[i] = &fileRenameRecorder{}
+				b.subscribeFileRenames(recorders[i])
+			}
+
+			exFileExplorerHost{ex: b.ex}.FilesRenamed(renames)
+
+			for _, r := range recorders {
+				assert.Equal(t, [][]semanticapi.FileRename{renames}, r.got)
+			}
+		})
+	}
+}
+
+type fileRenameRecorder struct {
+	got [][]semanticapi.FileRename
+}
+
+func (r *fileRenameRecorder) FilesRenamed(renames []semanticapi.FileRename) {
+	r.got = append(r.got, renames)
 }
 
 func TestTabSwitchUnaffectedByExplorerGuard(t *testing.T) {
@@ -1563,45 +1702,6 @@ func TestShowFallbackPromptInstallsExtension(t *testing.T) {
 	}
 }
 
-func TestShowFallbackPromptInstallsFuzzySearch(t *testing.T) {
-	for _, command := range []string{"searchfile", "searchtext", "searchast"} {
-		t.Run(command, func(t *testing.T) {
-			workspaceURI, err := workspaceapi.ParseURI("file:///tmp/fallback-fuzzy")
-			require.NoError(t, err)
-			w := testWorkspaceWithURI{
-				testLoader: &testLoader{exitStartedCommands: true},
-				uri:        workspaceURI,
-			}
-			cfg := vte.DefaultConfig()
-			scheduler := newQueuedScheduler()
-			cfg.ScheduleNextTick = scheduler.ScheduleNextTick
-			svc := storagestub.NewInMemoryService()
-			b := newExForTestingWithStorage(t, w, svc, texttest.NopEditor(),
-				cfg, nopPublishEvent, clipboard.NewInMemory(),
-				text.WithCommandKey(testCommandKey),
-			)
-			b.mu = &sync.Mutex{}
-			b.scheduler = scheduler
-			defer b.Close()
-
-			b.ShowFallbackPrompt(context.Background(), command)
-			assert.Equal(t, 1, b.comp.Browser().FloatingWindows())
-
-			exit, handled := b.Handle(term.Event{Type: term.EventKey, Ch: 'y'})
-			assert.False(t, exit)
-			assert.True(t, handled)
-			assert.Equal(t, 0, b.comp.Browser().FloatingWindows())
-
-			var doc struct{ Items []string }
-			require.NoError(t, svc.Get(
-				context.Background(), shellHistoryDocumentID, &doc,
-			))
-			require.NotEmpty(t, doc.Items)
-			assert.Equal(t, "pkg install fuzzy-search", doc.Items[len(doc.Items)-1])
-		})
-	}
-}
-
 func TestHomeFallbackPromptDoesNotInstall(t *testing.T) {
 	commands := []string{
 		"agent", "?",
@@ -1661,6 +1761,174 @@ func TestShowFallbackPromptNoDoesNothing(t *testing.T) {
 	assert.True(t, handled)
 	assert.Equal(t, 0, b.comp.Browser().FloatingWindows())
 	assert.Nil(t, b.ex.companionConsole)
+}
+
+func TestDispatchAwaitsTheCommandsOfStartingExtensions(t *testing.T) {
+	agentInstalled := map[string]any{"extensions": map[string]any{
+		"rune-agent": map[string]any{"path": "rune-agent"},
+	}}
+	tests := []struct {
+		name string
+		// cfg is the config of the workspace.
+		cfg map[string]any
+		// noExtensions has the workspace run none.
+		noExtensions bool
+		// started has the extensions of the workspace started already,
+		// commandWait before their startup ends.
+		started     bool
+		commandWait time.Duration
+		dispatch    [][]string
+		// register are the commands extensions register once those of
+		// dispatch were.
+		register []string
+		wantRan  []string
+		// wantErrs are what the dispatches end with, "" for no error.
+		wantErrs []string
+		// wantPrompt is whether the user is offered to install an
+		// extension at once.
+		wantPrompt   bool
+		wantNotified string
+	}{
+		{
+			name:     "a command runs once an extension registers it",
+			dispatch: [][]string{{"extcmd", "a"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd a"},
+			wantErrs: []string{""},
+		},
+		{
+			name:     "the commands after it wait for it",
+			dispatch: [][]string{{"extcmd", "a"}, {"sink", "b"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd a", "sink b"},
+			wantErrs: []string{"", ""},
+		},
+		{
+			name:     "an alias step runs once an extension registers it",
+			dispatch: [][]string{{"ag"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd fromalias", "sink after"},
+			wantErrs: []string{""},
+		},
+		{
+			name:        "a command fails once the extensions started without registering it",
+			started:     true,
+			commandWait: 20 * time.Millisecond,
+			dispatch:    [][]string{{"extcmd"}},
+			wantErrs:    []string{"unknown command"},
+		},
+		{
+			name:         "a command fails at once without extensions",
+			noExtensions: true,
+			dispatch:     [][]string{{"extcmd"}},
+			wantErrs:     []string{"unknown command"},
+		},
+		{
+			name:       "a command of an extension that is not installed offers to install it at once",
+			dispatch:   [][]string{{"agent"}},
+			wantErrs:   []string{""},
+			wantPrompt: true,
+		},
+		{
+			name:     "a command of an installed extension runs once the extension registers it",
+			cfg:      agentInstalled,
+			dispatch: [][]string{{"agent"}},
+			register: []string{"agent"},
+			wantRan:  []string{"agent"},
+			wantErrs: []string{""},
+		},
+		{
+			name:         "a command of an installed extension that never registers it says the extension is not running",
+			cfg:          agentInstalled,
+			started:      true,
+			commandWait:  20 * time.Millisecond,
+			dispatch:     [][]string{{"agent"}},
+			wantErrs:     []string{""},
+			wantNotified: "rune-agent",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newExForAliasRun(t, map[string]text.CommandAlias{
+				"ag": {Commands: []string{"extcmd fromalias", "sink after"}},
+			})
+			defer b.Close()
+			notes := &recordingNotifications{inner: b.ex.notifications}
+			b.ex.notifications = notes
+			if !tt.noExtensions {
+				commandWait := tt.commandWait
+				if commandWait == 0 {
+					commandWait = time.Minute
+				}
+				b.ex.extensions = newExtensionStartup(nil, extension.NewLiveConfig(tt.cfg), commandWait)
+				if tt.started {
+					b.ex.extensions.end(true)
+				}
+			}
+			var ran []string
+			recorder := text.FuncCommandHandler(func(_ context.Context, cmd textapi.Command) error {
+				ran = append(ran, formatStep(cmd))
+				return nil
+			}, nil)
+			unlock := b.lock()
+			require.NoError(t, b.comp.SubscribeCommand(textapi.CommandManual{Name: "sink"}, recorder))
+			unlock()
+
+			waiters := make([]*textrpc.Waiter, len(tt.dispatch))
+			for i, d := range tt.dispatch {
+				w := &textrpc.Waiter{Ch: make(chan error, 1)}
+				unlock := b.lock()
+				err := b.ex.dispatchCommandCtx(textrpc.ContextWithWaiter(context.Background(), w), d[0], d[1:]...)
+				unlock()
+				if !w.Claimed {
+					w.Ch <- err
+				}
+				waiters[i] = w
+			}
+			assert.Equal(t, tt.wantPrompt, b.comp.Browser().FloatingWindows() == 1,
+				"whether the user is offered to install an extension at once")
+			if len(tt.register) > 0 {
+				b.flushScheduled()
+				require.Empty(t, ran, "a command ran before an extension registered it")
+				unlock := b.lock()
+				for _, name := range tt.register {
+					require.NoError(t, b.ex.editorObserver.SubscribeCommand(textapi.CommandManual{Name: name}, recorder))
+				}
+				unlock()
+			}
+
+			for i, w := range waiters {
+				require.Eventually(t, func() bool {
+					b.flushScheduled()
+					return len(w.Ch) > 0
+				}, 5*time.Second, time.Millisecond, "dispatch %v did not end", tt.dispatch[i])
+				err := <-w.Ch
+				if tt.wantErrs[i] == "" {
+					assert.NoError(t, err, "dispatch %v", tt.dispatch[i])
+				} else {
+					assert.ErrorContains(t, err, tt.wantErrs[i], "dispatch %v", tt.dispatch[i])
+				}
+			}
+			b.drainAliasRuns()
+			assert.Equal(t, tt.wantRan, ran)
+			if !tt.wantPrompt {
+				assert.Zero(t, b.comp.Browser().FloatingWindows(), "the user was offered to install an extension")
+			}
+			var notified []string
+			for _, n := range notes.snapshot() {
+				if n.level == browserapi.LevelError {
+					notified = append(notified, n.msg)
+				}
+			}
+			if tt.wantNotified == "" {
+				assert.Empty(t, notified)
+			} else {
+				require.Len(t, notified, 1)
+				assert.Contains(t, notified[0], tt.wantNotified)
+				assert.Contains(t, notified[0], "not running")
+			}
+		})
+	}
 }
 
 func TestShowFallbackPromptOverSelfClosingFloatingWindowDoesNotPanic(t *testing.T) {
@@ -2437,7 +2705,7 @@ func TestExCommandResponsive(t *testing.T) {
                     
  edit▐              
  edit               
-                    
+ editfileoncursor   
                     
                     
                     `},
@@ -3979,7 +4247,7 @@ func (t testEx) drainAliasRuns() {
 	for {
 		t.flushScheduled()
 		unlock := t.lock()
-		quiet := t.ex.runInFlight == nil && len(t.ex.runQueue) == 0
+		quiet := !t.ex.runInFlight && len(t.ex.runQueue) == 0
 		unlock()
 		if quiet || time.Now().After(deadline) {
 			return
@@ -4555,6 +4823,11 @@ func newExForTestingWithWorkspace(
 		notifications, uri, emulatorCfg, plugin.DefaultBarConfig(),
 		publishEvent, 0, clip, nil, nil, ex.Browser(), nil, testPromptEditor(), testNameGenerator, finalOpts...))
 	ex.subscribeCommands()
+	if ex.config.WindowManagerConfig.FrameGraphicsImages == nil {
+		// The IDE always hands an ex the HUD's image cache.
+		ex.config.WindowManagerConfig.FrameGraphicsImages =
+			imageuri.NewCache(storagestub.NewInMemoryService())
+	}
 	ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 		return newTestVteWithConfig(args), nil
 	}
@@ -4976,7 +5249,8 @@ func TestExRestyle(t *testing.T) {
 	const notificationURI = "file:///nonexistent/hud/notification.png"
 	const tabURI = "file:///nonexistent/hud/tab.png"
 	wmCfg := thandler.DefaultWindowManagerConfig()
-	wmCfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	images := imageuri.NewCache(storagestub.NewInMemoryService())
+	wmCfg.FrameGraphicsImages = images
 	wmCfg.Interrupter = term.NopInterrupter()
 	b := newExForTesting(t, texttest.NopEditor(), text.WithWindowManagerConfig(wmCfg))
 	t.Cleanup(func() { _ = b.Close() })
@@ -5015,11 +5289,16 @@ func TestExRestyle(t *testing.T) {
 	require.Empty(t, cfg.errors)
 	b.ex.statusBars = text.NewStatusBarStyles(text.StatusBarStyle{})
 
-	b.ex.restyle(style, map[string]image.Image{
-		uri:             image.NewRGBA(image.Rect(0, 0, 1, 1)),
-		notificationURI: image.NewRGBA(image.Rect(0, 0, 1, 1)),
-		tabURI:          image.NewRGBA(image.Rect(0, 0, 1, 1)),
-	}, nil)
+	reloaded := imageuri.Refreshed{Images: map[string]imageuri.Asset{
+		uri:             {Image: image.NewRGBA(image.Rect(0, 0, 1, 1))},
+		notificationURI: {Image: image.NewRGBA(image.Rect(0, 0, 1, 1))},
+		tabURI:          {Image: image.NewRGBA(image.Rect(0, 0, 1, 1))},
+	}}
+	for u := range reloaded.Images {
+		reloaded.Specs = append(reloaded.Specs, imageuri.Spec{URI: u, TTL: time.Hour})
+	}
+	images.Install(reloaded)
+	b.ex.restyle(style)
 
 	assert.Equal(t, '╭', b.ex.config.FrameCharSet.TopLeft)
 	assert.Equal(t, '=', b.ex.config.FocusTabHighlightChar)
@@ -5194,7 +5473,7 @@ func TestExFocusBackgroundFollowsTheTheme(t *testing.T) {
 		}, errors: map[string]error{}}
 		style := cfg.hudStyle()
 		require.Empty(t, cfg.errors)
-		b.ex.restyle(style, nil, nil)
+		b.ex.restyle(style)
 	}
 
 	screen, _ := cells(themeBg)
@@ -6599,6 +6878,17 @@ func TestTerminalCommands(t *testing.T) {
 			assert.Equal(t, second.ID(), info.ID)
 		},
 	}, {
+		desc: "terminals complete a blank candidate when there is none",
+		run: func(t *testing.T, f fixture) {
+			// An empty completion makes the prompt offer past arguments,
+			// which name terminals that ended or another workspace's.
+			it, _, err := f.b.ex.completeTerminals(ctx, textapi.Command{})
+			require.NoError(t, err)
+			got, err := iterator.ToSlice(ctx, it)
+			require.NoError(t, err)
+			assert.Equal(t, []string{""}, got)
+		},
+	}, {
 		desc: "terminalclose ends an idle shell at once",
 		run: func(t *testing.T, f fixture) {
 			av, p := open(t, f)
@@ -6886,33 +7176,14 @@ type closeCountingStorage struct {
 	storageapi.Service
 	partitionCalls int
 	closeCalls     int
-	partitions     map[string]*closeCountingPartitionStorage
 }
 
 func (s *closeCountingStorage) Partition(name string) (storageapi.Service, error) {
 	s.partitionCalls++
-	if s.partitions == nil {
-		s.partitions = make(map[string]*closeCountingPartitionStorage)
-	}
-	svc, err := s.Service.Partition(name)
-	if err != nil {
-		return nil, err
-	}
-	s.partitions[name] = &closeCountingPartitionStorage{Service: svc}
-	return s.partitions[name], nil
+	return s.Service.Partition(name)
 }
 
 func (s *closeCountingStorage) Close() error {
-	s.closeCalls++
-	return s.Service.Close()
-}
-
-type closeCountingPartitionStorage struct {
-	storageapi.Service
-	closeCalls int
-}
-
-func (s *closeCountingPartitionStorage) Close() error {
 	s.closeCalls++
 	return s.Service.Close()
 }
@@ -6933,21 +7204,15 @@ func TestExUsesSharedIDEStorage(t *testing.T) {
 	require.Equal(t, 0, storage.partitionCalls)
 	require.Same(t, storage, ex.storage)
 
-	// The command prompt's frame images live in their own partition,
-	// opened on demand and released with the ex so cached backend
-	// handles are not leaked per workspace.
+	// The command prompt's frame images come from the IDE's cache, so
+	// the ex opens no storage of its own for them.
 	ex.frameGraphics()
-	ex.frameGraphics()
-	require.Equal(t, 1, storage.partitionCalls)
-	frameImages := storage.partitions[frameImagesPartition]
-	require.NotNil(t, frameImages)
+	require.Equal(t, 0, storage.partitionCalls)
 
 	require.NoError(t, ex.Close())
 	require.Equal(t, 0, storage.closeCalls)
-	require.Equal(t, 1, frameImages.closeCalls)
 	require.NoError(t, ex.Close())
 	require.Equal(t, 0, storage.closeCalls)
-	require.Equal(t, 1, frameImages.closeCalls)
 }
 
 func TestFullScreen(t *testing.T) {
@@ -7356,10 +7621,10 @@ func TestEditCompletion(t *testing.T) {
                     
  edi▐               
  edit               
+ editfileoncursor   
  keybindings        
  readfile           
- reloadfile!        
-                    `},
+ reloadfile!        `},
 		{":edit dawo⬇✌re✌^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
 			`                    
                     
@@ -8372,6 +8637,50 @@ func TestOnLinkClick(t *testing.T) {
 	openErr = errors.New("boom")
 	assert.True(t, b.ex.onLinkClick(parse("https://example.com/%24")))
 	assert.Equal(t, []string{"open https://example.com/%24: boom"}, notes.errorMessages())
+}
+
+func TestOpenFileAtPositions(t *testing.T) {
+	clip := clipboard.NewInMemory()
+	e, fileScheme, tempDir := newExForTestingFileWorkspace(t, clip)
+	defer func() { require.NoError(t, e.Close()) }()
+	defer func() { require.NoError(t, fileScheme.Close()) }()
+
+	const relPath = "cursor.go"
+	var content strings.Builder
+	for i := range 50 {
+		fmt.Fprintf(&content, "line %d\n", i+1)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, relPath),
+		[]byte(content.String()), 0o644))
+
+	uri, err := e.workspace.URI(relPath)
+	require.NoError(t, err)
+	e.Resize(80, 24)
+
+	editor := func() text.Handler {
+		tab, ok := e.comp.FocusTab()
+		require.True(t, ok, "a tab must be focused")
+		h, ok := tab.Handler().(text.Handler)
+		require.True(t, ok, "the focused tab must hold an editor")
+		return h
+	}
+
+	// Open the file and put the cursor somewhere other than the start.
+	require.NoError(t, e.openFileAt(uri, 4, 3))
+	assert.Equal(t, term.Coordinates{Y: 3, X: 2}, editor().CursorAtScroll())
+
+	// A line of zero leaves the cursor where it is.
+	require.NoError(t, e.openFileAt(uri, 0, 0))
+	assert.Equal(t, term.Coordinates{Y: 3, X: 2}, editor().CursorAtScroll(),
+		"a link without a position must not move the cursor")
+
+	// A line with a column lands on both.
+	require.NoError(t, e.openFileAt(uri, 2, 5))
+	assert.Equal(t, term.Coordinates{Y: 1, X: 4}, editor().CursorAtScroll())
+
+	// A line with a column of zero starts at the first column.
+	require.NoError(t, e.openFileAt(uri, 2, 0))
+	assert.Equal(t, term.Coordinates{Y: 1, X: 0}, editor().CursorAtScroll())
 }
 
 func TestBrowserShow(t *testing.T) {
@@ -10415,6 +10724,14 @@ func notificationsConfig() notifications.Config {
 func touchTestFile(t *testing.T, scheme schemeapi.Scheme, name string) {
 	f, werr := scheme.OpenFile(name, os.O_CREATE, 0666)
 	require.Nil(t, werr)
+	require.NoError(t, f.Sync())
+}
+
+func writeTestFile(t *testing.T, scheme schemeapi.Scheme, name, contents string) {
+	f, werr := scheme.OpenFile(name, os.O_CREATE|os.O_WRONLY, 0666)
+	require.Nil(t, werr)
+	_, err := f.Write([]byte(contents))
+	require.NoError(t, err)
 	require.NoError(t, f.Sync())
 }
 

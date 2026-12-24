@@ -56,8 +56,6 @@ import (
 // Pass it to repl.WithExitError so the REPL exits on this error.
 var ErrExit = errors.New("exit")
 
-const compactModelAlias = "compact"
-
 // MCPInfo provides the state of the MCP servers and the commands that
 // manage them.
 type MCPInfo interface {
@@ -1227,7 +1225,7 @@ func (s *shell) compactConversation(
 	}
 
 	if modelArg == "" {
-		modelArg = compactModelAlias
+		modelArg = agent.CompactModelAlias
 	}
 	svc, err := s.serviceForModel(modelArg)
 	if err != nil {

@@ -31,7 +31,6 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler"
-	"github.com/unstablebuild/rune-go-sdk/handler/inputbox"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
@@ -248,13 +247,21 @@ type Component struct {
 	activePromptNode *component.ListNode
 	promptBodyNode   *component.ListNode // optional markdown body above prompt
 	promptResult     chan<- []string
-	// prompt text input state (active when user selects a RequiresInput option)
-	promptInput     *inputbox.Handler   // text input box for feedback
-	promptInputNode *component.ListNode // node in messages list for the input box
-	promptInputMode bool                // true when text input is active
-	promptLabel     string              // label of the selected RequiresInput option
+	// prompt text input state (active when user selects a RequiresInput
+	// option), typed into the compose input
+	promptInputMode bool   // true when text input is active
+	promptLabel     string // label of the selected RequiresInput option
+	// promptAnswer is what the user typed for the option promptAnswerOf
+	// labels before going back to the options, given back if they pick
+	// it again.
+	promptAnswer   Draft
+	promptAnswerOf string
 	// free-form prompt state (active when prompt has zero options)
 	freeInputPrompt bool // true when the active prompt uses the main inputbox for free-form text
+	// stash holds what the compose input and the queue showed before a
+	// prompt answered in the compose input took them over, given back
+	// once the prompt goes; nil while no prompt took them.
+	stash *composeStash
 
 	// task progress tracking
 	progressNode *component.ListNode
@@ -270,7 +277,10 @@ type Component struct {
 	// sentText maps the transcript nodes of sent messages to their text,
 	// for the newest one scrolled out of sight to be pinned.
 	sentText map[component.ListNode]string
-	pin      pinnedMessage
+	// plainSent are the nodes of sentText shown as plain text rather than
+	// markdown, in the style of ComponentConfig.SendMessageStringConfig.
+	plainSent []component.ListNode
+	pin       pinnedMessage
 	// jumpHovered is whether the pointer is over the jump-to-bottom arrow.
 	jumpHovered bool
 
@@ -283,6 +293,14 @@ func NewComponent(cfg ComponentConfig) *Component {
 	ret := new(Component)
 	ret.Init(cfg)
 	return ret
+}
+
+// SetMarkdownDir changes the base directory for future transcript renders,
+// including reasoning, without modifying caller-owned configs or filesystems.
+func (c *Component) SetMarkdownDir(dir string) {
+	md, reasoning := *c.cfg.MarkdownConfig, *c.cfg.ReasoningMarkdownConfig
+	md.Dir, reasoning.Dir = dir, dir
+	c.cfg.MarkdownConfig, c.cfg.ReasoningMarkdownConfig = &md, &reasoning
 }
 
 // Init initializes this Component with cfg.
@@ -388,8 +406,8 @@ func (c *Component) focusStatusBar() *StatusBarConfig {
 		return nil
 	}
 	cfg := *c.cfg.Focus.StatusBar
-	if cfg.Storage == nil {
-		cfg.Storage = c.cfg.StatusBar.Storage
+	if cfg.Images == nil {
+		cfg.Images = c.cfg.StatusBar.Images
 	}
 	return &cfg
 }
@@ -456,8 +474,6 @@ func (c *Component) SetStatusBarConfig(cfg StatusBarConfig) {
 
 // SetFocusStyle draws the chat with focus while its window holds the
 // focus, from the next Draw on, or with its own look when focus is nil.
-// The frame of focus draws the images it names as SetInputBoxFrameCharSet
-// last loaded them, and fetches the others.
 func (c *Component) SetFocusStyle(focus *ChatStyle) {
 	c.cfg.Focus = focus
 	c.focused = c.focused && focus != nil
@@ -467,16 +483,14 @@ func (c *Component) SetFocusStyle(focus *ChatStyle) {
 
 // SetInputBoxFrameCharSet draws the compose box frame with cs from the
 // next Draw on, or with component.FrameCharSetDefault when cs is zero.
-// The frame draws images, by URI, without fetching them, and fetches any
-// other image cs names again. The focus style's frame stays drawn while
-// the chat has the focus.
-func (c *Component) SetInputBoxFrameCharSet(
-	cs component.FrameCharSet, images map[string]image.Image,
-) {
+// The frame takes its images from ComponentConfig.InputBox.Images again,
+// so that it draws those installed there since. The focus style's frame
+// stays drawn while the chat has the focus.
+func (c *Component) SetInputBoxFrameCharSet(cs component.FrameCharSet) {
 	c.cfg.InputBox.FrameCharSet = cs
 	c.applyBoxStyle()
 	if c.boxGraphics != nil {
-		c.boxGraphics.Reload(images)
+		c.boxGraphics.Reload()
 	}
 }
 
@@ -491,6 +505,21 @@ func (c *Component) SetInputBoxColors(frame, content term.Attributes, bg term.Co
 	c.cfg.InputBox.ContentAttr = content
 	c.cfg.InputBackgroundColor = bg
 	c.applyBoxStyle()
+}
+
+// SetSendMessageStringConfig draws the messages sent as plain text, those
+// shown and those sent later, the pinned message and the chips of the
+// attachments sent with them in cfg's style from the next Draw on. The
+// messages sent as markdown keep the markdown's style.
+func (c *Component) SetSendMessageStringConfig(cfg component.StringConfig) {
+	c.cfg.SendMessageStringConfig = cfg
+	for _, node := range c.plainSent {
+		node.SetValue(c.plainSentMessage(c.sentText[node]))
+	}
+	for _, e := range c.sentAttachments {
+		e.grid.setAttr(cfg.Attributes)
+	}
+	c.pin.setStyle(cfg)
 }
 
 // style returns the look the chat is drawn with: that of
@@ -557,13 +586,13 @@ func (c *Component) setFocused(focused bool) {
 }
 
 // frameGraphics returns what draws the images of the compose box frame,
-// or nil when it names none or cannot fetch them.
+// or nil when it names none or has nowhere to take them from.
 func (c *Component) frameGraphics() *tcomponent.FrameGraphics {
-	if c.box.Graphics.Empty() || c.cfg.InputBox.GraphicsStorage == nil || c.interrupter == nil {
+	if c.box.Graphics.Empty() || c.cfg.InputBox.Images == nil || c.interrupter == nil {
 		return nil
 	}
 	if c.boxGraphics == nil {
-		c.boxGraphics = tcomponent.NewFrameGraphics(c.cfg.InputBox.GraphicsStorage, c.interrupter)
+		c.boxGraphics = tcomponent.NewFrameGraphics(c.cfg.InputBox.Images, c.interrupter)
 	}
 	return c.boxGraphics
 }
@@ -1155,18 +1184,22 @@ func (c *Component) AddSendMessageAttachments(msg string, atts []Attachment) {
 		c.sentAttachments = append(c.sentAttachments,
 			sentAttachmentGrid{node: node, span: span, grid: grid})
 	}
-	var strComp component.Responsive
-	strComp = component.NewResponsiveString(msg,
-		component.StringResponsiveConfig{
-			NoSplitWords: true,
-			StringConfig: c.cfg.SendMessageStringConfig,
-		})
-	strComp = component.NewSpan(strComp, c.cfg.SendMessageSpanConfig)
-	c.sentText[c.messages.PushBack(strComp)] = msg
+	node := c.messages.PushBack(c.plainSentMessage(msg))
+	c.sentText[node] = msg
+	c.plainSent = append(c.plainSent, node)
 	if c.cfg.SendMessageBottomPad > 0 {
 		c.messages.PushBack(spacer(c.cfg.SendMessageBottomPad))
 	}
 	c.moveTrailingToBack()
+}
+
+// plainSentMessage returns msg shown as a message sent as plain text.
+func (c *Component) plainSentMessage(msg string) component.Responsive {
+	str := component.NewResponsiveString(msg, component.StringResponsiveConfig{
+		NoSplitWords: true,
+		StringConfig: c.cfg.SendMessageStringConfig,
+	})
+	return component.NewSpan(str, c.cfg.SendMessageSpanConfig)
 }
 
 // queuedPrefix returns the prefix used for queued message rendering.
@@ -1189,6 +1222,10 @@ func (c *Component) AddQueuedMessage(msg string) {
 			StringConfig: c.cfg.QueuedMessageStringConfig,
 		})
 	strComp = component.NewSpan(strComp, c.cfg.QueuedMessageSpanConfig)
+	if c.stash != nil {
+		c.stash.queued = append(c.stash.queued, strComp)
+		return
+	}
 	node := new(component.ListNode)
 	*node = c.messages.PushBack(strComp)
 	c.queuedNodes = append(c.queuedNodes, node)
@@ -1198,6 +1235,12 @@ func (c *Component) AddQueuedMessage(msg string) {
 // RemoveLastQueuedMessage removes the most recently added queued message
 // from the display. Called when the user recalls a queued message for editing.
 func (c *Component) RemoveLastQueuedMessage() {
+	if c.stash != nil {
+		if n := len(c.stash.queued); n > 0 {
+			c.stash.queued = c.stash.queued[:n-1]
+		}
+		return
+	}
 	if len(c.queuedNodes) == 0 {
 		return
 	}
@@ -1212,6 +1255,13 @@ func (c *Component) RemoveLastQueuedMessage() {
 // from pending to sent by replacing its visual component. Called when
 // the agent finishes and the queued message is injected.
 func (c *Component) PromoteFirstQueuedMessage() {
+	if c.stash != nil {
+		if len(c.stash.queued) > 0 {
+			c.clearProgress()
+			c.stash.queued = c.stash.queued[1:]
+		}
+		return
+	}
 	if len(c.queuedNodes) == 0 {
 		return
 	}
@@ -1229,7 +1279,11 @@ func (c *Component) PromoteFirstQueuedMessage() {
 
 // QueueLen returns the number of queued follow-up messages.
 func (c *Component) QueueLen() int {
-	return len(c.queuedNodes)
+	n := len(c.queuedNodes)
+	if c.stash != nil {
+		n += len(c.stash.queued)
+	}
+	return n
 }
 
 // AddSendMessageMarkdown adds a sent message rendered as markdown.
@@ -1238,19 +1292,15 @@ func (c *Component) AddSendMessageMarkdown(msg string) {
 	maxOff, scrolled := c.scrollState()
 	defer c.restoreScroll(maxOff, scrolled)
 	c.clearProgress()
-	var strComp component.Responsive
 	md, err := markdown.NewWithConfig(msg, *c.cfg.MarkdownConfig)
+	var node component.ListNode
 	if err != nil {
-		strComp = component.NewResponsiveString(msg,
-			component.StringResponsiveConfig{
-				NoSplitWords: true,
-				StringConfig: c.cfg.SendMessageStringConfig,
-			})
+		node = c.messages.PushBack(c.plainSentMessage(msg))
+		c.plainSent = append(c.plainSent, node)
 	} else {
-		strComp = md
+		node = c.messages.PushBack(component.NewSpan(md, c.cfg.SendMessageSpanConfig))
 	}
-	strComp = component.NewSpan(strComp, c.cfg.SendMessageSpanConfig)
-	c.sentText[c.messages.PushBack(strComp)] = msg
+	c.sentText[node] = msg
 	if c.cfg.SendMessageBottomPad > 0 {
 		c.messages.PushBack(spacer(c.cfg.SendMessageBottomPad))
 	}
@@ -2355,8 +2405,12 @@ func (c *Component) resetContent() {
 		c.progressNode = nil
 	}
 	c.queuedNodes = nil
+	if c.stash != nil {
+		c.stash.queued = nil
+	}
 	c.sentAttachments = nil
 	clear(c.sentText)
+	c.plainSent = nil
 	c.jumpHovered = false
 	c.pin.hovered = false
 	c.msg.Reset()
@@ -2412,19 +2466,12 @@ func (c *Component) AddPrompt(
 		if header != "" {
 			label = header + ": " + title
 		}
-		qComp := component.NewSpan(
-			component.NewResponsiveString(label,
-				component.StringResponsiveConfig{
-					NoSplitWords: true,
-					StringConfig: c.cfg.ReceiveMessageStringConfig,
-				}),
-			c.cfg.ReceiveMessageSpanConfig,
-		)
 		c.activePromptNode = new(component.ListNode)
-		*c.activePromptNode = c.messages.PushBack(qComp)
+		*c.activePromptNode = c.messages.PushBack(c.promptQuestion(label))
 		c.freeInputPrompt = true
 		c.promptResult = resultCh
 		c.moveTrailingToBack()
+		c.stashCompose()
 		return oldCh
 	}
 
@@ -2458,6 +2505,63 @@ func (c *Component) removePrompt() {
 	c.activePromptNode = nil
 	c.promptResult = nil
 	c.freeInputPrompt = false
+	c.promptAnswer, c.promptAnswerOf = Draft{}, ""
+	c.restoreCompose()
+}
+
+// promptQuestion renders the question a prompt answered in the compose
+// input asks.
+func (c *Component) promptQuestion(label string) component.Responsive {
+	return component.NewSpan(
+		component.NewResponsiveString(label,
+			component.StringResponsiveConfig{
+				NoSplitWords: true,
+				StringConfig: c.cfg.ReceiveMessageStringConfig,
+			}),
+		c.cfg.ReceiveMessageSpanConfig,
+	)
+}
+
+// composeStash is the compose state a prompt answered in the compose
+// input sets aside: the draft, and the queued follow-ups, which would
+// otherwise read as part of the answer or be recalled into it.
+type composeStash struct {
+	draft  Draft
+	queued []component.Responsive
+}
+
+// stashCompose empties the compose input and hides the queued messages
+// for a prompt to be answered there. Only the first call before
+// restoreCompose has effect.
+func (c *Component) stashCompose() {
+	if c.stash != nil {
+		return
+	}
+	s := &composeStash{draft: c.TakeDraft()}
+	for _, node := range c.queuedNodes {
+		s.queued = append(s.queued, c.messages.Remove(node))
+	}
+	c.queuedNodes = nil
+	c.stash = s
+}
+
+// restoreCompose gives back what stashCompose set aside, replacing
+// whatever the prompt left in the compose input.
+func (c *Component) restoreCompose() {
+	s := c.stash
+	if s == nil {
+		return
+	}
+	maxOff, scrolled := c.scrollState()
+	defer c.restoreScroll(maxOff, scrolled)
+	c.stash = nil
+	c.RestoreDraft(s.draft)
+	for _, resp := range s.queued {
+		node := new(component.ListNode)
+		*node = c.messages.PushBack(resp)
+		c.queuedNodes = append(c.queuedNodes, node)
+	}
+	c.moveTrailingToBack()
 }
 
 // HasFreeInputPrompt returns true if a free-form text prompt is active.
@@ -2546,15 +2650,10 @@ func (c *Component) PromptInputMode() bool {
 	return c.promptInputMode
 }
 
-// PromptInput returns the active prompt input box, or nil.
-func (c *Component) PromptInput() *inputbox.Handler {
-	return c.promptInput
-}
-
-// StartPromptInput transitions from selection mode to text input mode.
-// It hides the selection, creates an inputbox, and pushes it to the list.
-// Returns false if no prompt is active or the current option does not
-// require input.
+// StartPromptInput transitions from selection mode to text input mode,
+// in which the answer is typed into the compose input, with the draft
+// and queued messages set aside until the prompt goes. Returns false if
+// no prompt is active or the current option does not require input.
 func (c *Component) StartPromptInput() bool {
 	if c.activePrompt == nil || !c.activePrompt.CursorRequiresInput() {
 		return false
@@ -2563,58 +2662,64 @@ func (c *Component) StartPromptInput() bool {
 	defer c.restoreScroll(maxOff, scrolled)
 
 	c.promptLabel = c.activePrompt.CursorLabel()
+	label := c.promptLabel
+	if c.activePrompt.header != "" {
+		label = c.activePrompt.header + ": " + label
+	}
+	label += " (type below, Enter to send, Ctrl-C to go back)"
 
-	// Remove the selection node from the list (but keep activePrompt
-	// reference so HasActivePrompt still returns true for the outer
-	// check in the handler — we clear it on dismiss).
+	// The selection gives way to the question it now asks, keeping
+	// activePrompt so that HasActivePrompt still holds until dismissal.
 	if c.activePromptNode != nil {
 		c.messages.Remove(c.activePromptNode)
-		c.activePromptNode = nil
 	}
-
-	// Create a simple inputbox for typing feedback.
-	ib := inputbox.New(
-		inputbox.WithPlaceholderText("Type your feedback and press Enter to submit (Ctrl-C to go back)"),
-	)
-	// Ensure the inputbox has a non-zero width so that Cursor() does not
-	// divide by zero before the next Draw/layout pass sizes it properly.
-	if c.width > 0 {
-		ib.Resize(c.width, 1)
+	c.activePromptNode = new(component.ListNode)
+	*c.activePromptNode = c.messages.PushBack(c.promptQuestion(label))
+	c.moveTrailingToBack()
+	c.stashCompose()
+	if c.promptAnswerOf == c.promptLabel {
+		c.RestoreDraft(c.promptAnswer)
 	}
-	// Use the same styling as the main input box.
-	if c.cfg.InputBox.ContentAttr != (term.Attributes{}) {
-		ib.SetAttr(c.cfg.InputBox.ContentAttr)
-	}
-
-	c.promptInput = ib
 	c.promptInputMode = true
-	c.promptInputNode = new(component.ListNode)
-	*c.promptInputNode = c.messages.PushBack(ib)
 	return true
 }
 
-// removePromptInput cleans up the text input node if active.
+// CancelPromptInput leaves text input mode for the options of the
+// prompt, keeping what was typed for when the same option is picked
+// again. It reports whether the prompt was in text input mode.
+func (c *Component) CancelPromptInput() bool {
+	if !c.promptInputMode || c.activePrompt == nil {
+		return false
+	}
+	maxOff, scrolled := c.scrollState()
+	defer c.restoreScroll(maxOff, scrolled)
+	c.promptAnswer, c.promptAnswerOf = c.TakeDraft(), c.promptLabel
+	c.removePromptInput()
+	if c.activePromptNode != nil {
+		c.messages.Remove(c.activePromptNode)
+	}
+	c.activePromptNode = new(component.ListNode)
+	*c.activePromptNode = c.messages.PushBack(c.activePrompt)
+	c.moveTrailingToBack()
+	c.restoreCompose()
+	return true
+}
+
+// removePromptInput leaves text input mode.
 func (c *Component) removePromptInput() {
-	if !c.promptInputMode {
-		return
-	}
-	if c.promptInputNode != nil {
-		c.messages.Remove(c.promptInputNode)
-		c.promptInputNode = nil
-	}
-	c.promptInput = nil
 	c.promptInputMode = false
 	c.promptLabel = ""
 }
 
-// PreparePromptInputSubmit removes the prompt input and returns the
-// result channel, the selected label, and the typed text.
+// PreparePromptInputSubmit removes the prompt, giving the compose input
+// back its draft, and returns the result channel, the selected label,
+// and the typed text.
 // Returns (nil, "", "") if not in input mode or text is empty.
 func (c *Component) PreparePromptInputSubmit() (chan<- []string, string, string) {
-	if !c.promptInputMode || c.promptInput == nil {
+	if !c.promptInputMode {
 		return nil, "", ""
 	}
-	text := strings.TrimSpace(c.promptInput.Text())
+	text := strings.TrimSpace(c.input.Text())
 	if text == "" {
 		return nil, "", ""
 	}
@@ -2623,22 +2728,6 @@ func (c *Component) PreparePromptInputSubmit() (chan<- []string, string, string)
 	c.removePromptInput()
 	c.removePrompt()
 	return ch, label, text
-}
-
-// PromptInputCursor returns the cursor position for the prompt input box
-// in coordinates relative to the Component's origin.
-func (c *Component) PromptInputCursor() (term.Coordinates, term.CursorStyle, bool) {
-	if !c.promptInputMode || c.promptInput == nil || c.promptInputNode == nil {
-		return term.Coordinates{}, 0, false
-	}
-	cursor, style, ok := c.promptInput.Cursor()
-	if !ok {
-		return cursor, style, false
-	}
-	// Offset by the node's position in the messages list.
-	nodePos := c.promptInputNode.Position()
-	cursor = term.CoordinatesSum(cursor, nodePos)
-	return cursor, style, true
 }
 
 func (c *Component) boxWidth(width int) int {

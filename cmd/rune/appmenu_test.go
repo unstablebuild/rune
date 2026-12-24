@@ -355,14 +355,14 @@ func TestAppMenuDirectChoicesAvailableFromHomeWorkspace(t *testing.T) {
 	models := b.appMenuModels()
 	tutorials := b.appMenuTutorials()
 	require.NotEmpty(t, models)
-	assert.Contains(t, models, "openai/gpt-6.2-astra")
+	assert.Contains(t, models, "openai/gpt-6.3-astra")
 	assert.Equal(t, []string{"agent", "basics", "navigation"}, tutorials)
 
 	menus := testAppMenus(map[string]term.KeyComb{}, nil, models, tutorials)
 	agent := submenuByTitle(t, menuByTitle(t, menus, "Tools").Items, "Agent")
 	modelItems := submenuByTitle(t, agent.Items, "Change Model").Items
 	assert.Contains(t, modelItems, appmenu.Command{
-		Title: "openai/gpt-6.2-astra", Command: "chatmodel", Args: []string{"openai/gpt-6.2-astra"},
+		Title: "openai/gpt-6.3-astra", Command: "chatmodel", Args: []string{"openai/gpt-6.3-astra"},
 	})
 }
 
@@ -529,21 +529,24 @@ func TestActivateAppMenuCommandWithoutBinding(t *testing.T) {
 }
 
 // panelStub replaces the showOpenPanel seam and records each request
-// together with its completion callback.
+// together with its completion callback. The panel is available unless
+// a test sets unavailable.
 type panelStub struct {
-	opts []openpanel.Options
-	done []func([]string)
+	opts        []openpanel.Options
+	done        []func([]string)
+	unavailable bool
 }
 
 func stubOpenPanel(t *testing.T) *panelStub {
 	t.Helper()
 	stub := &panelStub{}
-	prev := showOpenPanel
+	prevShow, prevAvailable := showOpenPanel, openPanelAvailable
 	showOpenPanel = func(opts openpanel.Options, done func([]string)) {
 		stub.opts = append(stub.opts, opts)
 		stub.done = append(stub.done, done)
 	}
-	t.Cleanup(func() { showOpenPanel = prev })
+	openPanelAvailable = func() bool { return !stub.unavailable }
+	t.Cleanup(func() { showOpenPanel, openPanelAvailable = prevShow, prevAvailable })
 	return stub
 }
 

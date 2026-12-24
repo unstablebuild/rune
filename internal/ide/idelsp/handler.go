@@ -82,6 +82,9 @@ type CallbackHandlerConfig struct {
 	Interrupter      term.Interrupter
 	ScheduleNextTick func(fn func()) bool
 	Icons            IconSet
+	// Attrs overrides the highlight of each diagnostic severity.
+	// Severities it omits keep the DefaultAttrSet highlight.
+	Attrs AttrSet
 }
 
 // IconKey identifies a configurable CallbackHandler icon.
@@ -124,6 +127,7 @@ type CallbackHandler struct {
 	interrupter      term.Interrupter
 	scheduleNextTick func(fn func()) bool
 	icons            IconSet
+	attrs            AttrSet
 	log              *slog.Logger
 
 	mu       sync.Mutex
@@ -177,6 +181,28 @@ func iconSetWithDefaults(icons IconSet) IconSet {
 	return ret
 }
 
+// AttrSet configures the highlight of each LSP diagnostic severity. An entry
+// replaces the whole default highlight of its severity, so an entry with only
+// a foreground drops the default background. Compiler optimizer diagnostics
+// keep their own category colors regardless.
+type AttrSet map[semanticapi.DiagnosticSeverity]term.Attributes
+
+// DefaultAttrSet returns the default highlights of LSP diagnostics.
+func DefaultAttrSet() AttrSet {
+	return AttrSet{
+		semanticapi.DiagnosticSeverityError:       {Bg: term.ColorRed},
+		semanticapi.DiagnosticSeverityWarning:     {Bg: term.ColorYellow},
+		semanticapi.DiagnosticSeverityInformation: {Bg: term.ColorBlue},
+		semanticapi.DiagnosticSeverityHint:        {Bg: term.ColorGray},
+	}
+}
+
+func attrSetWithDefaults(attrs AttrSet) AttrSet {
+	ret := DefaultAttrSet()
+	maps.Copy(ret, attrs)
+	return ret
+}
+
 var _ Callback = (*CallbackHandler)(nil)
 
 // NewCallbackHandler creates a new CallbackHandler.
@@ -211,6 +237,7 @@ func NewCallbackHandler(
 		interrupter:      interrupter,
 		scheduleNextTick: sched,
 		icons:            iconSetWithDefaults(cfg.Icons),
+		attrs:            attrSetWithDefaults(cfg.Attrs),
 		log:              slog.With("struct", "idelsp.CallbackHandler", "workspace", rootURI),
 		progress:         make(map[string]string),
 		fileVersions:     make(map[string]*fileVersionState),
@@ -265,9 +292,6 @@ func (h *CallbackHandler) PublishDiagnostics(
 	ctx context.Context,
 	params semanticapi.PublishDiagnosticsParams,
 ) error {
-	// Signal that the server has processed this document version.
-	h.fileDidProcess(params.URI, params.Version)
-
 	uri, err := workspaceapi.ParseURI(params.URI)
 	if err != nil {
 		return fmt.Errorf("parse URI: %w", err)
@@ -308,6 +332,10 @@ func (h *CallbackHandler) PublishDiagnostics(
 		}
 		entry.byServer[serverID] = stored
 	}
+	// Waiters are released under the lock that stores these diagnostics,
+	// so a released waiter reads them through PublishedDiagnostics rather
+	// than the set they replace.
+	h.fileDidProcessLocked(key, params.Version)
 	// Merge every server's diagnostics for this URI into a single
 	// location list. Keying the cache by server keeps each server's
 	// set independently overridable, while the merged emission means
@@ -331,7 +359,7 @@ func (h *CallbackHandler) PublishDiagnostics(
 		}
 
 		msg := diag.Message
-		attr, icon := diagnosticSeverityToAttr(diag.Severity, h.icons)
+		attr, icon := diagnosticSeverityToAttr(diag.Severity, h.attrs, h.icons)
 		if (diag.Source == "compiler" || diag.Source == "optimizer details") &&
 			diag.Severity != semanticapi.DiagnosticSeverityError &&
 			diag.Severity != semanticapi.DiagnosticSeverityWarning {
@@ -912,11 +940,9 @@ func (h *CallbackHandler) WaitFileProcessed(ctx context.Context, uri string) err
 	}
 }
 
-func (h *CallbackHandler) fileDidProcess(uri string, version int32) {
-	key := h.uriKey(uri)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+// fileDidProcessLocked records that the server processed version of the
+// file keyed by key and wakes WaitFileProcessed. h.mu must be held.
+func (h *CallbackHandler) fileDidProcessLocked(key string, version int32) {
 	state, ok := h.fileVersions[key]
 	if !ok {
 		return
@@ -1005,26 +1031,17 @@ func diagnosticSeverityToLocationPriority(
 
 func diagnosticSeverityToAttr(
 	s semanticapi.DiagnosticSeverity,
+	attrs AttrSet,
 	icons IconSet,
 ) (term.Attributes, string) {
 	key := diagnosticSeverityIconKey(s)
 	switch s {
-	case semanticapi.DiagnosticSeverityError:
-		return term.Attributes{
-			Bg: term.ColorRed,
-		}, icons[key]
-	case semanticapi.DiagnosticSeverityWarning:
-		return term.Attributes{
-			Bg: term.ColorYellow,
-		}, icons[key]
-	case semanticapi.DiagnosticSeverityInformation:
-		return term.Attributes{
-			Bg: term.ColorBlue,
-		}, icons[key]
+	case semanticapi.DiagnosticSeverityError,
+		semanticapi.DiagnosticSeverityWarning,
+		semanticapi.DiagnosticSeverityInformation:
+		return attrs[s], icons[key]
 	default:
-		return term.Attributes{
-			Bg: term.ColorGray,
-		}, icons[key]
+		return attrs[semanticapi.DiagnosticSeverityHint], icons[key]
 	}
 }
 

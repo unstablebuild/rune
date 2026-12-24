@@ -6,7 +6,7 @@
 # Rune ships a catalog of themes:
 #   furman, romero, carmack, reynolds, brevik, thompson, pike, hopper,
 #   kernighan, wozniak, auge, ritchie, kelleher, sanfilippo, greig, mullen
-# Run `:guitheme` to preview live.
+# The guithemecolors command previews them live.
 # ---------------------------------------------------------------------------
 gui:
   default_theme: romero
@@ -94,6 +94,16 @@ terminal:
 #     animation: "⠃⠅⠆⠘⠨⠰⠉⠒⠤⠑⠡⠢⠊⠌⠔⠇⠸⠎⠱⠣⠜⠪⠕⠋⠙⠓⠚⠍⠩⠥⠬⠖⠲⠦⠴⠏⠹⠧⠼⠫⠝⠮⠵⠺⠗⠞⠳⠛⠭⠶⠟⠻⠷⠾⠯⠽⠿"
 
 # ---------------------------------------------------------------------------
+# Search
+#
+# <meta-o> opens searchfile, so the file finder recalls previous searches
+# with it too.
+# ---------------------------------------------------------------------------
+search:
+  file:
+    history_key: "<meta-o>"
+
+# ---------------------------------------------------------------------------
 # Command prompt
 #
 # `key` opens the command prompt; `history_key` toggles between the command
@@ -118,6 +128,7 @@ command:
   key_bindings:
     "<meta-s>": write
     "<meta-o>": searchfile
+    "<meta-p>": searchfile
     "<shift-meta-s>": writeall
     "<meta-q>": quit
     "<meta-w>": tabclose
@@ -127,6 +138,7 @@ command:
     "<alt-f2>": "locationhighlight bookmark"
     "<shift-meta-f2>": "locationdeleteall bookmark"
     "<shift-meta-f>": searchtext
+    "<meta-\\\\>": searchtext
     "<meta-g>": "jumptolocation next search"
     "<shift-meta-g>": "jumptolocation prev search"
     "<alt-c>": "lsp declaration"
@@ -254,6 +266,7 @@ command:
 #     duration: 10s                       # one loop of an animated shader
 #     seed:     random                    # or a whole number
 #     uniforms: {Strength: 0.5}
+#     images:   {imageSrc1: ~/Pictures/paper.png}  # for a .kage that reads them
 #   wallpaper_image:
 #     path:   ~/Pictures/wallpaper.png
 #     width:  100%                        # cells, or a percentage of the window
@@ -278,6 +291,7 @@ command:
 # `open_workspace` plays any shader of :shaderrun. The reveals uncover the
 # workspace from the screen it takes over: burn, beams, binaryPath, decrypt,
 # expand, matrix, middleOut, pour, print, rain and slide.
+# By default, the GUI plays a shockwave from the center, and a terminal burn.
 # ---------------------------------------------------------------------------
 # animations:
 #   intro: true

@@ -38,6 +38,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term/graphemecluster"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/handler/handlertest"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 func TestCommandHandlerManualsDrawTooSmallForManual(t *testing.T) {
@@ -1351,6 +1352,85 @@ func TestCommandPromptWordDeleteKeepsHistoryEntries(t *testing.T) {
 	assert.Empty(t, b.history.Slice())
 }
 
+func TestCommandPromptOnlyCompletions(t *testing.T) {
+	const id = `session 'one' \ "$HOME"/`
+	for _, synchronous := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sync=%t", synchronous), func(t *testing.T) {
+			cfg := testDefaultConfig()
+			cfg.Sync = synchronous
+			marked := true
+			complete := FuncCompleter(func(_ context.Context, args []string) (iterator.Iterator[string], string, error) {
+				if !marked {
+					return iterator.Empty[string](), "", nil
+				}
+				if slices.Equal(args, []string{"acp", "open", "claude", ""}) {
+					return OnlyCompletions(iterator.FromSlice([]string{QuoteCandidate(id)})), "", nil
+				}
+				return nil, "", nil
+			})
+			empty := PartialCompleter(FuncCompleter(func(_ context.Context, _ []string) (iterator.Iterator[string], string, error) {
+				if marked {
+					return OnlyCompletions(nil), "", nil
+				}
+				return nil, "", nil
+			}))
+			var dispatched []string
+			p := NewPrompt(storagestub.NewInMemoryService(), MultiCompleter(complete, empty), FuncDispatcher(func(name string, args ...string) bool {
+				dispatched = append([]string{name}, args...)
+				return false
+			}), term.NopInterrupter(), testNoManualCommands([]string{"acp"}), cfg)
+			defer p.Close()
+			require.NoError(t, p.history.Add("acp open claude "+QuoteCandidate(id)+" stale"))
+			feedKeys(t, p, "acp<space>open<space>claude<space><tab>")
+			assert.Equal(t, "acp open claude "+QuoteCandidate(id)+" ", p.buf.String())
+			_, ok := p.list.Focus()
+			require.False(t, ok, "empty authoritative result must not offer stale history")
+			feedKeys(t, p, "<enter>")
+			require.Len(t, dispatched, 4)
+			assert.Equal(t, []string{"acp", "open", "claude"}, dispatched[:3])
+			assert.Equal(t, id, DispatchedArg(t.Context(), dispatched[3]))
+			assert.Contains(t, p.history.Slice(), "acp open claude "+QuoteCandidate(id))
+			marked = false
+			feedKeys(t, p, "acp<space>")
+			require.True(t, p.completingWithHistory.Load(), "opt-out must not persist to later requests")
+		})
+	}
+}
+
+func TestCommandPromptOnlyCompletionsCancel(t *testing.T) {
+	cfg := testDefaultConfig()
+	cfg.Sync = false
+	var requests []context.Context
+	var closed []chan struct{}
+	complete := FuncCompleter(func(ctx context.Context, _ []string) (iterator.Iterator[string], string, error) {
+		done := make(chan struct{})
+		requests = append(requests, ctx)
+		closed = append(closed, done)
+		return OnlyCompletions(iterator.FromFunc(func(ctx context.Context) (string, bool, error) {
+			<-ctx.Done()
+			return "", false, ctx.Err()
+		}, func() error { close(done); return nil })), "", nil
+	})
+	p := NewPrompt(storagestub.NewInMemoryService(), complete, FuncDispatcher(nopDispatchFn),
+		term.NopInterrupter(), testNoManualCommands([]string{"acp"}), cfg)
+	defer p.Close()
+	for _, ch := range "acp x" {
+		p.Handle(term.Event{Type: term.EventKey, Ch: ch})
+	}
+	require.Len(t, requests, 2)
+	require.ErrorIs(t, requests[0].Err(), context.Canceled)
+	require.NoError(t, requests[1].Err())
+	p.Handle(term.Event{Type: term.EventKey, Key: term.KeyEsc})
+	require.ErrorIs(t, requests[1].Err(), context.Canceled)
+	for _, done := range closed {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled completion was not closed")
+		}
+	}
+}
+
 func TestCommandHandlerCancelsCompletionBeforeDispatch(t *testing.T) {
 	storage := storagestub.NewInMemoryService()
 	cfg := testDefaultConfig()
@@ -1535,6 +1615,41 @@ func (d *delayedIter) Next(ctx context.Context) (string, bool) {
 
 func (d *delayedIter) Close() error { return nil }
 func (d *delayedIter) Err() error   { return d.ctx.Err() }
+
+func TestCommandHandlerProgressHintInterruptsForAnimationFrames(t *testing.T) {
+	cfg := testDefaultConfig()
+	cfg.ShowManual = false
+	cfg.ShowProgressHint = true
+	cfg.Sync = false
+	completer := FuncCompleter(func(
+		ctx context.Context, _ []string,
+	) (iterator.Iterator[string], string, error) {
+		return &delayedIter{ctx: ctx, delay: 500 * time.Millisecond, value: "opt"}, "", nil
+	})
+	frames := make(chan struct{}, 1)
+	interrupter := term.FuncInterrupter(func(ctx context.Context) error {
+		if animframe.FromContext(ctx) {
+			select {
+			case frames <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	})
+	b := NewPrompt(storagestub.NewInMemoryService(), completer,
+		FuncDispatcher(func(string, ...string) bool { return true }),
+		interrupter, []Manual{{Name: "kotomichi", Summary: "doc"}}, cfg)
+	defer b.Close()
+
+	// It returns once the completions are in, which the hint spins for.
+	b.Handle(term.Event{Type: term.EventKey, Key: term.KeyTab})
+
+	select {
+	case <-frames:
+	default:
+		t.Fatal("the progress hint never asked for a draw that shows nothing new but its next frame")
+	}
+}
 
 func TestPromptDeleteAfterMultilineArg(t *testing.T) {
 	backspace := term.Event{Type: term.EventKey, Key: term.KeyBackspace}

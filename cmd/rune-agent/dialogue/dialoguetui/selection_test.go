@@ -40,8 +40,9 @@ func newTestSelection(multiSelect bool) *Selection {
 
 func TestSelectionHeight(t *testing.T) {
 	sel := newTestSelection(false)
-	// title (1) + blank (1) + 3 options (label + desc, label + desc, label) = 1+1+2+2+1 = 7
-	assert.Equal(t, 7, sel.Height(30))
+	// title (1) + blank (1) + 3 options (label + desc, label + desc, label)
+	// + blank (1) + 2 wrapped hint lines = 1+1+2+2+1+1+2 = 10
+	assert.Equal(t, 10, sel.Height(30))
 }
 
 func TestSelectionHeightZeroWidth(t *testing.T) {
@@ -146,20 +147,24 @@ func TestSelectionCursorLabelMultiSelect(t *testing.T) {
 func TestSelectionMultiSelectRender(t *testing.T) {
 	sel := newTestSelection(true)
 	sel.Toggle() // check PostgreSQL
-	w := term.NewStringWriter(30, 7)
+	w := term.NewStringWriter(40, 11)
 
 	comptest.TestComponent(t, sel, w, []comptest.TestCase{
 		{
 			Action: func() {
-				sel.Resize(30, 7)
+				sel.Resize(40, 11)
 			},
-			Expected: "Pick a database     [Database]" +
-				"\n                              " +
-				"\n>[x] PostgreSQL               " +
-				"\n      Mature RDBMS            " +
-				"\n[ ] SQLite                    " +
-				"\n      Lightweight             " +
-				"\n[ ] MySQL                     ",
+			Expected: "Pick a database               [Database]" +
+				"\n                                        " +
+				"\n>[x] PostgreSQL                         " +
+				"\n      Mature RDBMS                      " +
+				"\n[ ] SQLite                              " +
+				"\n      Lightweight                       " +
+				"\n[ ] MySQL                               " +
+				"\n                                        " +
+				"\n <space> toggle · <up/down> <c-j/k> move" +
+				"\n           <enter> submit · <esc> cancel" +
+				"\n                                        ",
 		},
 	})
 }
@@ -174,8 +179,8 @@ func TestSelectionDescriptionWraps(t *testing.T) {
 		SelectionConfig{},
 	)
 	// width=20, indent=6, usable=14. 37 chars -> ceil(37/14) = 3 lines for desc
-	// total: title(1) + blank(1) + label(1) + desc(3) = 6
-	assert.Equal(t, 6, sel.Height(20))
+	// total: title(1) + blank(1) + label(1) + desc(3) + blank(1) + hint(3) = 10
+	assert.Equal(t, 10, sel.Height(20))
 }
 
 func TestSelectionToggleNoOpForSingleSelect(t *testing.T) {
@@ -195,8 +200,8 @@ func TestSelectionTitleWrapsHeight(t *testing.T) {
 		SelectionConfig{},
 	)
 	// width=20: 28 chars wraps to 2 lines
-	// title(2) + blank(1) + 2 options = 5
-	assert.Equal(t, 5, sel.Height(20))
+	// title(2) + blank(1) + 2 options + blank(1) + hint(3) = 9
+	assert.Equal(t, 9, sel.Height(20))
 }
 
 func TestSelectionTitleWrapsRender(t *testing.T) {

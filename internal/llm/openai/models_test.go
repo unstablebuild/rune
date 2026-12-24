@@ -26,7 +26,7 @@ import (
 func TestFlagshipModelInCatalog(t *testing.T) {
 	_, ok := AvailableModels()[FlagshipModel()]
 	assert.True(t, ok, "flagship %q must be in the catalog", FlagshipModel())
-	assert.Equal(t, GPT6Dot2Astra, FlagshipModel())
+	assert.Equal(t, GPT6Dot3Astra, FlagshipModel())
 }
 
 func TestGPT6AstraCatalog(t *testing.T) {
@@ -40,6 +40,7 @@ func TestNewModelsCatalog(t *testing.T) {
 		constant string
 		slug     string
 	}{
+		{GPT6Dot3Astra, "gpt-6.3-astra"},
 		{GPT6Dot2Astra, "gpt-6.2-astra"},
 		{GPT6Dot2Sol, "gpt-6.2-sol"},
 		{GPT6Dot1Sol, "gpt-6.1-sol"},
@@ -188,6 +189,7 @@ func TestSupportsSpeed(t *testing.T) {
 		speed llmapi.Speed
 		want  bool
 	}{
+		{GPT6Dot3Astra, llmapi.SpeedFast, true},
 		{GPT6Dot2Astra, llmapi.SpeedFast, true},
 		{GPT6Dot1Terra, llmapi.SpeedFast, true},
 		{GPT5Dot6, llmapi.SpeedFast, true},
@@ -196,6 +198,7 @@ func TestSupportsSpeed(t *testing.T) {
 		{GPT5Dot4Nano, llmapi.SpeedFast, false},
 		{GPT5Dot5Pro, llmapi.SpeedFast, false},
 		{GPT5Dot3Codex, llmapi.SpeedFast, false},
+		{GPT6Dot3Astra, llmapi.SpeedUltrafast, true},
 		{GPT6Dot2Astra, llmapi.SpeedUltrafast, true},
 		{GPT6Dot2Sol, llmapi.SpeedUltrafast, true},
 		{GPT6Astra, llmapi.SpeedUltrafast, true},
@@ -278,6 +281,8 @@ func TestNormalizeEffort(t *testing.T) {
 		{"gpt-6.2-astra low", "gpt-6.2-astra", "low", "low", false},
 		{"gpt-6.2-astra ultra", "gpt-6.2-astra", "ultra", "ultra", false},
 		{"gpt-6.2-astra none", "gpt-6.2-astra", "none", "", true},
+		{"gpt-6.3-astra ultra", "gpt-6.3-astra", "ultra", "ultra", false},
+		{"gpt-6.3-astra none", "gpt-6.3-astra", "none", "", true},
 		{"gpt-6.2-sol max", "gpt-6.2-sol", "max", "max", false},
 		{"gpt-6.2-sol ultra", "gpt-6.2-sol", "ultra", "ultra", false},
 		{"gpt-6.2-sol none", "gpt-6.2-sol", "none", "", true},

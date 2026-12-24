@@ -107,6 +107,40 @@ func TestExecutableResolverResolveAsksTheHostEveryTime(t *testing.T) {
 	assert.Equal(t, "/new/tool", got)
 }
 
+func TestExecutableResolverSubdir(t *testing.T) {
+	t.Parallel()
+
+	host := newBareHost()
+	for _, d := range []string{"/ws/a", "/ws/a/b", "/src", "/src/c"} {
+		host.write(d, "", fs.ModeDir|0o755, time.Time{})
+	}
+	host.write("/ws/a/link", "", fs.ModeSymlink|0o777, time.Time{})
+	host.write("/ws/a/file", "x", 0o644, time.Time{})
+	r := newExecutableResolver(host, testWorkspace)
+	cases := []struct {
+		dir, rel string
+		want     string
+		wantErr  string
+	}{
+		{rel: "a", want: "/ws/a"},
+		{rel: "a/b", want: "/ws/a/b"},
+		{dir: "/src", rel: "c", want: "/src/c"},
+		{rel: "a/link/b", wantErr: "a/link is a symbolic link"},
+		{rel: "a/file", wantErr: "a/file is not a directory"},
+		{rel: "a/missing/b", wantErr: "a/missing does not exist"},
+		{dir: "/src", rel: "a", wantErr: "a does not exist"},
+	}
+	for _, tc := range cases {
+		got, err := r.subdir(tc.dir, tc.rel)
+		if tc.wantErr != "" {
+			assert.EqualError(t, err, tc.wantErr, tc.rel)
+			continue
+		}
+		require.NoError(t, err, tc.rel)
+		assert.Equal(t, tc.want, got, tc.rel)
+	}
+}
+
 func TestExecutableResolverResolveWhatTheHostCannotTell(t *testing.T) {
 	t.Parallel()
 
@@ -327,6 +361,12 @@ func (h *fakeHost) Stat(p string) (fs.FileInfo, error) {
 		Filename: path.Base(p), FileIsDir: f.mode.IsDir(), FileModTime: f.modTime,
 		FileSize: int64(len(f.content)), FileMode: f.mode,
 	}, nil
+}
+
+// Lstat is Stat, since a symbolic link of the host is a file whose mode
+// says so and that leads nowhere.
+func (h *fakeHost) Lstat(p string) (fs.FileInfo, error) {
+	return h.Stat(p)
 }
 
 func (h *fakeHost) Open(p string) (workspaceapi.File, error) {

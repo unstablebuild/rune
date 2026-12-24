@@ -77,7 +77,7 @@ func TestBasicsTutorialParses(t *testing.T) {
 
 	assert.Equal(t, "basics", tut.ID())
 	assert.Equal(t, "Rune basics", tut.Title())
-	assert.Equal(t, "73", tut.Version())
+	assert.Equal(t, "74", tut.Version())
 }
 
 func TestBasicsTutorialWorkspaceOpenCopyByOS(t *testing.T) {
@@ -1123,7 +1123,7 @@ func TestBasicsTutorialDirectionalCommandFlow(t *testing.T) {
 	observe("!", "git", "log")
 	observe("windowclose")
 
-	observe("guitheme", "mullen")
+	observe("guithemecolors", "mullen")
 
 	observe("config")
 
@@ -1135,7 +1135,7 @@ func TestBasicsTutorialDirectionalCommandFlow(t *testing.T) {
 	tut.ObserveEvent("flush", "file:///home/u/.rune/config.yaml")
 
 	wait("wait_command")
-	assert.Contains(t, tut.ActiveText(), "Rune reads the config once at startup")
+	assert.Contains(t, tut.ActiveText(), "Saving put `gui.default_theme` into effect right away")
 	observe("cheatsheet")
 	require.True(t, tut.WaitFinished(time.Second))
 
@@ -1993,7 +1993,7 @@ func TestShippedTutorialsParseInEveryMode(t *testing.T) {
 	t.Parallel()
 
 	versions := map[string]string{
-		"basics":     "73",
+		"basics":     "74",
 		"navigation": "27",
 		"agent":      "13",
 	}

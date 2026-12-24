@@ -93,15 +93,20 @@ func (s *dialogueHandler) handleAttachmentChip(
 var _ component.Responsive = (*attachmentGrid)(nil)
 
 func newAttachmentGrid(atts []Attachment, attr term.Attributes) *attachmentGrid {
-	hover := attr
-	hover.Bg = term.ColorGray
-	return &attachmentGrid{
+	g := &attachmentGrid{
 		attachments: atts,
-		attr:        attr,
-		hoverAttr:   hover,
 		hovered:     -1,
 		width:       -1,
 	}
+	g.setAttr(attr)
+	return g
+}
+
+// setAttr draws the chips with attr, and the hovered one on gray.
+func (g *attachmentGrid) setAttr(attr term.Attributes) {
+	g.attr = attr
+	g.hoverAttr = attr
+	g.hoverAttr.Bg = term.ColorGray
 }
 
 func chipLabel(a Attachment) string {

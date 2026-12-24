@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -66,13 +67,17 @@ type testCallback struct {
 	onProgress     func(semanticapi.ProgressParams)
 	onApplyEdit    func(semanticapi.ApplyWorkspaceEditParams)
 	onShowDocument func(semanticapi.ShowDocumentParams)
-	diagnostics    []semanticapi.PublishDiagnosticsParams
-	messages       []semanticapi.ShowMessageParams
-	logMessages    []semanticapi.LogMessageParams
-	progress       []semanticapi.ProgressParams
-	applyEdits     []semanticapi.ApplyWorkspaceEditParams
-	showDocuments  []semanticapi.ShowDocumentParams
-	onDiagnostics  func(semanticapi.PublishDiagnosticsParams)
+	// onShowMessageRequest picks the answer to a server's question;
+	// without it every question is dismissed.
+	onShowMessageRequest func(semanticapi.ShowMessageRequestParams) *semanticapi.MessageActionItem
+	diagnostics          []semanticapi.PublishDiagnosticsParams
+	messages             []semanticapi.ShowMessageParams
+	requests             []semanticapi.ShowMessageRequestParams
+	logMessages          []semanticapi.LogMessageParams
+	progress             []semanticapi.ProgressParams
+	applyEdits           []semanticapi.ApplyWorkspaceEditParams
+	showDocuments        []semanticapi.ShowDocumentParams
+	onDiagnostics        func(semanticapi.PublishDiagnosticsParams)
 
 	invalidateAllPendingCount int
 	diagnosticRefreshCount    int
@@ -164,9 +169,16 @@ func (c *testCallback) ShowDocument(
 }
 
 func (c *testCallback) ShowMessageRequest(
-	_ context.Context, _ semanticapi.ShowMessageRequestParams,
+	_ context.Context, params semanticapi.ShowMessageRequestParams,
 ) (*semanticapi.MessageActionItem, error) {
-	return nil, nil
+	c.mu.Lock()
+	c.requests = append(c.requests, params)
+	cb := c.onShowMessageRequest
+	c.mu.Unlock()
+	if cb == nil {
+		return nil, nil
+	}
+	return cb(params), nil
 }
 
 func (c *testCallback) WorkDoneProgressCreate(
@@ -582,10 +594,14 @@ func (p *fakeProc) serve(
 			continue
 		}
 		var result any
-		if req.Method == "initialize" {
+		var rerr error
+		switch req.Method {
+		case "initialize":
 			result = initResult
+		case "workspace/executeCommand":
+			result, rerr = executeCommandResult(initResult, req.Params)
 		}
-		resp, err := jsonrpc2.NewResponse(req.ID, result, nil)
+		resp, err := jsonrpc2.NewResponse(req.ID, result, rerr)
 		if err != nil {
 			return
 		}
@@ -594,4 +610,22 @@ func (p *fakeProc) serve(
 			<-resumeAfterShutdown
 		}
 	}
+}
+
+// executeCommandResult answers workspace/executeCommand like a real
+// server: a command its initResult advertises succeeds and any other
+// command fails. A peer advertising no commands answers null.
+func executeCommandResult(initResult, params json.RawMessage) (any, error) {
+	var res semanticapi.InitializeResult
+	_ = json.Unmarshal(initResult, &res)
+	provider := res.Capabilities.ExecuteCommandProvider
+	if provider == nil {
+		return nil, nil
+	}
+	var p semanticapi.ExecuteCommandParams
+	_ = json.Unmarshal(params, &p)
+	if !slices.Contains(provider.Commands, p.Command) {
+		return nil, fmt.Errorf("command %q not found", p.Command)
+	}
+	return "done " + p.Command, nil
 }

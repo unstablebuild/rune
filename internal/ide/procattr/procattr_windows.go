@@ -45,6 +45,20 @@ func NewGroup() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
 }
 
+// HideConsole returns a copy of attr, or new attributes when attr is nil,
+// that also start the process without a console window; attr is not
+// modified. A console program started by a process that has no console,
+// as Rune is once ebiten frees the one Windows gives it when started from
+// the desktop, otherwise opens a console window of its own.
+func HideConsole(attr *syscall.SysProcAttr) *syscall.SysProcAttr {
+	var ret syscall.SysProcAttr
+	if attr != nil {
+		ret = *attr
+	}
+	ret.CreationFlags |= windows.CREATE_NO_WINDOW
+	return &ret
+}
+
 // NewSession returns nil: Windows has no sessions or controlling terminals.
 func NewSession(setsid, setctty bool) *syscall.SysProcAttr {
 	return nil
@@ -74,7 +88,7 @@ func KillGroup(proc *os.Process) error {
 	// Windows has no group-wide signal; taskkill /T walks the parent-pid tree.
 	// Resolving it from the system directory keeps PATH from choosing it.
 	cmd := exec.CommandContext(ctx, filepath.Join(sysDir, "taskkill.exe"), taskkillArgs(proc.Pid)...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	cmd.SysProcAttr = HideConsole(nil)
 	err = cmd.Run()
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == taskkillNotFound {
 		return os.ErrProcessDone

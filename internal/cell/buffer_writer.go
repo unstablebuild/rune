@@ -81,6 +81,8 @@ func markedArea(r image.Rectangle) image.Rectangle {
 // order they were drawn. One under the background drawn over the cell
 // after one that goes under its text goes there too, over it, rather
 // than under it, whether it was drawn before the cell or after.
+// A blank one that is not moved itself keeps the vertical render offset
+// of the cell it replaces too, since all it shows is that background.
 type BufferWriter struct {
 	width, height int
 	Cursor        term.Coordinates
@@ -127,7 +129,9 @@ func (w *BufferWriter) Init(ctx context.Context, width, height int) {
 // SetCell satisfies term.Writer. A cell with AttrKeepBackground keeps
 // the background colour of the cell it replaces, and the placements
 // that cell shows, moving those above the text under the new cell's,
-// along with those under the background drawn over it after them.
+// along with those under the background drawn over it after them. A
+// blank one without a vertical render offset keeps that cell's, which
+// would otherwise move the background it keeps half a cell.
 func (w *BufferWriter) SetCell(pos term.Coordinates, c term.Cell) {
 	if pos.Y < 0 || pos.Y >= len(w.cells) {
 		return
@@ -139,6 +143,10 @@ func (w *BufferWriter) SetCell(pos term.Coordinates, c term.Cell) {
 	if c.Attrs&term.AttrKeepBackground != 0 {
 		c.Bg = row[pos.X].Bg
 		c.Attrs &^= term.AttrKeepBackground
+		const offsets = term.AttrVerticalRenderOffset | term.AttrNegativeVerticalRenderOffset
+		if (c.Ch == ' ' || c.Ch == 0) && c.Attrs&offsets == 0 {
+			c.Attrs |= row[pos.X].Attrs & offsets
+		}
 		if row[pos.X].Width == imageMarkWidth {
 			// The cell stays marked, so the placements it shows are
 			// not covered.

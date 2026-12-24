@@ -40,9 +40,11 @@ type Initializer struct {
 	inst    Installer
 	cfg     ProjectConfig
 
-	mu           sync.Mutex
-	initialized  map[string]Root
-	initializing map[string]struct{}
+	mu          sync.Mutex
+	initialized map[string]Root
+	// initializing holds a channel per root being brought up, closed
+	// once the bring-up ends.
+	initializing map[string]chan struct{}
 	// unresolved caches parent dirs whose upward walk found no marker,
 	// consulted and populated for change events only. Opens and creates
 	// bypass it and re-walk, so a stale entry cannot wedge discovery when
@@ -67,7 +69,7 @@ func NewInitializer(
 		inst:         inst,
 		cfg:          cfg,
 		initialized:  make(map[string]Root),
-		initializing: make(map[string]struct{}),
+		initializing: make(map[string]chan struct{}),
 		unresolved:   make(map[string]struct{}),
 	}
 }
@@ -225,15 +227,31 @@ func (i *Initializer) InitializeAt(ctx context.Context, root Root) error {
 
 // Reinitialize re-runs InitRoot for every root brought up so far. It is
 // used by consumers that must rebuild language servers after an
-// out-of-band change (e.g. a Rust toolchain switch). Concurrent
-// event-driven inits remain deduped: a root still initializing is
-// skipped rather than run twice.
+// out-of-band change (e.g. a Rust toolchain switch). A root still being
+// brought up may have read what changed before it did, so Reinitialize
+// waits for that bring-up to end and then runs it again too: a root is
+// never brought up twice at once. It returns ctx's error if ctx ends
+// while it waits.
 func (i *Initializer) Reinitialize(ctx context.Context) error {
+	i.mu.Lock()
+	inFlight := make([]chan struct{}, 0, len(i.initializing))
+	for _, done := range i.initializing {
+		inFlight = append(inFlight, done)
+	}
+	i.mu.Unlock()
+	for _, done := range inFlight {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	i.mu.Lock()
 	roots := make([]Root, 0, len(i.initialized))
 	for dir, root := range i.initialized {
 		delete(i.initialized, dir)
-		i.initializing[dir] = struct{}{}
+		i.initializing[dir] = make(chan struct{})
 		roots = append(roots, root)
 	}
 	i.mu.Unlock()
@@ -278,7 +296,7 @@ func (i *Initializer) claim(root Root) bool {
 	if _, busy := i.initializing[root.Dir]; busy {
 		return false
 	}
-	i.initializing[root.Dir] = struct{}{}
+	i.initializing[root.Dir] = make(chan struct{})
 	return true
 }
 
@@ -290,6 +308,7 @@ func (i *Initializer) run(ctx context.Context, root Root) error {
 	err := i.cfg.InitRoot(ctx, root, i.Tools())
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	close(i.initializing[root.Dir])
 	delete(i.initializing, root.Dir)
 	if err != nil {
 		return err

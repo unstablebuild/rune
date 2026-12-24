@@ -18,6 +18,7 @@ package ide
 
 import (
 	"image"
+	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler"
@@ -38,6 +39,13 @@ type commandPromptShaderConfig struct {
 	colorSet     bool
 	angularWidth float64
 	cycles       int
+	// kage, when set, runs over the prompt in place of the radar, which
+	// plays instead where kage cannot run, unless noRadar is set.
+	kage    *kageAnimation
+	noRadar bool
+	// loop is how long a loop of the radar, or a run of kage, lasts; zero
+	// is promptShaderLoop.
+	loop time.Duration
 }
 
 // defaultCommandPromptSeparatorCharset returns the stitch glyphs used
@@ -120,7 +128,7 @@ type promptStitcher struct {
 	// inside returns the colour inside the frame, which the side of the
 	// frame's lines facing it takes, while the other side shows what is
 	// under the prompt. It follows the theme while the prompt is open,
-	// as a guitheme preview changes it.
+	// as a guithemecolors preview changes it.
 	inside func() term.Color
 	masks  tcomponent.FrameMasks
 	width  int

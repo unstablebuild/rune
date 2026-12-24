@@ -38,6 +38,7 @@ import (
 	status "google.golang.org/grpc/status"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 )
 
 // ClientStream implements a tui.Handler (+handler.Floating) server over
@@ -92,6 +93,10 @@ type ClientStream[T handlerrpc.StreamMessage] struct {
 	sentCellPixelSize pixelSize
 	forceRequest      bool
 	windowFocus       handlerrpc.WindowFocus
+	// lastDraw is the count of the last draw the stream took part in, of
+	// those an event loop counted, if drawCounted.
+	lastDraw    uint64
+	drawCounted bool
 
 	req struct {
 		height, width int
@@ -330,6 +335,18 @@ func (s *ClientStream[T]) Draw(w term.Writer) {
 
 	ctx := w.Context()
 	iterationID, reqIsTick := tui.IterationFromContext(ctx)
+	// The peer asks for a draw when it has a new frame, and a draw that
+	// left the stream out, hidden as it was, asked the peer for nothing.
+	// Only a stream that was part of the draw before is owed none.
+	draw, counted := animframe.DrawFromContext(ctx)
+	missedNone := counted && s.drawCounted && draw-s.lastDraw <= 1
+	if counted {
+		s.lastDraw, s.drawCounted = draw, true
+	}
+	// Neither the frame of another async client nor the next frame of an
+	// animation changes what the peer draws: asking it for a frame would
+	// get the same one, and draw everything again to show it.
+	nothingNew := s.contextPayloadIsOtherAsyncClient(ctx) || animframe.FromContext(ctx) && missedNone
 
 	switch s.state {
 	case stateAsyncIdle:
@@ -340,8 +357,7 @@ func (s *ClientStream[T]) Draw(w term.Writer) {
 		reqIsSameIterationID := (reqIsTick && olderIterationID)
 		selfInterrupt := !reqIsTick && !respIsTick && s.contextPayloadIsSelf(ctx)
 
-		if !s.forceRequest && readySameDimensions && (reqIsSameIterationID || selfInterrupt ||
-			s.contextPayloadIsOtherAsyncClient(ctx)) {
+		if !s.forceRequest && readySameDimensions && (reqIsSameIterationID || selfInterrupt || nothingNew) {
 			s.drawReady(w)
 		} else if s.scheduleDrawRequest(ctx, reqIsTick) {
 			s.drawPending(w)
@@ -356,8 +372,7 @@ func (s *ClientStream[T]) Draw(w term.Writer) {
 		olderIterationID := pendingResponseIsTick && iterationID <= pendingResponseIterationID
 		pendingResponseIsSameIterationID := (reqIsTick && olderIterationID)
 
-		if !s.forceRequest && pendingRespSameDimensions && (pendingResponseIsSameIterationID ||
-			s.contextPayloadIsOtherAsyncClient(ctx)) {
+		if !s.forceRequest && pendingRespSameDimensions && (pendingResponseIsSameIterationID || nothingNew) {
 			s.drawPending(w)
 		} else if s.scheduleDrawRequest(ctx, reqIsTick) {
 			s.drawPending(w)

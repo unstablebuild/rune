@@ -59,8 +59,8 @@ type Sound struct {
 type Player interface {
 	// Play starts the sound called name and returns without waiting for
 	// it to be heard. It is safe for concurrent use. An unknown or
-	// silenced name plays nothing, and a sound may be dropped, for
-	// example while the same sound is still playing.
+	// silenced name plays nothing, and a sound may be dropped or cut
+	// short, for example by the next sound played.
 	Play(name string)
 }
 
@@ -76,8 +76,9 @@ var Silent Player = PlayerFunc(func(string) {})
 // Backend makes resolved sounds audible.
 type Backend interface {
 	// Play starts s and returns without waiting for it to be heard.
-	// It is safe for concurrent use and may drop s, for example when
-	// the same sound is still playing or no output device is available.
+	// It is safe for concurrent use and may drop s, for example when no
+	// output device is available. Starting s may stop the sound still
+	// playing so that the latest sound is the one heard.
 	Play(Sound)
 }
 

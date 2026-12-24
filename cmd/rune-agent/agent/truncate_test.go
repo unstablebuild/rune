@@ -18,6 +18,8 @@ package agent
 
 import (
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -25,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 func TestTruncateMiddle(t *testing.T) {
@@ -263,6 +266,114 @@ func TestCapToolResult(t *testing.T) {
 			r := tt.in
 			capToolResult(&r, maxOutput)
 			tt.check(t, r)
+		})
+	}
+}
+
+var omittedMarker = regexp.MustCompile(`\n…\[bytes (\d+)-(\d+) omitted; read_output id=c1 offset=(\d+) reads them\]…`)
+
+func TestShortenOutput(t *testing.T) {
+	lines := strings.Repeat("0123456789\n", 1000)
+	for _, tc := range []struct {
+		name      string
+		in        string
+		headOnly  bool
+		budget    int
+		wantLines int
+	}{
+		{"head and tail", lines, false, 2000, 1000},
+		{"head only", lines, true, 2000, 1000},
+		{"no line breaks", strings.Repeat("x", 5000), false, 1000, 1},
+		{"utf-8", strings.Repeat("é", 3000), false, 1000, 1},
+		{"budget below the markers", lines, false, 10, 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shortenOutput(tc.in, "c1", tc.headOnly, tc.budget)
+			assert.True(t, utf8.ValidString(got))
+			assert.LessOrEqual(t, len(got), max(tc.budget, 200))
+
+			body, footer, ok := strings.Cut(got, "\n[shortened from ")
+			require.True(t, ok, got)
+			assert.Equal(t, fmt.Sprintf("%d tokens, %d lines; call read_output with id=c1 to read the rest]",
+				turnpolicy.EstimateTokens(tc.in), tc.wantLines), footer)
+
+			loc := omittedMarker.FindStringSubmatchIndex(body)
+			require.NotNil(t, loc, body)
+			from, _ := strconv.Atoi(body[loc[2]:loc[3]])
+			to, _ := strconv.Atoi(body[loc[4]:loc[5]])
+			offset, _ := strconv.Atoi(body[loc[6]:loc[7]])
+			assert.Equal(t, from, offset)
+			head, tail := body[:loc[0]], strings.TrimPrefix(body[loc[1]:], "\n")
+			assert.Equal(t, tc.in, head+tc.in[from:to]+tail, "the marker names exactly the omitted bytes")
+			if tc.headOnly {
+				assert.Empty(t, tail)
+			}
+		})
+	}
+}
+
+func TestShapeToolResult(t *testing.T) {
+	big := strings.Repeat("0123456789\n", 1000) // 11000 bytes, 2750 tokens
+	obs := &ReadObservation{Path: "f", EndLine: 1000}
+	const shortenedFooter = "\n[shortened from 2750 tokens, 1000 lines; call read_output with id=c1 to read the rest]"
+	for _, tc := range []struct {
+		name      string
+		in        string
+		action    turnpolicy.OutputAction
+		tokens    int
+		maxOutput int
+		check     func(t *testing.T, r ToolResult)
+	}{
+		{
+			name: "keep leaves the content", in: big, action: turnpolicy.OutputKeep, maxOutput: 40_000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.Equal(t, big, r.Content)
+				assert.NotNil(t, r.ReadObservation)
+			},
+		},
+		{
+			name: "keep is still capped", in: big, action: turnpolicy.OutputKeep, maxOutput: 1000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.Contains(t, r.Content, "bytes truncated")
+				assert.NotContains(t, r.Content, "read_output id=")
+				assert.Nil(t, r.ReadObservation)
+			},
+		},
+		{
+			name: "trim keeps head and tail", in: big, action: turnpolicy.OutputTrim, tokens: 500, maxOutput: 40_000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.LessOrEqual(t, len(r.Content), 2000)
+				assert.True(t, strings.HasPrefix(r.Content, "0123456789\n"))
+				assert.True(t, strings.HasSuffix(r.Content, "0123456789\n"+shortenedFooter))
+				assert.Nil(t, r.ReadObservation)
+			},
+		},
+		{
+			name: "preview keeps the head", in: big, action: turnpolicy.OutputPreview, tokens: 500, maxOutput: 40_000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.True(t, strings.HasPrefix(r.Content, "0123456789\n"))
+				assert.True(t, strings.HasSuffix(r.Content, " reads them]…"+shortenedFooter))
+			},
+		},
+		{
+			name: "within the budget is untouched", in: "short", action: turnpolicy.OutputTrim, tokens: 500, maxOutput: 40_000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.Equal(t, "short", r.Content)
+				assert.NotNil(t, r.ReadObservation)
+			},
+		},
+		{
+			name: "the hard cap keeps the footer", in: big, action: turnpolicy.OutputTrim, tokens: 2000, maxOutput: 1000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.LessOrEqual(t, len(r.Content), 1000)
+				assert.True(t, strings.HasSuffix(r.Content, shortenedFooter))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := ToolResult{Content: tc.in, ReadObservation: obs}
+			shapeToolResult(&r, "c1", tc.action, tc.tokens, tc.maxOutput)
+			tc.check(t, r)
 		})
 	}
 }

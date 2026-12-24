@@ -115,8 +115,9 @@ var (
 	flagHeadless = flag.Bool("headless", false,
 		"Run Rune as a headless network node, with no editor UI")
 	flagControlURL = flag.String("control-url", "",
-		"With --headless, join your own Tailscale or Headscale tailnet at "+
-			"this coordination server URL instead of Rune's network")
+		"With --headless, join your own Tailscale tailnet at this coordination "+
+			"server URL instead of Rune's network. It signs in by URL, or with "+
+			"the auth key in RUNE_TS_AUTHKEY")
 	flagExec = flag.StringArrayP("exec", "e", nil,
 		"Implies --gui. Run this command line as the command prompt would once Rune "+
 			"starts, and write one reply line to standard output: ok, ok <path> or "+
@@ -629,6 +630,9 @@ func run(desktopLaunch bool) int {
 		redirectStderr(launchLog)
 	}
 
+	// Taken before Rune starts any process, so that none inherits it.
+	tailnetAuthKey := takeTailnetAuthKey(*flagHeadless && *flagControlURL != "")
+
 	shellRCDir, shellRCErr := installShellRC(*flagDataPath)
 	// The TUI runs inside the user's own shell session and applies no
 	// gui.env, so it leaves the terminal fragments to the hosts that do.
@@ -675,7 +679,7 @@ func run(desktopLaunch bool) int {
 					"it may be unavailable: %v", err)
 			}
 		})
-		return runHeadless(ctx, host, shellRCDir, shellRCErr)
+		return runHeadless(ctx, host, shellRCDir, shellRCErr, tailnetAuthKey)
 	}
 
 	var mu sync.Mutex
@@ -740,9 +744,7 @@ func runTUI(
 ) int {
 	opts := []ide.Option{
 		ide.WithExtensionsRunner(runner),
-		// The Rune logo is drawn for the font and pictures of the GUI, so a
-		// terminal shows the Unstable Build logo instead.
-		ide.WithLogo(makeUnstableBuildLogo()),
+		ide.WithLogo(makeTerminalLogo()),
 		ide.WithShutdownShader(
 			func(defaultAttr term.Attributes) shader.Shader {
 				return shutdownShader(defaultAttr)
@@ -762,6 +764,7 @@ func runTUI(
 		ide.WithStreamingOpen(true),
 		ide.WithClipboard(text.NewAsyncSystemClipboard()),
 		ide.WithSystemURLOpener(func(u *url.URL) error { return extbrowser.Browse(u) }),
+		ide.WithStartupCover(),
 	}
 	opts = append(opts, embeddedTutorialOptions()...)
 	if debug.DebugBuild == "true" {
@@ -1050,7 +1053,7 @@ func runGUI(
 			r := newExecRunner(root, *flagExec, os.Stdin, os.Stdout)
 			go debug.CapturePanicReport(func() { r.run(ctx) })
 		}
-		err = g.Run("Rune")
+		err = g.Run(defaultWindowTitle)
 		if !*flagOffscreen {
 			// An offscreen size is fixed by the command line, not the user.
 			saveLastSize(storage, g)

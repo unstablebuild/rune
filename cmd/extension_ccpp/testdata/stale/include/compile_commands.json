@@ -1,0 +1,7 @@
+[
+  {
+    "directory": "@ROOT@/src",
+    "file": "main.c",
+    "arguments": ["cc", "-DFROM_MAKE=1", "-c", "main.c", "-o", "main.o"]
+  }
+]

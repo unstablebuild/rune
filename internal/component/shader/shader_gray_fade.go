@@ -216,7 +216,7 @@ func (s *GrayFadeShader) gray(img term.Image, amount float64) term.Image {
 		if g.pixels == nil || g.pixels.Rect.Size() != crop.Size() {
 			g.pixels = image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
 		}
-		draw.Draw(g.pixels, g.pixels.Rect, img.Src, crop.Min, draw.Src)
+		draw.Draw(g.pixels, g.pixels.Rect, pixelsOf(img.Src), crop.Min, draw.Src)
 		desaturatePixels(g.pixels, amount)
 		g.srcVersion, g.amount = img.Version, amount
 		g.version++

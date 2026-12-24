@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -39,6 +40,10 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 )
 
 func TestSetWidthHeight(t *testing.T) {
@@ -2352,6 +2357,72 @@ func TestWindowManagerIterateCloseTilesDuringIteration(t *testing.T) {
 	assert.NotPanics(t, func() { _ = keep.Position() })
 }
 
+// closingContent counts its draws, and calls onDraw as it is first drawn.
+type closingContent struct {
+	component.TestComponent
+	draws  int
+	onDraw func()
+}
+
+func (c *closingContent) Draw(w term.Writer) {
+	c.draws++
+	c.TestComponent.Draw(w)
+	if fn := c.onDraw; fn != nil {
+		c.onDraw = nil
+		fn()
+	}
+}
+
+func TestWindowManagerDrawTilesClosedWhileDrawing(t *testing.T) {
+	// The first two tiles share a split beside the third, and are drawn
+	// in that order. closer closes closed as it is drawn.
+	tests := []struct {
+		name           string
+		closer, closed int
+		draws          [3]int
+	}{
+		{name: "the tile drawn before it in its split", closer: 1, closed: 0, draws: [3]int{1, 1, 1}},
+		{name: "the tile drawn after it in its split", closer: 0, closed: 1, draws: [3]int{1, 0, 1}},
+		{name: "a tile drawn before it in another split", closer: 2, closed: 0, draws: [3]int{1, 1, 1}},
+		{name: "a tile drawn after it in another split", closer: 0, closed: 2, draws: [3]int{1, 1, 0}},
+	}
+	for _, frame := range []bool{true, false} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s, frame=%v", tt.name, frame), func(t *testing.T) {
+				var contents [3]*closingContent
+				for i := range contents {
+					contents[i] = &closingContent{TestComponent: component.TestComponent{Ch: rune('A' + i)}}
+				}
+				cfg := testWindowManagerConfig()
+				cfg.Frame = frame
+				wm, first := NewWindowManager(contents[0], cfg)
+				wm.Resize(40, 8)
+				third, ok := wm.SplitVertical(first, contents[2])
+				require.True(t, ok)
+				second, ok := wm.SplitHorizontal(first, contents[1])
+				require.True(t, ok)
+				wins := [3]Window{first, second, third}
+				contents[tt.closer].onDraw = func() { assert.NoError(t, wins[tt.closed].Close()) }
+
+				require.NotPanics(t, func() { wm.Draw(term.NewStringWriter(40, 8)) })
+				for i, c := range contents {
+					assert.Equal(t, tt.draws[i], c.draws, "the draws of tile %d", i)
+				}
+				assert.Equal(t, 2, wm.SizeTiles())
+
+				wm.Draw(term.NewStringWriter(40, 8))
+				for i, c := range contents {
+					want := tt.draws[i] + 1
+					if i == tt.closed {
+						want = tt.draws[i]
+					}
+					assert.Equal(t, want, c.draws, "the draws of tile %d after the next frame", i)
+				}
+			})
+		}
+	}
+}
+
 func TestWindowBarDraw(t *testing.T) {
 	newFloating := func() component.Floating {
 		return component.StaticFloating(&component.TestComponent{Ch: 'B'}, 2, 2)
@@ -2704,6 +2775,60 @@ func TestWindowBarTitleDraw(t *testing.T) {
 └──────────────────┘`,
 		},
 		{
+			name: "a title that fills the bar keeps both its spaces",
+			open: func(wm *WindowManager) {
+				wm.FloatingWindow(newFloating(), FloatingConfig{
+					Offset: term.Coordinates{X: 1, Y: 1},
+					Title:  "abcdef",
+				})
+			},
+			expected: `
+┌──────────────────┐
+│█●█ abcdef █CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+│└──────────┘CCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+└──────────────────┘`,
+		},
+		{
+			name: "a title a cell too long loses the space after it",
+			open: func(wm *WindowManager) {
+				wm.FloatingWindow(newFloating(), FloatingConfig{
+					Offset: term.Coordinates{X: 1, Y: 1},
+					Title:  "abcdefg",
+				})
+			},
+			expected: `
+┌──────────────────┐
+│█●█ abcdefg█CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+│└──────────┘CCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+└──────────────────┘`,
+		},
+		{
+			name: "a title is measured in runes",
+			open: func(wm *WindowManager) {
+				wm.FloatingWindow(newFloating(), FloatingConfig{
+					Offset: term.Coordinates{X: 1, Y: 1},
+					Title:  "héllo",
+				})
+			},
+			expected: `
+┌──────────────────┐
+│█●█ héllo ██CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+││BBBBBBBBBB│CCCCCC│
+│└──────────┘CCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+│CCCCCCCCCCCCCCCCCC│
+└──────────────────┘`,
+		},
+		{
 			name: "NoBar windows draw no title",
 			open: func(wm *WindowManager) {
 				wm.FloatingWindow(newFloating(), FloatingConfig{
@@ -2892,7 +3017,7 @@ RRRRRRRRRRRR`,
 			}
 			cfg.FrameCharSet.Graphics = tt.graphics
 			if !tt.noStorage {
-				cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+				cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			}
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
@@ -3039,7 +3164,7 @@ func TestWindowBarGraphics(t *testing.T) {
 			cfg.WindowBar = true
 			cfg.FrameAttr = attr
 			cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(tt.graphics)
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C', Attributes: tileAttr}, cfg)
@@ -3110,7 +3235,8 @@ func TestWindowBarGraphicsOutset(t *testing.T) {
 │CC│BBBBBBBB││
 │CC│BBBBBBBB││
 └──└────────┘┘`,
-			ends: []image.Rectangle{image.Rect(1, 1, 4, 4), image.Rect(12, 1, 15, 4)},
+			// The cells of the right end past the screen draw nothing.
+			ends: []image.Rectangle{image.Rect(1, 1, 4, 4), image.Rect(12, 1, 14, 4)},
 		},
 		{
 			name:   "inward ends cover the bar, its close icon and the content",
@@ -3173,7 +3299,7 @@ func TestWindowBarGraphicsOutset(t *testing.T) {
 			cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(WindowBarGraphics{
 				Left: "L", Horizontal: "R", Right: "L", Outset: tt.outset,
 			})
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C'}, cfg)
@@ -3188,16 +3314,12 @@ func TestWindowBarGraphicsOutset(t *testing.T) {
 
 			s := newImageScreen(14, 7)
 			s.noImages = tt.noImages
-			s.over = image.Rect(3, 2, 13, 7)
+			// The bar's images go over the cells as they are, also past
+			// the window.
+			s.over = image.Rect(0, 0, 14, 7)
 			wm.Draw(s)
 			assert.Equal(t, tt.expected, s.render(t, pics, attr, false))
-			var ends []image.Rectangle
-			for _, img := range s.images {
-				if img.Width > 1 || img.Pos.X == 3 || img.Pos.X == 12 {
-					ends = append(ends, img.Bounds())
-				}
-			}
-			assert.Equal(t, tt.ends, ends)
+			assert.Equal(t, tt.ends, barEnds(t, pics, s.images, 8))
 			if !tt.noImages {
 				for _, x := range []int{3, 12} {
 					assert.Equal(t, term.NewCell('C', 1, term.Attributes{}), s.Cells()[2*14+x],
@@ -3206,6 +3328,169 @@ func TestWindowBarGraphicsOutset(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowBarGraphicsCornerWidth(t *testing.T) {
+	pics := newFramePictures(t)
+	attr := term.Attributes{Fg: term.ColorBlue, Bg: term.ColorBlack}
+	tests := []struct {
+		name     string
+		graphics WindowBarGraphics
+		title    string
+		noImages bool
+		expected string
+		// strip are the columns of the horizontal images.
+		strip []int
+		// ends are the cell rectangles of the left and right images.
+		ends []image.Rectangle
+	}{
+		{
+			name:     "the corners replace the strip in their cells",
+			graphics: WindowBarGraphics{Left: "t", Horizontal: "R", Right: "t", CornerWidth: 2},
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CCC●RRRRRRCC│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{5, 6, 7, 8, 9, 10},
+			ends:  []image.Rectangle{image.Rect(3, 2, 5, 3), image.Rect(11, 2, 13, 3)},
+		},
+		{
+			name: "outsets reach past the corners, and inward ones over the strip",
+			graphics: WindowBarGraphics{
+				Left: "L", Horizontal: "R", Right: "L", CornerWidth: 2,
+				Outset: WindowBarOutset{Top: 1, Inward: 1},
+			},
+			expected: `
+┌────────────┐
+│CCLLLCCCCLLL│
+│CCLLLRRRRLLL│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{5, 6, 7, 8, 9, 10},
+			ends:  []image.Rectangle{image.Rect(3, 1, 6, 3), image.Rect(10, 1, 13, 3)},
+		},
+		{
+			name:     "an end without an image leaves its corner to the strip",
+			graphics: WindowBarGraphics{Horizontal: "R", Right: "t", CornerWidth: 2},
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CC█●RRRRRRCC│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{4, 5, 6, 7, 8, 9, 10},
+			ends:  []image.Rectangle{image.Rect(11, 2, 13, 3)},
+		},
+		{
+			name:     "ends that fail to load leave their corners to the strip",
+			graphics: WindowBarGraphics{Left: "missing", Horizontal: "R", Right: "missing", CornerWidth: 2},
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CC█●RRRRRRR█│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{4, 5, 6, 7, 8, 9, 10, 11},
+		},
+		{
+			name:     "a writer that cannot draw images keeps the runes",
+			graphics: WindowBarGraphics{Left: "t", Horizontal: "R", Right: "t", CornerWidth: 2},
+			noImages: true,
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CC█●████████│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+		},
+		{
+			name:     "the title stays out of the corners",
+			graphics: WindowBarGraphics{Left: "t", Horizontal: "R", Right: "t", CornerWidth: 3},
+			title:    "abcdefgh",
+			expected: `
+┌────────────┐
+│CCCCCCCCCCCC│
+│CCC●CRabcCCC│
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+│CC│BBBBBBBB││
+└──└────────┘┘`,
+			strip: []int{6, 7, 8, 9},
+			ends:  []image.Rectangle{image.Rect(3, 2, 6, 3), image.Rect(10, 2, 13, 3)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testWindowManagerConfig()
+			cfg.WindowBar = true
+			cfg.FrameAttr = attr
+			cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(tt.graphics)
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
+			irq := make(interruptCounter, 16)
+			cfg.Interrupter = irq
+			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C'}, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(14, 7)
+			wm.FloatingWindow(
+				component.StaticFloating(&component.TestComponent{Ch: 'B'}, 8, 3),
+				FloatingConfig{Offset: term.Coordinates{X: 3, Y: 2}, Title: tt.title},
+			)
+			wm.Draw(term.NewStringWriter(14, 7))
+			irq.wait(t, pics.loadsWindowBar(tt.graphics))
+
+			s := newImageScreen(14, 7)
+			s.noImages = tt.noImages
+			wm.Draw(s)
+			assert.Equal(t, tt.expected, s.composite(t, pics))
+			var strip []int
+			for _, img := range s.images {
+				if pics.name(img) == 'R' {
+					strip = append(strip, img.Pos.X)
+				}
+			}
+			slices.Sort(strip)
+			assert.Equal(t, tt.strip, strip)
+			assert.Equal(t, tt.ends, barEnds(t, pics, s.images, 8))
+		})
+	}
+}
+
+// barEnds returns the cells that the images of a bar's ends, all but
+// those of the picture named R, cover left of x and from x on, and checks
+// that each covers one cell, as those of a frame's corners do.
+func barEnds(t *testing.T, pics framePictures, images []term.Image, x int) []image.Rectangle {
+	t.Helper()
+	var left, right image.Rectangle
+	for _, img := range images {
+		if pics.name(img) == 'R' {
+			continue
+		}
+		assert.Equal(t, image.Pt(1, 1), img.Bounds().Size(), "the end's image at %v", img.Pos)
+		if img.Pos.X < x {
+			left = left.Union(img.Bounds())
+		} else {
+			right = right.Union(img.Bounds())
+		}
+	}
+	var ends []image.Rectangle
+	for _, r := range []image.Rectangle{left, right} {
+		if !r.Empty() {
+			ends = append(ends, r)
+		}
+	}
+	return ends
 }
 
 func TestWindowManagerFloatingGraphicsShowWhatIsUnder(t *testing.T) {
@@ -3366,7 +3651,7 @@ func TestWindowManagerFloatingGraphicsShowWhatIsUnder(t *testing.T) {
 			floating := cfg.FrameCharSet
 			floating.Graphics = tt.graphics
 			cfg.FloatingFrameCharSet = &floating
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&component.TestComponent{Ch: 'C', Attributes: tileAttr}, cfg)
@@ -3695,7 +3980,7 @@ wwwwwwww`,
 			cfg := testWindowManagerConfig()
 			cfg.Frame = !tt.noFrame
 			cfg.Background = tt.background
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&stripedContent{shifted: tt.shifted, gap: tt.gap}, cfg)
@@ -3737,7 +4022,7 @@ func TestWindowManagerFloatingBackground(t *testing.T) {
 	pics := newFramePictures(t)
 	cfg := testWindowManagerConfig()
 	cfg.Background = WindowBackground{Graphics: BackgroundGraphics{Center: pics.uris["i"]}}
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(interruptCounter, 16)
 	cfg.Interrupter = irq
 	wm, tile := NewWindowManager(&component.TestComponent{Ch: ' '}, cfg)
@@ -3970,7 +4255,7 @@ nnnnnnnn`,
 			cfg := testWindowManagerConfig()
 			cfg.Background = tt.background
 			cfg.FrameCharSet.Graphics = tt.graphics
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			wm, _ := NewWindowManager(&stripedContent{}, cfg)
@@ -3993,7 +4278,7 @@ func BenchmarkWindowManagerDrawFramed(b *testing.B) {
 	cfg := testWindowManagerConfig()
 	cfg.Background = WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
 	cfg.FrameCharSet.Graphics = lineSprites(b)
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(interruptCounter, 16)
 	cfg.Interrupter = irq
 	wm, left := NewWindowManager(&stripedContent{}, cfg)
@@ -4014,9 +4299,11 @@ func BenchmarkWindowManagerDrawFramed(b *testing.B) {
 }
 
 // backdropContent records whether its window's frame shows a picture
-// under it and, when it does, draws one there, as a wallpaper does.
+// under it and, when it does, draws one there, as a wallpaper does,
+// unless bare.
 type backdropContent struct {
 	width, height int
+	bare          bool
 	backdrop      bool
 }
 
@@ -4025,8 +4312,8 @@ func (c *backdropContent) Resize(width, height int) { c.width, c.height = width,
 func (c *backdropContent) Dimensions() (int, int) { return 3, 2 }
 
 func (c *backdropContent) Draw(w term.Writer) {
-	c.backdrop = FrameBackdropFromContext(w.Context())
-	if !c.backdrop {
+	c.backdrop = cell.FrameBackdropFromContext(w.Context())
+	if !c.backdrop || c.bare {
 		return
 	}
 	w.DrawImage(term.Image{
@@ -4116,7 +4403,7 @@ func TestWindowManagerFrameBackdrop(t *testing.T) {
 			if !tt.glyphs {
 				cfg.FrameCharSet.Graphics = lineSprites(t)
 			}
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			content := &backdropContent{}
@@ -4245,7 +4532,7 @@ wwwwwwwww`, colorMap(s, func(c term.Cell) term.Color { return c.Bg }),
 func TestWindowManagerFloatingBorderInsides(t *testing.T) {
 	cfg := testWindowManagerConfig()
 	cfg.FrameCharSet.Graphics = lineSprites(t)
-	cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 	irq := make(interruptCounter, 16)
 	cfg.Interrupter = irq
 	wm, _ := NewWindowManager(&component.TestComponent{
@@ -4303,6 +4590,555 @@ func TestWindowManagerFloatingBorderInsides(t *testing.T) {
 .tt...ttt.
 .tttttttt.
 ..........`, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
+}
+
+// The cells of the pictures of barPicture, four pixels square: a line
+// across the bar's row parts each cell's inside from its outside but
+// barClear's, and bends down the window's side in the outermost cell of
+// an end.
+var (
+	barCross    = [4]string{".#..", "####", ".#..", ".#.."}
+	barMirrored = [4]string{"..#.", "####", "..#.", "..#."}
+	barLine     = [4]string{"....", "####", "....", "...."}
+	barClear    = [4]string{"....", "....", "....", "...."}
+)
+
+// barPicture returns a picture of a row of cells under top rows and over
+// bottom rows of barClear ones.
+func barPicture(top, bottom int, cells ...[4]string) imageuri.Asset {
+	blank := strings.Repeat("....", len(cells))
+	var rows []string
+	for range 4 * top {
+		rows = append(rows, blank)
+	}
+	for y := range 4 {
+		var b strings.Builder
+		for _, c := range cells {
+			b.WriteString(c[y])
+		}
+		rows = append(rows, b.String())
+	}
+	for range 4 * bottom {
+		rows = append(rows, blank)
+	}
+	return imageuri.Asset{Image: spritePixels(strings.Join(rows, "\n"))}
+}
+
+const (
+	barFrameCorner = "file:///corner.png"
+	barFrameSide   = "file:///side.png"
+	barFrameEdge   = "file:///edge.png"
+)
+
+// barFrame returns the graphics of a frame drawn with the lines of
+// barPicture, and their pictures along with assets.
+func barFrame(assets map[string]imageuri.Asset) (component.FrameCharSetGraphics, map[string]imageuri.Asset) {
+	all := map[string]imageuri.Asset{
+		barFrameCorner: barPicture(0, 0, barCross),
+		barFrameSide:   {Image: spritePixels(".#..\n.#..\n.#..\n.#..")},
+		barFrameEdge:   barPicture(0, 0, barLine),
+	}
+	maps.Copy(all, assets)
+	return component.FrameCharSetGraphics{
+		TopLeft: barFrameCorner, TopRight: barFrameCorner,
+		BottomLeft: barFrameCorner, BottomRight: barFrameCorner,
+		HorizontalTop: barFrameEdge, HorizontalBottom: barFrameEdge,
+		VerticalLeft: barFrameSide, VerticalRight: barFrameSide,
+	}, all
+}
+
+func TestWindowManagerWindowBarInsides(t *testing.T) {
+	const left, middle, right = "file:///left.png", "file:///middle.png", "file:///right.png"
+	const panel = "file:///panel.png"
+	bar := WindowBarGraphics{Left: left, Horizontal: middle, Right: right}
+	wide := func(n int) WindowBarGraphics {
+		g := bar
+		g.CornerWidth = n
+		return g
+	}
+	outsets := wide(2)
+	outsets.Outset = WindowBarOutset{Top: 1, Bottom: 1, Sides: 1, Inward: 1}
+	above := bar
+	above.Outset = WindowBarOutset{HorizontalTop: 1}
+	overlay := wide(2)
+	overlay.Overlay = true
+	shader := imageuri.Asset{Program: shaderProgram("var InsideColor vec4")}
+	solid := imageuri.Asset{Image: spritePixels("####\n####\n####\n####")}
+
+	// The window's colour fills inside the lines of its frame and bar,
+	// and the cells under them keep the teal under the window.
+	ring := `
+............
+..ffffffff..
+..f......f..
+..f......f..
+..ffffffff..
+............`
+	under := `
+............
+.tttttttttt.
+.ttnnnnnntt.
+.ttnnnnnntt.
+.tttttttttt.
+............`
+	noBar := `
+............
+............
+..f......f..
+..f......f..
+..ffffffff..
+............`
+	// The text of each cell, . for a blank one: the cells under the
+	// pictures that part them are blank, and the close icon and title
+	// stay over theirs.
+	text := `
+............
+.T.●..ab..T.
+.T.BBBBBB.T.
+.T.BBBBBB.T.
+.T........T.
+............`
+	tests := []struct {
+		name   string
+		bar    WindowBarGraphics
+		assets map[string]imageuri.Asset
+		// colour is the window's, navy when unset.
+		colour *term.Color
+		// background are the pictures of the window's background.
+		background BackgroundGraphics
+		text       string
+		fills      string
+		bg         string
+	}{
+		{
+			name: "ends of one cell",
+			bar:  bar,
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barMirrored),
+			},
+			text:  text,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name: "a picture of the window's background under the bar",
+			bar:  bar,
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barMirrored),
+				panel: solid,
+			},
+			background: BackgroundGraphics{HorizontalTop: panel, Center: panel},
+			text:       text,
+			// The window's colour stays out of the cells the picture
+			// covers, those of the close icon and the title too.
+			fills: `
+............
+..f......f..
+..f......f..
+..f......f..
+..ffffffff..
+............`,
+			bg: `
+............
+.tttttttttt.
+.tt......tt.
+.tt......tt.
+.tttttttttt.
+............`,
+		},
+		{
+			name: "ends of two cells",
+			bar:  wide(2),
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross, barLine), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barLine, barMirrored),
+			},
+			text:  text,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name: "ends of three cells",
+			bar:  wide(3),
+			assets: map[string]imageuri.Asset{
+				left:   barPicture(0, 0, barCross, barLine, barLine),
+				middle: barPicture(0, 0, barLine),
+				right:  barPicture(0, 0, barLine, barLine, barMirrored),
+			},
+			// The ends leave the title too few cells.
+			text: `
+............
+.T.●......T.
+.T.BBBBBB.T.
+.T.BBBBBB.T.
+.T........T.
+............`,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name: "ends reaching past their cells",
+			bar:  outsets,
+			assets: map[string]imageuri.Asset{
+				left:   barPicture(1, 1, barClear, barCross, barLine, barLine),
+				middle: barPicture(0, 0, barLine),
+				right:  barPicture(1, 1, barLine, barLine, barMirrored, barClear),
+			},
+			// The right end reaches over the title's last cell, which
+			// keeps its text under the picture.
+			text:  text,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name: "a middle reaching above the bar",
+			bar:  above,
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross), middle: barPicture(1, 0, barLine), right: barPicture(0, 0, barMirrored),
+			},
+			text:  text,
+			fills: ring,
+			bg:    under,
+		},
+		{
+			name:   "shaders paint their insides themselves",
+			bar:    wide(2),
+			assets: map[string]imageuri.Asset{left: shader, middle: shader, right: shader},
+			text:   text,
+			fills:  noBar,
+			bg:     under,
+		},
+		{
+			name:   "shaders of one cell paint their insides themselves",
+			bar:    bar,
+			assets: map[string]imageuri.Asset{left: shader, middle: shader, right: shader},
+			text:   text,
+			fills:  noBar,
+			bg:     under,
+		},
+		{
+			name: "a window without a colour fills the insides with the default",
+			bar:  wide(2),
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross, barLine), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barLine, barMirrored),
+			},
+			colour: new(term.ColorDefault),
+			text:   text,
+			fills: `
+............
+..????????..
+..?......?..
+..?......?..
+..????????..
+............`,
+			bg: `
+............
+.tttttttttt.
+.tt......tt.
+.tt......tt.
+.tttttttttt.
+............`,
+		},
+		{
+			name: "overlay pictures",
+			bar:  overlay,
+			assets: map[string]imageuri.Asset{
+				left: barPicture(0, 0, barCross, barLine), middle: barPicture(0, 0, barLine), right: barPicture(0, 0, barLine, barMirrored),
+			},
+			// The images go over the bar's runes, and the close icon and
+			// title keep the bar's colours, the default here, which the
+			// window's colour fills.
+			text: `
+............
+.T█●█.ab██T.
+.T.BBBBBB.T.
+.T.BBBBBB.T.
+.T........T.
+............`,
+			fills: `
+............
+..f.f...ff..
+..f......f..
+..f......f..
+..ffffffff..
+............`,
+			bg: `
+............
+.ttntnnnttt.
+.ttnnnnnntt.
+.ttnnnnnntt.
+.tttttttttt.
+............`,
+		},
+		{
+			name:   "opaque pictures part nothing and take the window's colour",
+			bar:    wide(2),
+			assets: map[string]imageuri.Asset{left: solid, middle: solid, right: solid},
+			// The cells under the bar's images show what is under the
+			// window, hidden by the pictures.
+			text: `
+............
+.TT●T.abTTT.
+.T.BBBBBB.T.
+.T.BBBBBB.T.
+.T........T.
+............`,
+			fills: noBar,
+			bg: `
+............
+.tnnnnnnnnt.
+.ttnnnnnntt.
+.ttnnnnnntt.
+.tttttttttt.
+............`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			frame, assets := barFrame(tt.assets)
+			cfg := testWindowManagerConfig()
+			cfg.WindowBar = true
+			cfg.FrameCharSet.Graphics = frame
+			cfg.WindowBarCharSet.Graphics = tt.bar
+			cfg.FrameGraphicsImages = imageuritest.NewAssetCache(assets)
+			cfg.Interrupter = term.NopInterrupter()
+			wm, _ := NewWindowManager(&component.TestComponent{
+				Ch: 'T', Attributes: term.Attributes{Bg: term.ColorTeal},
+			}, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(12, 6)
+			float := wm.FloatingWindow(
+				component.StaticFloating(&component.TestComponent{Ch: 'B'}, 6, 2),
+				FloatingConfig{Offset: term.Coordinates{X: 2, Y: 1}, Title: "ab"},
+			)
+			colour := term.ColorNavy
+			if tt.colour != nil {
+				colour = *tt.colour
+			}
+			float.SetBackground(&WindowBackground{Attr: term.Attributes{Bg: colour}, Graphics: tt.background})
+
+			dev := &gshadertest.Device{}
+			s := newImageScreen(12, 6)
+			wm.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())})
+			require.NoError(t, s.Flush())
+			assert.Equal(t, tt.text, "\n"+strings.ReplaceAll(s.String(), " ", "."))
+			assert.Equal(t, tt.fills, fillMap(t, s))
+			assert.Equal(t, tt.bg, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
+		})
+	}
+}
+
+// barScene is a window manager of two tiles under three floating windows
+// with titles, whose bars have ends corner cells wide that reach outset
+// past them, or runes when corner is 0. The bars are drawn with shaders
+// when shader, and the frames too when frames, their corners as wide as
+// the bars' ends, and with pictures otherwise.
+type barScene struct {
+	name   string
+	corner int
+	outset WindowBarOutset
+	shader bool
+	frames bool
+	// allocs is how many allocations a frame of it takes at most.
+	allocs float64
+}
+
+// A frame of a scene with shaders derives a context for each window
+// style whose images ask for one: the floating windows' for their bars,
+// and the tiles' for their frames, along with the one that tells their
+// content of the backdrop.
+var barScenes = []barScene{
+	{name: "runes"},
+	{name: "pictures of one cell", corner: 1},
+	{name: "pictures of two cells", corner: 2},
+	{name: "pictures of three cells", corner: 3},
+	{name: "pictures with outsets", corner: 2, outset: WindowBarOutset{Top: 1, Bottom: 1, Sides: 1, Inward: 1}},
+	{name: "shaders of two cells", corner: 2, shader: true, allocs: 1},
+	{name: "shaders of two cells in shader frames", corner: 2, shader: true, frames: true, allocs: 3},
+}
+
+// draw returns a function that draws a frame of the scene on a screen,
+// each in a context of its own, as a GUI draws its frames.
+func (sc barScene) draw(tb testing.TB) func() {
+	const left, middle, right = "file:///left.png", "file:///middle.png", "file:///right.png"
+	var bar WindowBarGraphics
+	var assets map[string]imageuri.Asset
+	if sc.corner > 0 {
+		o := sc.outset
+		l := make([][4]string, 0, o.Sides+sc.corner+o.Inward)
+		for range o.Sides {
+			l = append(l, barClear)
+		}
+		l = append(l, barCross)
+		for range sc.corner - 1 + o.Inward {
+			l = append(l, barLine)
+		}
+		r := make([][4]string, len(l))
+		for i, c := range l {
+			if c == barCross {
+				c = barMirrored
+			}
+			r[len(l)-1-i] = c
+		}
+		bar = WindowBarGraphics{Left: left, Horizontal: middle, Right: right, CornerWidth: sc.corner, Outset: o}
+		assets = map[string]imageuri.Asset{
+			left: barPicture(o.Top, o.Bottom, l...), middle: barPicture(0, 0, barLine),
+			right: barPicture(o.Top, o.Bottom, r...),
+		}
+	}
+	shader := imageuri.Asset{Program: shaderProgram("var InsideColor vec4")}
+	if sc.shader {
+		assets = map[string]imageuri.Asset{left: shader, middle: shader, right: shader}
+	}
+	frame, assets := barFrame(assets)
+	if sc.frames {
+		assets[barFrameCorner], assets[barFrameSide], assets[barFrameEdge] = shader, shader, shader
+		frame.CornerWidth = sc.corner
+	}
+	cfg := testWindowManagerConfig()
+	cfg.WindowBar = true
+	cfg.Background = WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+	cfg.FrameCharSet.Graphics = frame
+	cfg.WindowBarCharSet.Graphics = bar
+	cfg.FrameGraphicsImages = imageuritest.NewAssetCache(assets)
+	cfg.Interrupter = term.NopInterrupter()
+	wm, tile := NewWindowManager(&stripedContent{}, cfg)
+	tb.Cleanup(func() { assert.NoError(tb, wm.Close()) })
+	wm.SplitVertical(tile, &stripedContent{})
+	const width, height = 160, 48
+	wm.Resize(width, height)
+	for i := range 3 {
+		wm.FloatingWindow(
+			component.StaticFloating(&stripedContent{}, 60, 16),
+			FloatingConfig{Offset: term.Coordinates{X: 10 + 30*i, Y: 4 + 8*i}, Title: "a floating window"},
+		)
+	}
+
+	dev := &gshadertest.Device{}
+	s := newImageScreen(width, height)
+	var ctxs [64]context.Context
+	for i := range ctxs {
+		ctxs[i] = dev.Context(context.Background())
+	}
+	w := &contextWriter{Writer: s}
+	frames := 0
+	return func() {
+		s.images, s.drawnAt, dev.Calls = s.images[:0], s.drawnAt[:0], dev.Calls[:0]
+		w.ctx = ctxs[frames%len(ctxs)]
+		frames++
+		wm.Draw(w)
+	}
+}
+
+func TestWindowManagerDrawAllocations(t *testing.T) {
+	for _, sc := range barScenes {
+		t.Run(sc.name, func(t *testing.T) {
+			draw := sc.draw(t)
+			// The first frames load the images and render the shaders.
+			draw()
+			draw()
+			assert.LessOrEqual(t, testing.AllocsPerRun(20, draw), sc.allocs)
+		})
+	}
+}
+
+func BenchmarkWindowManagerDrawWindowBar(b *testing.B) {
+	for _, sc := range barScenes {
+		b.Run(sc.name, func(b *testing.B) {
+			draw := sc.draw(b)
+			b.ReportAllocs()
+			for b.Loop() {
+				draw()
+			}
+		})
+	}
+}
+
+func TestWindowContexts(t *testing.T) {
+	type frame struct{}
+	parents := make([]context.Context, 4*maxWindowContexts)
+	for i := range parents {
+		parents[i] = context.WithValue(context.Background(), frame{}, i)
+	}
+	inside := func(c any) gshader.Uniforms { return gshader.Uniforms{gshader.UniformInsideColor: c} }
+	tests := []struct {
+		name     string
+		style    contextStyle
+		answers  imageuri.Answers
+		backdrop bool
+		// allocs is how many allocations the context of a frame takes.
+		allocs float64
+	}{
+		{
+			name:    "a window that paints nothing inside the lines of its border",
+			answers: imageuri.Answers{Uniforms: inside([4]float32{})},
+			allocs:  1,
+		},
+		{
+			name:    "a window that paints its colour inside them",
+			style:   contextStyle{insides: true, inside: term.ColorNavy},
+			answers: imageuri.Answers{Uniforms: inside(term.ColorNavy)},
+			allocs:  1,
+		},
+		{
+			name:     "a window with a backdrop",
+			style:    contextStyle{backdrop: true, insides: true, inside: term.ColorNavy},
+			answers:  imageuri.Answers{Uniforms: inside(term.ColorNavy)},
+			backdrop: true,
+			allocs:   2,
+		},
+		{
+			name:     "a window whose content drew a picture under its border",
+			style:    contextStyle{backdrop: true, drawn: true},
+			answers:  imageuri.Answers{Uniforms: inside([4]float32{}), Backdrop: true},
+			backdrop: true,
+			allocs:   2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var c windowContexts
+			ctx := c.context(parents[0], tt.style)
+			assert.Equal(t, tt.answers, imageuri.AnswersFromContext(ctx))
+			assert.Equal(t, tt.backdrop, cell.FrameBackdropFromContext(ctx))
+			assert.Equal(t, 0, ctx.Value(frame{}))
+
+			// The windows of a frame are drawn in two contexts, of
+			// those that hold the focus style and those that do not.
+			other := c.context(parents[1], tt.style)
+			assert.Equal(t, 1, other.Value(frame{}))
+			same := true
+			assert.Zero(t, testing.AllocsPerRun(10, func() {
+				same = same && c.context(parents[0], tt.style) == ctx && c.context(parents[1], tt.style) == other
+			}))
+			assert.True(t, same, "a parent and a style keep their context")
+
+			unlike := c.context(parents[0], contextStyle{insides: true, inside: term.ColorTeal})
+			assert.Equal(t, imageuri.Answers{Uniforms: inside(term.ColorTeal)}, imageuri.AnswersFromContext(unlike))
+			assert.Equal(t, tt.answers, imageuri.AnswersFromContext(c.context(parents[0], tt.style)))
+
+			next := 2
+			assert.LessOrEqual(t, testing.AllocsPerRun(len(parents)-next-1, func() {
+				c.context(parents[next], tt.style)
+				next++
+			}), tt.allocs)
+			assert.Len(t, c.ctxs, maxWindowContexts)
+			last := c.context(parents[len(parents)-1], tt.style)
+			assert.Equal(t, tt.answers, imageuri.AnswersFromContext(last))
+			assert.Equal(t, len(parents)-1, last.Value(frame{}))
+		})
+	}
+}
+
+func TestWindowContextsKeepsFewStyles(t *testing.T) {
+	var c windowContexts
+	for i := range 4 * maxWindowContexts {
+		s := contextStyle{insides: true, inside: term.NewRGBColor(int32(i), 0, 0)}
+		ctx := c.context(context.Background(), s)
+		assert.Equal(t, imageuri.Answers{Uniforms: gshader.Uniforms{gshader.UniformInsideColor: s.inside}},
+			imageuri.AnswersFromContext(ctx))
+	}
+	assert.LessOrEqual(t, len(c.styles), maxWindowContexts)
+	assert.LessOrEqual(t, len(c.ctxs), maxWindowContexts)
 }
 
 // statusRowContent draws B in every row but the last, which the renderer
@@ -4378,7 +5214,7 @@ func TestWindowManagerFloatingBorderOverAPicture(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testWindowManagerConfig()
-			cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 			irq := make(interruptCounter, 16)
 			cfg.Interrupter = irq
 			var content component.Floating = &statusRowContent{}
@@ -4483,6 +5319,61 @@ func TestWindowManagerFloatingBorderOverAPicture(t *testing.T) {
 	}
 }
 
+// statusBarContent draws T in every row but the last, which is a status
+// bar the renderer moves half a cell down: S on teal.
+type statusBarContent struct {
+	width, height int
+}
+
+func (c *statusBarContent) Resize(width, height int) { c.width, c.height = width, height }
+
+func (c *statusBarContent) Draw(w term.Writer) {
+	for y := range c.height {
+		for x := range c.width {
+			cell := term.NewCell('T', 1, term.Attributes{})
+			if y == c.height-1 {
+				cell = term.NewCell('S', 1, term.Attributes{
+					Bg: term.ColorTeal, Attrs: term.AttrVerticalRenderOffset,
+				})
+			}
+			w.SetCell(term.Coordinates{X: x, Y: y}, cell)
+		}
+	}
+}
+
+func TestWindowManagerFloatingBorderOverAMovedRow(t *testing.T) {
+	cfg := testWindowManagerConfig()
+	cfg.FrameCharSet.Graphics = lineSprites(t)
+	cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
+	irq := make(interruptCounter, 16)
+	cfg.Interrupter = irq
+	wm, _ := NewWindowManager(&statusBarContent{}, cfg)
+	t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+	wm.Resize(10, 6)
+	float := wm.FloatingWindow(
+		component.StaticFloating(&component.TestComponent{Ch: 'B'}, 4, 2),
+		FloatingConfig{Offset: term.Coordinates{X: 2, Y: 1}},
+	)
+	wm.Draw(term.NewStringWriter(10, 6))
+	irq.wait(t, 3)
+
+	w := cell.NewBufferWriter(context.Background(), 10, 6)
+	wm.Draw(w)
+	cells := w.RawCells()
+	pos := float.Position()
+	bottom := pos.Y + float.Height() - 1
+	// The tile's frame takes the outermost ring, so its content's last
+	// row is the one above the bottom of the screen.
+	require.Equal(t, 4, bottom, "the bottom of the floating window's border is on the status bar")
+	for x := pos.X; x < pos.X+float.Width(); x++ {
+		c := cells[bottom][x]
+		assert.Equal(t, ' ', c.Ch, "the border hides the status bar's text at %d", x)
+		assert.Equal(t, term.ColorTeal, c.Bg, "the border keeps the status bar's background at %d", x)
+		assert.NotZero(t, c.Attrs&term.AttrVerticalRenderOffset,
+			"the status bar's background stays half a cell down under the border at %d", x)
+	}
+}
+
 func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 	pics := newFramePictures(t)
 	sprites := lineSprites(t)
@@ -4496,8 +5387,12 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 	images := WindowBarGraphics{Left: "s", Horizontal: "v", Right: "s"}
 	outsets := images
 	outsets.Outset = WindowBarOutset{Top: 1, Bottom: 1, Sides: 1, Inward: 1, HorizontalTop: 1}
+	corners := outsets
+	corners.CornerWidth = 2
 	overlay := images
 	overlay.Overlay = true
+	overlayCorners := overlay
+	overlayCorners.CornerWidth = 2
 	bars := []struct {
 		name     string
 		graphics WindowBarGraphics
@@ -4506,10 +5401,12 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 	}{
 		{name: "images", graphics: images, drawn: true},
 		{name: "images with outsets", graphics: outsets, drawn: true},
+		{name: "images with wide corners", graphics: corners, drawn: true},
 		{name: "overlay images", graphics: overlay, drawn: true},
+		{name: "overlay images with wide corners", graphics: overlayCorners, drawn: true},
 		{
 			name:     "images that fail to load",
-			graphics: WindowBarGraphics{Left: "missing", Horizontal: "missing", Right: "missing"},
+			graphics: WindowBarGraphics{Left: "missing", Horizontal: "missing", Right: "missing", CornerWidth: 2},
 		},
 		{name: "runes"},
 	}
@@ -4552,7 +5449,7 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 								cfg.FrameAttr = colour.attr
 								cfg.FrameCharSet.Graphics = frame.graphics
 								cfg.WindowBarCharSet.Graphics = pics.resolveWindowBar(bar.graphics)
-								cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+								cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 								irq := make(interruptCounter, 16)
 								cfg.Interrupter = irq
 								pane := under.pane()
@@ -4583,8 +5480,12 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 
 								pos := float.Position()
 								require.Equal(t, 12, float.Width())
+								corner := max(1, bar.graphics.CornerWidth)
+								// The title fills the bar between the close icon and the
+								// right corner, which cuts its trailing space when wide.
 								text := map[int]rune{WindowBarCloseIconX: wm.config.CloseIcon}
-								for i, r := range " " + title + " " {
+								padded := []rune(" " + title + " ")
+								for i, r := range padded[:min(len(padded), float.Width()-1-corner-3+1)] {
 									text[3+i] = r
 								}
 								keeps := drawn && !bar.graphics.Overlay
@@ -4594,10 +5495,13 @@ func TestWindowManagerWindowBarOverWhatIsUnder(t *testing.T) {
 									cover := imagesOver(images, p)
 									shown := shownOver(images, cover)
 									ch, isText := text[x-pos.X]
-									end := x == pos.X || x == pos.X+float.Width()-1
+									end := x-pos.X < corner || pos.X+float.Width()-1-x < corner
+									middles := slices.DeleteFunc(slices.Clone(cover), func(k int) bool { return !isMiddle(k) })
 									if drawn && !end {
-										middles := slices.DeleteFunc(slices.Clone(cover), func(k int) bool { return !isMiddle(k) })
 										assert.Len(t, middles, 1, "the bar's image is drawn once at %v", p)
+									}
+									if drawn && end {
+										assert.Empty(t, middles, "the bar's image is drawn under its end at %v", p)
 									}
 									if !drawn && shown >= 0 {
 										assert.Fail(t, "the bar's runes leave an image over them",
@@ -4701,7 +5605,7 @@ func TestWindowManagerMovedRowOverFloatingBorder(t *testing.T) {
 				t.Run(row.name+"/"+under.name+"/"+bg.name, func(t *testing.T) {
 					cfg := testWindowManagerConfig()
 					cfg.FrameCharSet.Graphics = sprites
-					cfg.FrameGraphicsStorage = storagestub.NewInMemoryService()
+					cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
 					irq := make(interruptCounter, 16)
 					cfg.Interrupter = irq
 					wm, _ := NewWindowManager(under.pane(), cfg)
@@ -6586,5 +7490,220 @@ func refuseDefaultWidth(ch rune, width int) tileEdgeAction {
 func defaultWidth(ch rune, width int, ok bool) tileEdgeAction {
 	return func(f *tileEdgeFixture) {
 		assert.Equal(f.t, ok, f.wm.SetDefaultWidth(f.tiles[ch], width), "default %c", ch)
+	}
+}
+
+func TestWindowManagerShaderFrames(t *testing.T) {
+	const corner, edge = "file:///corner.kage", "file:///edge.kage"
+	navy := WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+	none := `
+........
+........
+........
+........
+........`
+	tests := []struct {
+		name       string
+		background WindowBackground
+		floating   bool
+		// wantInsides are the InsideColors whose paint goes under the
+		// text, while the shaders over the text are told none.
+		wantInsides []any
+		// bg is the map of the screen's backgrounds, unchecked when
+		// empty.
+		bg string
+	}{
+		{
+			name: "a tile with a background tells its colour and paints none over the shader's cells", background: navy,
+			wantInsides: []any{term.ColorNavy},
+			bg: `
+........
+.nnnnnn.
+.nnnnnn.
+.nnnnnn.
+........`,
+		},
+		{name: "a tile without a background tells no colour", bg: none},
+		{
+			name: "a floating window tells its colour", background: navy, floating: true,
+			wantInsides: []any{term.ColorNavy},
+		},
+		{
+			name: "a floating window without a background tells the default", floating: true,
+			// The tile under it tells no colour.
+			wantInsides: []any{term.ColorDefault},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testWindowManagerConfig()
+			cfg.Background = tt.background
+			cfg.FrameCharSet.Graphics = component.FrameCharSetGraphics{
+				TopLeft: corner, TopRight: corner, BottomLeft: corner, BottomRight: corner,
+				HorizontalTop: edge, HorizontalBottom: edge, VerticalLeft: edge, VerticalRight: edge,
+			}
+			program := shaderProgram("var InsideColor vec4")
+			cfg.FrameGraphicsImages = imageuritest.NewAssetCache(map[string]imageuri.Asset{
+				corner: {Program: program}, edge: {Program: program},
+			})
+			cfg.Interrupter = term.NopInterrupter()
+			// A picture would go under a tile's frame, but it draws none.
+			content := &backdropContent{bare: true}
+			var root tui.Component = content
+			if tt.floating {
+				root = &stripedContent{}
+			}
+			wm, _ := NewWindowManager(root, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(8, 5)
+			if tt.floating {
+				wm.FloatingWindow(content, FloatingConfig{Offset: term.Coordinates{X: 2, Y: 1}})
+			}
+
+			dev := &gshadertest.Device{}
+			s := newImageScreen(8, 5)
+			wm.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())})
+			require.NoError(t, s.Flush())
+
+			var insides, overs []any
+			for _, call := range dev.Calls {
+				run, ok := call.Node.(gshader.RunNode)
+				require.True(t, ok, gshadertest.Format(call.Node))
+				if run.Program == program {
+					if inside := gshadertest.Uniform(t, run, gshader.UniformInsideColor); !slices.Contains(overs, inside) {
+						overs = append(overs, inside)
+					}
+					continue
+				}
+				// What a window paints inside the line, from the full
+				// picture and the line alone.
+				require.Len(t, run.Inputs, 2)
+				assert.Nil(t, gshadertest.Uniform(t, run.Inputs[1], gshader.UniformInsideColor))
+				if inside := gshadertest.Uniform(t, run.Inputs[0], gshader.UniformInsideColor); !slices.Contains(insides, inside) {
+					insides = append(insides, inside)
+				}
+			}
+			assert.ElementsMatch(t, tt.wantInsides, insides)
+			assert.NotEmpty(t, overs)
+			assert.Subset(t, []any{nil, [4]float32{}}, overs, "the shaders over the text are told no colour")
+			assert.Equal(t, none, fillMap(t, s), "no mask is made of a shader's picture")
+			var under, over []term.Coordinates
+			for i, img := range s.images {
+				if !gshader.IsRendering(img.Src) {
+					continue
+				}
+				switch img.Layer {
+				case term.ImageLayerBelowText:
+					under = append(under, img.Pos)
+					// A floating window's cells keep the pictures under
+					// them, which this screen does not tell.
+					if !tt.floating {
+						assert.Less(t, s.writtenAt[img.Pos.Y*8+img.Pos.X], s.drawnAt[i],
+							"no cell covers the inside at %v", img.Pos)
+					}
+				case term.ImageLayerAboveText:
+					over = append(over, img.Pos)
+				default:
+					t.Errorf("a shader's picture at %v in layer %v", img.Pos, img.Layer)
+				}
+			}
+			assert.NotEmpty(t, over)
+			if len(tt.wantInsides) == 0 {
+				assert.Empty(t, under, "nothing goes under the text")
+			} else {
+				assert.NotEmpty(t, under)
+				assert.Subset(t, over, under, "the line of every slot goes over the text")
+			}
+			if tt.bg != "" {
+				assert.Equal(t, tt.bg, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
+			}
+		})
+	}
+}
+
+func TestWindowManagerFrameBackdropUnderShaders(t *testing.T) {
+	const corner, edge = "file:///corner.kage", "file:///edge.kage"
+	navy := WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+	tests := []struct {
+		name       string
+		background WindowBackground
+		// bg is the map of the screen's backgrounds.
+		bg string
+	}{
+		{
+			name: "a tile with a background", background: navy,
+			bg: `
+........
+.nnnnnn.
+.nnnnnn.
+.nnnnnn.
+........`,
+		},
+		{
+			name: "a tile without one",
+			bg: `
+........
+........
+........
+........
+........`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testWindowManagerConfig()
+			cfg.Background = tt.background
+			cfg.FrameCharSet.Graphics = component.FrameCharSetGraphics{
+				TopLeft: corner, TopRight: corner, BottomLeft: corner, BottomRight: corner,
+				HorizontalTop: edge, HorizontalBottom: edge, VerticalLeft: edge, VerticalRight: edge,
+			}
+			program := shaderProgram("var InsideColor vec4")
+			cfg.FrameGraphicsImages = imageuritest.NewAssetCache(map[string]imageuri.Asset{
+				corner: {Program: program}, edge: {Program: program},
+			})
+			cfg.Interrupter = term.NopInterrupter()
+			content := &backdropContent{}
+			wm, _ := NewWindowManager(content, cfg)
+			t.Cleanup(func() { assert.NoError(t, wm.Close()) })
+			wm.Resize(8, 5)
+
+			dev := &gshadertest.Device{}
+			s := newImageScreen(8, 5)
+			wm.Draw(contextWriter{Writer: s, ctx: dev.Context(context.Background())})
+			require.NoError(t, s.Flush())
+
+			assert.True(t, content.backdrop, "the picture goes under the frame")
+			assert.Equal(t, `
+????????
+?......?
+?......?
+?......?
+????????`, fillMap(t, s), "the default fills the outside of every slot's line")
+			assert.Equal(t, tt.bg, colorMap(s, func(c term.Cell) term.Color { return c.Bg }))
+			for _, call := range dev.Calls {
+				if run, ok := call.Node.(gshader.RunNode); ok && run.Program == program {
+					assert.Nil(t, gshadertest.Uniform(t, run, gshader.UniformInsideColor),
+						"the shaders paint nothing inside their line")
+				}
+			}
+			over := map[term.Coordinates]int{}
+			for i, img := range s.images {
+				if img.Layer == term.ImageLayerAboveText && gshader.IsRendering(img.Src) {
+					over[img.Pos] = i
+				}
+			}
+			for i, img := range s.images {
+				switch {
+				case img.Layer == term.ImageLayerAboveText || !gshader.IsRendering(img.Src):
+				case !img.Fill:
+					t.Errorf("a picture of the inside of the line at %v", img.Pos)
+				default:
+					j, ok := over[img.Pos]
+					if assert.True(t, ok, "a line over the fill at %v", img.Pos) {
+						assert.Less(t, i, j, "the fill at %v goes before its line", img.Pos)
+					}
+				}
+			}
+		})
 	}
 }

@@ -98,6 +98,12 @@ func (p *pinnedMessage) background() term.Color {
 	return p.strCfg.BackgroundAttributes.Bg
 }
 
+// setStyle draws the message in cfg's style from its next layout on.
+func (p *pinnedMessage) setStyle(cfg component.StringConfig) {
+	p.strCfg.StringConfig = cfg
+	p.comp = nil
+}
+
 // draw paints the last layout over the top rows of w.
 func (p *pinnedMessage) draw(w term.Writer) {
 	if p.comp == nil || p.rows <= 0 {

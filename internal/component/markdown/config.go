@@ -197,3 +197,23 @@ func DefaultConfig() Config {
 		SearchCurrent: term.Attributes{Bg: term.ColorYellow, Fg: term.ColorBlack},
 	}
 }
+
+// OnBackground returns c with bg as the background of every style that
+// sets none, for a host that draws the component over a background of
+// its own: the cells the component draws replace the host's, so a
+// style without a background would show the terminal's there.
+func (c Config) OnBackground(bg term.Color) Config {
+	for _, attr := range []*term.Attributes{
+		&c.H1, &c.H2, &c.H3, &c.H4, &c.H5, &c.H6,
+		&c.Paragraph, &c.Bold, &c.Italic, &c.Strikethrough,
+		&c.CodeBlock, &c.InlineCode,
+		&c.CodeBlockCopyIconAttr, &c.CodeBlockCopyIconHoverAttr, &c.CodeBlockCopiedIconAttr,
+		&c.Link, &c.LinkURL, &c.Blockquote, &c.HorizontalRuleAttr,
+		&c.SearchMatch, &c.SearchCurrent,
+	} {
+		if attr.Bg == term.ColorDefault {
+			attr.Bg = bg
+		}
+	}
+	return c
+}

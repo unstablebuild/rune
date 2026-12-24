@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/windows"
 )
 
 func TestTaskkillArgs(t *testing.T) {
@@ -63,4 +64,28 @@ func TestNewSessionIsNil(t *testing.T) {
 func TestControlsTerminal(t *testing.T) {
 	assert.False(t, ControlsTerminal(NewSession(true, true)))
 	assert.False(t, ControlsTerminal(NewGroup()))
+}
+
+func TestHideConsole(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		attr *syscall.SysProcAttr
+		want uint32
+	}{
+		{"nil", nil, windows.CREATE_NO_WINDOW},
+		{"no flags", &syscall.SysProcAttr{}, windows.CREATE_NO_WINDOW},
+		{"NewGroup", NewGroup(), syscall.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var before uint32
+			if tc.attr != nil {
+				before = tc.attr.CreationFlags
+			}
+			got := HideConsole(tc.attr)
+			assert.Equal(t, tc.want, got.CreationFlags)
+			if tc.attr != nil {
+				assert.Equal(t, before, tc.attr.CreationFlags, "attr must not be modified")
+			}
+		})
+	}
 }

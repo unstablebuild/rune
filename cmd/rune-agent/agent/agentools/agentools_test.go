@@ -48,7 +48,9 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	sdkiterator "github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/configedit"
+	builtins "unstable.build/rune/cmd/rune-agent/skills"
 	"unstable.build/rune/internal/ide/vctrl"
 	"unstable.build/rune/internal/workspace/walkdir"
 )
@@ -365,6 +367,32 @@ func TestResolvePath(t *testing.T) {
 			assert.Equal(t, tt.wantPath, got)
 		})
 	}
+}
+
+func TestReadFile_builtinReferences(t *testing.T) {
+	tool := newReadFile(localFS{}, dirURI(t.TempDir()), NewFileTracker(), 0)
+	links := regexp.MustCompile(`\]\((references/[^)]+)\)`).FindAllStringSubmatch(string(builtins.RuneHUD), -1)
+	require.NotEmpty(t, links)
+	for _, link := range links {
+		args := fmt.Sprintf(`{"path":"<builtin>/rune-hud/%s","limit":1}`, link[1])
+		result := tool.Execute(t.Context(), args)
+		require.False(t, result.IsError, "%s: %s", link[1], result.Content)
+		assert.Regexp(t, `^L1: # [^\n]+\n$`, result.Content, link[1])
+		assert.Nil(t, result.ReadObservation, "embedded references are not workspace files")
+	}
+
+	for _, path := range []string{
+		"<builtin>/rune-hud/SKILL.md",
+		"<builtin>/rune-hud/references/missing.md",
+		"<builtin>/rune-hud/references/../references/shaders.md",
+	} {
+		r := tool.Execute(t.Context(), fmt.Sprintf(`{"path":%q}`, path))
+		assert.True(t, r.IsError, path)
+	}
+	policy, err := toolpolicy.Parse(nil, []string{"skill(rune-hud)"})
+	require.NoError(t, err)
+	restricted := tool.(agent.PolicyTool).WithPolicy(policy)
+	assert.True(t, restricted.Execute(t.Context(), `{"path":"<builtin>/rune-hud/references/shaders.md"}`).IsError)
 }
 
 func TestReadFile_readObservation(t *testing.T) {
@@ -2240,4 +2268,18 @@ func (localExec) LookPath(context.Context, string, string) (string, error) {
 
 func (*recordingExec) LookPath(context.Context, string, string) (string, error) {
 	return "", errors.ErrUnsupported
+}
+
+func TestTurnTools(t *testing.T) {
+	names := func(author agent.PolicyAuthor) []string {
+		var got []string
+		for _, tool := range TurnTools(author) {
+			got = append(got, tool.Definition().Function.Name)
+		}
+		return got
+	}
+	assert.Equal(t, []string{"read_output", "pin", "mark_subtask", "policy"}, names(agent.PolicyAuthorTool))
+	assert.Equal(t, []string{"read_output", "pin", "mark_subtask", "policy"}, names(""))
+	assert.Equal(t, []string{"read_output", "pin", "mark_subtask"}, names(agent.PolicyAuthorSide))
+	assert.Equal(t, []string{"read_output", "pin", "mark_subtask"}, names(agent.PolicyAuthorOff))
 }

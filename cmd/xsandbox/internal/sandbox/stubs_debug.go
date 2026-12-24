@@ -37,6 +37,13 @@ func (stubDebugger) CreateSession(
 	return "xsandbox-session", &dap.Capabilities{}, nil
 }
 
+func (stubDebugger) CreateSessionConnect(
+	_ context.Context, _, _ string, _ debugapi.ClientCapabilities,
+	_ debugapi.EventSubscriber,
+) (string, *dap.Capabilities, error) {
+	return "xsandbox-session", &dap.Capabilities{}, nil
+}
+
 func (stubDebugger) Launch(context.Context, string, debugapi.LaunchRequestArguments) error {
 	return nil
 }

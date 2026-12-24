@@ -175,10 +175,12 @@ type Session struct {
 
 // Store persists workspace state directly through a storageapi.Service.
 // Calls are synchronous; the caller is responsible for not invoking
-// Store from contexts that cannot tolerate I/O latency.
+// Store from contexts that cannot tolerate I/O latency, unless the
+// storage writes behind the caller (see writeasync).
 //
 // Store is not safe for concurrent use. It expects to be called from
-// a single goroutine (typically the IDE event loop).
+// a single goroutine (typically the IDE event loop), except for the
+// methods that say otherwise.
 type Store struct {
 	storage   storageapi.Service
 	terminals storageapi.Service
@@ -300,7 +302,8 @@ func (s *Store) ClearWorkspaceState(
 }
 
 // LoadWorkspaceState returns the persisted state for uri. If no state
-// is persisted yet, the zero State is returned.
+// is persisted yet, the zero State is returned. It may be called from
+// any goroutine.
 func (s *Store) LoadWorkspaceState(
 	ctx context.Context, uri workspaceapi.URI,
 ) (State, error) {

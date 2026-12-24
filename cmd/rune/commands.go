@@ -36,6 +36,7 @@ import (
 	"unstable.build/rune/cmd/rune/loginshell"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide"
+	"unstable.build/rune/internal/ide/procattr"
 	"unstable.build/rune/internal/term/gui"
 	"unstable.build/rune/internal/text"
 )
@@ -43,7 +44,7 @@ import (
 const (
 	cmdSetOpacity        = "guiopacity"
 	cmdSetBackgroundBlur = "guibackgroundblur"
-	cmdSetTheme          = "guitheme"
+	cmdThemeColors       = "guithemecolors"
 	cmdPlaySound         = "guisound"
 	cmdSetVolume         = "guivolume"
 )
@@ -299,11 +300,11 @@ func subscribeGUICommands(
 		},
 		{
 			cmd: textapi.CommandManual{
-				Name:     cmdSetTheme,
+				Name:     cmdThemeColors,
 				Synopsis: "[<name>]",
-				Summary: "Sets the color theme. If the name argument is omitted, " +
-					"the theme is reset. If a name is passed, this name must be " +
-					"one of the themes configured via `gui.themes`.",
+				Summary: "Sets the theme colors: the palette of one of the themes " +
+					"configured via `gui.themes`. If the name argument is omitted, " +
+					"the colors are reset.",
 			},
 			handleCommand: func(ctx context.Context, cmd textapi.Command) (err error) {
 				if len(cmd.Args) == 0 {
@@ -476,6 +477,7 @@ func subscribeGUICommands(
 				}
 				c := exec.Command(launchCmd[0], launchCmd[1:]...)
 				c.Env = append(os.Environ(), "EBITENGINE_COCOA_HIDE_DOCK=1")
+				c.SysProcAttr = procattr.HideConsole(nil)
 				if err := c.Start(); err != nil {
 					return fmt.Errorf("spawn new window: %w", err)
 				}

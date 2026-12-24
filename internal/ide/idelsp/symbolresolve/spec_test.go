@@ -45,6 +45,7 @@ func TestSpecFor(t *testing.T) {
 	assert.Same(t, symbolresolve.C, symbolresolve.SpecFor("c"))
 	assert.Same(t, symbolresolve.Cpp, symbolresolve.SpecFor("cpp"))
 	assert.Same(t, symbolresolve.Svelte, symbolresolve.SpecFor("svelte"))
+	assert.Same(t, symbolresolve.Lua, symbolresolve.SpecFor("lua"))
 	assert.Nil(t, symbolresolve.SpecFor("ruby"))
 }
 

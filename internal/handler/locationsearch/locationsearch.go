@@ -26,7 +26,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -34,12 +33,13 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
-	sdkhandler "github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/finder"
 	"unstable.build/rune/internal/handler/search"
+	"unstable.build/rune/internal/term/animframe"
+	"unstable.build/rune/internal/workspace/linecol"
 )
 
 // Config configures the appearance and behavior of the locationsearch handler.
@@ -138,16 +138,11 @@ const (
 // pane and implements browserapi.Floating so it can be installed
 // directly via WindowManager.Floating.
 type Handler struct {
-	inner finder.RedispatchHandler
-	// innerSpan wraps inner with horizontal padding so the
-	// preview, separator and search bar all share the same
-	// horizontal margin, and so the rightmost cell of the search
-	// bar row is free for the scan-progress animation.
-	innerSpan *sdkhandler.Span
-	fs        workspaceapi.FileSystem
-	parser    syntaxapi.Parser
-	schedule  func(func()) bool
-	log       *slog.Logger
+	inner    finder.RedispatchHandler
+	fs       workspaceapi.FileSystem
+	parser   syntaxapi.Parser
+	schedule func(func()) bool
+	log      *slog.Logger
 
 	cfg Config
 
@@ -179,7 +174,7 @@ type Handler struct {
 	// goroutine is still streaming results. While true, Draw
 	// renders a scan-progress component.Animation in the
 	// rightmost cell of the search-bar row, which sits inside
-	// the horizontal padding reserved by innerSpan and so does
+	// the horizontal padding the inner finder keeps and so does
 	// not collide with the inner finder's match counter. Once
 	// the inner ScanDone channel closes the watcher goroutine
 	// flips scanRunning to false and closes the animation.
@@ -254,10 +249,6 @@ func New(
 		return nil, err
 	}
 	h.inner = rh
-	h.innerSpan = sdkhandler.NewSpan(rh, component.SpanConfig{
-		PadHorizontal:    spanHorizontalPad,
-		ContentAlignment: component.AlignmentCentered,
-	})
 	h.startScanSpinner(clients.Interrupter)
 	return h, nil
 }
@@ -270,7 +261,7 @@ func (h *Handler) Resize(w, height int) {
 	h.previewH = clampPreviewHeight(h.cfg.PreviewContextLines,
 		height-1-h.cfg.SeparatorHeight-h.statusH)
 	h.listH = max(1, height-h.previewH-h.cfg.SeparatorHeight-h.statusH)
-	h.innerSpan.Resize(w, h.listH)
+	h.inner.Resize(w, h.listH)
 }
 
 // Draw refreshes the preview from the focused selection then renders
@@ -297,7 +288,7 @@ func (h *Handler) Draw(w term.Writer) {
 		Width:  h.innerW,
 		Height: h.listH,
 	}
-	h.innerSpan.Draw(innerWriter)
+	h.inner.Draw(innerWriter)
 	if h.scanRunning.Load() && h.scanAnim != nil &&
 		h.innerW > scanSpinnerWidth {
 		spinnerWriter := &component.VirtualWriter{
@@ -317,18 +308,18 @@ func (h *Handler) Draw(w term.Writer) {
 
 // Handle delegates events to the inner fuzzy-search handler.
 func (h *Handler) Handle(ev term.Event) (exit, handled bool) {
-	return h.innerSpan.Handle(ev)
+	return h.inner.Handle(ev)
 }
 
 // Cursor returns the cursor position from the inner search input.
 func (h *Handler) Cursor() (term.Coordinates, term.CursorStyle, bool) {
-	c, style, show := h.innerSpan.Cursor()
+	c, style, show := h.inner.Cursor()
 	c.Y += h.previewH + h.cfg.SeparatorHeight
 	return c, style, show
 }
 
 // Selection returns the currently focused list entry.
-func (h *Handler) Selection() (string, bool) { return h.innerSpan.Selection() }
+func (h *Handler) Selection() (string, bool) { return h.inner.Selection() }
 
 // Close releases the inner finder. The window is left to its owner,
 // since it may already show other content.
@@ -384,13 +375,11 @@ const scanSpinnerFPS = 10
 // component.ProgressAnimationFrames are 1 cell wide.
 const scanSpinnerWidth = 1
 
-// spanHorizontalPad is the total horizontal padding added by
-// innerSpan around the inner finder. With ContentAlignment
-// AlignmentCentered this is split evenly so the inner finder
-// is offset by spanHorizontalPad/2 cells from the left and right
-// edges. The right-edge padding is also where the scan-progress
-// animation is drawn during scanning.
-const spanHorizontalPad = 2
+// spanHorizontalPad is the inner finder's horizontal padding, which
+// the preview and separator share so all rows keep the same margins.
+// The right-edge padding is also where the scan-progress animation is
+// drawn during scanning.
+const spanHorizontalPad = finder.PadHorizontal
 
 // statusBarHeight is the height of the status bar under the list.
 const statusBarHeight = 1
@@ -501,7 +490,7 @@ func (h *Handler) startScanSpinner(interrupter term.Interrupter) {
 		interrupter = term.NopInterrupter()
 	}
 	frames, seq := component.ProgressAnimationFrames()
-	h.scanAnim = component.NewAnimation(interrupter, frames, seq, scanSpinnerFPS)
+	h.scanAnim = component.NewAnimation(animframe.Interrupter(interrupter), frames, seq, scanSpinnerFPS)
 	h.scanRunning.Store(true)
 
 	stopCtx, stop := context.WithCancel(context.Background())
@@ -534,23 +523,16 @@ func (h *Handler) stopScanSpinner() {
 	h.scanWatchDone = nil
 }
 
-func isPositiveInt(s string) bool {
-	n, err := strconv.Atoi(s)
-	return err == nil && n > 0
-}
-
 // parseLocationLine parses lines emitted by grep-style tools in the
 // form `path`, `path:LINE`, `path:LINE:COL`, or `path:LINE:COL:rest`,
 // where `rest` is matched content that we ignore. Line/col are
 // 1-indexed in input and converted to 0-indexed in term.Coordinates.
 //
-// The first ':'-separated segment that parses as a positive integer
-// is treated as the line number; the segment to the left (joined by
-// `:`) is the path. If the segment after the line is also a positive
-// integer it is treated as the column. Everything after is ignored.
-// This makes the parser tolerant of `git grep -n --column` style
-// output like `path:line:col:matched line content` and of
-// Windows-style paths like `C:\foo\bar:42:5`.
+// linecol.Cut decides where the path ends and the position begins, so
+// the rules are the ones the terminal scanner uses: `git grep -n
+// --column` output like `path:line:col:matched line content` and
+// Windows-style paths like `C:\foo\bar:42:5` both parse, and the
+// matched content stays out of the position.
 func parseLocationLine(fs workspaceapi.FileSystem, line string) (
 	workspaceapi.URI, term.Coordinates, bool,
 ) {
@@ -574,48 +556,18 @@ func parseLocationLineDetailed(fs workspaceapi.FileSystem, line string) parsedLo
 	if s == "" {
 		return parsedLocationLine{}
 	}
-
-	parts := strings.Split(s, ":")
-	lineIdx := -1
-	for i := 1; i < len(parts); i++ {
-		if n, err := strconv.Atoi(parts[i]); err == nil && n > 0 {
-			lineIdx = i
-			break
-		}
-	}
-
-	var path string
-	lineNum, col := 0, 0
-	hasColumn := false
-	if lineIdx < 0 {
-		path = s
-	} else {
-		path = strings.Join(parts[:lineIdx], ":")
-		lineNum, _ = strconv.Atoi(parts[lineIdx])
-		if lineIdx+1 < len(parts) && isPositiveInt(parts[lineIdx+1]) {
-			col, _ = strconv.Atoi(parts[lineIdx+1])
-			hasColumn = true
-		}
-	}
+	path, pos, _, _ := linecol.Cut(s)
 	if path == "" {
 		return parsedLocationLine{}
 	}
-
 	uri, err := fs.URI(path)
 	if err != nil {
 		return parsedLocationLine{}
 	}
-	coords := term.Coordinates{}
-	if lineNum > 0 {
-		coords.Y = lineNum - 1
-	}
-	if col > 0 {
-		coords.X = col - 1
-	}
 	return parsedLocationLine{
 		uri:       uri,
-		coords:    coords,
-		hasColumn: hasColumn,
+		coords:    linecol.Coord(pos.Line, pos.Col),
+		hasColumn: pos.Col > 0,
 		ok:        true,
 	}
 }

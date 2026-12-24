@@ -408,7 +408,7 @@ func TestRuneStarFixture(t *testing.T) {
 			} {
 				assert.Zero(t, icon, "workspace tab icons keep the bar's own attributes")
 			}
-			assert.Equal(t, "shine", ide.animationsActiveTabShader(animActiveWorkspaceTab))
+			assert.Equal(t, "shine", ide.animationsActiveTabShader(animActiveWorkspaceTab).name)
 			defaults := shaderloop.DefaultParams()
 			assert.Equal(t, defaults, ide.animationsActiveTabParams(animActiveContentTab),
 				"rune.star spells out the defaults for content tabs")
@@ -1301,7 +1301,8 @@ func TestStandardPresetUsesModifierLayoutBindings(t *testing.T) {
 
 		"<meta-t>":       "lsp hover",
 		"<shift-meta-t>": "echo {prompt}lsp<space>hover<space>",
-		"<meta-p>":       "lsp implementation",
+		"<meta-p>":       "searchfile",
+		"<ctrl-meta-p>":  "lsp implementation",
 		"<shift-meta-p>": "echo {prompt}lsp<space>implementation<space>",
 		"<meta-e>":       "lsp diagnostics",
 		"<ctrl-meta-x>":  "echo {prompt}jumptoast<space>locals.scm<space>local.definition.var<space>",
@@ -1334,7 +1335,7 @@ func TestStandardPresetUsesModifierLayoutBindings(t *testing.T) {
 		"windowdefaultsplit h": "<meta-h>",
 		"windowdefaultsplit v": "<meta-v>",
 		"lsp hover":            "<meta-t>",
-		"lsp implementation":   "<meta-p>",
+		"lsp implementation":   "<ctrl-meta-p>",
 		"lsp diagnostics":      "<meta-e>",
 		"cursorhistory prev":   "<meta-u>",
 		"cursorhistory next":   "<shift-meta-u>",
@@ -1982,7 +1983,7 @@ func mustLegacyModelessConfigFromGit(t *testing.T) map[string]any {
 				"<m-\\\\>":              "searchtext",
 				"<m-enter>":             "terminalneworsplit",
 				"<s-m-enter>":           "!",
-				"gf":                    "editfileoncursor",
+				"<c-x>f":                "editfileoncursor",
 				"<m-1>":                 "workspacefocus 1",
 				"<m-2>":                 "workspacefocus 2",
 				"<m-3>":                 "workspacefocus 3",

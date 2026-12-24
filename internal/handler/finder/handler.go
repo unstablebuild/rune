@@ -35,6 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
+	sdkhandler "github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
@@ -48,6 +49,10 @@ const (
 	readerBufferSize  = 64 * 1024
 	defaultMaxHistory = 2000
 )
+
+// PadHorizontal is the number of blank columns the finder keeps around
+// its list, split evenly between the left and right edges.
+const PadHorizontal = 2
 
 // Permissions returns the permissions required by this extension.
 func Permissions() []extensionapi.Permission {
@@ -156,10 +161,14 @@ func NewWithListConfig(
 	h.list.Init(listCfg)
 	ed, _ := standard.Editor(standard.WithWrap(true)).
 		Edit(h.ctx, workspaceapi.RandomURI("memory"), h.list.Buffer(), false, false)
-	h.listHandler = search.Handler(&h.list, ed, func(item string) {
+	listHandler := search.Handler(&h.list, ed, func(item string) {
 		searchQuery := h.list.Buffer().String()
 		h.openResource(searchQuery, item)
 		h.addSearchHistory(searchQuery)
+	})
+	h.listHandler = sdkhandler.NewSpan(listHandler, component.SpanConfig{
+		PadHorizontal:    PadHorizontal,
+		ContentAlignment: component.AlignmentCentered,
 	})
 
 	var defCell term.Cell

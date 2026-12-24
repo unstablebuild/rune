@@ -193,6 +193,8 @@ type testIndex struct {
 	svc    *Service
 	reg    *llamacpp.Registry
 	idx    *Index
+	// delay is the IndexConfig.Delay the index opens with.
+	delay time.Duration
 }
 
 func openTestIndex(t *testing.T, downloaded bool, opts Options) *testIndex {
@@ -202,13 +204,19 @@ func openTestIndex(t *testing.T, downloaded bool, opts Options) *testIndex {
 
 func openTestIndexWith(t *testing.T, reg *llamacpp.Registry, embed EmbedderFactory, opts Options) *testIndex {
 	t.Helper()
+	ti := newTestIndex(t, reg, embed)
+	ti.open(t, opts)
+	return ti
+}
+
+// newTestIndex returns a test index yet to open.
+func newTestIndex(t *testing.T, reg *llamacpp.Registry, embed EmbedderFactory) *testIndex {
+	t.Helper()
 	dir, root, fsys := newWorkspace(t)
-	ti := &testIndex{
+	return &testIndex{
 		dir: dir, root: root, fs: fsys, db: storagestub.NewInMemoryService(),
 		notify: &recordingNotifications{}, svc: newService(t, reg, embed), reg: reg,
 	}
-	ti.open(t, opts)
-	return ti
 }
 
 func (ti *testIndex) open(t *testing.T, opts Options) {
@@ -222,6 +230,7 @@ func (ti *testIndex) start(t *testing.T, opts Options) {
 	t.Helper()
 	idx, err := ti.svc.OpenIndex(IndexConfig{
 		Root: ti.root, FS: ti.fs, DB: ti.db, Notify: ti.notify, Schedule: syncTick, Options: opts,
+		Delay: ti.delay,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = idx.Close() })

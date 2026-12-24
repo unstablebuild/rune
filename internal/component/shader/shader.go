@@ -57,10 +57,11 @@ type Snapshot struct {
 	Desaturation float64
 }
 
-// copied returns a copy of s, with its desaturation applied as [GrayFade]
-// applies it, for a shader whose default attributes are defaultAttr to
-// keep.
-func (s Snapshot) copied(defaultAttr term.Attributes) Snapshot {
+// Copied returns a copy of s with no Desaturation, its desaturation
+// applied as [GrayFade] applies it, for a shader whose default
+// attributes are defaultAttr to keep. The pictures of the copy have
+// pixels of their own, which stay valid however long it is kept.
+func (s Snapshot) Copied(defaultAttr term.Attributes) Snapshot {
 	out := Snapshot{Cells: cloneCellMatrix(s.Cells), Images: copyImages(s.Images)}
 	amount := min(s.Desaturation, 1)
 	if !(amount > 0) {

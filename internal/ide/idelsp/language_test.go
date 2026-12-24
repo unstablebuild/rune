@@ -46,6 +46,7 @@ func TestLanguageForFilename(t *testing.T) {
 		{"/ws/src/main.cc", "ccpp", "cpp", "clangd"},
 		{"/ws/src/util.hpp", "ccpp", "cpp", "clangd"},
 		{"/ws/src/vector.inl", "ccpp", "cpp", "clangd"},
+		{"/ws/src/foo.lua", "lua", "lua", "lua-language-server"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.filename, func(t *testing.T) {

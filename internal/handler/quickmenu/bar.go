@@ -30,7 +30,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
@@ -49,7 +48,7 @@ var tooltipAttr = term.Attributes{Attrs: term.AttrReverse}
 var nominalCell = cell.PixelSize{Width: 1, Height: 2}
 
 // Button is one button of a Bar. Idle, Hover and Pressed are the URIs
-// of its images.
+// of its images, which may name Kage shaders.
 type Button struct {
 	// Title is shown next to the button while the pointer is over it,
 	// and its first letter stands in for an image that cannot be drawn.
@@ -71,14 +70,14 @@ type Config struct {
 	// Columns is the width of the column the buttons fill at the right
 	// edge of the window, and Top the row the first one starts at.
 	Columns, Top int
-	// Storage caches the images, and Interrupter is signalled whenever
-	// one settles or a title is due.
-	Storage     storageapi.Service
+	// Images holds the images of Buttons, so that those it holds draw
+	// from the first frame. Nil draws every button as its title's first
+	// letter.
+	Images *imageuri.Cache
+	// Interrupter is signalled whenever an image settles, a title is due,
+	// or an animated shader's frame is due where the device does not play
+	// it itself.
 	Interrupter term.Interrupter
-	// Images holds, by URI, images of Buttons that are drawn as given
-	// from the first frame, without being fetched; the others load
-	// through Storage.
-	Images map[string]image.Image
 	// TooltipDelay is how long the pointer must rest on a button before
 	// its title is shown. Zero shows it at once.
 	TooltipDelay time.Duration
@@ -132,19 +131,16 @@ func New(cfg Config) *Bar {
 			if _, ok := b.images[uri]; ok {
 				continue
 			}
-			style := imageuri.Style{
-				Fit:         term.ImageFitContain,
-				Layer:       term.ImageLayerAboveText,
-				HideLoading: true,
+			if cfg.Images == nil {
+				b.images[uri] = nil
+				continue
 			}
-			var img *imageuri.Component
-			var err error
-			if loaded, ok := cfg.Images[uri]; ok {
-				img, err = imageuri.NewLoaded(uri, loaded, style)
-			} else {
-				img, err = imageuri.New(uri, template.DefaultImageTTL,
-					cfg.Storage, cfg.Interrupter, style)
-			}
+			img, err := cfg.Images.New(uri, template.DefaultImageTTL, cfg.Interrupter,
+				imageuri.Style{
+					Fit:         term.ImageFitContain,
+					Layer:       term.ImageLayerAboveText,
+					HideLoading: true,
+				})
 			if err != nil {
 				slog.Warn("quick menu: new image", "error", err)
 			} else {
@@ -193,7 +189,7 @@ func (b *Bar) Handle(ev term.Event) (exit, handled bool) {
 		// The window only reports a motion while no button is held, so
 		// any press has ended, even if its release went elsewhere.
 		b.pressed, b.armed, b.foreign = -1, false, false
-		if b.hoverOver(b.hoverAt(ev.MouseX, ev.MouseY)) {
+		if b.hoverOver(at) {
 			b.play(b.cfg.Sounds.Hover)
 		}
 	case term.MouseLeft:
@@ -221,7 +217,7 @@ func (b *Bar) Handle(ev term.Event) (exit, handled bool) {
 	case term.MouseRelease:
 		pressed := b.pressed
 		b.pressed, b.armed, b.foreign = -1, false, false
-		entered := b.hoverOver(b.hoverAt(ev.MouseX, ev.MouseY))
+		entered := b.hoverOver(at)
 		clicked := pressed >= 0 && at == pressed
 		if entered && !clicked {
 			b.play(b.cfg.Sounds.Hover)
@@ -337,15 +333,6 @@ func (b *Bar) buttonAt(x, y int) int {
 		return i
 	}
 	return -1
-}
-
-// hoverAt skips the window's last column and row, where the window
-// reports a pointer that has left it.
-func (b *Bar) hoverAt(x, y int) int {
-	if x >= b.width-1 || y >= b.height-1 {
-		return -1
-	}
-	return b.buttonAt(x, y)
 }
 
 func (b *Bar) drawButton(w term.Writer, i int) {

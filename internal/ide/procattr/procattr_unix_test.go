@@ -72,3 +72,17 @@ func TestKillGroupWithNoSuchGroupReportsProcessDone(t *testing.T) {
 	proc := &os.Process{Pid: math.MaxInt32 - 1}
 	assert.ErrorIs(t, KillGroup(proc), os.ErrProcessDone)
 }
+
+func TestHideConsole(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		attr *syscall.SysProcAttr
+	}{
+		{"nil", nil},
+		{"NewGroup", NewGroup()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Same(t, tc.attr, HideConsole(tc.attr))
+		})
+	}
+}

@@ -1,5 +1,5 @@
 ---
-sidebar_position: 10
+sidebar_position: 11
 ---
 
 # Monorepos
@@ -27,6 +27,7 @@ begins:
 | Rust | `Cargo.toml` |
 | Python | `pyproject.toml`, `requirements.txt` (or `.lock`, `.in`), `.venv` |
 | [TypeScript and JavaScript](./typescript.md) | `tsconfig.json`, `jsconfig.json`, `package.json` |
+| [Lua](./lua.md) | `.luarc.json`, `.luarc.jsonc`, `.emmyrc.json`, `stylua.toml`, `.stylua.toml`, `selene.toml`, `.luacheckrc`, `lux.toml`, `.busted`, `game.project` |
 
 Discovery happens in two ways:
 
@@ -56,10 +57,12 @@ server at. This is deliberate: a stray script deep in the tree does not
 silently spin up a language server over a whole subtree. Add the
 appropriate manifest (`go mod init`, `cargo init`, or a
 `pyproject.toml`) at the project root and reopen the file.
-TypeScript and JavaScript are the exception: their language server
-checks a file with no project as an inferred project, so such a file is
-served from the workspace root. Find references and rename in an
-inferred project only search open files and the files they import.
+TypeScript, JavaScript, and Lua are the exception: their language
+servers can check a file that belongs to no project, so such a file is
+served from the workspace root. For TypeScript and JavaScript, find
+references and rename in such an inferred project only search open
+files and the files they import. A Lua project below the workspace root
+still gets its own server, with its own `.luarc.json`.
 
 ## Search and navigation scale with the repo
 
@@ -97,8 +100,8 @@ guide. Its main entry points in a monorepo are:
 `searchtext` uses a built-in scanner by default. On an exceptionally
 large workspace, you can point it at an external tool like
 [ripgrep](https://github.com/BurntSushi/ripgrep) or the silver searcher
-instead, either per invocation or through the extension's `command`
-config key:
+instead, either per invocation or through the `search.text.command`
+setting:
 
 ```
 searchtext rg --color never -n --no-heading --max-columns 500 ""

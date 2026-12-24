@@ -1,0 +1,9 @@
+//kage:unit pixels
+
+package main
+
+// A picture over two others, each from the top-left corner.
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	over := imageSrc0At(dstPos.xy)
+	return over + (imageSrc1At(dstPos.xy)+imageSrc2At(dstPos.xy))*(1-over.a)
+}

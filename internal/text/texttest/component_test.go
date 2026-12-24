@@ -756,7 +756,7 @@ func TestComponentOpen(t *testing.T) {
 
 		// Simulate the finder splitting the original window: create a
 		// non-tab tiled handler in a new bottom split that takes focus,
-		// like cmd/extension_fuzzy_search.splitCommandHandler does.
+		// like fuzzysearch.Handler does.
 		focus, err := c.Focus()
 		require.NoError(t, err)
 		finderHandler := browser.NopHandler(handler.Nop())
@@ -2453,6 +2453,16 @@ func TestComponentCommands(t *testing.T) {
 		require.Len(t, cmds, 1)
 		expectedMan := command.Manual{Name: "myCmd", Summary: "mySummary", Synopsis: "mySynopsis"}
 		assert.Equal(t, expectedMan, cmds[0])
+	})
+	t.Run("tells the registered commands", func(t *testing.T) {
+		c, _ := newTestComponent(t, NopEditor())
+		assert.False(t, c.HasCommand("myCmd"))
+		require.NoError(t, c.SubscribeCommand(testCommand("myCmd", "mySummary", "mySynopsis"),
+			text.FuncCommandHandler(func(context.Context, textapi.Command) error {
+				return nil
+			}, nil)))
+		assert.True(t, c.HasCommand("myCmd"))
+		assert.False(t, c.HasCommand("other"))
 	})
 	t.Run("returns configured aliases", func(t *testing.T) {
 		cfg := text.DefaultConfig()

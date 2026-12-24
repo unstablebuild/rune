@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -283,4 +284,63 @@ func TestCompdbHowTo(t *testing.T) {
 			assert.Contains(t, got, "ccpp restart", "every recipe says how open files pick the result up")
 		})
 	}
+}
+
+func TestCompdbEntry(t *testing.T) {
+	tests := []struct {
+		name     string
+		entry    compdbEntry
+		covers   string
+		misses   string
+		compiler string
+	}{
+		{"a relative file", compdbEntry{Directory: "/ws/src", File: "main.c", Arguments: []string{"cc", "-c", "main.c"}},
+			"/ws/src/main.c", "/ws/main.c", "cc"},
+		{"a relative file climbing out", compdbEntry{Directory: "/ws/build", File: "../src/a.cpp", Command: "/usr/bin/c++ -c ../src/a.cpp"},
+			"/ws/src/a.cpp", "/ws/build/src/a.cpp", "/usr/bin/c++"},
+		{"an absolute file", compdbEntry{Directory: "/elsewhere", File: "/ws/a.c"}, "/ws/a.c", "/elsewhere/a.c", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.True(t, tt.entry.covers(tt.covers))
+			assert.False(t, tt.entry.covers(tt.misses))
+			assert.Equal(t, tt.compiler, tt.entry.compiler())
+		})
+	}
+}
+
+func TestReadCompdb(t *testing.T) {
+	fs := newFakeFS().addContent("/ws/compile_commands.json", []byte(twoEntries)).
+		addContent("/ws/bad.json", []byte(`{"not": "a list"}`))
+	entries, err := readCompdb(fs, "/ws/compile_commands.json")
+	require.NoError(t, err)
+	assert.Equal(t, []compdbEntry{
+		{Directory: "/ws", File: "a.c", Arguments: []string{"cc", "-c", "a.c"}},
+		{Directory: "/ws", File: "b.c", Arguments: []string{"cc", "-c", "b.c"}},
+	}, entries)
+	_, err = readCompdb(fs, "/ws/bad.json")
+	assert.Error(t, err)
+	_, err = readCompdb(fs, "/ws/missing.json")
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestNewestBuildFile(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	fs := newFakeFS().
+		addFile("/ws/Makefile").setModTime("/ws/Makefile", t0).
+		addFile("/ws/src/Makefile").setModTime("/ws/src/Makefile", t0.Add(time.Hour)).
+		addFile("/ws/src/compile_flags.txt").setModTime("/ws/src/compile_flags.txt", t0.Add(2*time.Hour)).
+		addFile("/Makefile").setModTime("/Makefile", t0.Add(3*time.Hour))
+
+	path, mod := newestBuildFile(fs, "/ws", "/ws/src/main.c")
+	assert.Equal(t, "/ws/src/Makefile", path, "the nested build file counts, clangd's own files and those above the project do not")
+	assert.Equal(t, t0.Add(time.Hour), mod)
+
+	path, mod = newestBuildFile(fs, "/ws", "/ws/main.c")
+	assert.Equal(t, "/ws/Makefile", path)
+	assert.Equal(t, t0, mod)
+
+	path, mod = newestBuildFile(newFakeFS(), "/ws", "/ws/main.c")
+	assert.Empty(t, path)
+	assert.True(t, mod.IsZero())
 }

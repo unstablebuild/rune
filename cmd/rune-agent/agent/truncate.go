@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 const (
@@ -46,6 +47,12 @@ const MaxToolResultBytes = 8 * 1024 * 1024
 // oversized image part is replaced with a short text placeholder.
 func capToolResult(r *ToolResult, maxOutput int) {
 	r.Content = TruncateMiddle(r.Content, maxOutput)
+	capToolImages(r)
+}
+
+// capToolImages replaces any oversized image part of a tool result with a
+// short text placeholder.
+func capToolImages(r *ToolResult) {
 	for i := range r.MultiContent {
 		p := &r.MultiContent[i]
 		if len(p.ImageURL) > MaxToolResultBytes {
@@ -56,6 +63,64 @@ func capToolResult(r *ToolResult, maxOutput int) {
 			}
 		}
 	}
+}
+
+// minShapeBytes is the smallest output a policy's budget can shorten.
+const minShapeBytes = turnpolicy.MinOutputTokens * 4
+
+// shapeToolResult applies a turn policy's output decision to the textual
+// content of a tool result, then caps it to maxOutput. The read observation
+// is dropped when the content changes, since it no longer covers what the
+// model sees.
+func shapeToolResult(r *ToolResult, callID string, action turnpolicy.OutputAction, tokens, maxOutput int) {
+	full := r.Content
+	if budget := tokens * 4; action != turnpolicy.OutputKeep && len(r.Content) > budget {
+		r.Content = shortenOutput(r.Content, callID, action == turnpolicy.OutputPreview, min(budget, maxOutput))
+	}
+	capToolResult(r, maxOutput)
+	if r.Content != full {
+		r.ReadObservation = nil
+	}
+}
+
+// shortenOutput fits s, the output saved for callID, in about budget bytes:
+// its head, or its head and tail. The marker in place of the omitted bytes
+// names their range in s, so that read_output can read exactly them, and the
+// footer tells the model how. Fitting the budget, including maxOutput, keeps
+// the cap from cutting the marker out.
+func shortenOutput(s, callID string, headOnly bool, budget int) string {
+	lines := strings.Count(s, "\n")
+	if !strings.HasSuffix(s, "\n") {
+		lines++
+	}
+	footer := fmt.Sprintf("\n[shortened from %d tokens, %d lines; call read_output with id=%s to read the rest]",
+		turnpolicy.EstimateTokens(s), lines, callID)
+	marker := func(from, to int) string {
+		return fmt.Sprintf("\n…[bytes %d-%d omitted; read_output id=%s offset=%d reads them]…",
+			from, to, callID, from)
+	}
+	room := max(budget-len(footer)-len(marker(len(s), len(s)))-1, 0)
+	headEnd, tailStart := room, len(s)
+	if !headOnly {
+		headEnd, tailStart = room/2, len(s)-(room-room/2)
+	}
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	if nl := strings.LastIndexByte(s[:headEnd], '\n'); nl > headEnd/2 {
+		headEnd = nl
+	}
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	if nl := strings.IndexByte(s[tailStart:], '\n'); nl >= 0 && nl < (len(s)-tailStart)/2 {
+		tailStart += nl + 1
+	}
+	out := s[:headEnd] + marker(headEnd, tailStart)
+	if tailStart < len(s) {
+		out += "\n" + s[tailStart:]
+	}
+	return out + footer
 }
 
 // TruncateMiddle truncates s using a middle-out strategy if len(s) > maxBytes.

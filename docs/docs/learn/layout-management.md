@@ -180,6 +180,14 @@ assumed. `workspacefocus N` switches to a slot, and `workspacemove N`
 reorders the workspace tabs the same way `tabmove` reorders content
 tabs.
 
+In the GUI, Rune titles its OS window after the focused workspace: the
+name you gave the workspace with `workspacerename <name>`, or else the
+name of its root directory. With several Rune windows open
+(`guiwindownew` opens another one), the taskbar, the window switcher,
+Mission Control and the Dock icon of a minimized window show which
+project each of them holds. A window with no workspace focused is titled
+`Rune`.
+
 ## Tasks
 
 A [task](./terminal/tasks.md) is a long-running command (a build, a test run, a

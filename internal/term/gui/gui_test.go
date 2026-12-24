@@ -39,14 +39,19 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/benchdraw"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"github.com/unstablebuild/tcell/v3"
 	"unstable.build/rune/internal/cell"
+	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/gshader/kageshader"
+	"unstable.build/rune/internal/component/imageuri"
+	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/gui/shaderdevice"
 )
 
@@ -378,6 +383,100 @@ func TestUpdate(t *testing.T) {
 		input.events = action(press(ebiten.KeyEnter))
 		require.Equal(t, ErrHandlerExited, gui.Update())
 	})
+}
+
+func TestGUIDrawsAnAnimationFrameOnce(t *testing.T) {
+	animation := animframe.NewContext(context.Background())
+	payload, _ := term.PayloadFromContext(animation)
+	frame := term.Event{Type: term.EventInterrupt, Raw: payload, Context: animation}
+	const client = "AsyncClient:0x1"
+	tests := []struct {
+		name   string
+		events []term.Event
+		// wantAnimation, wantPayload and wantTick tell the context of the
+		// one draw.
+		wantAnimation bool
+		wantPayload   string
+		wantTick      bool
+	}{
+		{
+			name:          "alone, however many asked for it",
+			events:        []term.Event{frame, frame, frame},
+			wantAnimation: true, wantPayload: string(payload),
+		},
+		{
+			name:   "by the draw of a plain interrupt",
+			events: []term.Event{frame, {Type: term.EventInterrupt}},
+		},
+		{
+			name:        "by the draw of the frame of an async client",
+			events:      []term.Event{{Type: term.EventInterrupt, Raw: []byte(client)}, frame},
+			wantPayload: client,
+		},
+		{
+			name:        "by the draw that follows an event",
+			events:      []term.Event{frame, {Type: term.EventKey, Ch: 'a', Raw: []byte("a")}},
+			wantPayload: "1", wantTick: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var draws []context.Context
+			mock := mockHandler{
+				assertDraw:  func(w term.Writer) { draws = append(draws, w.Context()) },
+				assertEvent: func(term.Event) (bool, bool) { return false, true },
+			}
+			gui, _ := newTestGUI(t, &mock)
+			require.NoError(t, gui.Update())
+			draws = nil
+
+			for _, ev := range tt.events {
+				require.True(t, gui.PublishEvent(ev))
+			}
+			require.NoError(t, gui.Update())
+			require.Len(t, draws, 1)
+			assert.Equal(t, tt.wantAnimation, animframe.FromContext(draws[0]))
+			got, _ := term.PayloadFromContext(draws[0])
+			assert.Equal(t, tt.wantPayload, string(got))
+			_, tick := tui.IterationFromContext(draws[0])
+			assert.Equal(t, tt.wantTick, tick)
+
+			require.NoError(t, gui.Update())
+			assert.Len(t, draws, 1, "a tick with none pending draws nothing")
+		})
+	}
+}
+
+func TestGUICountsItsDraws(t *testing.T) {
+	animation, _ := term.PayloadFromContext(animframe.NewContext(context.Background()))
+	events := []term.Event{
+		{Type: term.EventInterrupt},
+		{Type: term.EventInterrupt, Raw: animation},
+		{Type: term.EventInterrupt, Raw: []byte("AsyncClient:0x1")},
+		{Type: term.EventKey, Ch: 'a', Raw: []byte("a")},
+		{Type: term.EventInterrupt, Raw: animation},
+	}
+	var draws []uint64
+	mock := mockHandler{
+		assertDraw: func(w term.Writer) {
+			n, ok := animframe.DrawFromContext(w.Context())
+			require.True(t, ok, "a draw that is not counted")
+			draws = append(draws, n)
+		},
+		assertEvent: func(term.Event) (bool, bool) { return false, true },
+	}
+	gui, _ := newTestGUI(t, &mock)
+	require.NoError(t, gui.Update())
+	require.Len(t, draws, 1)
+
+	for _, ev := range events {
+		require.True(t, gui.PublishEvent(ev))
+		require.NoError(t, gui.Update())
+	}
+	require.Len(t, draws, 1+len(events))
+	for i := 1; i < len(draws); i++ {
+		assert.Equal(t, draws[i-1]+1, draws[i], "draw %d", i)
+	}
 }
 
 func TestPublishEventSchedulesUserFunc(t *testing.T) {
@@ -934,6 +1033,68 @@ func TestSetAppIcon(t *testing.T) {
 	})
 }
 
+func TestSetWindowTitle(t *testing.T) {
+	newGUI := func(t *testing.T) (*GUI, *[]string) {
+		mock := mockHandler{
+			assertDraw:  func(term.Writer) {},
+			assertEvent: func(term.Event) (bool, bool) { return false, true },
+		}
+		g, _ := newTestGUI(t, &mock)
+		shown := new([]string)
+		g.setWindowTitle = func(title string) { *shown = append(*shown, title) }
+		return g, shown
+	}
+
+	t.Run("a title set before the first frame shows once", func(t *testing.T) {
+		g, shown := newGUI(t)
+		g.SetWindowTitle("api")
+		assert.Equal(t, "api", g.WindowTitle())
+		require.NoError(t, g.Update())
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"api"}, *shown)
+	})
+
+	t.Run("an idle frame shows a pending title", func(t *testing.T) {
+		g, shown := newGUI(t)
+		require.NoError(t, g.Update())
+		g.SetWindowTitle("api")
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"api"}, *shown)
+	})
+
+	t.Run("the title the window has is not shown again", func(t *testing.T) {
+		g, shown := newGUI(t)
+		g.SetWindowTitle("")
+		require.NoError(t, g.Update())
+		assert.Empty(t, *shown)
+		g.SetWindowTitle("api")
+		require.NoError(t, g.Update())
+		g.SetWindowTitle("api")
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"api"}, *shown)
+	})
+
+	t.Run("the last title of a tick shows", func(t *testing.T) {
+		g, shown := newGUI(t)
+		g.SetWindowTitle("api")
+		g.SetWindowTitle("web")
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"web"}, *shown)
+		assert.Equal(t, "web", g.WindowTitle())
+	})
+
+	t.Run("a title a UserFunc sets shows in its tick", func(t *testing.T) {
+		g, shown := newGUI(t)
+		require.NoError(t, g.Update())
+		require.True(t, g.PublishEvent(term.Event{
+			Type:     term.EventInterrupt,
+			UserFunc: func() { g.SetWindowTitle("api") },
+		}))
+		require.NoError(t, g.Update())
+		assert.Equal(t, []string{"api"}, *shown)
+	})
+}
+
 func TestRootHandlerSynchronization(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1430,6 +1591,156 @@ func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
 	assert.Equal(t, 'h', g.writer.RawCells()[0][0].Ch, "under it, its cells")
 }
 
+// countingLocker counts the times it was locked.
+type countingLocker struct {
+	sync.Mutex
+	locks int
+}
+
+func (l *countingLocker) Lock() {
+	l.locks++
+	l.Mutex.Lock()
+}
+
+func TestUpdatePlaysAnimationsWithoutDrawingTheHandler(t *testing.T) {
+	start := time.Unix(100, 0)
+	type step struct {
+		name string
+		// at is when the Update runs, after start.
+		at time.Duration
+		// hide makes the handler stop placing the animation, and event
+		// gives the Update something to draw the handler for.
+		hide, event bool
+		// timer is whether the timer of the next frame woke the Update.
+		timer      bool
+		wantDraws  int
+		wantFrames []int
+		wantRender bool
+		// wantLock is whether the Update takes the UI lock, which a
+		// tick with nothing to do must leave to those waiting for it.
+		wantLock bool
+	}
+	tests := []struct {
+		name  string
+		loop  bool
+		steps []step
+	}{
+		{
+			name: "a frame is rendered and shown, and nothing is drawn",
+			loop: true,
+			steps: []step{
+				{
+					name: "the draw that places it", event: true,
+					wantDraws: 1, wantFrames: []int{0}, wantRender: true, wantLock: true,
+				},
+				{name: "before the next frame is due", at: 50 * time.Millisecond, wantDraws: 1, wantFrames: []int{0}},
+				// Or the timer is not set again, and the animation waits
+				// for a wake that already came.
+				{
+					name: "woken by the timer of a frame the clock holds is not due",
+					at:   60 * time.Millisecond, timer: true,
+					wantDraws: 1, wantFrames: []int{0}, wantLock: true,
+				},
+				{
+					name: "the next frame", at: 100 * time.Millisecond,
+					wantDraws: 1, wantFrames: []int{0, 1}, wantRender: true, wantLock: true,
+				},
+				{name: "the same frame again", at: 150 * time.Millisecond, wantDraws: 1, wantFrames: []int{0, 1}},
+				{
+					name: "frames skipped", at: 420 * time.Millisecond,
+					wantDraws: 1, wantFrames: []int{0, 1, 4}, wantRender: true, wantLock: true,
+				},
+			},
+		},
+		{
+			name: "an animation that is no longer placed stops",
+			loop: true,
+			steps: []step{
+				{
+					name: "the draw that places it", event: true,
+					wantDraws: 1, wantFrames: []int{0}, wantRender: true, wantLock: true,
+				},
+				{
+					name: "a draw without it", at: 100 * time.Millisecond, hide: true, event: true,
+					wantDraws: 2, wantFrames: []int{0, 1}, wantRender: true, wantLock: true,
+				},
+				{name: "later", at: 300 * time.Millisecond, hide: true, wantDraws: 2, wantFrames: []int{0, 1}},
+			},
+		},
+		{
+			name: "a run that is over is drawn, for its component to see",
+			steps: []step{
+				{
+					name: "the draw that places it", event: true,
+					wantDraws: 1, wantFrames: []int{0}, wantRender: true, wantLock: true,
+				},
+				{
+					name: "its last frame", at: 900 * time.Millisecond,
+					wantDraws: 1, wantFrames: []int{0, 9}, wantRender: true, wantLock: true,
+				},
+				{
+					name: "over", at: time.Second,
+					wantDraws: 2, wantFrames: []int{0, 9, 9}, wantRender: true, wantLock: true,
+				},
+				{name: "later", at: 2 * time.Second, wantDraws: 2, wantFrames: []int{0, 9, 9}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := start
+			var frames []int
+			anim := gshader.Animation{
+				Shader: gshader.Remap(kageshader.Plasma(kageshader.DefaultPlasmaParams()), func(frame, _ int) int {
+					frames = append(frames, frame)
+					return frame
+				}),
+				Start: start, FPS: 10, Total: 10, Loop: tt.loop,
+			}
+			key := term.NewImageID()
+			draws, hide := 0, false
+			mock := mockHandler{assertDraw: func(w term.Writer) {
+				draws++
+				if hide {
+					return
+				}
+				device, _ := gshader.DeviceFromContext(w.Context())
+				// Once the run is over, a component renders the frame it stays on.
+				frame, _, over := anim.At(now)
+				var f gshader.Frame
+				var err error
+				if over {
+					f, err = device.Render(key, image.Pt(2, 2), nil, anim.Shader.Shade(frame, anim.Total, gshader.Source()))
+				} else {
+					f, err = device.(gshader.Animator).Animate(key, image.Pt(2, 2), anim, now)
+				}
+				require.NoError(t, err)
+				w.DrawImage(term.Image{Src: f.Src, ID: f.ID, Version: f.Version, Width: 2, Height: 2})
+			}}
+			g, _ := newTestGUI(t, &mock)
+			t.Cleanup(func() { require.NoError(t, g.Close()) })
+			g.shaderClock = func() time.Time { return now }
+			var mu countingLocker
+			g.mu = &mu
+			for _, s := range tt.steps {
+				now, hide = start.Add(s.at), s.hide
+				g.needsDraw, g.needsRender = s.event, false
+				if s.timer {
+					g.wakeForShaders()
+				}
+				locks := mu.locks
+				benchdraw.BeginFrame(t)
+				require.NoError(t, g.Update(), s.name)
+				benchdraw.EndFrame(t)
+				assert.Equal(t, s.wantDraws, draws, "%s: draws of the handler", s.name)
+				assert.Equal(t, s.wantFrames, frames, "%s: frames shaded", s.name)
+				assert.Equal(t, s.wantRender, g.needsRender, "%s: the window is rendered", s.name)
+				assert.Equal(t, s.wantLock, mu.locks > locks, "%s: the UI lock is taken", s.name)
+			}
+		})
+	}
+}
+
 // BenchmarkAnimatedWallpaper measures what each frame of an animated
 // wallpaper costs the GUI beyond the GPU, which benchdraw leaves out: a
 // full-window wallpaper rendered at a new frame, then an Update and a Draw.
@@ -1463,6 +1774,233 @@ func BenchmarkAnimatedWallpaper(b *testing.B) {
 		g.Draw(screen)
 		benchdraw.EndFrame(b)
 	}
+}
+
+// codeContent fills its window with text, as an editor does.
+type codeContent struct{ width, height int }
+
+func (c *codeContent) Resize(width, height int) { c.width, c.height = width, height }
+
+func (c *codeContent) Draw(w term.Writer) {
+	const text = "func (r *renderer) Draw(screen *ebiten.Image, cells [][]term.Cell) { "
+	for y := range c.height {
+		for x := range c.width {
+			w.SetCell(term.Coordinates{X: x, Y: y}, term.Cell{Ch: rune(text[(x+y)%len(text)]), Width: 1})
+		}
+	}
+}
+
+type nopInterrupter struct{}
+
+func (nopInterrupter) Interrupt(context.Context) error { return nil }
+
+// BenchmarkWallpaperTile measures what the GUI does, beyond the GPU, while
+// a shader wallpaper shows in one of three framed tiles beside two windows
+// of text. frame is a frame of the wallpaper: the Update that renders it
+// and the Draw that shows it. draw is what follows a key: an Update that
+// draws every window, and a Draw.
+func BenchmarkWallpaperTile(b *testing.B) {
+	for _, mode := range []string{"frame", "draw"} {
+		b.Run(mode, func(b *testing.B) {
+			start := time.Now()
+			draws, frames := 0, 0
+			sh := gshader.Remap(kageshader.Plasma(kageshader.DefaultPlasmaParams()),
+				func(frame, _ int) int {
+					frames++
+					return frame
+				})
+			wallpaper := gshader.New(nil, sh, gshader.Config{
+				Duration: 10 * time.Second, Loop: true, Backdrop: true, Start: start,
+				Interrupter: nopInterrupter{},
+			})
+			cfg := tcomponent.DefaultWindowManagerConfig()
+			cfg.WindowBar = false
+			// Frames show a wallpaper under them only where they can draw pictures.
+			cfg.FrameGraphicsImages = imageuri.NewCache(storagestub.NewInMemoryService())
+			cfg.Interrupter = nopInterrupter{}
+			wm, left := tcomponent.NewWindowManager(&codeContent{}, cfg)
+			right, _ := wm.SplitVertical(left, wallpaper)
+			wm.SplitHorizontal(right, &codeContent{})
+			b.Cleanup(func() {
+				require.NoError(b, wallpaper.Close())
+				require.NoError(b, wm.Close())
+			})
+
+			var mock mockHandler
+			var size image.Point
+			mock.assertDraw = func(w term.Writer) {
+				draws++
+				if s := image.Pt(mock.width, mock.height); s != size {
+					size = s
+					wm.Resize(s.X, s.Y)
+				}
+				wm.Draw(w)
+			}
+			g, _ := newTestGUI(b, &mock)
+			b.Cleanup(func() { require.NoError(b, g.Close()) })
+			g.Layout(1920, 1080)
+			screen := ebiten.NewImage(g.width, g.height)
+			b.Cleanup(screen.Deallocate)
+			update := func() {
+				benchdraw.BeginFrame(b)
+				if err := g.Update(); err != nil {
+					b.Fatal(err)
+				}
+				g.Draw(screen)
+				benchdraw.EndFrame(b)
+			}
+			update()
+			now := start
+			if mode == "frame" {
+				g.shaderClock = func() time.Time { return now }
+			}
+			draws, frames = 0, 0
+			b.ReportAllocs()
+			for b.Loop() {
+				if mode == "frame" {
+					now = now.Add(time.Second / gshader.DefaultFPS)
+				} else {
+					g.needsDraw = true
+				}
+				update()
+			}
+			b.ReportMetric(float64(draws)/float64(b.N), "draws/op")
+			b.ReportMetric(float64(frames)/float64(b.N), "frames/op")
+		})
+	}
+}
+
+// pulsingFrameSrc draws the line of a frame along the sides of the window
+// that its slot faces, brightening and dimming twice a loop.
+const pulsingFrameSrc = `//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var Progress float
+var OutsideSides int
+var InsideColor vec4
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	away := 1000.0
+	if OutsideSides%2 == 1 {
+		away = min(away, dstPos.y)
+	}
+	if OutsideSides/2%2 == 1 {
+		away = min(away, Resolution.x-dstPos.x)
+	}
+	if OutsideSides/4%2 == 1 {
+		away = min(away, Resolution.y-dstPos.y)
+	}
+	if OutsideSides/8%2 == 1 {
+		away = min(away, dstPos.x)
+	}
+	glow := 0.75 + 0.25*sin(Progress*6.2831853*2)
+	return mix(InsideColor, vec4(glow), step(away, 2))
+}
+`
+
+// BenchmarkShaderFrames measures what the GUI does, beyond the GPU, with
+// three framed tiles of text whose frames are drawn with pictures or
+// with a shader that animates. frame is a frame of the animation: the
+// Update that plays it and the Draw that shows it. draw is what follows
+// a key: an Update that draws every window, and a Draw. renders/frame is
+// how many renderings of the shader the screen shows, each of which a
+// frame renders once.
+func BenchmarkShaderFrames(b *testing.B) {
+	line := image.NewRGBA(image.Rect(0, 0, 14, 34))
+	draw.Draw(line, image.Rect(0, 0, 14, 2), image.White, image.Point{}, draw.Src)
+	for _, frames := range []struct {
+		name  string
+		uri   string
+		asset imageuri.Asset
+	}{
+		{name: "png", uri: "file:///frame.png", asset: imageuri.Asset{Image: line}},
+		{name: "kage", uri: "file:///frame.kage", asset: imageuri.Asset{
+			Program: gshader.MustProgram("frame.kage", []byte(pulsingFrameSrc)),
+		}},
+	} {
+		for _, mode := range []string{"frame", "draw"} {
+			b.Run(frames.name+"/"+mode, func(b *testing.B) {
+				cfg := tcomponent.DefaultWindowManagerConfig()
+				cfg.WindowBar = false
+				cfg.Background = tcomponent.WindowBackground{Attr: term.Attributes{Bg: term.ColorNavy}}
+				cfg.FrameCharSet.Graphics = component.FrameCharSetGraphics{
+					TopLeft: frames.uri, TopRight: frames.uri, BottomLeft: frames.uri, BottomRight: frames.uri,
+					HorizontalTop: frames.uri, HorizontalBottom: frames.uri,
+					VerticalLeft: frames.uri, VerticalRight: frames.uri,
+				}
+				cfg.FrameGraphicsImages = imageuritest.NewAssetCache(map[string]imageuri.Asset{frames.uri: frames.asset})
+				cfg.Interrupter = nopInterrupter{}
+				wm, left := tcomponent.NewWindowManager(&codeContent{}, cfg)
+				right, _ := wm.SplitVertical(left, &codeContent{})
+				wm.SplitHorizontal(right, &codeContent{})
+				b.Cleanup(func() { require.NoError(b, wm.Close()) })
+
+				draws := 0
+				var renderings map[term.ImageID]bool
+				var mock mockHandler
+				var size image.Point
+				mock.assertDraw = func(w term.Writer) {
+					draws++
+					if s := image.Pt(mock.width, mock.height); s != size {
+						size = s
+						wm.Resize(s.X, s.Y)
+					}
+					if renderings != nil {
+						w = &renderingRecorder{Writer: w, ids: renderings}
+					}
+					wm.Draw(w)
+				}
+				g, _ := newTestGUI(b, &mock)
+				b.Cleanup(func() { require.NoError(b, g.Close()) })
+				g.Layout(1920, 1080)
+				screen := ebiten.NewImage(g.width, g.height)
+				b.Cleanup(screen.Deallocate)
+				update := func() {
+					benchdraw.BeginFrame(b)
+					if err := g.Update(); err != nil {
+						b.Fatal(err)
+					}
+					g.Draw(screen)
+					benchdraw.EndFrame(b)
+				}
+				renderings = make(map[term.ImageID]bool)
+				update()
+				shown := len(renderings)
+				renderings = nil
+				now := time.Now()
+				if mode == "frame" {
+					g.shaderClock = func() time.Time { return now }
+				}
+				draws = 0
+				b.ReportAllocs()
+				for b.Loop() {
+					if mode == "frame" {
+						now = now.Add(time.Second / gshader.DefaultFPS)
+					} else {
+						g.needsDraw = true
+					}
+					update()
+				}
+				b.ReportMetric(float64(draws)/float64(b.N), "draws/op")
+				b.ReportMetric(float64(shown), "renders/frame")
+			})
+		}
+	}
+}
+
+// renderingRecorder records the IDs of the shader renderings drawn on it.
+type renderingRecorder struct {
+	term.Writer
+	ids map[term.ImageID]bool
+}
+
+func (w *renderingRecorder) DrawImage(img term.Image) bool {
+	if gshader.IsRendering(img.Src) {
+		w.ids[img.ID] = true
+	}
+	return w.Writer.DrawImage(img)
 }
 
 func TestCloseFreesTheShaderDevice(t *testing.T) {

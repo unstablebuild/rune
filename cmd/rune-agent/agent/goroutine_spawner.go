@@ -57,6 +57,7 @@ type GoroutineSpawner struct {
 	hookRunner          *hooks.Runner
 	prompter            Prompter
 	attribution         Attribution
+	outputs             Outputs
 
 	// GenerateDialogueID, when non-nil, replaces the default
 	// petname generator for child dialogue IDs. Intended for testing.
@@ -115,6 +116,11 @@ func (s *GoroutineSpawner) SetHooks(r *hooks.Runner) {
 // SetAttribution sets the commit attribution inherited by child agents.
 func (s *GoroutineSpawner) SetAttribution(attribution Attribution) {
 	s.attribution = attribution
+}
+
+// SetOutputs sets the output store child agents save tool outputs to.
+func (s *GoroutineSpawner) SetOutputs(o Outputs) {
+	s.outputs = o
 }
 
 // Run validates the request, creates a sub-agent, and returns
@@ -222,6 +228,7 @@ func (s *GoroutineSpawner) Run(
 		Workspace:           s.workspace,
 		Prompter:            s.prompter,
 		Tools:               policy,
+		Outputs:             s.outputs,
 	})
 
 	// Sub-agent runs inherit the caller's cancellation but have no
