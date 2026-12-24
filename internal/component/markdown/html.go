@@ -192,9 +192,10 @@ func (p htmlBlockParser) Open(
 
 // drawable returns s without what a terminal could act on. Control
 // characters, which include the C1 ones that start escape sequences, are
-// blanks. Bidirectional overrides, which make text read as something else,
-// are dropped, and bytes that are not UTF-8 are replaced. Line endings are
-// all newlines.
+// blanks, and so are bidirectional overrides, which make text read as
+// something else. None are dropped: that could join the backticks around
+// one into the end of a code block. Bytes that are not UTF-8 are replaced,
+// and line endings are all newlines.
 func drawable(s string) string {
 	if utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool {
 		return r == '\r' || isTerminalControl(r) || isBidiOverride(r)
@@ -206,10 +207,8 @@ func drawable(s string) string {
 		switch {
 		case r == '\r':
 			return '\n'
-		case isTerminalControl(r):
+		case isTerminalControl(r), isBidiOverride(r):
 			return ' '
-		case isBidiOverride(r):
-			return -1
 		}
 		return r
 	}, s)

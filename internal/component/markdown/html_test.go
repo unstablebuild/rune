@@ -309,6 +309,7 @@ func TestHTMLHostile(t *testing.T) {
 		{name: "carriage returns do not overwrite", src: "good\rbad\r\nc &#13;d\n\n<p>good\rbad &#13;d</p>\n\n    e\rf"},
 		{name: "bytes that are not utf-8", src: "a\xff\xfe b\x9b31m\n\n<p>c\xff\xc0\x9b</p>"},
 		{name: "text that reads backwards", src: "\u202egnp.exe &#x202e;b\u2066c\n\n<p>\u202egnp.exe &#x202e;b&#8294;c</p>"},
+		{name: "backticks that are kept apart", src: "```\na\n``\u202e`\n<!-- b\n``\u2066`\nc\n```\n\n`` d`\u202e` <!-- `` e"},
 		{name: "text drawn over other text", src: "a<sup>\x1b[1Ab</sup>\n\n<p style=\"position:fixed;top:0\">c</p>"},
 		{name: "attributes", src: "<img alt=\"a&#27;[2Jb\" src=c.png title=\"&#x9b;d\">\n\ne <img alt=\"f\x1b[2J\u202eg\">", images: true},
 		{name: "names and unknown tags", src: "a <esc\x1b[2J> <x\u009b31m> <y z=\"\x1b[2J\u202e\">\n\n<p><esc\x1b[2J> <y z=\"&#27;[2J\"></p>"},
@@ -349,8 +350,8 @@ func TestHTMLLinkAddresses(t *testing.T) {
 		{href: "https://x.y/\x1b[2J", want: "https://x.y/ [2J"},
 		{href: "https://x.y/&#27;[2J", want: "https://x.y/ [2J"},
 		{href: "https://x.y/\u009b2J", want: "https://x.y/ 2J"},
-		{href: "https://x.y/\u202egnp", want: "https://x.y/gnp"},
-		{href: "https://x.y/&#x202e;gnp", want: "https://x.y/gnp"},
+		{href: "https://x.y/\u202egnp", want: "https://x.y/ gnp"},
+		{href: "https://x.y/&#x202e;gnp", want: "https://x.y/ gnp"},
 
 		{href: ""},
 		{href: " "},

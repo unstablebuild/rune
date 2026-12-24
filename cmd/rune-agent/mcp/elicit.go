@@ -78,16 +78,18 @@ func (m *Manager) elicit(ctx context.Context, req *gomcp.ElicitRequest) (*gomcp.
 func (m *Manager) elicitURL(
 	ctx context.Context, p agent.Prompter, name string, params *gomcp.ElicitParams,
 ) (*gomcp.ElicitResult, error) {
-	host := params.URL
+	// An address that does not parse may have line endings in it.
+	host := strings.Join(strings.Fields(params.URL), " ")
 	if u, err := url.Parse(params.URL); err == nil && u.Host != "" {
 		host = u.Host
 	}
 	var body strings.Builder
 	if params.Message != "" {
-		body.WriteString(params.Message)
+		body.WriteString(agent.EscapeMarkdown(params.Message))
 		body.WriteString("\n\n")
 	}
-	fmt.Fprintf(&body, "It asks you to open a page on **%s**:\n\n`%s`", host, params.URL)
+	fmt.Fprintf(&body, "It asks you to open a page on **%s**:\n\n%s",
+		agent.EscapeMarkdown(host), agent.CodeSpan(params.URL))
 	resp, err := p.Prompt(ctx, agent.PromptRequest{
 		Title:  name + " asks you to open a link",
 		Header: "Open link",

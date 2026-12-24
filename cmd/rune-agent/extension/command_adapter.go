@@ -519,7 +519,7 @@ func (a *commandAdapter) handlePolicy(ctx context.Context, args []string) (dialo
 			return dialoguetui.CommandResult{}, fmt.Errorf("%s rejected: %w", f.path, err)
 		}
 		text = fmt.Sprintf("Loaded %s as turn policy v%d (hooks: %s). It applies from the next request.",
-			codeSpan(f.path), version, strings.Join(hooks, ", "))
+			agent.CodeSpan(f.path), version, strings.Join(hooks, ", "))
 	case sub == "off" && len(args) == 1:
 		version, _, err := a.agent.LoadPolicy(ctx, a.dialogueID, "")
 		if err != nil {
@@ -574,7 +574,7 @@ func (a *commandAdapter) reflectPolicy(ctx context.Context, name string) (string
 		return "", err
 	}
 	return fmt.Sprintf("Wrote %s. Load it into this chat with `/policy load %s`, or start every chat "+
-		"with it by setting `policy.file: %s` in the rune-agent config.", codeSpan(f.path), name, name), nil
+		"with it by setting `policy.file: %s` in the rune-agent config.", agent.CodeSpan(f.path), name, name), nil
 }
 
 // validSpeeds lists the allowed inference speed values.

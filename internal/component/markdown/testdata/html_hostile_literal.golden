@@ -121,10 +121,36 @@ Written by go test -update. Each case is its source, then what is drawn.
   
   "<p>\u202egnp.exe &#x202e;b&#8294;c</p>"
 ---
-|gnp.exe bc                              |
+|gnp.exe b c                             |
 |                                        |
-|gnp.exe bc                              |
+|gnp.exe b c                             |
 |                                        |
+
+=== backticks that are kept apart
+  ```
+  a
+  "``\u202e`"
+  <!-- b
+  "``\u2066`"
+  c
+  ```
+  
+  "`` d`\u202e` <!-- `` e"
+---
+|a                                       |
+|`` `                                    |
+|<!-- b                                  |
+|`` `                                    |
+|c                                       |
+|                                        |
+|d` ` <!-- e                             |
+|                                        |
+0:0 code "a"
+1:0 code "`` `"
+2:0 code "<!-- b"
+3:0 code "`` `"
+4:0 code "c"
+6:0 code "d` ` <!--"
 
 === text drawn over other text
   "a<sup>\x1b[1Ab</sup>"
@@ -143,7 +169,7 @@ Written by go test -update. Each case is its source, then what is drawn.
 ---
 |a [2Jb                                  |
 |                                        |
-|e f [2Jg                                |
+|e f [2J g                               |
 |                                        |
 0:0 link "a [2Jb" -> c.png
 
@@ -152,7 +178,7 @@ Written by go test -update. Each case is its source, then what is drawn.
   
   "<p><esc\x1b[2J> <y z=\"&#27;[2J\"></p>"
 ---
-|a <esc [2J> <x 31m> <y z=" [2J">        |
+|a <esc [2J> <x 31m> <y z=" [2J ">       |
 |                                        |
 |<esc [2J> <y z="&#27;[2J">              |
 |                                        |

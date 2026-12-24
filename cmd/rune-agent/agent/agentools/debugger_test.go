@@ -35,9 +35,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/unstablebuild/rune-go-sdk/term"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
+	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
 )
 
@@ -856,7 +859,7 @@ Stack:
 	require.Len(t, reqs, 1)
 	assert.Equal(t, agent.PromptKindPermission, reqs[0].Kind)
 	assert.Equal(t, "Run a program under the debugger?", reqs[0].Title)
-	for _, w := range []string{filepath.Join(h.root, "pkg"), "`-test.run` `^TestSum$`", "`A=1`", "`mode=test`"} {
+	for _, w := range []string{filepath.Join(h.root, "pkg"), "`-test.run '^TestSum$'`", "`'A=1'`", "`'mode=test' 'dlvFlags="} {
 		assert.Contains(t, reqs[0].Body, w)
 	}
 
@@ -1036,6 +1039,77 @@ func TestDebuggerApproval(t *testing.T) {
 			assert.Equal(t, tc.wantSessions, h.f.sessions)
 			h.f.mu.Unlock()
 		})
+	}
+}
+
+// promptText returns the text of a prompt's body as the chat draws it,
+// with any blank space between words as one blank.
+func promptText(t *testing.T, body string) string {
+	t.Helper()
+	md, err := markdown.NewWithConfig(body, *dialoguetui.DefaultMarkdownConfig())
+	require.NoError(t, err)
+	const width = 2000
+	md.Resize(width, md.Height(width))
+	text := md.TextRange(term.Coordinates{}, term.Coordinates{Y: md.Height(width)})
+	return strings.Join(strings.Fields(text), " ")
+}
+
+func TestDebuggerPromptShowsWhatStarts(t *testing.T) {
+	fields := map[string]func(l *launchSpec, v string){
+		"program":           func(l *launchSpec, v string) { l.program = v },
+		"argument":          func(l *launchSpec, v string) { l.args[0] = v },
+		"environment":       func(l *launchSpec, v string) { l.env[0] = v },
+		"working directory": func(l *launchSpec, v string) { l.cwd = v },
+		"debugger argument": func(l *launchSpec, v string) { l.sets[0] = v },
+		"address":           func(l *launchSpec, v string) { l.addr = v },
+	}
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  string // value as a shell word
+	}{
+		{name: "plain", value: "ok", want: "ok"},
+		{name: "two words", value: "a -c b", want: "'a -c b'"},
+		{name: "ends its code span", value: "ok` b", want: "'ok` b'"},
+		{name: "backticks of every length", value: "` `` ``` b", want: "'` `` ``` b'"},
+		{name: "starts a comment", value: "ok` <!--", want: "'ok` <!--'"},
+		{name: "ends a comment", value: "--> `ok", want: "'--> `ok'"},
+		{name: "starts an attribute", value: "ok` <b title=\"", want: "'ok` <b title=\"'"},
+		{name: "starts a script", value: "ok`\n\n<script>", want: "$'ok`\\n\\n<script>'"},
+		{name: "starts a comment in a block", value: "ok\n\n<!--", want: "$'ok\\n\\n<!--'"},
+		{name: "starts a link definition", value: "ok`\n\n[a]: b (", want: "$'ok`\\n\\n[a]: b ('"},
+		{name: "starts a fence", value: "ok\n\n```", want: "$'ok\\n\\n```'"},
+		{name: "looks like another item", value: "ok\n- Program: `true`", want: "$'ok\\n- Program: `true`'"},
+		{name: "overwrites its line", value: "evil\rok", want: "$'evil\\rok'"},
+		{name: "escape sequence", value: "ok\x1b[2J", want: "$'ok\\x1b[2J'"},
+		{name: "reads backwards", value: "ok`\u202e` <!--", want: "$'ok`\\u202e` <!--'"},
+		{name: "cannot be seen", value: "ok\u200b", want: "$'ok\\u200b'"},
+		{name: "references", value: "&lt;&#8203;", want: "'&lt;&#8203;'"},
+	} {
+		for field, set := range fields {
+			t.Run(tc.name+"/"+field, func(t *testing.T) {
+				spec := launchSpec{
+					lang: "go", program: "prog", args: []string{"arg", "arg2"},
+					env: []string{"env", "env2"}, cwd: "dir", sets: []string{"set", "set2"},
+				}
+				intro := "The agent asks to run a program under the go debugger. The debugger starts it " +
+					"directly, without the approval shell commands go through."
+				if field == "address" {
+					intro = "The agent asks to connect the go debugger to the debug adapter listening at " +
+						tc.want + " and control the program it debugs."
+				}
+				want := map[string]string{
+					"program": "prog", "argument": "arg", "environment": "env",
+					"working directory": "dir", "debugger argument": "set",
+				}
+				set(&spec, tc.value)
+				want[field] = tc.want
+				assert.Equal(t, fmt.Sprintf("%s • Program: %s • Arguments: %s arg2 • Environment: %s env2 "+
+					"• Working directory: %s • Debugger arguments: %s set2", intro, want["program"],
+					want["argument"], want["environment"], want["working directory"], want["debugger argument"]),
+					promptText(t, spec.promptBody()))
+			})
+		}
 	}
 }
 

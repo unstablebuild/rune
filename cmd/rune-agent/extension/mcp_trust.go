@@ -27,7 +27,6 @@ import (
 	"maps"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -36,7 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/term"
-	"mvdan.cc/sh/v3/syntax"
+	"unstable.build/rune/cmd/rune-agent/agent"
 	runemcp "unstable.build/rune/cmd/rune-agent/mcp"
 )
 
@@ -179,13 +178,13 @@ func mcpTrustMessage(name string, cfg runemcp.ServerConfig, exp runemcp.Expansio
 	if kind, _ := cfg.Transport(); kind == runemcp.TransportStdio {
 		fmt.Fprintf(&b, "This workspace's .mcp.json asks Rune to start the MCP server %s "+
 			"on the workspace host, in the workspace root, with:\n\n%s\n\n",
-			codeSpan(name), codeBlock(commandLine(cfg.Command, cfg.Args)))
+			agent.CodeSpan(name), codeBlock(agent.CommandLine(append([]string{cfg.Command}, cfg.Args...))))
 		if len(cfg.Env) > 0 {
 			fmt.Fprintf(&b, "- Environment variables it sets: %s\n", codeSpans(slices.Sorted(maps.Keys(cfg.Env))))
 		}
 	} else {
 		fmt.Fprintf(&b, "This workspace's .mcp.json asks Rune to connect to the MCP server %s at:\n\n",
-			codeSpan(name))
+			agent.CodeSpan(name))
 		b.WriteString(emphasizeHost(cfg.URL))
 		b.WriteString("\n\n")
 		if len(cfg.Headers) > 0 {
@@ -206,23 +205,9 @@ func mcpTrustMessage(name string, cfg runemcp.ServerConfig, exp runemcp.Expansio
 func codeSpans(names []string) string {
 	spans := make([]string, len(names))
 	for i, n := range names {
-		spans[i] = codeSpan(n)
+		spans[i] = agent.CodeSpan(n)
 	}
 	return strings.Join(spans, ", ")
-}
-
-// commandLine renders a command and its arguments as one shell line, so
-// arguments holding spaces or quotes read as the separate words they are.
-func commandLine(command string, args []string) string {
-	words := make([]string, 0, 1+len(args))
-	for _, w := range append([]string{command}, args...) {
-		quoted, err := syntax.Quote(w, syntax.LangBash)
-		if err != nil {
-			quoted = strconv.Quote(w)
-		}
-		words = append(words, quoted)
-	}
-	return strings.Join(words, " ")
 }
 
 // emphasizeHost renders rawURL with its host in bold, so a look-alike
@@ -230,27 +215,14 @@ func commandLine(command string, args []string) string {
 func emphasizeHost(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		return escapeMarkdown(rawURL)
+		return agent.EscapeMarkdown(rawURL)
 	}
 	i := strings.Index(rawURL, u.Host)
 	if i < 0 {
-		return escapeMarkdown(rawURL)
+		return agent.EscapeMarkdown(rawURL)
 	}
-	return escapeMarkdown(rawURL[:i]) + "**" + escapeMarkdown(u.Host) + "**" +
-		escapeMarkdown(rawURL[i+len(u.Host):])
-}
-
-// escapeMarkdown backslash-escapes every ASCII punctuation character,
-// so workspace-controlled text renders literally.
-func escapeMarkdown(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if r < 0x80 && strings.ContainsRune("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", r) {
-			b.WriteByte('\\')
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return agent.EscapeMarkdown(rawURL[:i]) + "**" + agent.EscapeMarkdown(u.Host) + "**" +
+		agent.EscapeMarkdown(rawURL[i+len(u.Host):])
 }
 
 func codeBlock(s string) string {
