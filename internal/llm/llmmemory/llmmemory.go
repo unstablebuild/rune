@@ -28,6 +28,7 @@ import (
 	"go/token"
 	"io/fs"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,16 @@ const SearchFormat = "rune-memories"
 // ErrNotMemory is reported by Parse for a file that does not declare exactly
 // one memory it can read.
 var ErrNotMemory = errors.New("llmmemory: not a memory file")
+
+// Scope limits applicability. Empty dimensions impose no constraint.
+type Scope struct {
+	Workspaces, Repos, Languages, PathGlobs []string
+}
+
+// Trigger describes the conditions declared for episodic recall.
+type Trigger struct {
+	Files, Errors, Actions []string
+}
 
 // Memory is what a memory file declares about its memory.
 type Memory struct {
@@ -63,6 +74,13 @@ type Memory struct {
 	// is not a time.Date of constants.
 	OccurredAt time.Time
 	Supersedes []string
+	Scope      Scope
+	// ScopeUnknown means Scope was declared but could not be read in full.
+	// Callers must exclude this memory rather than assume it is unscoped.
+	ScopeUnknown bool
+	// Each declaration below is omitted in full if any part is dynamic.
+	TriggerOn                                  Trigger
+	SurfaceBefore, DependsOn, ConsolidatedFrom []string
 }
 
 // Parse reads one memory file. It returns ErrNotMemory for files that don't
@@ -85,7 +103,13 @@ func Parse(name string, src []byte) (Memory, error) {
 	var hasID, hasContent bool
 	for _, decl := range f.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || receiver(fn) != m.Type || fn.Body == nil {
+		if !ok || receiver(fn) != m.Type {
+			continue
+		}
+		if fn.Body == nil {
+			if fn.Name.Name == "Scope" {
+				m.ScopeUnknown = true
+			}
 			continue
 		}
 		ret := soleReturn(fn)
@@ -105,6 +129,22 @@ func Parse(name string, src []byte) (Memory, error) {
 			m.OccurredAt = timeValue(ret)
 		case "Supersedes":
 			m.Supersedes = stringsValue(ret)
+		case "Scope":
+			fields, ok := staticFields(ret, "Scope", "Workspaces", "Repos", "Languages", "PathGlobs")
+			m.ScopeUnknown = !ok
+			m.Scope = Scope{
+				Workspaces: fields["Workspaces"], Repos: fields["Repos"],
+				Languages: fields["Languages"], PathGlobs: fields["PathGlobs"],
+			}
+		case "TriggerOn":
+			fields, _ := staticFields(ret, "Trigger", "Files", "Errors", "Actions")
+			m.TriggerOn = Trigger{Files: fields["Files"], Errors: fields["Errors"], Actions: fields["Actions"]}
+		case "SurfaceBefore":
+			m.SurfaceBefore, _ = staticStrings(ret)
+		case "DependsOn":
+			m.DependsOn, _ = staticStrings(ret)
+		case "ConsolidatedFrom":
+			m.ConsolidatedFrom, _ = staticStrings(ret)
 		case "FetchConversation":
 			m.Source, m.ClaudeSource = source(fn)
 		default:
@@ -273,6 +313,73 @@ func constValue(e ast.Expr) constant.Value {
 	default:
 		return nil
 	}
+}
+
+// Partial results could turn an unreadable restriction into an unrestricted dimension.
+func staticFields(e ast.Expr, typ string, names ...string) (map[string][]string, bool) {
+	lit, ok := ast.Unparen(e).(*ast.CompositeLit)
+	if !ok {
+		return nil, false
+	}
+	id, ok := lit.Type.(*ast.Ident)
+	if !ok || id.Name != typ {
+		return nil, false
+	}
+	fields := make(map[string][]string, len(names))
+	for i, elt := range lit.Elts {
+		_, firstKeyed := lit.Elts[0].(*ast.KeyValueExpr)
+		pair, keyed := elt.(*ast.KeyValueExpr)
+		if keyed != firstKeyed {
+			return nil, false
+		}
+		var name string
+		if keyed {
+			key, ok := pair.Key.(*ast.Ident)
+			if !ok || !slices.Contains(names, key.Name) {
+				return nil, false
+			}
+			name, elt = key.Name, pair.Value
+		} else {
+			if len(lit.Elts) != len(names) {
+				return nil, false
+			}
+			name = names[i]
+		}
+		values, ok := staticStrings(elt)
+		if _, duplicate := fields[name]; !ok || duplicate {
+			return nil, false
+		}
+		fields[name] = values
+	}
+	return fields, true
+}
+
+func staticStrings(e ast.Expr) ([]string, bool) {
+	e = ast.Unparen(e)
+	if id, ok := e.(*ast.Ident); ok && id.Name == "nil" {
+		return nil, true
+	}
+	lit, ok := e.(*ast.CompositeLit)
+	if !ok {
+		return nil, false
+	}
+	typ, ok := lit.Type.(*ast.ArrayType)
+	if !ok || typ.Len != nil {
+		return nil, false
+	}
+	id, ok := typ.Elt.(*ast.Ident)
+	if !ok || id.Name != "string" {
+		return nil, false
+	}
+	var out []string
+	for _, elt := range lit.Elts {
+		s, ok := stringValue(elt)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
 }
 
 func stringsValue(e ast.Expr) []string {
