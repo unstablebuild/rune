@@ -3597,28 +3597,6 @@ func (c *Cursor) ToggleCaseSelection() (ok bool) {
 	})
 }
 
-// ToggleCase toggles the case of the character under the cursor and advances
-// the cursor one position to the right, mimicking vim's ~ in normal mode.
-func (c *Cursor) ToggleCase() (ok bool) {
-	cell, has := c.cellAtCursor()
-	if !has {
-		return
-	}
-	ch := cell.Ch
-	var toggled rune
-	if unicode.IsUpper(ch) {
-		toggled = unicode.ToLower(ch)
-	} else {
-		toggled = unicode.ToUpper(ch)
-	}
-	if toggled != ch {
-		c.Replace(toggled)
-	}
-	c.MoveRight()
-	ok = true
-	return
-}
-
 // ToggleLineComment toggles the configured line-comment prefix on the current
 // line or selected lines. A right-exclusive selection that ends at the start
 // of a line leaves that line alone. Commenting aligns every prefix at the

@@ -2203,6 +2203,38 @@ func TestViCount(t *testing.T) {
 		}
 	})
 
+	t.Run("~ honors counts", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			content     string
+			seq         string
+			wantContent string
+			want        term.Coordinates
+		}{
+			{name: "~", content: "abcd", seq: "~", wantContent: "Abcd", want: term.Coordinates{X: 1}},
+			{name: "3~", content: "abcd", seq: "3~", wantContent: "ABCd", want: term.Coordinates{X: 3}},
+			{name: "3~ mid line", content: "aBcDe", seq: "l3~", wantContent: "abCde", want: term.Coordinates{X: 4}},
+			{name: "count past the end of the line", content: "ab\ncd", seq: "9~", wantContent: "AB\ncd", want: term.Coordinates{X: 1}},
+			{name: "unicode", content: "äöüx", seq: "3~", wantContent: "ÄÖÜx", want: term.Coordinates{X: 3}},
+			{name: "empty line", content: "\nab", seq: "3~", wantContent: "\nab", want: term.Coordinates{}},
+			{name: "combining mark", content: "e\u0301tude", seq: "2~", wantContent: "E\u0301Tude", want: term.Coordinates{X: 2}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				vi := setupVi(t, tc.content, 2)
+				vi.Resize(80, 5)
+				vi.Draw(term.NoopWriter{})
+				for _, eventChar := range tc.seq {
+					vi.Handle(term.Event{Type: term.EventKey, Ch: eventChar})
+				}
+
+				assert.Equal(t, tc.wantContent, vi.less.Buffer().String())
+				assert.Equal(t, tc.want, vi.cursor.Coordinates())
+				assert.Equal(t, normalMode, vi.mode())
+				assert.Equal(t, 1, vi.count)
+			})
+		}
+	})
+
 	t.Run("character find motions honor counts", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
@@ -7303,6 +7335,36 @@ func TestViJoinUndoAndRepeat(t *testing.T) {
 			content:    "a\nb\nc\nd",
 			seq:        "J.",
 			wantBuffer: "a b c\nd",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := cell.NewBuffer()
+			_, err := buf.ReadFrom(strings.NewReader(tc.content))
+			require.NoError(t, err)
+
+			vi := New(buf, uri)
+			vi.Resize(40, 10)
+			for _, ch := range tc.seq {
+				vi.Handle(term.Event{Type: term.EventKey, Ch: ch})
+			}
+
+			assert.Equal(t, tc.wantBuffer, buf.String())
+		})
+	}
+}
+
+func TestViToggleCaseUndo(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		content    string
+		seq        string
+		wantBuffer string
+	}{
+		{
+			name:       "u restores a counted ~ in one step",
+			content:    "abcdef",
+			seq:        "3~u",
+			wantBuffer: "abcdef",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
