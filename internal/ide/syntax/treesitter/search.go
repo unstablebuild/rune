@@ -58,11 +58,12 @@ func NewParser(
 ) Parser {
 	filter := &queryFilter{w: w}
 	return Parser{
-		w:      w,
-		uri:    uri,
-		pkg:    newCachingPkgManager(pkg),
-		specs:  &specCache{fs: w, filter: filter},
-		filter: filter,
+		w:                 w,
+		uri:               uri,
+		pkg:               newCachingPkgManager(pkg),
+		specs:             &specCache{fs: w, filter: filter},
+		filter:            filter,
+		highlightGrammars: &keepingGrammarLoader{next: grammars},
 	}
 }
 
@@ -83,6 +84,10 @@ type Parser struct {
 	// held by pointer because a map field would make Parser uncomparable,
 	// and comparing syntaxapi.Parser values holding one would panic.
 	highlights *highlightAttributes
+	// highlightGrammars keeps the grammars Highlight used, which content
+	// from extensions such as the code blocks of an agent chat calls for
+	// every snippet.
+	highlightGrammars *keepingGrammarLoader
 }
 
 type highlightAttributes struct {
@@ -257,8 +262,6 @@ func (it *cachedSpecIterator) Close() error { return nil }
 func (p Parser) Highlight(file workspaceapi.URI, content string) (
 	iterator.Iterator[textapi.Location], error,
 ) {
-	const qfile = "highlights.scm"
-
 	path := file.Path()
 	langID, lerr := languages.LanguageForFile(path)
 	if lerr != nil {
@@ -285,31 +288,13 @@ func (p Parser) Highlight(file workspaceapi.URI, content string) (
 	go debug.CapturePanicReport(func() {
 		defer close(closeWaitCh)
 		defer close(results)
-		parser, perr := newParser(ctx, langID, p.pkg, qfile, "")
+		locations, perr := p.highlight(ctx, langID, counts, data)
 		if perr != nil {
-			perr = fmt.Errorf("new parser for language %q: %v", langID, perr)
 			it.mu.Lock()
 			defer it.mu.Unlock()
 			it.err = perr
 			return
 		}
-		defer parser.Close()
-
-		tree := parser.parser.Parse(data, nil)
-		if tree == nil {
-			perr = fmt.Errorf("failed to parse data: empty tree")
-			it.mu.Lock()
-			defer it.mu.Unlock()
-			it.err = perr
-			return
-		}
-		defer tree.Close()
-
-		var attrs map[string]term.Attributes
-		if p.highlights != nil {
-			attrs = p.highlights.byCaptureName
-		}
-		locations := getHighlights(counts, data, tree, parser.query, attrs)
 		for _, location := range locations {
 			select {
 			case results <- location:
@@ -319,6 +304,56 @@ func (p Parser) Highlight(file workspaceapi.URI, content string) (
 		}
 	})
 	return it, nil
+}
+
+func (p Parser) highlight(
+	ctx context.Context, langID string, counts cell.ByteCounts, data []byte,
+) ([]textapi.Location, error) {
+	g, err := p.highlightGrammar(ctx, langID)
+	if err != nil {
+		return nil, fmt.Errorf("new parser for language %q: %v", langID, err)
+	}
+	defer func() { _ = g.close() }()
+
+	parser := sitter.NewParser()
+	defer parser.Close()
+	if err := parser.SetLanguage(g.language); err != nil {
+		return nil, fmt.Errorf("new parser for language %q: set parser language: %v", langID, err)
+	}
+	tree := parser.Parse(data, nil)
+	if tree == nil {
+		return nil, errors.New("failed to parse data: empty tree")
+	}
+	defer tree.Close()
+
+	var attrs map[string]term.Attributes
+	if p.highlights != nil {
+		attrs = p.highlights.byCaptureName
+	}
+	return getHighlights(counts, data, tree, g.highlights, attrs), nil
+}
+
+// highlightGrammar returns a reference to the grammar of langID. It fails
+// with errNotInstalled when the package of langID has no parser or
+// highlights query, and only caches the package's files once it has both.
+func (p Parser) highlightGrammar(ctx context.Context, langID string) (*grammar, error) {
+	it, err := p.pkg.LibDir(ctx, langID)
+	if err != nil {
+		return nil, errNotInstalled
+	}
+	files, err := iterator.ToSlice(ctx, it)
+	_ = it.Close()
+	if err != nil {
+		return nil, fmt.Errorf("list files: %w", err)
+	}
+	f := newGrammarFiles(langID, files)
+	if f.parser == "" || f.highlights == "" {
+		return nil, errNotInstalled
+	}
+	if cacheableIt, ok := it.(cacheablePkgFilesIterator); ok {
+		cacheableIt.cache(files)
+	}
+	return p.highlightGrammars.load(f)
 }
 
 // Query runs a tree-sitter query against a single file and streams one

@@ -32,7 +32,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
+	"github.com/unstablebuild/rune-go-sdk/api/textapi"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/ide/idelsp/symbolresolve"
 	"unstable.build/rune/internal/workspace/walkdir"
 )
@@ -227,6 +230,74 @@ func TestParserGrammarFingerprint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParserHighlight(t *testing.T) {
+	root, err := workspaceapi.ParseURI("memory:///")
+	require.NoError(t, err)
+	file, err := workspaceapi.ParseURI("memory:///f.go")
+	require.NoError(t, err)
+	highlight := func(p Parser) ([]textapi.Location, error) {
+		it, err := p.Highlight(file, grammarTestGo)
+		if err != nil {
+			return nil, err
+		}
+		return iterator.ToSlice(context.Background(), it)
+	}
+
+	t.Run("highlights of a language load its grammar once", func(t *testing.T) {
+		next := &countingLoader{next: nativeGrammarLoader{}}
+		useGrammarLoader(t, &sharedGrammarLoader{next: next})
+		p := NewParser(nil, &countingPkgManager{files: fixtureFiles(t, "go")}, root)
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				for range 10 {
+					locs, err := highlight(p)
+					assert.NoError(t, err)
+					assert.NotEmpty(t, locs)
+				}
+			})
+		}
+		wg.Wait()
+		assert.Equal(t, int32(1), next.loads.Load())
+	})
+
+	t.Run("highlights use the release installed last", func(t *testing.T) {
+		dir := t.TempDir()
+		installFixture(t, "go", dir, "1")
+		installFixture(t, "go", dir, "2")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "2", HighlightsFilename),
+			[]byte("(package_identifier) @keyword\n"), 0o644))
+		lib := filepath.Join(dir, "go")
+		use := func(version string) {
+			t.Helper()
+			_ = os.Remove(lib)
+			require.NoError(t, os.Symlink(filepath.Join(dir, version), lib))
+		}
+		var files []string
+		for _, f := range fixtureFiles(t, "go") {
+			files = append(files, filepath.Join(lib, filepath.Base(f)))
+		}
+		next := &countingLoader{next: nativeGrammarLoader{}}
+		useGrammarLoader(t, &sharedGrammarLoader{next: next})
+		p := NewParser(nil, &countingPkgManager{files: files}, root)
+
+		use("1")
+		v1, err := highlight(p)
+		require.NoError(t, err)
+		use("2")
+		v2, err := highlight(p)
+		require.NoError(t, err)
+
+		assert.Greater(t, len(v1), 1)
+		require.Len(t, v2, 1)
+		assert.Equal(t, []term.Coordinates{{X: 8}, {X: 12}},
+			[]term.Coordinates{v2[0].From, v2[0].To}, "the package name")
+		assert.Equal(t, int32(2), next.loads.Load())
+		assert.Equal(t, int32(1), next.closes.Load(), "the release no longer in use is closed")
+	})
 }
 
 type recordingProgress struct {
@@ -997,4 +1068,27 @@ func TestSpecCacheConcurrentDetectRunsWalkOnce(t *testing.T) {
 		assert.Equalf(t, []string{"go", "python"}, results[i], "caller %d", i)
 	}
 	assert.Equal(t, int32(1), atomic.LoadInt32(&src.calls), "the walk must run once across concurrent callers")
+}
+
+func BenchmarkParserHighlight(b *testing.B) {
+	root, err := workspaceapi.ParseURI("memory:///")
+	require.NoError(b, err)
+	for _, bb := range []struct{ name, lang, file, content string }{
+		{"go", "go", "f.go", grammarTestGo},
+		{"ts", "typescript", "f.ts", "function greet(name: string): string {\n\treturn `hi ${name}`;\n}\n"},
+	} {
+		b.Run(bb.name, func(b *testing.B) {
+			p := NewParser(nil, &countingPkgManager{files: fixtureFiles(b, bb.lang)}, root)
+			uri, err := workspaceapi.ParseURI("memory:///" + bb.file)
+			require.NoError(b, err)
+			b.ReportAllocs()
+			for b.Loop() {
+				it, err := p.Highlight(uri, bb.content)
+				require.NoError(b, err)
+				locs, err := iterator.ToSlice(context.Background(), it)
+				require.NoError(b, err)
+				require.NotEmpty(b, locs)
+			}
+		})
+	}
 }

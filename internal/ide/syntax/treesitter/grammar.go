@@ -197,6 +197,50 @@ func grammarKey(f grammarFiles) (string, error) {
 	return b.String(), nil
 }
 
+// keepingGrammarLoader keeps a reference to the latest grammar of each
+// language it loaded, so a grammar nothing else holds stays loaded between
+// uses instead of being loaded for each: highlighting one snippet after
+// another while no buffer of the language is open. Loading another release
+// of a language lets go of the one kept before. next must share the
+// grammars it loads, as sharedGrammarLoader does.
+type keepingGrammarLoader struct {
+	next grammarLoader
+
+	mu   sync.Mutex
+	kept map[string]*grammar
+}
+
+func (l *keepingGrammarLoader) load(f grammarFiles) (*grammar, error) {
+	g, err := l.next.load(f)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	kept := l.kept[f.langID]
+	l.mu.Unlock()
+	if kept != nil && kept.language == g.language {
+		return g, nil
+	}
+
+	// The caller closes g, so keeping the grammar takes a reference of
+	// its own.
+	keep, err := l.next.load(f)
+	if err != nil {
+		return g, nil
+	}
+	l.mu.Lock()
+	if l.kept == nil {
+		l.kept = make(map[string]*grammar)
+	}
+	prev := l.kept[f.langID]
+	l.kept[f.langID] = keep
+	l.mu.Unlock()
+	if prev != nil {
+		_ = prev.close()
+	}
+	return g, nil
+}
+
 // nativeGrammarLoader loads a grammar each time it is asked; closing it
 // frees the queries and dlcloses the library.
 type nativeGrammarLoader struct{}

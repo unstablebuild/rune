@@ -38,7 +38,7 @@ import (
 // fixtureFiles returns the absolute paths of the package files of the
 // fixture grammar of lang, skipping the test on a platform it was not
 // built for.
-func fixtureFiles(t *testing.T, lang string) []string {
+func fixtureFiles(t testing.TB, lang string) []string {
 	t.Helper()
 	dir, err := filepath.Abs(filepath.Join("..", "syntaxtest", lang))
 	require.NoError(t, err)
