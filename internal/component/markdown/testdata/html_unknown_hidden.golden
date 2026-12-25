@@ -1,0 +1,147 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== keys and placeholders
+  press <esc>, <c-f>, <ENTER> or cd <path>
+---
+|press , , or cd                         |
+|                                        |
+
+=== types and components
+  Map<K>, Box<A>, <Table id="x" /> and <Kbd>a</Kbd>
+---
+|Map, Box, and a                         |
+|                                        |
+
+=== capitals are tags
+  a<BR><STRONG>b</STRONG>
+---
+|a                                       |
+|b                                       |
+|                                        |
+1:0 bold "b"
+
+=== a placeholder alone on its line
+  <path>
+  is *it*
+---
+|is it                                   |
+|                                        |
+0:3 italic "it"
+
+=== placeholders in html
+  <p>press <esc> in <title> and <b>go</b></p>
+---
+|press in and go                         |
+|                                        |
+0:13 bold "go"
+
+=== elements that are placeholders
+  <link> <title> <time> <var> <source> <input> <body> </html>
+---
+|                                        |
+
+=== forms
+  <form action=https://x.y><input type=password name=p><button>ok</button></form>
+---
+|ok                                      |
+|                                        |
+
+=== frames
+  <iframe src="https://x.y">a</iframe> <object data=x>b</object> <embed src=x>
+---
+|a b                                     |
+|                                        |
+
+=== media
+  <video src=x controls>a</video> <audio>b</audio>
+---
+|a b                                     |
+|                                        |
+
+=== drawings
+  <svg onload=x><path d="M0"/><text>a</text></svg>
+---
+|a                                       |
+|                                        |
+
+=== a page
+  <!DOCTYPE html>
+  <html>
+  <head><title>t</title>
+  <style>b { c }</style>
+  </head>
+  <body>
+  <h1>a</h1>
+  <script>x()</script>
+  </body>
+  </html>
+---
+|t                                       |
+|                                        |
+|                                        |
+| # a                                    |
+|                                        |
+3:1 h1 "# a"
+
+=== script
+  a
+  
+  <script>
+  if (a < b) { x("</b>") }
+  
+  </script>
+  
+  b
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== script in html
+  <div>a<script>x < y</script>b</div>
+---
+|ab                                      |
+|                                        |
+
+=== script in a line
+  a <script>x()</script> b
+---
+|a x() b                                 |
+|                                        |
+
+=== a script that never ends
+  <div>a<script>x
+  <b>y</b>
+---
+|a                                       |
+|                                        |
+|<script>x                               |
+|<b>y</b>                                |
+|                                        |
+2:0 code "<script>x"
+3:0 code "<b>y</b>"
+
+=== a style sheet
+  <style>
+  .a { b: c }
+  </style>
+  
+  d
+---
+|d                                       |
+|                                        |
+
+=== an unknown closing tag
+  a </foo> b
+---
+|a b                                     |
+|                                        |
+
+=== raw text elements
+  <div><textarea><b>a</b></textarea><xmp><i>b</i></xmp><plaintext>c</div>
+---
+|abc                                     |
+|                                        |
+0:0 bold "a"
+0:1 italic "b"

@@ -664,11 +664,13 @@ func TestLiteralTagsDraw(t *testing.T) {
 |                        |`,
 		},
 		{
-			name: "tags are dropped by default",
-			src:  "Press <esc> now.\n\n<path>\nlost\n\nend", dropped: true,
-			width: 12, height: 4,
+			name: "tags are dropped by default and their text is kept",
+			src:  "Press <esc> now.\n\n<path>\nkept\n\nend", dropped: true,
+			width: 12, height: 6,
 			want: `
 |Press now.  |
+|            |
+|kept        |
 |            |
 |end         |
 |            |`,

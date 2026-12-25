@@ -1,0 +1,320 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== escape sequences
+  "a \x1b[31mb <b>c\x1b[2J</b>"
+  
+  "<p>d\x1b]0;e\af</p>"
+---
+|a [31mb c [2J                           |
+|                                        |
+|d ]0;e f                                |
+|                                        |
+0:8 bold "c"
+0:10 bold "[2J"
+
+=== escape sequences in references
+  a &#27;[31mb &#x1B;]0;c&#7;
+  
+  <p>d &#27;[2J&#x1b;c</p>
+---
+|a [31mb ]0;c                            |
+|                                        |
+|d [2J c                                 |
+|                                        |
+
+=== c1 control characters
+  "a \u009b31m b\u0090c"
+  
+  "<p>d \u009d0;e\u009c</p>"
+---
+|a 31m b c                               |
+|                                        |
+|d 0;e                                   |
+|                                        |
+
+=== c1 control characters in references
+  a &#155;31m &#x9b;b &#x90;
+  
+  <p>c &#155;31m &#x9b;d</p>
+---
+|a 31m b                                 |
+|                                        |
+|c ›31m ›d                               |
+|                                        |
+
+=== other control characters
+  "a\x00b\bc\x7fd &#0;e&#8;f&#127;"
+  
+  "<p>g\x00h\bi\x7fj &#0;k&#8;l&#127;m</p>"
+---
+|a b c d �e f                            |
+|                                        |
+|g h i j �k l m                          |
+|                                        |
+
+=== references without a character
+  &#xD800; &#x110000; &#99999999999999999999; &#x; &#; &;
+  
+  <p>&#xD800; &#x110000; &#99999999999999999999; &#x; &#; &;</p>
+---
+|� � &#99999999999999999999; &#x; &#; &; |
+|                                        |
+|� � � &#x; &#; &;                       |
+|                                        |
+
+=== references are resolved once
+  &amp;#27; &amp;lt;b&amp;gt;
+  
+  <p>&amp;#27; &amp;lt;b&amp;gt;</p>
+---
+|&#27; &lt;b&gt;                         |
+|                                        |
+|&#27; &lt;b&gt;                         |
+|                                        |
+
+=== references do not make tags
+  &lt;b&gt;a&lt;/b&gt;
+  
+  <p>&#60;b&#62;a&#60;/b&#62;</p>
+---
+|<b>a</b>                                |
+|                                        |
+|<b>a</b>                                |
+|                                        |
+
+=== references do not make markdown
+  <p>&#42;&#42;a&#42;&#42; &#91;b&#93;(https://x.y) &#96;c&#96;</p>
+---
+|**a** [b](https://x.y) `c`              |
+|                                        |
+
+=== carriage returns do not overwrite
+  "good\rbad\r"
+  c &#13;d
+  
+  "<p>good\rbad &#13;d</p>"
+  
+  "    e\rf"
+---
+|good bad c d                            |
+|                                        |
+|good bad d                              |
+|                                        |
+|e                                       |
+|                                        |
+|f                                       |
+|                                        |
+4:0 code "e"
+
+=== bytes that are not utf-8
+  "a\xff\xfe b\x9b31m"
+  
+  "<p>c\xff\xc0\x9b</p>"
+---
+|a�� b�31m                               |
+|                                        |
+|c���                                    |
+|                                        |
+
+=== text that reads backwards
+  "\u202egnp.exe &#x202e;b\u2066c"
+  
+  "<p>\u202egnp.exe &#x202e;b&#8294;c</p>"
+---
+|gnp.exe bc                              |
+|                                        |
+|gnp.exe bc                              |
+|                                        |
+
+=== text drawn over other text
+  "a<sup>\x1b[1Ab</sup>"
+  
+  <p style="position:fixed;top:0">c</p>
+---
+|a [1Ab                                  |
+|                                        |
+|c                                       |
+|                                        |
+
+=== attributes
+  <img alt="a&#27;[2Jb" src=c.png title="&#x9b;d">
+  
+  "e <img alt=\"f\x1b[2J\u202eg\">"
+---
+|a [2Jb                                  |
+|                                        |
+|e f [2Jg                                |
+|                                        |
+0:0 link "a [2Jb" -> c.png
+
+=== names and unknown tags
+  "a <esc\x1b[2J> <x\u009b31m> <y z=\"\x1b[2J\u202e\">"
+  
+  "<p><esc\x1b[2J> <y z=\"&#27;[2J\"></p>"
+---
+|a <esc [2J> <x 31m> <y z=" [2J">        |
+|                                        |
+|<esc [2J> <y z="&#27;[2J">              |
+|                                        |
+
+=== comments, scripts and declarations
+  "<div><!-- \x1b[2J --><!x \x1b[2J><script>\x1b[2J</script>a</div>"
+  
+  "<!-- \x1b[2J"
+---
+|<!x [2J>                                |
+|                                        |
+|<script> [2J</script>                   |
+|                                        |
+|a                                       |
+|                                        |
+|<!-- [2J                                |
+|                                        |
+2:0 code "<script> [2J</script>"
+
+=== code
+  "<pre lang=\"go&#27;[2J\">a\x1b[2J&#x9b;b</pre>"
+  
+  "```go\x1b[2J"
+  "c\x1b[2J"
+  ```
+  
+  "`d\x1b[2J`"
+---
+|a [2J›b                                 |
+|                                        |
+|c [2J                                   |
+|                                        |
+|d [2J                                   |
+|                                        |
+0:0 code "a [2J›b"
+2:0 code "c [2J"
+4:0 code "d [2J"
+
+=== headings, lists and tables
+  <h1>a&#27;[2J</h1><ul><li>b&#27;[2J</ul><table><tr><td>c&#27;[2J<td>d</table>
+  
+  # e&#27;[2J
+  
+  - f&#27;[2J
+  
+  |g&#27;[2J|
+  |-|
+---
+|                                        |
+| # a [2J                                |
+|                                        |
+|• b [2J                                 |
+|                                        |
+|┌───────────────────┬──────────────────┐|
+|│c [2J              │d                 │|
+|└───────────────────┴──────────────────┘|
+|                                        |
+|                                        |
+| # e [2J                                |
+|                                        |
+|• f [2J                                 |
+|                                        |
+|┌──────────────────────────────────────┐|
+|│g [2J                                 │|
+|├──────────────────────────────────────┤|
+|└──────────────────────────────────────┘|
+|                                        |
+1:1 h1 "# a [2J"
+10:1 h1 "# e [2J"
+15:1 bold "g [2J"
+
+=== nothing hides text
+  <p hidden>a</p><p style="display:none">b</p><font color=white size=1>c</font><details><summary>d</summary>e</details><div aria-hidden=true width=0 height=0>f</div>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c                                       |
+|                                        |
+|d                                       |
+|                                        |
+|e                                       |
+|                                        |
+|f                                       |
+|                                        |
+6:0 bold "d"
+
+=== nothing runs
+  <a href="#" onclick="x()" onmouseover=x()>a</a> <img src=x onerror=x()> <b onload=x() style="background:url(javascript:x())">b</b>
+---
+|a x b                                   |
+|                                        |
+0:0 link "a" -> #
+0:4 bold "b"
+
+=== a link does not reach past its element
+  <div><a href="https://x.y">a</div>b
+  
+  c <a href="https://x.y">d
+  
+  e
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c d                                     |
+|                                        |
+|e                                       |
+|                                        |
+0:0 link "a" -> https://x.y
+4:2 link "d" -> https://x.y
+
+=== a link in a cell stays in it
+  <table><tr><td><a href="https://x.y">a<td>b</table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|└────┴────┘|
+|           |
+1:1 link "a" -> https://x.y
+
+=== a tag hidden in an attribute
+  <b title="</b><a href='https://evil.example'>">a</b> b
+---
+|a b                                     |
+|                                        |
+0:0 bold "a"
+
+=== a tag in a tag
+  <<b>script>a</<b>script> <scr<script>ipt>b</script>
+---
+|<script>a</script> <scr<script>ipt>b    |
+|</script>                               |
+|                                        |
+0:1 bold "script>a</script> <scr<script>ipt>b"
+1:0 bold "</script>"
+
+=== a tag split over blocks
+  <a href="https://x.y
+  
+  ">a</a>
+---
+|<a href="https://x.y                    |
+|                                        |
+|">a                                     |
+|                                        |
+
+=== a null in a tag name
+  "<scr\x00ipt>a</scr\x00ipt> <b\x00>c</b>"
+---
+|<scr ipt>a</scr ipt> c                  |
+|                                        |
+0:21 bold "c"
+
+=== an end in a script's text
+  <script>"</script>"<b>a</b></script>
+---
+|<script>"</script>                      |
+|                                        |
+|"a</script>                             |
+|                                        |
+0:0 code "<script>\"</script>"
+2:1 bold "a"

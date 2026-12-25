@@ -72,15 +72,12 @@ type Config struct {
 	// synchronous call in DefaultConfig.
 	ScheduleNextTick func(func()) bool
 
-	// LiteralTags, when true, draws HTML tags that are not formatting as
+	// LiteralTags, when true, draws the HTML tags that are not rendered as
 	// the text they were written as: in a chat, <esc> or <path> is a key
-	// or a placeholder rather than markup. Of the formatting tags, <br>
-	// breaks the line, <kbd> takes the InlineCode style and the rest are
-	// hidden, along with comments, but what they hold is drawn. Tag names
-	// are case-sensitive, so the <T> of Box<T> is text.
-	//
-	// When false no tag is drawn, and neither is anything inside a block
-	// of HTML.
+	// or a placeholder rather than markup. When false those tags are
+	// hidden, and only the text between them is drawn. See the package
+	// documentation for the tags that are rendered. Tag names are lower
+	// case or all capitals, so the <T> of Box<T> is text.
 	LiteralTags bool
 
 	// Link styles

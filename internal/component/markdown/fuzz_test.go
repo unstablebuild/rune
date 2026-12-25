@@ -106,6 +106,29 @@ func FuzzRender(f *testing.F) {
 	})
 }
 
+// FuzzHTML checks on any document what drawAll does.
+func FuzzHTML(f *testing.F) {
+	f.Add("<p>a <b>b</b> &#27;[2J&#x9b;<br>c <a href=\"java&#10;script:d\">e</a></p>", 12, true)
+	f.Add("<ul><li>a<ol start=9><li>b</ol><li><p>c<blockquote>d</ul>\n\n- <i>e\n> </i>f", 9, false)
+	f.Add("<table><caption>a<tr><th colspan=2 align=right>b<tr><td rowspan=9>c<td>d<td>e</table>", 14, false)
+	f.Add("<table>\n<tr><td>\n\n**a**\n\n</td><td><pre lang=go>b</pre></table>\n<h1><img src=c.png alt=d width=9>", 20, true)
+	f.Add("a <!-- b\n\n<!-- c --><script>d</script><style>e\n<details><summary>f</summary>", 30, true)
+	f.Add("<<b>a</<b>><c d='\u202e'><DIV/>\x00\xff\r<q><sup>1</q>|<br>|\n|-|\n|<b>e|</b>f|", 5, true)
+	f.Fuzz(func(t *testing.T, input string, width int, literal bool) {
+		if width < 1 || width > 300 || len(input) > 4096 {
+			t.Skip()
+		}
+		cfg := DefaultConfig()
+		cfg.LiteralTags = literal
+		md, err := NewWithConfig(input, cfg)
+		if err != nil {
+			t.Skip()
+		}
+		drawAll(t, md, width)
+		_ = md.Close()
+	})
+}
+
 func FuzzScroll(f *testing.F) {
 	f.Add("# H1\n\n# H2\n\n# H3", 10)
 	f.Add("Line\nLine\nLine\nLine\nLine\nLine\nLine\nLine\nLine\nLine\n", 5)

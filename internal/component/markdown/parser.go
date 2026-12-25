@@ -17,7 +17,6 @@
 package markdown
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -34,12 +33,10 @@ import (
 // imagesSupported, showing the pictures imgs opens.
 func parse(content string, cfg *Config, imgs images, imagesSupported bool) ([]block, error) {
 	blockParsers := parser.DefaultBlockParsers()
-	if cfg.LiteralTags {
-		// A block of HTML hides the text in it and any placeholder that
-		// starts a line. Without its parser it is a paragraph with tags.
-		blockParsers = slices.DeleteFunc(blockParsers, func(p util.PrioritizedValue) bool {
-			return p.Value == parser.NewHTMLBlockParser()
-		})
+	for i, p := range blockParsers {
+		if p.Value == parser.NewHTMLBlockParser() {
+			blockParsers[i].Value = htmlBlockParser{parser.NewHTMLBlockParser()}
+		}
 	}
 	md := goldmark.New(
 		goldmark.WithParser(parser.NewParser(
@@ -51,7 +48,7 @@ func parse(content string, cfg *Config, imgs images, imagesSupported bool) ([]bl
 		goldmark.WithParserOptions(parser.WithInlineParsers(
 			util.Prioritized(imageAttributesParser{}, 100))),
 	)
-	source := []byte(content)
+	source := []byte(drawable(content))
 	doc := md.Parser().Parse(text.NewReader(source))
 
 	walker := &blockWalker{
@@ -100,41 +97,63 @@ type blockWalker struct {
 }
 
 // parseBlocks returns the blocks directly inside parent in document
-// order, leaving out the kinds that are not drawn, such as HTML.
+// order.
 func (w *blockWalker) parseBlocks(parent ast.Node) []block {
-	var blocks []block
+	tree := newHTMLTree(w.cfg.LiteralTags)
 	for child := parent.FirstChild(); child != nil; child = child.NextSibling() {
-		if blk := w.parseBlock(child); blk != nil {
-			blocks = append(blocks, blk)
+		switch node := child.(type) {
+		case *ast.HTMLBlock:
+			raw := w.extractCodeContent(node)
+			if node.HasClosure() {
+				raw += string(node.ClosureLine.Value(w.source))
+			}
+			tree.addHTML(raw)
+			continue
+		case *ast.Paragraph, *ast.TextBlock:
+			var run textRun
+			w.walkInline(node, styleNone, &run)
+			if run.hasTags() {
+				tree.addParagraph(run)
+				continue
+			}
 		}
+		tree.add(&htmlNode{kind: htmlMarkdown, markdown: child})
 	}
-	return blocks
+	if parent.Kind() != ast.KindDocument {
+		return w.layout(tree.root.children, htmlContext{})
+	}
+	f := htmlFlow{w: w, topLevel: true}
+	f.add(tree.root.children, htmlContext{})
+	f.endLine()
+	return f.blocks
 }
 
-func (w *blockWalker) parseBlock(n ast.Node) block {
-	topLevel := n.Parent().Kind() == ast.KindDocument
+// quoted returns a walker for the blocks inside a quote.
+func (w *blockWalker) quoted() *blockWalker {
+	inner := *w
+	inner.cfg = quotedConfig(w.cfg)
+	return &inner
+}
 
+// parseBlock returns the block of a markdown node, or nil for the kinds
+// that are not drawn.
+func (w *blockWalker) parseBlock(n ast.Node, topLevel bool) block {
 	switch node := n.(type) {
 	case *ast.Heading:
-		h := newHeaderBlock(node.Level, w.parseInlineContent(node), w.cfg)
-		if !topLevel && node.PreviousSibling() == nil {
-			// It shares its row with the item's marker, or starts the quote.
-			h.above = 0
-		}
-		return h
+		return newHeaderBlock(node.Level, w.parseInlineContent(node), w.cfg)
 
 	case *ast.Paragraph:
 		// The component only loads the images of top-level blocks, so
 		// elsewhere an image is a link to it.
 		if w.imagesSupported && topLevel {
 			if items, ok := w.imageItems(node); ok {
-				return newImageBlock(items, w.cfg)
+				return newImageBlock(w.openImages(items), w.cfg)
 			}
 		}
-		return w.parseParagraph(node)
+		return newParagraphBlock(w.parseInlineContent(node), w.cfg)
 
 	case *ast.TextBlock:
-		return w.parseParagraph(node)
+		return newParagraphBlock(w.parseInlineContent(node), w.cfg)
 
 	case *ast.FencedCodeBlock:
 		var lang string
@@ -150,9 +169,7 @@ func (w *blockWalker) parseBlock(n ast.Node) block {
 		return w.parseList(node)
 
 	case *ast.Blockquote:
-		inner := *w
-		inner.cfg = quotedConfig(w.cfg)
-		return newBlockquoteBlock(inner.parseBlocks(node), w.cfg)
+		return newBlockquoteBlock(w.quoted().parseBlocks(node), w.cfg)
 
 	case *ast.ThematicBreak:
 		return newHorizontalRuleBlock(w.cfg)
@@ -166,69 +183,22 @@ func (w *blockWalker) parseBlock(n ast.Node) block {
 func (w *blockWalker) parseInlineContent(n ast.Node) textRun {
 	var run textRun
 	w.walkInline(n, styleNone, &run)
-	return run
-}
-
-func (w *blockWalker) parseParagraph(n ast.Node) block {
-	content := w.parseInlineContent(n)
-	if w.cfg.LiteralTags && strings.TrimSpace(content.String()) == "" {
-		// It held only hidden tags, such as a </details> on its own line.
-		return nil
+	if !run.hasTags() {
+		return run
 	}
-	return newParagraphBlock(content, w.cfg)
+	tree := newHTMLTree(w.cfg.LiteralTags)
+	tree.addParagraph(run)
+	var b lineBuilder
+	w.flatten(&b, tree.root.children, htmlContext{})
+	return b.finish()
 }
 
+// walkInline adds the content of n to run. HTML tags are added as they
+// are; parseInlineContent and parseBlocks resolve them.
 func (w *blockWalker) walkInline(n ast.Node, style inlineStyle, run *textRun) {
-	key := styleNone // styleCode between <kbd> and </kbd>
 	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
-		tag, ok := child.(*ast.RawHTML)
-		if !ok || !w.cfg.LiteralTags {
-			w.walkInlineSingle(child, style|key, run)
-			continue
-		}
-		raw := string(tag.Segments.Value(w.source))
-		switch name := tagName(raw); {
-		case name == "br":
-			*run = append(*run, span{lineBreak: true})
-		case name == "kbd":
-			key = styleCode
-		case name == "/kbd":
-			key = styleNone
-		case !isFormattingTag(name) && !strings.HasPrefix(raw, "<!--"):
-			*run = append(*run, span{text: raw, style: style | key})
-		}
+		w.walkInlineSingle(child, style, run)
 	}
-}
-
-// tagName returns the name of an HTML tag, with the slash that starts a
-// closing one: "/p" for "</p>".
-func tagName(raw string) string {
-	name := strings.TrimPrefix(raw, "<")
-	slash := ""
-	if rest, ok := strings.CutPrefix(name, "/"); ok {
-		name, slash = rest, "/"
-	}
-	if end := strings.IndexAny(name, " \t\r\n/>"); end >= 0 {
-		name = name[:end]
-	}
-	return slash + name
-}
-
-// isFormattingTag reports whether name, from tagName, is an element that
-// GitHub keeps in markdown. It leaves out source, time and var, which are
-// placeholders more often than markup when an agent writes them.
-func isFormattingTag(name string) bool {
-	switch strings.TrimPrefix(name, "/") {
-	case "a", "abbr", "b", "bdo", "blockquote", "br", "caption", "cite",
-		"code", "dd", "del", "details", "dfn", "div", "dl", "dt", "em",
-		"figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
-		"i", "img", "ins", "kbd", "li", "mark", "ol", "p", "picture",
-		"pre", "q", "rp", "rt", "ruby", "s", "samp", "small", "span",
-		"strike", "strong", "sub", "summary", "sup", "table", "tbody",
-		"td", "tfoot", "th", "thead", "tr", "tt", "ul", "wbr":
-		return true
-	}
-	return false
 }
 
 // imageItems returns the images of a paragraph made only of images, each
@@ -282,14 +252,18 @@ func (w *blockWalker) imageItems(p *ast.Paragraph) ([]imageItem, bool) {
 	if len(items) == 0 {
 		return nil, false
 	}
-	// Images are only resolved once the paragraph is known to be an
-	// image block: an image block owns and closes them.
+	return items, true
+}
+
+// openImages opens the pictures of items, which it returns. Call it only
+// for the items of an image block, which owns and closes them.
+func (w *blockWalker) openImages(items []imageItem) []imageItem {
 	for i := range items {
 		if pic, ok := w.images.open(items[i].dest); ok {
 			items[i].img = pic
 		}
 	}
-	return items, true
+	return items
 }
 
 func (w *blockWalker) extractCodeContent(n ast.Node) string {
@@ -333,10 +307,10 @@ func (w *blockWalker) walkInlineSingle(child ast.Node, style inlineStyle, run *t
 	switch node := child.(type) {
 	case *ast.Text:
 		value := node.Segment.Value(w.source)
-		if !node.IsRaw() {
-			value = util.UnescapePunctuations(value)
-		}
 		text := string(value)
+		if !node.IsRaw() {
+			text = resolveText(value)
+		}
 		if node.SoftLineBreak() || node.HardLineBreak() {
 			text += " "
 		}
@@ -344,6 +318,11 @@ func (w *blockWalker) walkInlineSingle(child ast.Node, style inlineStyle, run *t
 
 	case *ast.String:
 		*run = append(*run, span{text: string(node.Value), style: style})
+
+	case *ast.RawHTML:
+		*run = append(*run, span{
+			text: string(node.Segments.Value(w.source)), style: style, tag: true,
+		})
 
 	case *ast.Emphasis:
 		newStyle := style

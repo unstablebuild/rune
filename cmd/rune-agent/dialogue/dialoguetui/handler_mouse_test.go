@@ -17,6 +17,7 @@
 package dialoguetui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -117,6 +118,232 @@ func TestHandlerLinkPointerShape(t *testing.T) {
 			shape, set := pointer.Shape()
 			assert.Equal(t, tc.wantSet, set)
 			assert.Equal(t, tc.want, shape)
+		})
+	}
+}
+
+func TestHandlerHTMLLinks(t *testing.T) {
+	const width, height = 40, 24
+	const link = `<a href="https://x.y/a?b=c&amp;d">here</a>`
+	const address = "https://x.y/a?b=c&d"
+	answer := func(src string) []MessageEvent {
+		return []MessageEvent{{Type: MessageEventText, Text: src}}
+	}
+	for _, tt := range []struct {
+		name   string
+		events []MessageEvent
+		at     string // text to click, "here" when empty
+		want   string // "" when a click opens nothing
+	}{
+		{name: "in a paragraph", events: answer("<p>see " + link + "</p>"), want: address},
+		{name: "in a line of markdown", events: answer("see " + link), want: address},
+		{name: "beside it", events: answer("<p>see " + link + " now</p>"), at: "now"},
+		{name: "before it", events: answer("<p>see " + link + " now</p>"), at: "see"},
+		{name: "styled", events: answer(`<a href="https://x.y">go <b>here</b></a>`), want: "https://x.y"},
+		{name: "in a heading", events: answer("<h2>see " + link + "</h2>"), want: address},
+		{name: "in a nested list", events: answer("<ul><li>a<ol><li>b " + link + "</ol></ul>"), want: address},
+		{name: "in a quote", events: answer("<blockquote><p>a</p><p>" + link + "</p></blockquote>"), want: address},
+		{name: "in a summary", events: answer("<details><summary>" + link + "</summary>a</details>"), want: address},
+		{name: "in a cell", events: answer("<table><tr><td>a<td>" + link + "</table>"), want: address},
+		{name: "in a centered cell", events: answer("<table><tr><td>a<td align=center>" + link + "</table>"), want: address},
+		{name: "in a right aligned cell", events: answer("<table><tr><td>a<td align=right>" + link + "</table>"), want: address},
+		{name: "in a cell after one that spans rows", events: answer("<table><tr><td rowspan=2>a<td>b<tr><td>" + link + "</table>"), want: address},
+		{name: "in a markdown cell", events: answer("|a|b|\n|-|-:|\n|c|" + link + "|"), want: address},
+		{name: "on the second row", events: answer(`<p><a href="https://x.y">` + strings.Repeat("word ", 9) + `here</a></p>`), want: "https://x.y"},
+		{name: "around blocks", events: answer(`<a href="https://x.y"><p>a</p><p>here</p></a>`), want: "https://x.y"},
+		{name: "of markdown in an element", events: answer("<div>\n\n[here](https://x.y)\n\n</div>"), want: "https://x.y"},
+		{name: "a raised note", events: answer(`a<sup><a href="#fn1">1</a></sup>`), at: "¹", want: "#fn1"},
+		{name: "an image", events: answer(`<a href="https://x.y"><img src="a.png" alt="here"></a>`), want: "https://x.y"},
+		{name: "a mail address", events: answer(`<a href="mailto:a@x.y">here</a>`), want: "mailto:a@x.y"},
+		{name: "a path", events: answer(`<a href="docs/a.md#b">here</a>`), want: "docs/a.md#b"},
+		{name: "an address as the text of a line", events: answer(`<a href="https://a.example">https://b.example</a>`), at: "https://b", want: "https://b.example"},
+		{name: "an address as the text of a paragraph", events: answer(`<p><a href="https://a.example">https://b.example</a></p>`), at: "https://b", want: "https://a.example"},
+		{name: "in reasoning", events: []MessageEvent{{Type: MessageEventReasoning, Text: "see " + link}}, want: address},
+		{name: "below a table and a tool call", events: []MessageEvent{
+			{Type: MessageEventText, Text: "<table><tr><td>a<br>b<td>c</table>"},
+			{Type: MessageEventToolCall, ToolCallID: "1", ToolName: "grep"},
+			{Type: MessageEventToolResult, ToolCallID: "1", ToolName: "grep"},
+			{Type: MessageEventText, Text: "<ul><li>" + link + "</ul>"},
+		}, want: address},
+		{name: "in a prompt", events: []MessageEvent{{
+			Type: MessageEventPrompt, PromptTitle: "Go?", PromptBody: "<p>" + link + "</p>",
+			PromptOptions: []PromptEventOption{{Label: "Yes"}}, PromptResult: make(chan []string, 1),
+		}}, want: address},
+
+		{name: "left open by the message before", events: []MessageEvent{
+			{Type: MessageEventText, Text: `<a href="https://x.y">a`}, {Type: MessageEventBreak},
+			{Type: MessageEventText, Text: "here"},
+		}},
+		{name: "in a user message", events: []MessageEvent{{Type: MessageEventUserMessage, Text: link}}},
+		{name: "in tool output", events: []MessageEvent{
+			{Type: MessageEventToolCall, ToolCallID: "1", ToolName: "grep"},
+			{Type: MessageEventToolResult, ToolCallID: "1", ToolName: "grep", ToolOutput: `<a href="//x">here</a>`},
+		}},
+		{name: "in code", events: answer("<pre>&lt;a href='https://x.y'&gt;here&lt;/a&gt;</pre>")},
+		{name: "in a comment that never ends", events: answer("<!-- <a href='https://x.y'>here</a>")},
+		{name: "without an address", events: answer(`<a name="x" onclick="y()">here</a>`)},
+		{name: "a script", events: answer(`<a href="javascript:x()">here</a>`)},
+		{name: "a script in mixed case", events: answer(`<a href=" JavaScript:x()">here</a>`)},
+		{name: "a script behind references", events: answer(`<a href="jav&#x09;ascript&colon;x()">here</a>`)},
+		{name: "inline data", events: answer(`<a href="data:text/html,x">here</a>`)},
+		{name: "a local file", events: answer(`<a href="file:///etc/passwd">here</a>`)},
+		{name: "a host without a scheme", events: answer(`<a href="//evil.example/a">here</a>`)},
+		{name: "a network path", events: answer(`<a href="\\evil.example\a">here</a>`)},
+		{name: "a custom scheme", events: answer(`<a href="ssh://evil.example">here</a>`)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var opened []string
+			comp := NewComponent(ComponentConfig{OnLinkClick: func(u *url.URL) bool {
+				opened = append(opened, u.String())
+				return true
+			}})
+			interrupt := make(chan struct{})
+			h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp,
+				term.FuncInterrupter(func(context.Context) error {
+					interrupt <- struct{}{}
+					return nil
+				}))
+			defer close(tx)
+			h.Resize(width, height)
+			for _, ev := range tt.events {
+				tx <- ev
+				<-interrupt
+			}
+			w := term.NewStringWriter(width, height)
+			h.Draw(w)
+			at := findText(t, w, width, cmp.Or(tt.at, "here"))
+
+			pointer := new(term.Pointer)
+			hover := mouseEv(at.X, at.Y, 0)
+			hover.Context = term.ContextWithPointer(context.Background(), pointer)
+			h.Handle(hover)
+			shape, _ := pointer.Shape()
+			assert.Equal(t, tt.want != "", shape == term.PointerLink, "pointer")
+
+			h.Handle(mouseEv(at.X, at.Y, term.MouseLeft))
+			h.Handle(mouseEv(at.X, at.Y, term.MouseRelease))
+			var want []string
+			if tt.want != "" {
+				want = []string{tt.want}
+			}
+			assert.Equal(t, want, opened)
+		})
+	}
+}
+
+func TestHandlerHTMLLinkScrolled(t *testing.T) {
+	const width, height = 40, 14
+	var opened []string
+	comp := NewComponent(ComponentConfig{OnLinkClick: func(u *url.URL) bool {
+		opened = append(opened, u.String())
+		return true
+	}})
+	h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp, term.NopInterrupter())
+	defer close(tx)
+	h.Resize(width, height)
+	var rows strings.Builder
+	for i := range 20 {
+		fmt.Fprintf(&rows, `<tr><td>row<br>%d<td align=right><a href="#%d">link %d.</a>`, i, i, i)
+	}
+	comp.AddReceiveMessage("<table>" + rows.String() + "</table>")
+
+	var want []string
+	for _, i := range []int{19, 12, 5, 0} {
+		text := fmt.Sprintf("link %d.", i)
+		w := term.NewStringWriter(width, height)
+		for range 60 {
+			require.NoError(t, w.Clear(term.Attributes{}))
+			h.Draw(w)
+			require.NoError(t, w.Flush())
+			if strings.Contains(w.String(), text) {
+				break
+			}
+			h.Handle(mouseEv(1, 1, term.MouseWheelUp))
+		}
+		at := findText(t, w, width, text)
+		h.Handle(mouseEv(at.X, at.Y, term.MouseLeft))
+		h.Handle(mouseEv(at.X, at.Y, term.MouseRelease))
+		want = append(want, fmt.Sprintf("#%d", i))
+	}
+	assert.Equal(t, want, opened)
+}
+
+func TestHandlerHTMLSelection(t *testing.T) {
+	const width, height = 32, 24
+	for _, tt := range []struct {
+		name     string
+		src      string
+		from, to string // text the drag starts at and ends with
+		want     string
+	}{
+		{name: "styles", src: "<p>a <b>b <i>c</i></b> d</p>", from: "a b", to: "d", want: "a b c d"},
+		{name: "a line break", src: "<p>one<br>two</p>", from: "one", to: "two", want: "one\ntwo"},
+		{name: "paragraphs", src: "<p>one</p><p>two</p>", from: "one", to: "two", want: "one\n\ntwo"},
+		{name: "a wrapped paragraph", src: "<p>one two three four five six seven eight</p>", from: "one", to: "eight", want: "one two three four five six\nseven eight"},
+		{name: "a list", src: "<ol><li>a<ul><li>one <b>two</b></ul></ol>", from: "one", to: "two", want: "one two"},
+		{name: "a quote", src: "<blockquote>a<br>one <b>two</b></blockquote>", from: "one", to: "two", want: "one two"},
+		{name: "a cell", src: "<table><tr><td>a<td align=right>one two</table>", from: "one", to: "two", want: "one two"},
+		{name: "text that looks like a tag", src: "<p>a <esc> &lt;b&gt; done</p>", from: "a", to: "done", want: "a <esc> <b> done"},
+		{name: "characters", src: "<p>a &amp; 漢字 e&#x301; x<sup>2</sup> z</p>", from: "a", to: "z", want: "a & 漢字 e\u0301 x² z"},
+		{name: "control characters", src: "<p>a&#27;[201~b\x1b]0;c&#7;\u202ed z</p>", from: "a", to: "z", want: "a [201~b ]0;c d z"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			comp := NewComponent(ComponentConfig{})
+			h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp, term.NopInterrupter())
+			defer close(tx)
+			h.Resize(width, height)
+			comp.AddReceiveMessage(tt.src)
+			w := term.NewStringWriter(width, height)
+			h.Draw(w)
+			from, to := findText(t, w, width, tt.from), findText(t, w, width, tt.to)
+			for _, ev := range clickDrag(from.X, from.Y, to.X+len(tt.to)-1, to.Y) {
+				h.Handle(ev)
+			}
+			got, ok := h.Selection()
+			require.True(t, ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestHandlerHTMLCodeCopy(t *testing.T) {
+	const width, height = 40, 24
+	const long = "make dist TARGET_OS=linux TARGET_ARCH=arm64 VERSION=1.2.3"
+	for _, tt := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{name: "a pre", src: "<pre>a\n  b\n\n\tc</pre>", want: "a\n  b\n\n\tc"},
+		{name: "code in a pre", src: "<pre><code class=\"language-go\">\na := 1\n</code></pre>", want: "a := 1"},
+		{name: "a line longer than the chat", src: "<pre>" + long + "</pre>", want: long},
+		{name: "references", src: "<pre>a &lt;b&gt; &amp;&amp; c</pre>", want: "a <b> && c"},
+		{name: "references to references", src: "<pre>&amp;lt;</pre>", want: "&lt;"},
+		{name: "colored code", src: `<pre><span style="color:red">a</span> <b>b</b><br>c</pre>`, want: "a b\nc"},
+		{name: "text in angle brackets", src: "<pre>cd <path></pre>", want: "cd <path>"},
+		{name: "in a list", src: "<ul><li>a<pre>b\nc</pre></ul>", want: "b\nc"},
+		{name: "in a quote", src: "<blockquote><pre>b\nc</pre></blockquote>", want: "b\nc"},
+		{name: "in a cell", src: "<table><tr><td>a<td><pre>b\nc</pre></table>", want: "b\nc"},
+		{name: "a fence in an element", src: "<details>\n\n```sh\nb <c>\n```\n\n</details>", want: "b <c>"},
+		{name: "a script", src: "<script>\na()\n</script>", want: "<script>\na()\n</script>"},
+		{name: "the end of a bracketed paste", src: "<pre>ls&#27;[201~\nrm -rf ~\x1b[201~</pre>", want: "ls [201~\nrm -rf ~ [201~"},
+		{name: "a carriage return", src: "<pre>safe\revil</pre>", want: "safe\nevil"},
+		{name: "text that reads backwards", src: "<pre>a\u202eb&#x202e;c</pre>", want: "a b c"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clip := clipboard.NewInMemory()
+			comp := NewComponent(ComponentConfig{Clipboard: clip})
+			h, tx, _ := Handler(context.Background(), new(sync.Mutex), comp, term.NopInterrupter())
+			defer close(tx)
+			h.Resize(width, height)
+			comp.AddReceiveMessage(tt.src)
+			w := term.NewStringWriter(width, height)
+			h.Draw(w)
+			icon := findText(t, w, width, string(DefaultMarkdownConfig().CodeBlockCopyIcon))
+			h.Handle(mouseEv(icon.X, icon.Y, term.MouseLeft))
+			data, err := clip.Paste(clipboard.DefaultRegisterID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, data.Text)
 		})
 	}
 }

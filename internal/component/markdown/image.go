@@ -17,9 +17,6 @@
 package markdown
 
 import (
-	"bufio"
-	"bytes"
-	"html"
 	"image"
 	"io"
 	"math"
@@ -29,7 +26,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"github.com/yuin/goldmark/ast"
-	goldhtml "github.com/yuin/goldmark/renderer/html"
 
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component"
@@ -49,6 +45,9 @@ const maxImageCells = 1000
 // side is left to the picture.
 type imageSize struct {
 	cols, rows int
+	// width and height are the size in CSS pixels an HTML image asks for.
+	// They apply to the sides that have no cells.
+	width, height int
 	// stretch, set by maintain_aspect_ratio=false, fills the box instead
 	// of keeping the picture's proportions.
 	stretch bool
@@ -76,15 +75,9 @@ func cellsAttribute(n ast.Node, name string) int {
 	return int(f)
 }
 
-// imageCaption is the title of an image on one line, with its escapes and
-// character references resolved as in HTML. An escaped reference, such
-// as \&amp;, stays literal.
+// imageCaption is the title of an image on one line.
 func imageCaption(img *ast.Image) string {
-	var b bytes.Buffer
-	w := bufio.NewWriter(&b)
-	goldhtml.DefaultWriter.Write(w, img.Title)
-	_ = w.Flush()
-	return strings.Join(strings.Fields(html.UnescapeString(b.String())), " ")
+	return strings.Join(strings.Fields(resolveText(img.Title)), " ")
 }
 
 // imageCells returns the cell box of an image of natural size, in CSS
@@ -94,7 +87,8 @@ func imageCaption(img *ast.Image) string {
 // GitHub's size. When both are set the picture is fit inside the box,
 // or stretched to fill it. A box wider than the column is shrunk to it,
 // keeping its proportions unless stretched. Each side is within half a
-// cell of the exact size, and at least one cell.
+// cell of the exact size, at least one cell, and at most maxImageCells
+// rows.
 func imageCells(
 	natural image.Point, px cell.PixelSize, width int, size imageSize,
 ) (cols, rows int) {
@@ -104,17 +98,24 @@ func imageCells(
 	scale := px.Height / githubLineHeight
 	githubW, githubH := float64(natural.X)*scale, float64(natural.Y)*scale
 	w, h := githubW, githubH
-	if size.cols > 0 {
+	setW, setH := size.cols > 0 || size.width > 0, size.rows > 0 || size.height > 0
+	switch {
+	case size.cols > 0:
 		w = float64(size.cols) * px.Width
+	case size.width > 0:
+		w = float64(size.width) * scale
 	}
-	if size.rows > 0 {
+	switch {
+	case size.rows > 0:
 		h = float64(size.rows) * px.Height
+	case size.height > 0:
+		h = float64(size.height) * scale
 	}
 	switch {
 	case size.stretch:
-	case size.cols > 0 && size.rows == 0:
+	case setW && !setH:
 		h = w * githubH / githubW
-	case size.rows > 0 && size.cols == 0:
+	case setH && !setW:
 		w = h * githubW / githubH
 	}
 	if limit := float64(width) * px.Width; w > limit {
@@ -124,7 +125,7 @@ func imageCells(
 		w = limit
 	}
 	cols = min(max(int(math.Round(w/px.Width)), 1), width)
-	rows = max(int(math.Round(h/px.Height)), 1)
+	rows = min(max(int(math.Round(h/px.Height)), 1), maxImageCells)
 	return cols, rows
 }
 

@@ -1,0 +1,187 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== keys and placeholders
+  press <esc>, <c-f>, <ENTER> or cd <path>
+---
+|press <esc>, <c-f>, <ENTER> or cd <path>|
+|                                        |
+
+=== types and components
+  Map<K>, Box<A>, <Table id="x" /> and <Kbd>a</Kbd>
+---
+|Map<K>, Box<A>, <Table id="x" /> and    |
+|<Kbd>a</Kbd>                            |
+|                                        |
+
+=== capitals are tags
+  a<BR><STRONG>b</STRONG>
+---
+|a                                       |
+|b                                       |
+|                                        |
+1:0 bold "b"
+
+=== a placeholder alone on its line
+  <path>
+  is *it*
+---
+|<path> is it                            |
+|                                        |
+0:10 italic "it"
+
+=== placeholders in html
+  <p>press <esc> in <title> and <b>go</b></p>
+---
+|press <esc> in <title> and go           |
+|                                        |
+0:27 bold "go"
+
+=== elements that are placeholders
+  <link> <title> <time> <var> <source> <input> <body> </html>
+---
+|<link> <title> <time> <var> <source>    |
+|<input> <body> </html>                  |
+|                                        |
+
+=== forms
+  <form action=https://x.y><input type=password name=p><button>ok</button></form>
+---
+|<form action=https://x.y><input         |
+|type=password name=p><button>ok</button>|
+|</form>                                 |
+|                                        |
+
+=== frames
+  <iframe src="https://x.y">a</iframe> <object data=x>b</object> <embed src=x>
+---
+|<iframe src="https://x.y">a</iframe>    |
+|<object data=x>b</object> <embed src=x> |
+|                                        |
+
+=== media
+  <video src=x controls>a</video> <audio>b</audio>
+---
+|<video src=x controls>a</video> <audio>b|
+|</audio>                                |
+|                                        |
+
+=== drawings
+  <svg onload=x><path d="M0"/><text>a</text></svg>
+---
+|<svg onload=x><path d="M0"/><text>a     |
+|</text></svg>                           |
+|                                        |
+
+=== a page
+  <!DOCTYPE html>
+  <html>
+  <head><title>t</title>
+  <style>b { c }</style>
+  </head>
+  <body>
+  <h1>a</h1>
+  <script>x()</script>
+  </body>
+  </html>
+---
+|<!DOCTYPE html> <html> <head><title>t   |
+|</title>                                |
+|                                        |
+|<style>b { c }</style>                  |
+|                                        |
+|</head> <body>                          |
+|                                        |
+|                                        |
+| # a                                    |
+|                                        |
+|<script>x()</script>                    |
+|                                        |
+|</body> </html>                         |
+|                                        |
+3:0 code "<style>b { c }</style>"
+8:1 h1 "# a"
+10:0 code "<script>x()</script>"
+
+=== script
+  a
+  
+  <script>
+  if (a < b) { x("</b>") }
+  
+  </script>
+  
+  b
+---
+|a                                       |
+|                                        |
+|<script>                                |
+|if (a < b) { x("</b>") }                |
+|                                        |
+|</script>                               |
+|                                        |
+|b                                       |
+|                                        |
+2:0 code "<script>"
+3:0 code "if (a < b) { x(\"</b>\") }"
+5:0 code "</script>"
+
+=== script in html
+  <div>a<script>x < y</script>b</div>
+---
+|a                                       |
+|                                        |
+|<script>x < y</script>                  |
+|                                        |
+|b                                       |
+|                                        |
+2:0 code "<script>x < y</script>"
+
+=== script in a line
+  a <script>x()</script> b
+---
+|a <script>x()</script> b                |
+|                                        |
+
+=== a script that never ends
+  <div>a<script>x
+  <b>y</b>
+---
+|a                                       |
+|                                        |
+|<script>x                               |
+|<b>y</b>                                |
+|                                        |
+2:0 code "<script>x"
+3:0 code "<b>y</b>"
+
+=== a style sheet
+  <style>
+  .a { b: c }
+  </style>
+  
+  d
+---
+|<style>                                 |
+|.a { b: c }                             |
+|</style>                                |
+|                                        |
+|d                                       |
+|                                        |
+0:0 code "<style>"
+1:0 code ".a { b: c }"
+2:0 code "</style>"
+
+=== an unknown closing tag
+  a </foo> b
+---
+|a </foo> b                              |
+|                                        |
+
+=== raw text elements
+  <div><textarea><b>a</b></textarea><xmp><i>b</i></xmp><plaintext>c</div>
+---
+|<textarea>a</textarea><xmp>b</xmp>      |
+|<plaintext>c                            |
+|                                        |
+0:10 bold "a"
+0:27 italic "b"

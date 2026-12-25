@@ -1,0 +1,187 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== tags closed in the wrong order
+  <b>a <i>b</b> c</i> d
+---
+|a b c d                                 |
+|                                        |
+0:0 bold "a"
+0:2 italic "b"
+
+=== tags that were never opened
+  a</b></p></div></table></li></td> b
+---
+|a b                                     |
+|                                        |
+
+=== block tags that were never opened
+  </div></p></ul>a
+---
+|a                                       |
+|                                        |
+
+=== a style tag does not close outside its block
+  <b><div>a</b> b</div> c</b> d
+---
+|a b                                     |
+|                                        |
+|c d                                     |
+|                                        |
+0:0 bold "a"
+0:2 bold "b"
+2:0 bold "c"
+
+=== a cell does not close what is around the table
+  <div><table><tr><td>a</div>b<td>c</table>d</div>
+---
+|┌─────┬─────┐|
+|│ab   │c    │|
+|└─────┴─────┘|
+|             |
+|d            |
+|             |
+
+=== a paragraph holds no blocks
+  <p>a<div>b</div>c</p>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c                                       |
+|                                        |
+
+=== a tag that never ends
+  <div>a</div><a href="x>b</a>
+---
+|a                                       |
+|                                        |
+|<a href="x>b</a>                        |
+|                                        |
+
+=== a tag cut short
+  <div>a<b
+---
+|a<b                                     |
+|                                        |
+
+=== a comment that never ends
+  a
+  
+  <!-- b
+  
+  c
+---
+|a                                       |
+|                                        |
+|<!-- b c                                |
+|                                        |
+
+=== a comment that never ends in html
+  <div>a <!-- b</div>
+  
+  c
+---
+|a <!-- b</div>                          |
+|                                        |
+|c                                       |
+|                                        |
+
+=== a comment that never ends before a tag
+  a
+  
+  <!-- b <i>c</i>
+  
+  d <b>e</b>
+---
+|a                                       |
+|                                        |
+|<!-- b <i>c</i> d <b>e</b>              |
+|                                        |
+
+=== a declaration that never ends
+  <div>a <!x b
+  
+  c
+---
+|a <!x b                                 |
+|                                        |
+|c                                       |
+|                                        |
+
+=== a comment that never ends in a line
+  a <!-- b
+---
+|a <!-- b                                |
+|                                        |
+
+=== comments that end early
+  <!--> a -->
+  
+  <div><!-- x --!> b --></div>
+---
+|a -->                                   |
+|                                        |
+|b -->                                   |
+|                                        |
+
+=== comments that are not
+  <div>a <!x> <?php b ?> </ c> <![CDATA[d]]> e</div>
+---
+|a e                                     |
+|                                        |
+
+=== a less-than sign
+  <p>1 < 2 <3 a<b</p>
+  
+  1 < 2 <3
+---
+|1 < 2 <3 a                              |
+|                                        |
+|1 < 2 <3                                |
+|                                        |
+
+=== blank space in tags
+  <b
+  >a</b
+  > <p >b</p >
+---
+|<b                                      |
+|                                        |
+|│ a</b                                  |
+|│ b                                     |
+|                                        |
+2:0 quote "│"
+2:2 quote "a</b"
+3:0 quote "│"
+3:2 quote "b"
+
+=== attributes on closing tags
+  <b>a</b x=y> b
+---
+|a</b x=y> b                             |
+|                                        |
+0:0 bold "a</b x=y>"
+0:10 bold "b"
+
+=== a slash in the middle
+  <b/x>a</b> b
+---
+|<b/x>a b                                |
+|                                        |
+
+=== bytes that are not text
+  "<p>a\xffb \xc3</p>"
+  
+  "\x9bc"
+---
+|a�b �                                   |
+|                                        |
+|�c                                      |
+|                                        |
+
+=== empty
+  <>a</>
+---
+|<>a</>                                  |
+|                                        |

@@ -882,6 +882,22 @@ func TestTableWrappedCellLinkAt(t *testing.T) {
 	assert.Nil(t, link, "no link in non-link wrapped line")
 }
 
+func TestTableAlignedCells(t *testing.T) {
+	md, err := New("| L | C | R |\n|:--|:-:|--:|\n| [a](l) | [b](c) | [d](r) |")
+	require.NoError(t, err)
+	md.Resize(19, 7)
+
+	links := map[int]string{}
+	for x := range 19 {
+		if link := md.LinkAt(x, 3); link != nil {
+			links[x] = link.URL
+		}
+	}
+	assert.Equal(t, map[int]string{1: "l", 9: "c", 17: "r"}, links)
+	assert.Equal(t, "│a    │  b  │    d│",
+		md.TextRange(term.Coordinates{Y: 3}, term.Coordinates{Y: 4}))
+}
+
 func TestComponentHeight(t *testing.T) {
 	md, err := New("# Hello\n\nWorld")
 	require.NoError(t, err)

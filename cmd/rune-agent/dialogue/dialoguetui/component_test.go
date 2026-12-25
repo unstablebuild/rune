@@ -18,16 +18,19 @@ package dialoguetui
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2026,6 +2029,373 @@ func TestComponentShowsKeyNames(t *testing.T) {
 			comp.Draw(w)
 			require.NoError(t, w.Flush())
 			assert.Contains(t, w.String(), text)
+		})
+	}
+}
+
+// htmlDocuments have between them every kind of block that HTML makes.
+var htmlDocuments = []struct{ name, src string }{
+	{"styles", "<p>a <b>b <i>c</i></b> <code>d</code><br>10<sup>9</sup> <a href=\"https://x.y/?a&amp;b\">e</a></p>"},
+	{"headings and rules", "<h1>a</h1><p>b</p><hr><h3>c <code>d</code></h3>e"},
+	{"lists", "<ol start=9><li>a<ul><li>b</ul><li><p>c</p><p>d</p></ol><dl><dt>e<dd>f</dl>"},
+	{"quotes", "<blockquote>a<blockquote>b</blockquote><ul><li>c</ul></blockquote>d"},
+	{"table", "<table><caption>a</caption><tr><th>b<th align=right>c<tr><td rowspan=2>d<td>e<br>f<tr><td><a href=\"g.md\">h</a></table>"},
+	{"code", "<pre><code class=\"language-go\">a := \"<b>\"\n\n\tb &lt;- c</code></pre>"},
+	{"details around markdown", "<details>\n<summary>a</summary>\n\n- *b*\n\n```sh\nc\n```\n\n</details>\n\nd"},
+	{"markdown around tags", "# a <b>b</b>\n\n- c<br>d\n- [ ] <i>e</i>\n\n|f|\n|-|\n|<kbd>g</kbd>|\n\n> <s>h</s>"},
+	{"images", "<p align=center><a href=\"https://x.y\"><img src=\"a.png\" alt=\"b\"></a> <img alt=\"c\"></p>"},
+	{"names in angle brackets", "<esc> <path>\n<path> a <time> Map<K> <Table /> <c-f>"},
+	{"comments and scripts", "a <!-- b --> c\n\n<!-- d\n\ne -->\n\n<script>f(\"<b>\")</script>\n\ng"},
+	{"broken tags", "<b>a <i>b</b> c</i></p></td> <table>d<tr>e</div> <a href=\"f\n\n<!-- g"},
+	{"characters", "<p>€ 漢字 👩‍👩‍👧 e\u0301 &euro; &#x6f22; &amp;lt;</p>"},
+	{"control characters", "a\x1b[2Jb <p>c&#27;]0;d&#7;\u009b2J\u202ee</p> \xff\xfe"},
+}
+
+// actsOnTerminal reports whether r controls a terminal or changes the
+// order that the text around it is read in. Code keeps its tabs, which are
+// drawn as blanks.
+func actsOnTerminal(r rune) bool {
+	return unicode.IsControl(r) && r != '\t' || r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069
+}
+
+// drawInert draws comp and checks that no cell acts on a terminal.
+func drawInert(t testing.TB, comp *Component, width, height int) *term.StringWriter {
+	t.Helper()
+	w := term.NewStringWriter(width, height)
+	require.NoError(t, w.Clear(term.Attributes{}))
+	comp.Draw(w)
+	for i, cell := range w.Cells() {
+		for _, r := range append([]rune{cell.Ch}, cell.CombiningRunes()...) {
+			if r != 0 && actsOnTerminal(r) {
+				t.Fatalf("%U is on the screen at (%d, %d)", r, i%width, i/width)
+			}
+		}
+	}
+	return w
+}
+
+// conversationText returns the rows above the compose box without the
+// blanks around them.
+func conversationText(t testing.TB, comp *Component, width, height int) string {
+	t.Helper()
+	cells := drawInert(t, comp, width, height).Cells()
+	var b strings.Builder
+	for y := range comp.messages.SizeHeight() {
+		var row strings.Builder
+		for _, cell := range cells[y*width : (y+1)*width] {
+			row.WriteRune(max(cell.Ch, ' '))
+		}
+		b.WriteString(strings.TrimRight(row.String(), " ") + "\n")
+	}
+	return strings.Trim(b.String(), "\n")
+}
+
+func linkURLs(comp *Component, width, height int) map[term.Coordinates]string {
+	urls := map[term.Coordinates]string{}
+	for y := range height {
+		for x := range width {
+			if link := comp.LinkAt(term.Coordinates{X: x, Y: y}); link != nil {
+				urls[term.Coordinates{X: x, Y: y}] = link.URL
+			}
+		}
+	}
+	return urls
+}
+
+func TestComponentHTMLStream(t *testing.T) {
+	const height = 40
+	for _, doc := range htmlDocuments {
+		for _, width := range []int{12, 60} {
+			t.Run(fmt.Sprintf("%s in %d columns", doc.name, width), func(t *testing.T) {
+				whole := NewComponent(ComponentConfig{})
+				whole.Resize(width, height)
+				whole.AddReceiveMessageChunk(doc.src)
+				want := drawInert(t, whole, width, height)
+
+				streamed := NewComponent(ComponentConfig{})
+				streamed.Resize(width, height)
+				compose := drawInert(t, streamed, width, height).Cells()[(height-3)*width:]
+				var got *term.StringWriter
+				for i := range len(doc.src) {
+					streamed.AddReceiveMessageChunk(doc.src[i : i+1])
+					got = drawInert(t, streamed, width, height)
+					require.Equal(t, compose, got.Cells()[(height-3)*width:],
+						"the compose box after %q", doc.src[:i+1])
+				}
+				assert.Equal(t, want.Cells(), got.Cells())
+				assert.Equal(t, linkURLs(whole, width, height), linkURLs(streamed, width, height))
+			})
+		}
+	}
+}
+
+func FuzzComponentHTMLStream(f *testing.F) {
+	for i, doc := range htmlDocuments {
+		f.Add(doc.src, len(doc.src)/2, 10+i)
+	}
+	f.Fuzz(func(t *testing.T, src string, cut, width int) {
+		if cut < 0 || cut > len(src) || width < 1 || width > 200 || len(src) > 2048 {
+			t.Skip()
+		}
+		const height = 30
+		whole, streamed := NewComponent(ComponentConfig{}), NewComponent(ComponentConfig{})
+		whole.Resize(width, height)
+		streamed.Resize(width, height)
+		whole.AddReceiveMessageChunk(src)
+		streamed.AddReceiveMessageChunk(src[:cut])
+		drawInert(t, streamed, width, height)
+		streamed.AddReceiveMessageChunk(src[cut:])
+		require.Equal(t, drawInert(t, whole, width, height).Cells(),
+			drawInert(t, streamed, width, height).Cells())
+	})
+}
+
+func TestComponentHTMLWhileItArrives(t *testing.T) {
+	type step struct{ chunk, want string }
+	for _, tt := range []struct {
+		name  string
+		width int // 24 when zero
+		steps []step
+	}{
+		{name: "a tag", steps: []step{
+			{"Press <kb", "Press <kb"}, {"d>q", "Press q"}, {"</k", "Press q</k"}, {"bd>.", "Press q."},
+		}},
+		{name: "an attribute", steps: []step{
+			{`a <a href="https://x`, `a <a href="https://x`}, {`.y">b`, "a b"}, {"</a>", "a b"},
+		}},
+		{name: "a reference", steps: []step{
+			{"a &l", "a &l"}, {"t; b", "a < b"},
+		}},
+		{name: "a character", steps: []step{
+			{"<b>a\xe2\x82", "a\ufffd\ufffd"}, {"\xac</b>", "a€"},
+		}},
+		{name: "a comment", steps: []step{
+			{"a\n\n<!-- b", "a\n\n<!-- b"}, {" -->", "a"}, {"\n\nc", "a\n\nc"},
+		}},
+		{name: "a list", steps: []step{
+			{"<ul>", ""}, {"<li>a", "• a"}, {"<ol><li>b", "• a\n  1. b"}, {"</ol><li>c", "• a\n  1. b\n• c"},
+		}},
+		{name: "a table", width: 9, steps: []step{
+			{"<table><tr><th>a", "a"},
+			{"<th>b", "┌───┬───┐\n│a  │b  │\n├───┼───┤\n└───┴───┘"},
+			{"<tr><td>c", "┌───┬───┐\n│a  │b  │\n├───┼───┤\n│c  │   │\n└───┴───┘"},
+			{"</table>d", "┌───┬───┐\n│a  │b  │\n├───┼───┤\n│c  │   │\n└───┴───┘\n\nd"},
+		}},
+		{name: "details", steps: []step{
+			{"<details>\n", ""}, {"<summary>a</summary>\n\n", "a"}, {"*b", "a\n\n*b"}, {"*\n\n</details>\n\nc", "a\n\nb\n\nc"},
+		}},
+		{name: "a script", steps: []step{
+			{"<script>a", "<script>a"}, {"<b>b</b>", "<script>a<b>b</b>"}, {"</script>\n\nc", "<script>a<b>b</b></s\n  cript>\n\n\nc"},
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const height = 16
+			width := cmp.Or(tt.width, 24)
+			comp := NewComponent(ComponentConfig{})
+			comp.Resize(width, height)
+			for _, s := range tt.steps {
+				comp.AddReceiveMessageChunk(s.chunk)
+				assert.Equal(t, s.want, strings.TrimSpace(conversationText(t, comp, width, height)), "after %q", s.chunk)
+			}
+		})
+	}
+}
+
+func TestComponentHTMLEndsWithItsMessage(t *testing.T) {
+	const width, height = 40, 30
+	const next = "next *one*"
+	text := func(s string) MessageEvent { return MessageEvent{Type: MessageEventText, Text: s} }
+	followers := map[string][]MessageEvent{
+		"answer":       {{Type: MessageEventBreak}, text(next)},
+		"reasoning":    {{Type: MessageEventBreak}, {Type: MessageEventReasoning, Text: next}},
+		"user message": {{Type: MessageEventBreak}, {Type: MessageEventUserMessage, Text: next}},
+		"error":        {{Type: MessageEventError, Text: next}},
+		"warning":      {{Type: MessageEventBreak}, {Type: MessageEventWarning, Text: next}},
+		"tool call": {
+			{Type: MessageEventToolCall, ToolCallID: "1", ToolName: "next"},
+			{Type: MessageEventToolResult, ToolCallID: "1", ToolName: "next", ToolOutput: next},
+		},
+		"answer after a tool call": {
+			{Type: MessageEventToolCall, ToolCallID: "1", ToolName: "grep"},
+			{Type: MessageEventToolResult, ToolCallID: "1", ToolName: "grep"},
+			text(next),
+		},
+	}
+	// after returns the rows from where the follower is drawn.
+	after := func(t *testing.T, first string, events []MessageEvent) []term.Cell {
+		comp := NewComponent(ComponentConfig{})
+		comp.Resize(width, height)
+		for _, ev := range append([]MessageEvent{text(first)}, events...) {
+			require.True(t, comp.ApplyEvent(ev))
+		}
+		w := drawInert(t, comp, width, height)
+		at := findText(t, w, width, "next")
+		return w.Cells()[at.Y*width : (at.Y+4)*width]
+	}
+	for _, open := range []string{
+		"<b>", "<i><s><code>", `<a href="https://x.y">`, "<sup>", "<h1>", "<blockquote>", "<ul><li>",
+		"<ol start=5><li><ul><li>", "<table><tr><td>", "<table><caption>", "<pre>", "<pre><code>",
+		"<details><summary>", "<script>", "<style>", "<!-- ", "<b title=\"", "<!DOCTYPE ", "<![CDATA[", "<?php ",
+		"<div>\n\n", "<table>\n\n", "<!--\n\n", "<pre>\n\n", "```html\n<b>",
+	} {
+		for name, events := range followers {
+			t.Run(fmt.Sprintf("%q then %s", open, name), func(t *testing.T) {
+				assert.Equal(t, after(t, "one", events), after(t, open+"one", events))
+			})
+		}
+	}
+}
+
+func TestComponentHTMLHostileText(t *testing.T) {
+	surfaces := map[string]func(c *Component, text string){
+		"answer": func(c *Component, text string) { c.AddReceiveMessage(text) },
+		"stream": func(c *Component, text string) {
+			for i := range len(text) {
+				c.AddReceiveMessageChunk(text[i : i+1])
+			}
+		},
+		"reasoning": func(c *Component, text string) { c.AddReasoningChunk(text) },
+		"sent":      func(c *Component, text string) { c.AddSendMessageMarkdown(text) },
+		"prompt": func(c *Component, text string) {
+			c.AddPrompt("title", "", text, []PromptEventOption{{Label: "ok"}}, false, make(chan []string, 1))
+		},
+	}
+	places := map[string]string{
+		"text": "a %s z", "paragraph": "<p>a %s z</p>", "code": "<pre>a %s z</pre>", "code span": "<code>a %s z</code>",
+		"heading": "<h2>a %s z</h2>", "item": "<ul><li>a %s z</ul>", "cell": "<table><tr><td>a %s z<td>b</table>",
+		"quote": "<blockquote>a %s z</blockquote>", "link": `<a href="https://x.y/%[1]s">a %[1]s z</a>`,
+		"alt": `<img src="b.png" alt="a %s z">`, "unknown tag": "a <esc %s> z", "script": "<script>a %s z</script>",
+		"open comment": "a z <!-- %s",
+	}
+	payloads := map[string]string{
+		"escape": "\x1b[2J", "escape reference": "&#27;[2J", "hex reference": "&#x1B;]0;x&#7;", "bell": "\a",
+		"c1": "\u009b2J", "c1 reference": "&#x9b;2J &#155;2J", "c1 bytes": "\x9b2J", "null": "\x00&#0;",
+		"backspace": "\b&#8;\x7f&#127;", "carriage return": "\r&#13;", "override": "\u202e\u2066x\u2069\u202c",
+		"override reference": "&#x202e;&#8294;x",
+	}
+	const width, height = 40, 24
+	for surface, add := range surfaces {
+		for place, format := range places {
+			for payload, text := range payloads {
+				t.Run(surface+"/"+place+"/"+payload, func(t *testing.T) {
+					comp := NewComponent(ComponentConfig{})
+					comp.Resize(width, height)
+					add(comp, fmt.Sprintf(format, text))
+					shown := conversationText(t, comp, width, height)
+					assert.Contains(t, shown, "a")
+					assert.Contains(t, shown, "z")
+					for _, url := range linkURLs(comp, width, height) {
+						assert.False(t, strings.ContainsFunc(url, actsOnTerminal), "a link to %q", url)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestComponentHTMLImages(t *testing.T) {
+	var data bytes.Buffer
+	require.NoError(t, png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 40, 60))))
+	const width, height = 40, 24
+	for _, tt := range []struct {
+		name string
+		src  string
+		want []string // the files that are read
+	}{
+		{name: "in a paragraph", src: `<p align="center"><img src="a.png" alt="x"></p>`, want: []string{"/repo/a.png"}},
+		{name: "in a link", src: `<a href="https://x.y"><img src="a.png"></a>`, want: []string{"/repo/a.png"}},
+		{name: "in a heading", src: `<h1><img src="img/a.png"></h1>`, want: []string{"/repo/img/a.png"}},
+		{name: "side by side", src: `<p><img src="a.png"> <img src="b.png"></p>`, want: []string{"/repo/a.png", "/repo/b.png"}},
+		{name: "in a line of text", src: `<p>see <img src="a.png" alt="x"></p>`},
+		{name: "in a cell", src: `<table><tr><td>b<td><img src="a.png" alt="x"></table>`},
+		{name: "with other addresses", src: `<img src="a.png" srcset="b.png" data-src="c.png" lowsrc="d.png" longdesc="e.png">`, want: []string{"/repo/a.png"}},
+		{name: "a picture's sources", src: `<picture><source srcset="b.png" src="c.png"><img src="a.png"></picture>`, want: []string{"/repo/a.png"}},
+		{name: "elements that load in a browser", src: `<video poster="a.png" src="b.png"></video><iframe src="c.png"></iframe><embed src="d.png"><input type=image src="e.png"><link href="f.png">`},
+		{name: "styles that load in a browser", src: `<p style="background:url(a.png)">x</p><table background="b.png"><tr><td>x<td>y</table>`},
+		{name: "in a comment", src: `<!-- <img src="a.png"> -->`},
+		{name: "in code", src: `<pre>&lt;img src="a.png"&gt;</pre>`},
+		{name: "a file that is not an image", src: `<p><img src="/etc/passwd"></p>`},
+		{name: "a file address", src: `<p><img src="file:///a.png"></p>`},
+		{name: "inline data", src: `<p><img src="data:image/png;base64,AAAA"></p>`},
+		{name: "a network path", src: `<p><img src="\\x.y\a.png"></p><p><img src="//x.y/a.png"></p>`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			read := map[string]bool{}
+			cfg := DefaultMarkdownConfig()
+			cfg.Storage, cfg.Interrupter, cfg.Dir = storagestub.NewInMemoryService(), term.NopInterrupter(), "/repo"
+			cfg.FS = componentImageFS(func(path string, flag int, mode os.FileMode) (workspaceapi.File, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				read[path] = true
+				return turnImageFS{path: data.Bytes()}.OpenFile(path, flag, mode)
+			})
+			comp := NewComponent(ComponentConfig{MarkdownConfig: cfg})
+			t.Cleanup(func() { require.NoError(t, comp.Close()) })
+			comp.Resize(width, height)
+			w := term.NewStringWriter(width, height)
+			w.SetContext = term.ContextWithCellPixelSize(context.Background(), 10, 20)
+			// An address that has not all arrived names another file.
+			for i := range len(tt.src) {
+				comp.AddReceiveMessageChunk(tt.src[i : i+1])
+				comp.Draw(w)
+			}
+			// Images load in order of appearance or later, so once this one
+			// has, the ones before it were asked for.
+			comp.AddReceiveMessageBreak()
+			comp.AddReceiveMessage("![last](last.png)")
+			want := map[string]bool{"/repo/last.png": true}
+			for _, path := range tt.want {
+				want[path] = true
+			}
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				comp.Draw(w)
+				mu.Lock()
+				defer mu.Unlock()
+				assert.Equal(c, want, read)
+			}, 5*time.Second, 5*time.Millisecond)
+		})
+	}
+}
+
+func TestComponentHTMLImageSize(t *testing.T) {
+	var data bytes.Buffer
+	require.NoError(t, png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 40, 60))))
+	cfg := DefaultMarkdownConfig()
+	cfg.FS = componentImageFS(func(path string, flag int, mode os.FileMode) (workspaceapi.File, error) {
+		return turnImageFS{path: data.Bytes()}.OpenFile(path, flag, mode)
+	})
+	cfg.Storage, cfg.Interrupter = storagestub.NewInMemoryService(), term.NopInterrupter()
+	const width, height = 40, 24
+	for _, tt := range []struct {
+		name string
+		attr string
+		rows int // 20 pixels of the picture each, or 24 of the attributes
+	}{
+		{name: "its own", rows: 3},
+		{name: "a height", attr: `height="120"`, rows: 5},
+		{name: "a width", attr: `width="80px"`, rows: 5},
+		{name: "both", attr: `width=40 height=48`, rows: 2},
+		{name: "a percentage", attr: `width="50%"`, rows: 3},
+		{name: "not a number", attr: `width="&#27;[2J" height="-1"`, rows: 3},
+		{name: "more than a chat could hold", attr: `width=999999999 height=999999999`, rows: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			comp := NewComponent(ComponentConfig{MarkdownConfig: cfg})
+			t.Cleanup(func() { require.NoError(t, comp.Close()) })
+			comp.Resize(width, height)
+			comp.AddReceiveMessage("<p><img src=\"/a.png\" " + tt.attr + "></p>\n\nnext")
+			w := term.NewStringWriter(width, height)
+			w.SetContext = term.ContextWithCellPixelSize(context.Background(), 10, 20)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				require.NoError(t, w.Clear(term.Attributes{}))
+				comp.Draw(w)
+				require.NoError(t, w.Flush())
+				rows := strings.Split(w.String(), "\n")
+				assert.Equal(c, tt.rows+1, slices.IndexFunc(rows, func(row string) bool {
+					return strings.HasPrefix(row, "next")
+				}), w.String())
+			}, 5*time.Second, 5*time.Millisecond)
 		})
 	}
 }
