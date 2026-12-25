@@ -434,6 +434,28 @@ func answers(n int) *mockLLMService {
 	return svc
 }
 
+func TestBacklog(t *testing.T) {
+	deps := validDeps(t, t.TempDir())
+	deps.Store = &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{
+		{ID: "dreamed", Version: 1},
+		{ID: "grown", Version: 2},
+		{ID: "new", Version: 1},
+		{ID: "sub", Version: 1, SubAgent: true},
+		{ID: "active", Version: 1, UpdatedAt: time.Now().Add(-time.Minute)},
+		{ID: "dreamed-before-records", Version: 3},
+		{ID: "grown-before-records", Version: 4},
+	}}
+	recordDialogues(t, deps, "dreamed", "grown")
+	deps.Storage.(*mockStorage).data[dreamStateID] = &legacyDreamState{Dreamed: map[string]int64{
+		"dreamed-before-records": 3,
+		"grown-before-records":   2,
+	}}
+
+	n, err := Backlog(context.Background(), deps.Store, deps.Storage)
+	require.NoError(t, err)
+	assert.Equal(t, 3, n, "grown, new and grown-before-records")
+}
+
 func TestDreamExchanges(t *testing.T) {
 	t.Run("a grown dialogue sends only its new exchanges", func(t *testing.T) {
 		deps := validDeps(t, t.TempDir())

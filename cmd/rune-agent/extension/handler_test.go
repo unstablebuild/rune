@@ -68,6 +68,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 	runemcp "unstable.build/rune/cmd/rune-agent/mcp"
+	"unstable.build/rune/cmd/rune-agent/memory/retro"
 	"unstable.build/rune/internal/browser/browsertest"
 	"unstable.build/rune/internal/component/asciiart"
 	"unstable.build/rune/internal/component/imageuri"
@@ -5977,4 +5978,47 @@ func TestWatchReloadFetchesTheConfigOnEachSignal(t *testing.T) {
 	cancel()
 	<-done
 	assert.False(t, h.dialogueConfig(new(sync.Mutex)).StatusBar.Enabled)
+}
+
+// uriFS is a nopFileSystem whose paths are URIs of themselves.
+type uriFS struct{ nopFileSystem }
+
+func (uriFS) URI(path string) (workspaceapi.URI, error) { return dirURI(path), nil }
+
+func TestOpenRetrospective(t *testing.T) {
+	svc := llmtest.New(sessionTestModels, llmtest.Response{Chunks: []string{"What went well?"}})
+	store := newMemDialogueStore()
+	h, wm := newChatTestHandler(t, svc, store)
+	h.fs = uriFS{}
+	h.cwd = dirURI("/work/project")
+	h.systemPrompt = "the default system prompt"
+	ctx := context.Background()
+
+	require.NoError(t, h.openRetrospective(ctx, "# Retrospective, 2026-05-01 to 2026-05-08", ""))
+	t.Cleanup(func() { _ = wm.gotHandler.Close() })
+
+	id := wm.gotName
+	require.True(t, strings.HasPrefix(id, "retro-"), id)
+	s, ok := h.runningChat(id)
+	require.True(t, ok)
+	assert.Equal(t, dirURI(h.memoryDataPath), s.agent.Workspace())
+	require.Eventually(t, func() bool { return len(svc.Requests()) == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	req := svc.Requests()[0].Request
+	assert.True(t, strings.HasPrefix(req.Messages[0].Content, retro.SystemPrompt(id)))
+	assert.NotContains(t, req.Messages[0].Content, "the default system prompt")
+	last := req.Messages[len(req.Messages)-1]
+	assert.Equal(t, llmapi.RoleUser, last.Role)
+	assert.Equal(t, "# Retrospective, 2026-05-01 to 2026-05-08", last.Content)
+	var tools []string
+	for _, tool := range req.Tools {
+		tools = append(tools, tool.Function.Name)
+	}
+	for _, name := range []string{"read_file", "remember", "remember_deeply", "recall_conversation", "finish_retrospective"} {
+		assert.Contains(t, tools, name)
+	}
+
+	d, err := store.Get(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, h.cwd.String(), d.WorkspaceURI)
 }

@@ -17,6 +17,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"testing"
@@ -28,16 +29,17 @@ import (
 	"unstable.build/rune/cmd/rune-agent/configedit"
 )
 
-// memConfig is a configedit.Getter that only answers
-// memory_recall_enabled, the single key the guard reads.
+// memConfig is a configedit.Getter that only answers key,
+// memory_recall_enabled when empty, the single key the guard reads.
 type memConfig struct {
+	key     string
 	enabled bool
 	err     error
 }
 
 func (m *memConfig) GetBool(key string) configedit.Bool {
 	return configedit.NewBool(func(context.Context) (bool, error) {
-		if key != memoryRecallEnabledKey {
+		if key != cmp.Or(m.key, memoryRecallEnabledKey) {
 			return false, configedit.ErrNotFound
 		}
 		return m.enabled, m.err

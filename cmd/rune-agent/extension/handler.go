@@ -72,6 +72,8 @@ import (
 
 	runemcp "unstable.build/rune/cmd/rune-agent/mcp"
 	"unstable.build/rune/cmd/rune-agent/memory"
+	"unstable.build/rune/cmd/rune-agent/memory/dream"
+	"unstable.build/rune/cmd/rune-agent/memory/retro"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
@@ -329,6 +331,7 @@ func newCommandEventHandler(
 		ret.transcriptsDir = dir
 	}
 	ret.memoryPath = memoryPath
+	ret.sessionTranscriptsDir = transcriptsDir
 	ret.searcher = searcher
 	if log, logErr := memory.NewRecallLog(db); logErr != nil {
 		slog.Warn("open memory recall log", "error", logErr)
@@ -473,6 +476,17 @@ func newCommandEventHandler(
 	go debug.CapturePanicReport(func() {
 		backfillTranscriptsLater(ret.ctx, dialogueStore, w.Notifications(ctx), transcriptsBackfillDelay)
 	})
+	reminder := memory.NewReminder(memory.ReminderConfig{
+		Storage:       db,
+		Notifications: ret.n,
+		Config:        cfg,
+		FS:            fs,
+		DataPath:      memoryPath,
+		Backlog: func(ctx context.Context) (int, error) {
+			return dream.Backlog(ctx, dialogueStore, db)
+		},
+	})
+	go debug.CapturePanicReport(func() { reminder.Run(ret.ctx) })
 
 	return ret, nil
 }
@@ -722,22 +736,22 @@ type aiEditorHandler struct {
 	maxToolOutputBytes int
 	autoCompactRatio   float64
 
-	resources      map[string]string
-	clip           clipboard.Register
-	ed             cursorEditor
-	wm             browserapi.WindowManager
-	n              browserapi.Notifications
-	o              browserapi.ResourceOpener
-	p              term.Interrupter
-	db             storageapi.Service
-	imageCache     storageapi.Service
-	config         configedit.Config
-	skillRegistry  *skills.SkillRegistry
-	plansDir       string
-	planEditor     agentools.PlanEditor
-	browserDir     string
-	userDataDir    string
-	imagesDir      string
+	resources     map[string]string
+	clip          clipboard.Register
+	ed            cursorEditor
+	wm            browserapi.WindowManager
+	n             browserapi.Notifications
+	o             browserapi.ResourceOpener
+	p             term.Interrupter
+	db            storageapi.Service
+	imageCache    storageapi.Service
+	config        configedit.Config
+	skillRegistry *skills.SkillRegistry
+	plansDir      string
+	planEditor    agentools.PlanEditor
+	browserDir    string
+	userDataDir   string
+	imagesDir     string
 	// transcriptsDir holds, on the workspace host, the transcripts of
 	// the conversations of the agents that invite others.
 	transcriptsDir string
@@ -746,6 +760,9 @@ type aiEditorHandler struct {
 	lsp            semanticapi.LSP
 	parser         syntaxapi.Parser
 	memoryPath     string
+	// sessionTranscriptsDir holds the Markdown transcripts of the stored
+	// conversations, which the memory and conversation tools search.
+	sessionTranscriptsDir string
 	// searcher finds memories by their content for recall, and
 	// recallLog records the memories recall injects; nil when the
 	// partition could not be opened.
@@ -1580,6 +1597,7 @@ func (h *aiEditorHandler) newAgentShell() textapi.REPLHandler {
 		agentshell.WithDreamModel(dreamModelAlias),
 		agentshell.WithSearcher(h.searcher),
 		agentshell.WithRecallLog(h.recallLog),
+		agentshell.WithRetrospective(h.openRetrospective),
 	}
 	if h.auditStore != nil {
 		opts = append(opts, agentshell.WithAuditStore(h.auditStore))
@@ -1664,6 +1682,73 @@ func (h *aiEditorHandler) openChatBeside(id string) error {
 	return err
 }
 
+// openRetrospective opens the retrospective chat beside the window in focus
+// and sends it brief, with model, or the default model when model is empty.
+// Its agent works in the memory module, with the tools to edit memories and
+// search conversations, and recalls no memory. The chat belongs to the
+// user's workspace, so that it is listed with the workspace's chats.
+func (h *aiEditorHandler) openRetrospective(ctx context.Context, brief, model string) error {
+	model = cmp.Or(model, h.defaultModel)
+	_, entry, err := h.modelService(ctx, model)
+	if err != nil {
+		return fmt.Errorf("new backend: %v", err)
+	}
+	memoryURI, err := h.fs.URI(h.memoryDataPath)
+	if err != nil {
+		return fmt.Errorf("resolve memory module: %w", err)
+	}
+	id := "retro-" + time.Now().Format("2006-01-02")
+	if _, err := h.dialogueStore.Get(ctx, id); err == nil {
+		id = dialoguemanager.GenerateUniqueID(ctx, h.dialogueStore, id+"-")
+	} else if !errors.Is(err, storageapi.ErrNotFound) {
+		return fmt.Errorf("get dialogue from store: %w", err)
+	}
+	prompt := retro.SystemPrompt(id)
+	// The agent would make the chat the memory module's, its workspace.
+	err = h.dialogueStore.Create(ctx, dialoguemanager.Dialogue{
+		ID:           id,
+		AgentID:      "default",
+		Model:        entry.Name,
+		WorkspaceURI: h.cwd.String(),
+		Messages: []llmapi.Message{
+			{Role: llmapi.RoleSystem, Content: prompt + agent.ProviderToolAddendum(entry.Provider)},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create retrospective: %w", err)
+	}
+
+	tools, _ := agentools.DefaultTools(h.fs, h.exec, memoryURI, h.lsp, agentools.NoIndex(),
+		agentools.Config{}, configedit.NopConfig())
+	tools = append(tools,
+		agentools.MemoryTools(h.fs, h.searcher, h.dialogueStore, h.memoryPath, h.sessionTranscriptsDir)...)
+	tools = append(tools, agentools.ConversationTools(h.dialogueStore, h.fs, h.searcher, h.sessionTranscriptsDir)...)
+	tools = append(tools, retro.NewFinish(h.exec, h.db, h.memoryDataPath))
+
+	c, err := h.newChat(textapi.Command{Name: commandChat, Args: []string{id, model}}, workspaceapi.URI{},
+		withSystemPrompt(prompt), withTools(tools), withWorkspace(memoryURI), withoutMemory())
+	if err != nil {
+		return err
+	}
+	tab, err := openChatTab(h.wm, c.uri, c.id, c.content)
+	if err != nil {
+		_ = c.content.Close()
+		return err
+	}
+	win, err := h.wm.Focus()
+	if err != nil {
+		return fmt.Errorf("show retrospective: %w", err)
+	}
+	if _, err := h.wm.Split(browserapi.OrientationDefault, win, tab); err != nil {
+		return fmt.Errorf("show retrospective: %w", err)
+	}
+	s, ok := h.runningChat(id)
+	if !ok {
+		return fmt.Errorf("retrospective %s is not running", id)
+	}
+	return s.submit(dialoguetui.SubmitMessage{Text: brief})
+}
+
 // chat is a view of an agent chat: its content, which closes the view
 // when closed, and the identity it goes by as a tab.
 type chat struct {
@@ -1675,9 +1760,9 @@ type chat struct {
 // newChat opens a view of the chat cmd names, or of a new one, shown at
 // uri, or at a URI derived from the dialogue and its model when uri is
 // zero. A chat that is not running starts with the model cmd names, or
-// the default one; a running one keeps its own.
+// the default one, and opts; a running one keeps its own.
 func (h *aiEditorHandler) newChat(
-	cmd textapi.Command, uri workspaceapi.URI,
+	cmd textapi.Command, uri workspaceapi.URI, opts ...chatOption,
 ) (*chat, error) {
 	cmd.Args = filterAllFlag(cmd.Args)
 	if len(cmd.Args) > 0 {
@@ -1699,7 +1784,7 @@ func (h *aiEditorHandler) newChat(
 		return nil, err
 	}
 	for {
-		s, started, err := h.sessionFor(d, model, uri)
+		s, started, err := h.sessionFor(d, model, uri, opts...)
 		if err != nil {
 			return nil, err
 		}
@@ -1722,11 +1807,11 @@ func (h *aiEditorHandler) newChat(
 }
 
 // sessionFor returns the session of the chat of d, and whether it started
-// it, with model and its views shown at uri as startChat takes them,
+// it, with model, its views shown at uri and opts as startChat takes them,
 // because the chat was not running. A session that ended is waited out,
 // so that the dialogue can be opened again.
 func (h *aiEditorHandler) sessionFor(
-	d dialoguemanager.Dialogue, model string, uri workspaceapi.URI,
+	d dialoguemanager.Dialogue, model string, uri workspaceapi.URI, opts ...chatOption,
 ) (*chatSession, bool, error) {
 	for {
 		v, loaded := h.openChats.LoadOrStore(d.ID, struct{}{})
@@ -1746,7 +1831,7 @@ func (h *aiEditorHandler) sessionFor(
 			return nil, false, h.ctx.Err()
 		}
 	}
-	s, err := h.startChat(d, model, uri)
+	s, err := h.startChat(d, model, uri, opts...)
 	if err != nil {
 		h.openChats.Delete(d.ID)
 		return nil, false, err
@@ -1755,12 +1840,50 @@ func (h *aiEditorHandler) sessionFor(
 	return s, true, nil
 }
 
-// startChat starts the session of the chat of d with model. Its views
-// are shown at uri, or at the URI derived from the dialogue and its
+// chatSettings are what opts change of a chat startChat starts.
+type chatSettings struct {
+	systemPrompt string
+	// tools, when set, replace the workspace's tools, and MCP servers'
+	// tools never join them.
+	tools     []agent.Tool
+	workspace workspaceapi.URI
+	noMemory  bool
+}
+
+// chatOption changes a chat startChat starts.
+type chatOption func(*chatSettings)
+
+// withSystemPrompt gives the chat prompt instead of the default system
+// prompt.
+func withSystemPrompt(prompt string) chatOption {
+	return func(s *chatSettings) { s.systemPrompt = prompt }
+}
+
+// withTools gives the chat tools instead of the workspace's.
+func withTools(tools []agent.Tool) chatOption {
+	return func(s *chatSettings) { s.tools = tools }
+}
+
+// withWorkspace makes uri the workspace the chat's agent works in.
+func withWorkspace(uri workspaceapi.URI) chatOption {
+	return func(s *chatSettings) { s.workspace = uri }
+}
+
+// withoutMemory keeps recall from adding memories to the chat's messages.
+func withoutMemory() chatOption {
+	return func(s *chatSettings) { s.noMemory = true }
+}
+
+// startChat starts the session of the chat of d with model and opts. Its
+// views are shown at uri, or at the URI derived from the dialogue and its
 // model when uri is zero.
 func (h *aiEditorHandler) startChat(
-	d dialoguemanager.Dialogue, model string, uri workspaceapi.URI,
+	d dialoguemanager.Dialogue, model string, uri workspaceapi.URI, opts ...chatOption,
 ) (*chatSession, error) {
+	settings := chatSettings{systemPrompt: h.systemPrompt, workspace: h.cwd}
+	for _, o := range opts {
+		o(&settings)
+	}
 	backendService, chatEntry, err := h.modelService(h.ctx, model)
 	if err != nil {
 		return nil, fmt.Errorf("new backend: %v", err)
@@ -1786,7 +1909,10 @@ func (h *aiEditorHandler) startChat(
 	}
 	// Build a separate agentshell for the command adapter. It only needs
 	// the base tools for display (e.g. /tools); it carries no mutable state.
-	baseTools := h.tools()
+	baseTools := settings.tools
+	if baseTools == nil {
+		baseTools = h.tools()
+	}
 	cmdRegistry := agent.NewRegistry(baseTools...)
 	// The chat's /compact runs through cmdShell, so its summary budget must
 	// follow the chat's /max_tokens override. chatAgent is assigned below,
@@ -1839,16 +1965,19 @@ func (h *aiEditorHandler) startChat(
 	if h.generatePlanPath != nil {
 		exitPlan.GeneratePlanPath = h.generatePlanPath
 	}
-	memRecaller := memory.NewGuardedRecaller(
-		memory.NewRecaller(h.fs, h.executor, h.memoryPath, h.searcher, h.recallLog), h.config,
-	)
+	memRecaller := agent.NoMemory()
+	if !settings.noMemory {
+		memRecaller = memory.NewGuardedRecaller(
+			memory.NewRecaller(h.fs, h.executor, h.memoryPath, h.searcher, h.recallLog), h.config,
+		)
+	}
 	spawner := agent.NewGoroutineSpawner(
 		h.dialogueStore, serviceFactory,
 		h.agentsConfig,
 		h.skillRegistry,
 		memRecaller,
 		h.projectInstructions,
-		sessionKey, agentID, h.cwd,
+		sessionKey, agentID, settings.workspace,
 		prompter,
 	)
 	spawner.GenerateDialogueID = h.generateDialogueID
@@ -1911,13 +2040,13 @@ func (h *aiEditorHandler) startChat(
 		h.dialogueStore, memRecaller, agent.Config{
 			MaxToolOutputBytes:  h.maxToolOutputBytes,
 			AutoCompactRatio:    h.autoCompactRatio,
-			SystemPrompt:        h.systemPrompt + agent.ProviderToolAddendum(chatEntry.Provider),
+			SystemPrompt:        settings.systemPrompt + agent.ProviderToolAddendum(chatEntry.Provider),
 			Attribution:         h.attribution,
 			ProjectInstructions: h.projectInstructions,
 			SessionKey:          sessionKey,
 			AgentID:             agentID,
 			Model:               chatEntry,
-			Workspace:           h.cwd,
+			Workspace:           settings.workspace,
 			Hooks:               h.hookRunner,
 			Prompter:            prompter,
 			Audit:               h.auditStore,
@@ -1945,7 +2074,9 @@ func (h *aiEditorHandler) startChat(
 		syncComp.seedContextTokens(h.llmSvc, chatAgent.ModelEntry(), d.Messages)
 		_ = h.p.Interrupt(s.ctx)
 	})
-	h.subscribeTools(d.ID, baseTools, chatRegistry, cmdRegistry)
+	if settings.tools == nil {
+		h.subscribeTools(d.ID, baseTools, chatRegistry, cmdRegistry)
+	}
 	s.run()
 	h.warnUnavailableMCPServers(s.tx)
 

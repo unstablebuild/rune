@@ -230,6 +230,7 @@ type shell struct {
 	memoryDataPath      string
 	search              searchapi.Searcher
 	recallLog           *memory.RecallLog
+	retrospective       Retrospective
 	getEffort           func() llmapi.ReasoningEffort
 	setEffort           func(llmapi.ReasoningEffort)
 	getMaxTokens        func() int
@@ -248,6 +249,7 @@ var commandNames = []string{
 	"max_tokens",
 	"model",
 	"models",
+	"retro",
 	"skills",
 	"system-prompt",
 	"tools",
@@ -294,6 +296,7 @@ var commandManual = textapi.CommandManual{
 		{Name: "max_tokens", Summary: "Show or set the global max output tokens config value.", Synopsis: "[<tokens>]"},
 		{Name: "model", Summary: "Show the default model or a conversation's assigned model.", Synopsis: "[<dialogue_id>]"},
 		{Name: "models", Summary: "List available models with context window sizes."},
+		{Name: "retro", Summary: "Make memories from new conversations, then review what Rune Agent learned in a chat.", Synopsis: "[--model <model>]"},
 		{
 			Name:     "skills",
 			Summary:  "Inspect discovered skills and configured skill directories.",
@@ -459,6 +462,8 @@ func (s *shell) handleCommand(
 		return s.showConfig(), nil
 	case "dream":
 		return s.handleDream(ctx, cmd.Args, pw)
+	case "retro":
+		return s.handleRetro(ctx, cmd.Args, pw)
 	case "transcripts":
 		return s.handleTranscripts(ctx, cmd.Args, pw)
 	case "effort":

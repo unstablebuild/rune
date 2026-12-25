@@ -215,7 +215,7 @@ func runAgentPhase(ctx context.Context, ch chan<- Progress, deps Deps, name, sys
 	}
 
 	for attempt := range maxFix {
-		verifyErr := verify(ctx, deps.Exec, deps.DataPath)
+		verifyErr := Verify(ctx, deps.Exec, deps.DataPath)
 		if verifyErr == nil {
 			return nil
 		}
@@ -233,7 +233,7 @@ func runAgentPhase(ctx context.Context, ch chan<- Progress, deps Deps, name, sys
 		}
 	}
 
-	if err := verify(ctx, deps.Exec, deps.DataPath); err != nil {
+	if err := Verify(ctx, deps.Exec, deps.DataPath); err != nil {
 		return fmt.Errorf("verify after %d fix attempts: %w", maxFix, err)
 	}
 	return nil
@@ -533,6 +533,38 @@ func seedExchanges(ctx context.Context, ch chan<- Progress, deps Deps, state *Dr
 	return stateStore.save(ctx, *state)
 }
 
+// Backlog counts the conversations dream has yet to read, as the next dream
+// finds them: sub-agents' conversations and those changed in the last ten
+// minutes are left out. It reads the conversations' headers only.
+func Backlog(ctx context.Context, store dialoguemanager.Store, storage storageapi.Service) (int, error) {
+	exchanges, err := newExchangeStore(storage)
+	if err != nil {
+		return 0, err
+	}
+	records, err := exchanges.records(ctx)
+	if err != nil {
+		return 0, err
+	}
+	dreamed, err := newDreamState(storage).loadLegacyDreamed(ctx)
+	if err != nil {
+		return 0, err
+	}
+	headers, err := collectNewHeaders(ctx, store, records, time.Now())
+	if err != nil {
+		return 0, fmt.Errorf("list dialogues: %w", err)
+	}
+	n := 0
+	for _, h := range headers {
+		if _, recorded := records[h.ID]; !recorded {
+			if v, ok := dreamed[h.ID]; ok && v == h.Version {
+				continue
+			}
+		}
+		n++
+	}
+	return n, nil
+}
+
 // collectNewHeaders enumerates dialogue headers via store.List and returns
 // those with exchanges dream has not processed: their Version differs from
 // the one their record was completed at. Sub-agent dialogues, whose result
@@ -562,8 +594,7 @@ func collectNewHeaders(
 // has had processed, in chunks of at most chunkLimit runes, and records each
 // chunk's exchanges once it verifies, so that a failure resumes after the
 // last verified chunk. Exchanges that restate history, such as compaction
-// summaries, are recorded without being processed. It reports whether an
-// agent ran.
+// summaries, are recorded without being processed.
 func dreamDialogue(
 	ctx context.Context, ch chan<- Progress, deps Deps,
 	d dialoguemanager.Dialogue, existingCategories []string,
@@ -733,7 +764,7 @@ func extractChunk(
 			Units:      "conversations",
 		})
 
-		verifyErr := verify(ctx, deps.Exec, deps.DataPath)
+		verifyErr := Verify(ctx, deps.Exec, deps.DataPath)
 		if verifyErr == nil {
 			return nil
 		}
@@ -769,7 +800,7 @@ func extractChunk(
 		Total:      total,
 		Units:      "conversations",
 	})
-	if err := verify(ctx, deps.Exec, deps.DataPath); err != nil {
+	if err := Verify(ctx, deps.Exec, deps.DataPath); err != nil {
 		return fmt.Errorf("verify after %d fix attempts: %w", maxFix, err)
 	}
 	return nil
@@ -950,7 +981,7 @@ func fixUpgradeCompat(ctx context.Context, ch chan<- Progress, deps Deps, fromVe
 
 	emit(ctx, ch, Progress{Type: ProgressMigrating,
 		Message: "verifying memory module upgrade"})
-	buildErr := verify(ctx, deps.Exec, deps.DataPath)
+	buildErr := Verify(ctx, deps.Exec, deps.DataPath)
 	if buildErr == nil {
 		emit(ctx, ch, Progress{Type: ProgressMigrating,
 			Message: "verified memory module upgrade"})
@@ -988,7 +1019,7 @@ func fixUpgradeCompat(ctx context.Context, ch chan<- Progress, deps Deps, fromVe
 			return fmt.Errorf("fix agent v%d\u2192v%d: %w", m.From, m.To, err)
 		}
 
-		buildErr = verify(ctx, deps.Exec, deps.DataPath)
+		buildErr = Verify(ctx, deps.Exec, deps.DataPath)
 		if buildErr != nil {
 			return fmt.Errorf("verify after migration v%d\u2192v%d: %w", m.From, m.To, buildErr)
 		}
@@ -999,9 +1030,9 @@ func fixUpgradeCompat(ctx context.Context, ch chan<- Progress, deps Deps, fromVe
 
 const verifyTimeout = 120 * time.Second
 
-// verify runs `go test ./...` in the memory workspace to confirm
-// the generated code compiles and the bootstrapped tests pass.
-func verify(ctx context.Context, exec workspaceapi.Executor, dataPath string) error {
+// Verify runs `go test ./...` in the memory module at dataPath, so that
+// the module builds and its tests pass. Its error holds the test output.
+func Verify(ctx context.Context, exec workspaceapi.Executor, dataPath string) error {
 	ctx, cancel := context.WithTimeout(ctx, verifyTimeout)
 	defer cancel()
 

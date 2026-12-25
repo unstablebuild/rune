@@ -68,21 +68,31 @@ func parseDreamArgs(args []string, model string) (dreamArgs, error) {
 func (s *shell) handleDream(
 	ctx context.Context, args []string, pw repl.ProgressWriter,
 ) (iterator.Iterator[component.Responsive], error) {
-	model := s.dreamModel
-	if model == "" {
-		model = s.defaultModel
-	}
-	a, err := parseDreamArgs(args, model)
+	a, err := parseDreamArgs(args, s.dreamModelName())
 	if err != nil {
 		return nil, err
 	}
-	model, debug := a.model, a.debug
+	return s.dreamRows(ctx, a, pw)
+}
 
-	svc, err := s.serviceForModel(model)
+// dreamModelName is the model dream runs with when no --model is given.
+func (s *shell) dreamModelName() string {
+	if s.dreamModel != "" {
+		return s.dreamModel
+	}
+	return s.defaultModel
+}
+
+// dreamRows runs dream as a asks and streams a row for each step, reporting
+// the progress of its conversations through pw.
+func (s *shell) dreamRows(
+	ctx context.Context, a dreamArgs, pw repl.ProgressWriter,
+) (iterator.Iterator[component.Responsive], error) {
+	svc, err := s.serviceForModel(a.model)
 	if err != nil {
 		return nil, fmt.Errorf("create llm service: %w", err)
 	}
-	entry, err := llmarg.Resolve(ctx, svc, model)
+	entry, err := llmarg.Resolve(ctx, svc, a.model)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +129,7 @@ func (s *shell) handleDream(
 				if p.Total > 0 && pw != nil {
 					pw.Progress(int64(p.Progress)+1, int64(p.Total), p.Units)
 				}
-				if debug {
+				if a.debug {
 					return responsiveString(formatDebugProgress(p)), true, nil
 				}
 				if p.Type == dream.ProgressToolCall {

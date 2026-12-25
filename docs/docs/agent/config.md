@@ -40,6 +40,7 @@ extensions:
 | `editor_modal_start_insert` | boolean | `true` | When the modal (vi-style) composer opens, start in insert mode so the first keystroke types instead of requiring `i`. Set to `false` to open in normal mode. Only affects the modal composer. |
 | `audit_enabled` | boolean | `false` | Record a per-request LLM token audit log you can review with `chatlog` or `agent chats export --audit`. |
 | `memory_recall_enabled` | boolean | `true` | Add the memories relevant to each message you send, up to ten, to what Rune Agent reads. Memories are matched by the files you work on, the errors you see, and what your message says. Set it to `false` to stop recalling memories. See [Memory](./intro.md#memory). |
+| `memory_reminder_enabled` | boolean | `true` | Remind you, at most once a day, when Rune Agent has at least five new conversations to learn from. Set it to `false` to stop the reminders. See [Making memories](./intro.md#making-memories). |
 | `force_builtin_tools` | boolean | `true` | Reject bare `grep`-style shell commands so the agent uses its built-in search tools instead. Set to `false` to let the agent run them. |
 | `policies` | list | `.rune/policies`, `~/.rune/policies` | Ordered list of directories holding [turn policies](#turn-policies), one `<name>.star` file each. The first directory holding a name wins. |
 | `policy.author` | string | `tool` | Who writes a chat's [turn policy](#turn-policies): `tool` (the agent, with its `policy` tool), `side` (the `policy` model, outside the conversation) or `off` (only you). |

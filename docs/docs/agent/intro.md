@@ -117,6 +117,29 @@ interrupted pass picks up where it stopped on the next run. To preview what
 it would merge, run `agent dream --consolidate --dry-run`, which lists the
 groups of similar memories in each category without changing anything.
 
+When at least five conversations are waiting, Rune Agent reminds you once a
+day, even with several workspaces open. To stop the reminders, set
+`memory_reminder_enabled: false` in the
+[agent configuration](./config.md#behavior).
+
+### Retrospectives
+
+Run `agent retro` to review what Rune Agent learned. It first makes memories
+from your new conversations, as `agent dream` does, then opens a chat that
+starts with a summary of the period since your last retrospective, or of the
+last seven days for the first one: the conversations you had, the memories
+added, changed and removed in each category, the memories recalled most
+often, and the ones always included.
+
+Rune Agent then asks you, one question at a time, what went well, what
+didn't, and what it should remember, and turns your answers into memories.
+It goes through the categories with you and applies what you tell it: it
+corrects or deletes wrong memories, limits others to the workspaces,
+languages or paths they apply to, always includes the ones you choose, and
+marks which memories replace others. It only changes the memories you
+discuss. When you're done, it checks the memory module and commits your
+changes, so `git log` in the `memory` folder shows each retrospective.
+
 ### Recall
 
 When you send a message, Rune Agent adds the memories most relevant to it,
@@ -217,6 +240,7 @@ everything it offers. The most useful subcommands:
 | `agent transcripts [--rewrite]` | Prepare the transcripts of past conversations that are missing or out of date. |
 | `agent dream [--model <id>]` | Make memories from the conversations Rune Agent has not read yet. |
 | `agent dream --consolidate [--dry-run]` | Merge duplicate memories again, or with `--dry-run`, only list the ones it would merge. |
+| `agent retro [--model <id>]` | Make memories from new conversations, then review what Rune Agent learned with it in a chat. |
 | `agent skills ...` | Inspect and manage skills (see above). |
 | `agent tools` | List the tools the agent can use. |
 | `agent mcp ...` | Show MCP server status, and sign in to, trust or reconnect servers (see [MCP servers](./mcp.md#commands)). |
