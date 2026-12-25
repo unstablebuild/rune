@@ -37,6 +37,11 @@ func wrapTextRun(run textRun, width int) []textRun {
 	var needSpace bool
 
 	for _, sp := range run {
+		if sp.lineBreak {
+			lines = append(lines, currentLine)
+			currentLine, currentWidth, needSpace = nil, 0, false
+			continue
+		}
 		words, hasLeadingSpace, hasTrailingSpace := splitIntoWordsWithSpaces(sp.text)
 
 		if hasLeadingSpace && len(words) == 0 {

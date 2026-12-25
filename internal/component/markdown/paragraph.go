@@ -71,7 +71,7 @@ func (p *paragraphBlock) Draw(w term.Writer) {
 }
 
 func (p *paragraphBlock) Dimensions() (width, height int) {
-	return p.content.Width(), 2
+	return p.content.Width(), p.content.Height() + 1
 }
 
 func (p *paragraphBlock) SpanAt(x, y int) (text, url string, ok bool) {

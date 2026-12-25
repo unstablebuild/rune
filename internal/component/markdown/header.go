@@ -119,8 +119,8 @@ func (hb *headerBlock) Draw(w term.Writer) {
 
 func (h *headerBlock) Dimensions() (width, height int) {
 	prefixLen := h.prefixLen()
-	// above + 1 (content line) + 1 (standard spacing)
-	return prefixLen + h.content.Width(), h.above + 2
+	// above + content lines + 1 (standard spacing)
+	return prefixLen + h.content.Width(), h.above + h.content.Height() + 1
 }
 
 func (hb *headerBlock) SpanAt(x, y int) (text, url string, ok bool) {

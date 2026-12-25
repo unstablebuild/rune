@@ -2009,6 +2009,27 @@ func TestComponentMarkdownMultiParagraph(t *testing.T) {
 	comptest.TestComponent(t, comp, w, tests)
 }
 
+func TestComponentShowsKeyNames(t *testing.T) {
+	const text = "Press <esc> or <c-f>"
+	for name, add := range map[string]func(*Component){
+		"answer":    func(c *Component) { c.AddReceiveMessage(text) },
+		"stream":    func(c *Component) { c.AddReceiveMessageChunk(text) },
+		"sent":      func(c *Component) { c.AddSendMessageMarkdown(text) },
+		"reasoning": func(c *Component) { c.AddReasoningChunk(text) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			comp := NewComponent(ComponentConfig{})
+			comp.Resize(40, 12)
+			add(comp)
+			w := term.NewStringWriter(40, 12)
+			require.NoError(t, w.Clear(term.Attributes{}))
+			comp.Draw(w)
+			require.NoError(t, w.Flush())
+			assert.Contains(t, w.String(), text)
+		})
+	}
+}
+
 func TestComponentMarkdownCustomConfig(t *testing.T) {
 	cfg := markdown.DefaultConfig()
 	cfg.ParagraphSpacing = 0

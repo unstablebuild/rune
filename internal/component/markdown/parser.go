@@ -17,6 +17,7 @@
 package markdown
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -32,7 +33,20 @@ import (
 // Paragraphs made only of images become image blocks when
 // imagesSupported, showing the pictures imgs opens.
 func parse(content string, cfg *Config, imgs images, imagesSupported bool) ([]block, error) {
+	blockParsers := parser.DefaultBlockParsers()
+	if cfg.LiteralTags {
+		// A block of HTML hides the text in it and any placeholder that
+		// starts a line. Without its parser it is a paragraph with tags.
+		blockParsers = slices.DeleteFunc(blockParsers, func(p util.PrioritizedValue) bool {
+			return p.Value == parser.NewHTMLBlockParser()
+		})
+	}
 	md := goldmark.New(
+		goldmark.WithParser(parser.NewParser(
+			parser.WithBlockParsers(blockParsers...),
+			parser.WithInlineParsers(parser.DefaultInlineParsers()...),
+			parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
+		)),
 		goldmark.WithExtensions(extension.GFM),
 		goldmark.WithParserOptions(parser.WithInlineParsers(
 			util.Prioritized(imageAttributesParser{}, 100))),
@@ -117,10 +131,10 @@ func (w *blockWalker) parseBlock(n ast.Node) block {
 				return newImageBlock(items, w.cfg)
 			}
 		}
-		return newParagraphBlock(w.parseInlineContent(node), w.cfg)
+		return w.parseParagraph(node)
 
 	case *ast.TextBlock:
-		return newParagraphBlock(w.parseInlineContent(node), w.cfg)
+		return w.parseParagraph(node)
 
 	case *ast.FencedCodeBlock:
 		var lang string
@@ -155,10 +169,66 @@ func (w *blockWalker) parseInlineContent(n ast.Node) textRun {
 	return run
 }
 
-func (w *blockWalker) walkInline(n ast.Node, style inlineStyle, run *textRun) {
-	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
-		w.walkInlineSingle(child, style, run)
+func (w *blockWalker) parseParagraph(n ast.Node) block {
+	content := w.parseInlineContent(n)
+	if w.cfg.LiteralTags && strings.TrimSpace(content.String()) == "" {
+		// It held only hidden tags, such as a </details> on its own line.
+		return nil
 	}
+	return newParagraphBlock(content, w.cfg)
+}
+
+func (w *blockWalker) walkInline(n ast.Node, style inlineStyle, run *textRun) {
+	key := styleNone // styleCode between <kbd> and </kbd>
+	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
+		tag, ok := child.(*ast.RawHTML)
+		if !ok || !w.cfg.LiteralTags {
+			w.walkInlineSingle(child, style|key, run)
+			continue
+		}
+		raw := string(tag.Segments.Value(w.source))
+		switch name := tagName(raw); {
+		case name == "br":
+			*run = append(*run, span{lineBreak: true})
+		case name == "kbd":
+			key = styleCode
+		case name == "/kbd":
+			key = styleNone
+		case !isFormattingTag(name) && !strings.HasPrefix(raw, "<!--"):
+			*run = append(*run, span{text: raw, style: style | key})
+		}
+	}
+}
+
+// tagName returns the name of an HTML tag, with the slash that starts a
+// closing one: "/p" for "</p>".
+func tagName(raw string) string {
+	name := strings.TrimPrefix(raw, "<")
+	slash := ""
+	if rest, ok := strings.CutPrefix(name, "/"); ok {
+		name, slash = rest, "/"
+	}
+	if end := strings.IndexAny(name, " \t\r\n/>"); end >= 0 {
+		name = name[:end]
+	}
+	return slash + name
+}
+
+// isFormattingTag reports whether name, from tagName, is an element that
+// GitHub keeps in markdown. It leaves out source, time and var, which are
+// placeholders more often than markup when an agent writes them.
+func isFormattingTag(name string) bool {
+	switch strings.TrimPrefix(name, "/") {
+	case "a", "abbr", "b", "bdo", "blockquote", "br", "caption", "cite",
+		"code", "dd", "del", "details", "dfn", "div", "dl", "dt", "em",
+		"figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
+		"i", "img", "ins", "kbd", "li", "mark", "ol", "p", "picture",
+		"pre", "q", "rp", "rt", "ruby", "s", "samp", "small", "span",
+		"strike", "strong", "sub", "summary", "sup", "table", "tbody",
+		"td", "tfoot", "th", "thead", "tr", "tt", "ul", "wbr":
+		return true
+	}
+	return false
 }
 
 // imageItems returns the images of a paragraph made only of images, each

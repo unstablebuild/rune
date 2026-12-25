@@ -78,6 +78,31 @@ func TestComponentDimensions(t *testing.T) {
 	assert.Equal(t, 7, height)
 }
 
+func TestComponentDimensionsWithLineBreaks(t *testing.T) {
+	tests := []struct {
+		name          string
+		src           string
+		width, height int
+	}{
+		{name: "paragraph", src: "one<br>three<br>", width: 5, height: 3},
+		{name: "heading", src: "# one<br>three", width: 7, height: 4},
+		{name: "table", src: "| a<br>bc | d |\n|---|---|\n| e | f<br><br>g |",
+			width: 6, height: 9},
+		{name: "list", src: "- one<br>three\n- two", width: 7, height: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.LiteralTags = true
+			md, err := NewWithConfig(tt.src, cfg)
+			require.NoError(t, err)
+			width, height := md.Dimensions()
+			assert.Equal(t, tt.width, width, "width")
+			assert.Equal(t, tt.height, height, "height")
+		})
+	}
+}
+
 func TestComponentDimensionsWithWrappedCodeBlocks(t *testing.T) {
 	tests := []struct {
 		name           string

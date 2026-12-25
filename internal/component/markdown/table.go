@@ -187,17 +187,20 @@ func (t *tableBlock) Dimensions() (width, height int) {
 	numCols := len(t.header)
 	colWidths := make([]int, numCols)
 
+	headerHeight, rowsHeight := 1, 0
 	for i, h := range t.header {
-		if h.Width() > colWidths[i] {
-			colWidths[i] = h.Width()
-		}
+		colWidths[i] = max(colWidths[i], h.Width())
+		headerHeight = max(headerHeight, h.Height())
 	}
 	for _, row := range t.rows {
+		rowHeight := 1
 		for i, cell := range row {
-			if i < numCols && cell.Width() > colWidths[i] {
-				colWidths[i] = cell.Width()
+			if i < numCols {
+				colWidths[i] = max(colWidths[i], cell.Width())
+				rowHeight = max(rowHeight, cell.Height())
 			}
 		}
+		rowsHeight += rowHeight
 	}
 
 	totalWidth := 1 // left border
@@ -206,7 +209,7 @@ func (t *tableBlock) Dimensions() (width, height int) {
 	}
 
 	// top + header + separator + rows + bottom + spacing
-	totalHeight := 1 + 1 + 1 + len(t.rows) + 1 + 1
+	totalHeight := 1 + headerHeight + 1 + rowsHeight + 1 + 1
 
 	return totalWidth, totalHeight
 }

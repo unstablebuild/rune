@@ -61,6 +61,7 @@ func FuzzRender(f *testing.F) {
 	f.Add("Text ![a](a.png)\n\n- ![b](b.png)\n\n> ![c](c.png)", 12, 6)
 	f.Add(`[![a](a.png "Acme"){cols=4}](u) ![bb](bb.png "B"){rows=1000 cols=1000 maintain_aspect_ratio=false}`, 9, 5)
 	f.Add("1. a\n   ```\n   b\n   ```\n   > - c\n   >   > ![d](d.png)\n\n   | e |\n   |---|", 9, 5)
+	f.Add("<a>\n<esc> <kbd>b</kbd><br><br/>\n\n| <br>c<br> |\n|---|\n\n- <!--\n- </p>\n> <br>", 6, 5)
 
 	f.Fuzz(func(t *testing.T, input string, width, height int) {
 		if width < 0 || height < 0 || width > 1000 || height > 1000 {
@@ -69,6 +70,7 @@ func FuzzRender(f *testing.F) {
 
 		for _, images := range []bool{false, true} {
 			cfg := DefaultConfig()
+			cfg.LiteralTags = images
 			if images {
 				cfg.ImagesConfig = ImagesConfig{
 					Storage:     storagestub.NewInMemoryService(),

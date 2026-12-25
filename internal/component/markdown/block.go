@@ -17,6 +17,7 @@
 package markdown
 
 import (
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -54,6 +55,8 @@ type span struct {
 	text  string
 	style inlineStyle
 	url   string // populated when style includes styleLink
+	// lineBreak ends the line. Such a span has no text.
+	lineBreak bool
 }
 
 type textRun []span
@@ -66,13 +69,24 @@ func (tr textRun) String() string {
 	return b.String()
 }
 
-// Width returns the display width of the run in terminal columns.
+// Width returns the display width of the run's widest line in terminal
+// columns, when only its line breaks wrap it.
 func (tr textRun) Width() int {
-	var n int
+	var widest, n int
 	for _, sp := range tr {
+		if sp.lineBreak {
+			widest, n = max(widest, n), 0
+			continue
+		}
 		n += textWidth(sp.text)
 	}
-	return n
+	return max(widest, n)
+}
+
+// Height returns the number of lines of the run, at least one, when only
+// its line breaks wrap it.
+func (tr textRun) Height() int {
+	return countWrappedLines(tr, math.MaxInt)
 }
 
 // textWidth returns the number of columns text occupies when drawn.
