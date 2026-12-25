@@ -1296,6 +1296,17 @@ func TestCodeBlockCopyTargets(t *testing.T) {
 				{Pos: term.Coordinates{X: 8, Y: 1}, Width: iconWidth, Code: "ls"},
 			},
 		},
+		{
+			name:    "code inside lists and quotes",
+			content: "1. Run:\n   ```\n   ls\n   ```\n\n> - ```\n>   pwd\n>   ```",
+			enabled: true,
+			padding: testCodePadding,
+			width:   20, height: 10,
+			want: []CodeBlockCopyTarget{
+				{Pos: term.Coordinates{X: 18, Y: 1}, Width: iconWidth, Code: "ls"},
+				{Pos: term.Coordinates{X: 18, Y: 5}, Width: iconWidth, Code: "pwd"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1307,7 +1318,14 @@ func TestCodeBlockCopyTargets(t *testing.T) {
 			md.Resize(tt.width, tt.height)
 			md.SeekTo(tt.seek)
 
-			assert.Equal(t, tt.want, md.CodeBlockCopyTargets())
+			targets := md.CodeBlockCopyTargets()
+			assert.Equal(t, tt.want, targets)
+			w := term.NewStringWriter(tt.width, tt.height)
+			md.Draw(w)
+			for _, target := range targets {
+				icon := w.Cells()[target.Pos.Y*tt.width+target.Pos.X]
+				assert.Equal(t, cfg.CodeBlockCopyIcon, icon.Ch, "drawn at %v", target.Pos)
+			}
 		})
 	}
 }

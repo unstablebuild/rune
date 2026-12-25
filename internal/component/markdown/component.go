@@ -107,7 +107,7 @@ func (c *Component) Init(content string) error {
 	if err != nil {
 		return err
 	}
-	c.closeBlocks()
+	closeBlocks(c.blocks)
 	c.blocks = blocks
 	c.heightCacheWidth = 0
 	c.offset = 0
@@ -393,15 +393,15 @@ func (c *Component) eachCopyTarget(fn func(*codeBlock, CodeBlockCopyTarget)) {
 	}
 	y := -c.offset
 	for i, blk := range c.blocks {
-		if cb, ok := blk.(*codeBlock); ok {
-			if x, width, ok := cb.copyIcon(); ok {
+		eachCodeBlock(blk, 0, y, func(cb *codeBlock, x, y int) {
+			if iconX, width, ok := cb.copyIcon(); ok {
 				fn(cb, CodeBlockCopyTarget{
-					Pos:   term.Coordinates{X: x, Y: y},
+					Pos:   term.Coordinates{X: x + iconX, Y: y},
 					Width: width,
 					Code:  cb.code,
 				})
 			}
-		}
+		})
 		y += c.blockHeights[i]
 	}
 }
@@ -725,19 +725,8 @@ func (c *Component) runSearch() {
 // Close cancels any in-flight syntax highlighting goroutines and closes
 // the pictures of its images.
 func (c *Component) Close() error {
-	c.closeBlocks()
+	closeBlocks(c.blocks)
 	return nil
-}
-
-func (c *Component) closeBlocks() {
-	for _, blk := range c.blocks {
-		switch b := blk.(type) {
-		case *codeBlock:
-			b.close()
-		case *imageBlock:
-			b.close()
-		}
-	}
 }
 
 func (c *Component) buildAnchors() {

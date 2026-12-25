@@ -370,6 +370,135 @@ func TestListDraw(t *testing.T) {
 |       |`},
 			},
 		},
+		{
+			name: "an item draws the quote and the paragraph after its text",
+			src: "- **Keep:**\n  > quoted\n\n  Then this.\n" +
+				"- **End:**\n  > other\n\nafter",
+			width: 14, height: 12,
+			steps: []listStep{{want: `
+|• Keep:       |
+|              |
+|  │ quoted    |
+|              |
+|  Then this.  |
+|              |
+|• End:        |
+|              |
+|  │ other     |
+|              |
+|after         |
+|              |`}},
+		},
+		{
+			name: "a tight step draws its code and the text after it without gaps",
+			src: "1. Run:\n   ```sh\n   ls -a\n   ```\n" +
+				"2. Then:\n   ```sh\n   pwd\n   ```\n   Done.\n\nafter",
+			width: 12, height: 8,
+			steps: []listStep{{want: `
+|1. Run:     |
+|   ls -a    |
+|2. Then:    |
+|   pwd      |
+|   Done.    |
+|            |
+|after       |
+|            |`}},
+		},
+		{
+			name:  "a table in an item fits in the item's width",
+			src:   "- t:\n\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n- two",
+			width: 12, height: 8,
+			steps: []listStep{{want: `
+|• t:        |
+|  ┌────┬───┐|
+|  │a   │b  │|
+|  ├────┼───┤|
+|  │1   │2  │|
+|  └────┴───┘|
+|• two       |
+|            |`}},
+		},
+		{
+			name:  "an item draws every one of its sub-lists",
+			src:   "- one\n  - sub\n  1. num\n- two",
+			width: 10, height: 5,
+			steps: []listStep{{want: `
+|• one     |
+|  • sub   |
+|  1. num  |
+|• two     |
+|          |`}},
+		},
+		{
+			name:  "text after a sub-list stays after it",
+			src:   "- one\n  - sub\n\n  more\n- two",
+			width: 10, height: 8,
+			steps: []listStep{{want: `
+|• one     |
+|          |
+|  • sub   |
+|          |
+|  more    |
+|          |
+|• two     |
+|          |`}},
+		},
+		{
+			name: "whatever an item starts with shares the marker's row",
+			src: "- > said\n- ```\n  code\n  ```\n-\n- ## Big\n  text\n" +
+				"- - sub\n- end",
+			width: 10, height: 8,
+			steps: []listStep{{want: `
+|• │ said  |
+|• code    |
+|•         |
+|• ## Big  |
+|  text    |
+|• • sub   |
+|• end     |
+|          |`}},
+		},
+		{
+			name:  "code in a sub-list is indented under the sub-list's text",
+			src:   "1. a\n   - b\n     ```\n     c\n     ```",
+			width: 10, height: 4,
+			steps: []listStep{{want: `
+|1. a      |
+|   • b    |
+|     c    |
+|          |`}},
+		},
+		{
+			name:  "resizing rewraps the blocks inside an item",
+			src:   "- a\n  > one two\n- b",
+			width: 12, height: 5,
+			steps: []listStep{
+				{want: `
+|• a         |
+|  │ one two |
+|• b         |
+|            |
+|            |`},
+				{do: resizeList(8, 5), want: `
+|• a     |
+|  │ one |
+|  │ two |
+|• b     |
+|        |`},
+				{do: resizeList(4, 5), want: `
+|• a |
+|• b |
+|    |
+|    |
+|    |`},
+				{do: resizeList(12, 5), want: `
+|• a         |
+|  │ one two |
+|• b         |
+|            |
+|            |`},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -409,6 +538,10 @@ func TestListDimensions(t *testing.T) {
 			width: 6, height: 3},
 		{name: "checkbox among numbers", src: "9. [ ] todo\n10. done",
 			width: 8, height: 3},
+		{name: "tight quote in an item", src: "- a\n  > quoted\n- b",
+			width: 10, height: 4},
+		{name: "two paragraphs in an item", src: "- one\n\n  three",
+			width: 7, height: 4},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -459,6 +592,12 @@ func TestListCopyAndLinks(t *testing.T) {
 			width:  12,
 			copied: "9.  a\n10. b\n• sub\n",
 			links:  []probe{{x: 5, y: 2}, {x: 6, y: 2, url: "u"}}},
+		{name: "blocks inside an item", src: "- a\n  > [q](u)\n\n  [p](v)", width: 12,
+			copied: "• a\n\n│q\n\np\n",
+			links: []probe{{x: 2, y: 2}, {x: 4, y: 2, url: "u"}, {x: 2, y: 3},
+				{x: 1, y: 4}, {x: 2, y: 4, url: "v"}}},
+		{name: "code inside an item", src: "1. r:\n   ```\n   ls -a\n   ```", width: 12,
+			copied: "1. r:\nls -a\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

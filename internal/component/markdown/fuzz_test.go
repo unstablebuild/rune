@@ -39,6 +39,7 @@ func FuzzParse(f *testing.F) {
 	f.Add("# H1\n\n## H2\n\n### H3")
 	f.Add("*italic* **bold** `code` ~~strike~~")
 	f.Add("[link](http://example.com)")
+	f.Add("- a\n  > b\n\n  ```\n  c\n  ```\n-\n- > # d")
 
 	cfg := DefaultConfig()
 	f.Fuzz(func(t *testing.T, input string) {
@@ -59,6 +60,7 @@ func FuzzRender(f *testing.F) {
 	f.Add("![a](a.png) [![b](bb.png)](u)\n![](c.png)\\\n![dddd](d)", 7, 4)
 	f.Add("Text ![a](a.png)\n\n- ![b](b.png)\n\n> ![c](c.png)", 12, 6)
 	f.Add(`[![a](a.png "Acme"){cols=4}](u) ![bb](bb.png "B"){rows=1000 cols=1000 maintain_aspect_ratio=false}`, 9, 5)
+	f.Add("1. a\n   ```\n   b\n   ```\n   > - c\n   >   > ![d](d.png)\n\n   | e |\n   |---|", 9, 5)
 
 	f.Fuzz(func(t *testing.T, input string, width, height int) {
 		if width < 0 || height < 0 || width > 1000 || height > 1000 {

@@ -26,13 +26,14 @@ type headerBlock struct {
 	level   int
 	content textRun
 	cfg     *Config
+	above   int // blank rows above the text
 	w       int // width from last Height call
 }
 
 var _ block = (*headerBlock)(nil)
 
 func newHeaderBlock(level int, content textRun, cfg *Config) *headerBlock {
-	return &headerBlock{level: level, content: content, cfg: cfg}
+	return &headerBlock{level: level, content: content, cfg: cfg, above: 1}
 }
 
 func (h *headerBlock) Height(width int) int {
@@ -42,8 +43,8 @@ func (h *headerBlock) Height(width int) int {
 	prefixLen := h.prefixLen()
 	effectiveWidth := max(1, width-prefixLen)
 	lines := countWrappedLines(h.content, effectiveWidth)
-	// 1 (above) + content lines + 1 (standard spacing)
-	return lines + 2
+	// above + content lines + 1 (standard spacing)
+	return h.above + lines + 1
 }
 
 func (h *headerBlock) Resize(width, _ int) {
@@ -59,7 +60,7 @@ func (hb *headerBlock) Draw(w term.Writer) {
 	prefixLen := hb.prefixLen()
 	effectiveWidth := max(1, hb.w-prefixLen)
 	lines := wrapTextRun(hb.content, effectiveWidth)
-	startY := 1
+	startY := hb.above
 
 	if attr.Bg != term.ColorDefault {
 		maxContentWidth := 0
@@ -118,18 +119,18 @@ func (hb *headerBlock) Draw(w term.Writer) {
 
 func (h *headerBlock) Dimensions() (width, height int) {
 	prefixLen := h.prefixLen()
-	// 1 (above) + 1 (content line) + 1 (standard spacing)
-	return prefixLen + h.content.Width(), 3
+	// above + 1 (content line) + 1 (standard spacing)
+	return prefixLen + h.content.Width(), h.above + 2
 }
 
 func (hb *headerBlock) SpanAt(x, y int) (text, url string, ok bool) {
 	if hb.w <= 0 {
 		return
 	}
-	if y < 1 {
+	if y < hb.above {
 		return
 	}
-	y--
+	y -= hb.above
 
 	prefixLen := hb.prefixLen()
 	effectiveWidth := max(1, hb.w-prefixLen)
@@ -160,10 +161,10 @@ func (hb *headerBlock) CharAt(x, y int) (rune, bool) {
 	if hb.w <= 0 {
 		return 0, false
 	}
-	if y < 1 {
+	if y < hb.above {
 		return 0, false
 	}
-	y--
+	y -= hb.above
 
 	prefixLen := hb.prefixLen()
 	effectiveWidth := max(1, hb.w-prefixLen)

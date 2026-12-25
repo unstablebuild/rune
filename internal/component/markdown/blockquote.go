@@ -18,221 +18,86 @@ package markdown
 
 import (
 	"github.com/unstablebuild/rune-go-sdk/term"
-
-	"unstable.build/rune/internal/component"
 )
 
 const blockquoteIndent = 2
 
 type blockquoteBlock struct {
-	content []textRun
-	nested  *blockquoteBlock
-	cfg     *Config
-	w       int // width from last Height call
+	blocks []block // in document order
+	cfg    *Config
+
+	// The layout for the width of the last Resize call.
+	w, height int
+	placed    blockStack
 }
 
 var _ block = (*blockquoteBlock)(nil)
 
-func newBlockquoteBlock(
-	content []textRun, nested *blockquoteBlock, cfg *Config,
-) *blockquoteBlock {
-	return &blockquoteBlock{
-		content: content,
-		nested:  nested,
-		cfg:     cfg,
+func newBlockquoteBlock(blocks []block, cfg *Config) *blockquoteBlock {
+	return &blockquoteBlock{blocks: blocks, cfg: cfg}
+}
+
+// quotedConfig returns cfg with Blockquote applied to the styles of text,
+// for the blocks inside a quote.
+func quotedConfig(cfg *Config) *Config {
+	quoted := *cfg
+	for _, attr := range []*term.Attributes{
+		&quoted.Paragraph, &quoted.Bold, &quoted.Italic,
+		&quoted.Strikethrough, &quoted.InlineCode, &quoted.Link,
+	} {
+		*attr = term.AttributesUnion(*attr, cfg.Blockquote)
 	}
+	return &quoted
 }
 
 func (b *blockquoteBlock) Height(width int) int {
-	return b.heightAtIndent(width, 0)
+	_, height := b.layout(width)
+	return height
 }
 
 func (b *blockquoteBlock) Resize(width, _ int) {
 	b.w = width
-	if b.nested != nil {
-		b.nested.Resize(width, 0)
-	}
+	b.placed, b.height = b.layout(width)
+	b.placed.resize()
 }
 
 func (b *blockquoteBlock) Draw(w term.Writer) {
-	contentHeight := b.heightAtIndent(b.w, 0)
-	if b.cfg.Blockquote.Bg != term.ColorDefault && contentHeight > 1 {
-		bgAttr := term.Attributes{Bg: b.cfg.Blockquote.Bg}
-		for y := range contentHeight - 1 {
+	border := term.NewCell(b.cfg.BlockquoteBorder, 1, b.cfg.Blockquote)
+	bgAttr := term.Attributes{Bg: b.cfg.Blockquote.Bg}
+	for y := range b.height - 1 {
+		if bgAttr.Bg != term.ColorDefault {
 			for x := range b.w {
 				w.UnionAttributes(term.Coordinates{X: x, Y: y}, bgAttr)
 			}
 		}
+		w.SetCell(term.Coordinates{X: 0, Y: y}, border)
 	}
-	b.drawAtIndent(w, 0, 0)
+	b.placed.draw(w)
 }
 
 func (b *blockquoteBlock) Dimensions() (width, height int) {
-	return b.dimensionsAtIndent(0)
+	width, height = stackDimensions(b.blocks, 0)
+	return blockquoteIndent + width, height + 1
 }
 
 func (b *blockquoteBlock) SpanAt(x, y int) (text, url string, ok bool) {
-	return b.spanAtIndent(x, y, 0)
+	return b.placed.spanAt(x, y)
 }
 
 func (b *blockquoteBlock) CharAt(x, y int) (rune, bool) {
-	return b.charAtIndent(x, y, 0)
+	if x == 0 && y >= 0 && y < b.height-1 {
+		return b.cfg.BlockquoteBorder, true
+	}
+	return b.placed.charAt(x, y)
 }
 
-func (b *blockquoteBlock) heightAtIndent(width, indent int) int {
-	if width <= indent+blockquoteIndent {
-		return 0
+// layout places the blocks at width and returns them with the height of
+// the quote. A quote too narrow to show any text has no height and places
+// nothing.
+func (b *blockquoteBlock) layout(width int) (placed blockStack, height int) {
+	if width <= blockquoteIndent {
+		return nil, 0
 	}
-
-	h := 0
-	effectiveWidth := width - indent - blockquoteIndent
-
-	for _, content := range b.content {
-		lines := countWrappedLines(content, effectiveWidth)
-		h += lines
-	}
-
-	if b.nested != nil {
-		h += b.nested.heightAtIndent(width, indent+blockquoteIndent)
-	}
-
-	return h + 1
-}
-
-func (b *blockquoteBlock) drawAtIndent(w term.Writer, y, indent int) int {
-	if b.w <= indent+blockquoteIndent {
-		return 0
-	}
-
-	startY := y
-	effectiveWidth := b.w - indent - blockquoteIndent
-
-	for _, content := range b.content {
-		lines := wrapTextRun(content, effectiveWidth)
-		for lineIdx, line := range lines {
-			w.SetCell(term.Coordinates{X: indent, Y: y + lineIdx}, term.NewCell(b.cfg.BlockquoteBorder, 1, b.cfg.Blockquote))
-
-			x := indent + blockquoteIndent
-			for _, sp := range line {
-				attr := resolveStyle(sp.style, b.cfg)
-				attr = term.AttributesUnion(attr, b.cfg.Blockquote)
-				x = component.WriteText(w, x, y+lineIdx, b.w, sp.text, attr)
-			}
-		}
-		y += len(lines)
-		if len(lines) == 0 {
-			w.SetCell(term.Coordinates{X: indent, Y: y}, term.NewCell(b.cfg.BlockquoteBorder, 1, b.cfg.Blockquote))
-			y++
-		}
-	}
-
-	if b.nested != nil {
-		nestedHeight := b.nested.drawAtIndent(w, y, indent+blockquoteIndent)
-		for i := 0; i < nestedHeight-1; i++ {
-			w.SetCell(term.Coordinates{X: indent, Y: y + i}, term.NewCell(b.cfg.BlockquoteBorder, 1, b.cfg.Blockquote))
-		}
-		y += nestedHeight
-	}
-
-	return y - startY + 1
-}
-
-func (b *blockquoteBlock) dimensionsAtIndent(indent int) (width, height int) {
-	maxWidth := 0
-	totalHeight := 0
-
-	for _, content := range b.content {
-		contentWidth := indent + blockquoteIndent + content.Width()
-		if contentWidth > maxWidth {
-			maxWidth = contentWidth
-		}
-		totalHeight++
-	}
-
-	if b.nested != nil {
-		nestedW, nestedH := b.nested.dimensionsAtIndent(indent + blockquoteIndent)
-		if nestedW > maxWidth {
-			maxWidth = nestedW
-		}
-		totalHeight += nestedH - 1
-	}
-
-	return maxWidth, totalHeight + 1
-}
-
-func (b *blockquoteBlock) spanAtIndent(x, y, indent int) (text, url string, ok bool) {
-	if b.w <= indent+blockquoteIndent {
-		return
-	}
-
-	effectiveWidth := b.w - indent - blockquoteIndent
-	currentY := 0
-
-	for _, content := range b.content {
-		lines := wrapTextRun(content, effectiveWidth)
-		lineCount := len(lines)
-		if lineCount == 0 {
-			lineCount = 1
-		}
-
-		if y >= currentY && y < currentY+lineCount {
-			lineIdx := y - currentY
-			if lineIdx < len(lines) {
-				adjustedX := x - indent - blockquoteIndent
-				if adjustedX >= 0 {
-					return spanAtInLine(lines[lineIdx], adjustedX)
-				}
-			}
-			return
-		}
-		currentY += lineCount
-	}
-
-	if b.nested != nil {
-		nestedHeight := b.nested.heightAtIndent(b.w, indent+blockquoteIndent) - 1
-		if y >= currentY && y < currentY+nestedHeight {
-			return b.nested.spanAtIndent(x, y-currentY, indent+blockquoteIndent)
-		}
-	}
-	return
-}
-
-func (b *blockquoteBlock) charAtIndent(x, y, indent int) (rune, bool) {
-	if b.w <= indent+blockquoteIndent {
-		return 0, false
-	}
-
-	effectiveWidth := b.w - indent - blockquoteIndent
-	currentY := 0
-
-	for _, content := range b.content {
-		lines := wrapTextRun(content, effectiveWidth)
-		lineCount := len(lines)
-		if lineCount == 0 {
-			lineCount = 1
-		}
-
-		if y >= currentY && y < currentY+lineCount {
-			lineIdx := y - currentY
-			if x == indent {
-				return b.cfg.BlockquoteBorder, true
-			}
-			if lineIdx < len(lines) {
-				adjustedX := x - indent - blockquoteIndent
-				if adjustedX >= 0 {
-					return charAtInLine(lines[lineIdx], adjustedX)
-				}
-			}
-			return 0, false
-		}
-		currentY += lineCount
-	}
-
-	if b.nested != nil {
-		nestedHeight := b.nested.heightAtIndent(b.w, indent+blockquoteIndent) - 1
-		if y >= currentY && y < currentY+nestedHeight {
-			return b.nested.charAtIndent(x, y-currentY, indent+blockquoteIndent)
-		}
-	}
-	return 0, false
+	bottom := placed.place(b.blocks, blockquoteIndent, 0, width-blockquoteIndent, 0)
+	return placed, bottom + 1
 }

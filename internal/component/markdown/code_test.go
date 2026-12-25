@@ -834,6 +834,34 @@ func TestCodeBlockCloseCancelsIterator(t *testing.T) {
 	}
 }
 
+func TestCloseCancelsEveryCodeBlock(t *testing.T) {
+	for name, src := range map[string]string{
+		"top level": "```go\nhi\n```",
+		"list":      "- a\n  ```go\n  hi\n  ```",
+		"quote":     "> ```go\n> hi\n> ```",
+		"sub-list":  "> - a\n>   - ```go\n>     hi\n>     ```",
+	} {
+		t.Run(name, func(t *testing.T) {
+			it := &blockingIterator{
+				done:     make(chan struct{}),
+				closedCh: make(chan struct{}),
+			}
+			cfg := DefaultConfig()
+			cfg.Parser = &blockingParser{iter: it}
+			cfg.ScheduleNextTick = func(func()) bool { return true }
+			md, err := NewWithConfig(src, cfg)
+			require.NoError(t, err)
+
+			require.NoError(t, md.Close())
+			select {
+			case <-it.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Close did not cancel the highlighting within 2s")
+			}
+		})
+	}
+}
+
 func TestCodeBlockHeightBasic(t *testing.T) {
 	cfg := DefaultConfig()
 	cb := newCodeBlock("", "a\nb\nc\n", &cfg)

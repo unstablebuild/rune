@@ -272,7 +272,7 @@ func TestParseBlockquotes(t *testing.T) {
 
 			quote, ok := blocks[0].(*blockquoteBlock)
 			require.True(t, ok, "expected blockquoteBlock")
-			assert.Len(t, quote.content, tt.content)
+			assert.Len(t, quote.blocks, tt.content)
 		})
 	}
 }
@@ -636,7 +636,8 @@ func TestParseImages(t *testing.T) {
 				assert.Equal(t, tt.wantRun, blk.content)
 			case *listBlock:
 				assert.Nil(t, tt.wantItems, "parsed to a list")
-				assert.Equal(t, tt.wantRun, blk.items[0].content)
+				require.Len(t, blk.items[0].blocks, 1)
+				assert.Equal(t, tt.wantRun, blk.items[0].blocks[0].(*paragraphBlock).content)
 			default:
 				t.Fatalf("unexpected block %T", blk)
 			}
