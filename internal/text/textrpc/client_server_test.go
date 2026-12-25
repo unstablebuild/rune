@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2102,23 +2103,21 @@ func TestResourceOpenerClientServerDrawsImages(t *testing.T) {
 		return term.ContextWithCellPixelSize(ctx, 8.5, 17.25)
 	}
 	h.Resize(4, 2)
-	h.Draw(&handlerrpctest.ImageRecorder{Ctx: sized(context.Background())})
-	var frame context.Context
-	for frame == nil {
+	w := &handlerrpctest.ImageRecorder{Ctx: sized(context.Background())}
+	h.Draw(w)
+	for len(w.Images) == 0 {
 		select {
-		case ev := <-published:
-			if ev.Type == term.EventInterrupt && ev.Raw != nil {
-				frame = term.ContextWithPayload(context.Background(), ev.Raw)
-			}
+		case <-published:
+			w = &handlerrpctest.ImageRecorder{Ctx: sized(context.Background())}
+			h.Draw(w)
 		case <-time.After(5 * time.Second):
 			t.Fatal("the extension's frame did not arrive")
 		}
 	}
-	w := &handlerrpctest.ImageRecorder{Ctx: sized(frame)}
-	h.Draw(w)
 	require.Len(t, w.Images, 1)
 	assert.Equal(t, ext.Raster().Pix, w.Images[0].Pix)
-	assert.Equal(t, []bool{true}, ext.Shown())
+	assert.Equal(t, []bool{true}, slices.Compact(ext.Shown()))
 	assert.Equal(t, []handlerrpctest.CellPixelSize{{Width: 8.5, Height: 17.25}},
-		ext.CellPixelSizes(), "the extension must draw with the frame's cell size")
+		slices.Compact(ext.CellPixelSizes()),
+		"the extension must draw with the frame's cell size")
 }

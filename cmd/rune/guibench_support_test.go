@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -303,7 +304,9 @@ func newGUIBenchSession(tb testing.TB, cfg guiBenchConfig) *guiBenchSession {
 	options := []gui.Option{gui.WithDeviceScale(1)}
 	options = append(options, buildGUIOptions(browser, root.config(), guiCfg,
 		transparentWindow, s.mu, false)...)
-	options = append(options, gui.WithSize(cfg.pixelsW, cfg.pixelsH))
+	options = append(options, gui.WithSize(cfg.pixelsW, cfg.pixelsH),
+		// The harness draws frames back to back.
+		gui.WithMaxFPS(math.MaxInt))
 	if cfg.forceFullRepaint {
 		options = append(options, gui.WithForceFullRepaint(true))
 	}

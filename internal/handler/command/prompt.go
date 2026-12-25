@@ -41,7 +41,6 @@ import (
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/search"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 // NewPrompt allocates storage for a new Prompt and initializes it.
@@ -1179,7 +1178,7 @@ func (h *Prompt) setCompletionList(
 			if h.config.ShowProgressHint {
 				// draw progress animation while iterator is still returning results
 				frames, seq := component.ProgressAnimationFrames()
-				anim := component.NewAnimation(animframe.Interrupter(h.interrupter), frames, seq, 10)
+				anim := component.NewAnimation(h.interrupter, frames, seq, 10)
 				virtual = &component.Virtual[tui.Component]{C: anim}
 				animationCloser = anim
 				h.animation.Store(virtual)

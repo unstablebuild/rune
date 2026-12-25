@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -595,10 +596,8 @@ func TestClientServerIntegrationImages(t *testing.T) {
 				for !syncMode && len(w.Images) == 0 {
 					select {
 					case ev := <-published:
-						if ev.Type == term.EventInterrupt && ev.Raw != nil {
-							w = &handlerrpctest.ImageRecorder{
-								Ctx: sized(term.ContextWithPayload(context.Background(), ev.Raw)),
-							}
+						if ev.Type == term.EventInterrupt {
+							w = &handlerrpctest.ImageRecorder{Ctx: sized(context.Background())}
 							locked(func() { host.Draw(w) })
 						}
 					case <-time.After(5 * time.Second):
@@ -607,9 +606,10 @@ func TestClientServerIntegrationImages(t *testing.T) {
 				}
 				require.Len(t, w.Images, 1)
 				assert.Equal(t, ext.Raster().Pix, w.Images[0].Pix)
-				assert.Equal(t, []bool{true}, ext.Shown())
+				assert.Equal(t, []bool{true}, slices.Compact(ext.Shown()))
 				assert.Equal(t, []handlerrpctest.CellPixelSize{{Width: 8.5, Height: 17.25}},
-					ext.CellPixelSizes(), "the extension must draw with the frame's cell size")
+					slices.Compact(ext.CellPixelSizes()),
+					"the extension must draw with the frame's cell size")
 			})
 		}
 	}

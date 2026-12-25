@@ -258,6 +258,25 @@ func getGUISoundVolume(browser browser.Browser, cfg config.Config) (ret float64)
 	return
 }
 
+func getGUIMaxFPS(browser browser.Browser, cfg config.Config) (ret int) {
+	ret = 60
+	fps, err := cfg.GetInt("max_fps")
+	if err != nil {
+		if err != config.ErrNotFound {
+			_, _ = browser.Notify(browserapi.LevelError,
+				"Could not load 'gui.max_fps' from config: %v", err)
+		}
+		return
+	}
+	if fps < 1 {
+		_, _ = browser.Notify(browserapi.LevelError,
+			"'gui.max_fps' must be at least 1, got %d", fps)
+		return
+	}
+	ret = fps
+	return
+}
+
 func getGUILigatures(browser browser.Browser, cfg config.Config) (ret bool) {
 	ret = false
 	ligatures, err := cfg.GetBool("ligatures")

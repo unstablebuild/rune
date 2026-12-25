@@ -26,7 +26,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/debug"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 var _ pluginHandler = (*asyncPlugin)(nil)
@@ -77,7 +76,7 @@ func newAsyncPlugin(
 	ap := &asyncPlugin{e: e, title: title, maxWidth: maxWidth}
 	frames, sequence := component.ProgressAnimationFrames()
 	ap.anim = component.NewAnimation(
-		animframe.Interrupter(browser.EventPublisherInterrupter(e.Browser())), frames, sequence, 0)
+		browser.EventPublisherInterrupter(e.Browser()), frames, sequence, 0)
 	ap.anim.Resize(2, 1)
 	e.asyncPluginLoads.Add(1)
 	go debug.CapturePanicReport(func() {

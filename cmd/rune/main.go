@@ -1145,6 +1145,7 @@ func buildGUIOptions(
 		gui.WithColumnWidthOffset(getGUIColumnWidthOffset(b, guiCfg)),
 		gui.WithLineHeightOffset(getGUILineHeightOffset(b, guiCfg)),
 		gui.WithScrollMultiplier(getGUIScrollMultiplier(b, guiCfg)),
+		gui.WithMaxFPS(getGUIMaxFPS(b, guiCfg)),
 		gui.WithLigatures(getGUILigatures(b, guiCfg)),
 		gui.WithTransparentWindow(transparentWindow),
 		gui.WithBackgroundBlur(getGUIBackgroundBlur(b, guiCfg)),

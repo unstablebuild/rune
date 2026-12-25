@@ -34,7 +34,6 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/debug"
-	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/vte"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/standard"
@@ -280,9 +279,7 @@ func (h *Handler) initState(
 		config.bar.Layout = layout
 	}
 
-	// It drives the bar alone, whose status icon and elapsed time change
-	// with the time; the terminal asks for its own draws.
-	interrupter := animframe.Interrupter(browser.EventPublisherInterrupter(publisher))
+	interrupter := browser.EventPublisherInterrupter(publisher)
 	h.interactiveWidth = int(float64(maxWidth) * 0.8)
 	h.interactiveHeight = h.interactiveWidth * 9 / 16
 	h.nonInteractiveMinWidth = int(math.Max(float64(maxWidth)*0.2, float64(len(title)+4)*2))

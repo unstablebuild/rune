@@ -36,7 +36,6 @@ import (
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 // clock is a fake clock whose timers fire only when the test fires them.
@@ -69,17 +68,9 @@ func (c *clock) fire(t *testing.T) {
 	last.f()
 }
 
-// interrupter counts the interrupts, and those of them that ask for an
-// animation frame.
-type interrupter struct{ n, frames atomic.Int32 }
+type interrupter struct{ n atomic.Int32 }
 
-func (i *interrupter) Interrupt(ctx context.Context) error {
-	i.n.Add(1)
-	if animframe.FromContext(ctx) {
-		i.frames.Add(1)
-	}
-	return nil
-}
+func (i *interrupter) Interrupt(context.Context) error { i.n.Add(1); return nil }
 
 // closer is a component that records being closed.
 type closer struct {
@@ -450,7 +441,6 @@ func TestComponentAnimation(t *testing.T) {
 					clk.fire(t)
 					interrupts++
 					assert.Equal(t, interrupts, intr.n.Load(), "step %d: a fired timer interrupts", i)
-					assert.Equal(t, interrupts, intr.frames.Load(), "step %d: for an animation frame", i)
 				}
 				if s.draw {
 					calls := len(dev.Calls)

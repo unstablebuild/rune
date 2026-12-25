@@ -152,3 +152,20 @@ func TestUpdateEchoWaitSkipsWhenInterruptAlreadyProcessed(t *testing.T) {
 		"a tick that already folded an interrupt must not wait for another")
 	assert.True(t, g.echoLikely)
 }
+
+func TestUpdateEchoWaitSkipsWhenNoFrameIsDue(t *testing.T) {
+	overrideEchoBudget(t, 250*time.Millisecond)
+	g := newEchoTestGUI(t)
+	armEcho(t, g)
+	installFakeFrameClock(g.frames)
+	g.frames.free()
+	require.True(t, g.frames.take())
+
+	publishKey(t, g)
+	start := time.Now()
+	require.NoError(t, g.Update())
+
+	assert.Less(t, time.Since(start), 100*time.Millisecond,
+		"the next frame shows the echo whether or not the tick waits for it")
+	assert.True(t, g.echoLikely)
+}

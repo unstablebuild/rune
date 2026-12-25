@@ -42,7 +42,6 @@ import (
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/debug"
-	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/gui/appicon"
 	"unstable.build/rune/internal/term/gui/drawrect"
 	"unstable.build/rune/internal/term/gui/font"
@@ -68,6 +67,7 @@ var (
 
 const (
 	defaultWidth, defaultHeight = 800, 600
+	defaultMaxFPS               = 60
 	// echoPollInterval is the sleep slice while awaiting a
 	// post-keystroke interrupt.
 	echoPollInterval        = 50 * time.Microsecond
@@ -139,17 +139,18 @@ type GUI struct {
 	pendingEvents []term.Event
 	needsDraw     bool
 	needsRender   bool
+	// frames spaces the draws of the handler, the renders of the window and
+	// the frames of shaders. drew is whether the last Update drew, which is
+	// the frame the Draw that follows it renders.
+	frames        *framePacer
+	drew          bool
 	hasContent    bool
 	screenshotDir string
 	width         int
 	height        int
 	lastPositionX int
 	lastPositionY int
-	iteration     int64
-	// draws counts the draws of the handler, for what it draws to tell
-	// whether it took part in the one before.
-	draws       uint64
-	deviceScale float64
+	deviceScale   float64
 	// cellPixelSize is the cell pitch in device pixels, packed as
 	// width<<32|height and published on every resize for readers off
 	// the event loop.
@@ -167,9 +168,6 @@ type GUI struct {
 	prevTickKey bool
 
 	interruptPending atomic.Bool
-	// animationPending coalesces the interrupts of animation frames, which
-	// the next draw shows, whatever it is drawn for.
-	animationPending atomic.Bool
 	started          atomic.Bool
 	// publish is publishClosed plus the count of in-flight enqueues.
 	publish  atomic.Uint64
@@ -332,6 +330,7 @@ func newGUI(handler tui.Handler, offscreen *offscreenSize, options []Option) (*G
 		startPositionY:   0,
 		defaultWidth:     defaultWidth,
 		defaultHeight:    defaultHeight,
+		frames:           newFramePacer(time.Second / defaultMaxFPS),
 		setAppIcon:       showAppIcon,
 		setWindowTitle:   ebiten.SetWindowTitle,
 	}
@@ -436,6 +435,7 @@ func (g *GUI) Close() error {
 		}
 		g.runAcceptedUserFuncs()
 		g.cancelCtx()
+		g.frames.stop()
 		g.cursorEffect.close()
 		if g.shaderTimer != nil {
 			g.shaderTimer.Stop()
@@ -485,6 +485,11 @@ func (g *GUI) Draw(screen *ebiten.Image) {
 	if !g.needsRender && !g.cursorEffect.needsFrame() {
 		return
 	}
+	if !g.drew && !g.frames.take() {
+		g.frames.request()
+		return
+	}
+	g.drew = false
 	g.render(screen)
 	g.needsRender = false
 }
@@ -608,13 +613,8 @@ func (g *GUI) WindowTitle() string {
 
 // PublishEvent returns true only if ev's UserFunc will run exactly once.
 func (g *GUI) PublishEvent(ev term.Event) bool {
-	if ev.Type == term.EventInterrupt && ev.Raw == nil && ev.UserFunc == nil {
+	if ev.Type == term.EventInterrupt && ev.UserFunc == nil {
 		g.interruptPending.Store(true)
-		g.scheduleFrame()
-		return true
-	}
-	if animframe.IsEvent(ev) {
-		g.animationPending.Store(true)
 		g.scheduleFrame()
 		return true
 	}
@@ -624,7 +624,10 @@ func (g *GUI) PublishEvent(ev term.Event) bool {
 	select {
 	case g.updateChan <- ev:
 		g.endEnqueue()
-		g.scheduleFrame()
+		// The loop has to handle ev, which need not wait for a frame.
+		if g.started.Load() {
+			g.frames.wake()
+		}
 		return true
 	default:
 		g.endEnqueue()
@@ -650,14 +653,15 @@ func (g *GUI) endEnqueue() {
 	}
 }
 
-// scheduleFrame wakes the run loop. Before ebiten's first Game callback
-// the UI is still being set up on the main thread and the wake-up traps
-// inside GLFW; the first frame picks up whatever was published.
+// scheduleFrame wakes the run loop when the next frame may start. Before
+// ebiten's first Game callback the UI is still being set up on the main
+// thread and the wake-up traps inside GLFW; the first frame picks up
+// whatever was published.
 func (g *GUI) scheduleFrame() {
 	if !g.started.Load() {
 		return
 	}
-	ebiten.ScheduleFrame()
+	g.frames.request()
 }
 
 // awaitEchoInterrupt reports whether an interrupt was published within
@@ -676,9 +680,12 @@ func (g *GUI) awaitEchoInterrupt() bool {
 	return true
 }
 
-// Update satisfies ebiten.Game. It's called every time a new frame is to be scheduled.
+// Update satisfies ebiten.Game. It's called every time the loop wakes, be it
+// for a frame or only for events, which are handled whether or not a frame
+// is due. What they change is drawn once, by the first Update that one is.
 func (g *GUI) Update() error {
 	g.started.Store(true)
+	g.drew = false
 	g.pendingEvents = append(g.pendingEvents, g.mouse.processMouse()...)
 	g.pendingEvents = g.input.processEvents(g.pendingEvents)
 	g.pendingEvents = append(g.pendingEvents, g.processWindowClosed()...)
@@ -687,11 +694,14 @@ func (g *GUI) Update() error {
 	// ticks leave the lock to whoever waits for it.
 	if woken := g.shaderWoken.Swap(false); g.shaders.Playing() &&
 		(woken || !g.shaderClock().Before(g.shaderDue)) {
-		g.mu.Lock()
-		g.playShaders()
-		g.mu.Unlock()
+		if g.frames.due() {
+			g.mu.Lock()
+			g.playShaders()
+			g.mu.Unlock()
+		} else {
+			g.wakeForShaders()
+		}
 	}
-	needsDraw := g.needsDraw
 
 	// Underlines must appear and disappear on the modifier alone, with no
 	// mouse movement and no handler event, so a transition renders by itself.
@@ -706,38 +716,33 @@ func (g *GUI) Update() error {
 	g.pointer.sync()
 
 	interruptPending := g.interruptPending.Swap(false)
-	animationFrame := g.animationPending.Swap(false)
 	for len(g.updateChan) > 0 {
 		g.pendingEvents = append(g.pendingEvents, <-g.updateChan)
 	}
-	if interruptPending {
-		g.pendingEvents = append(g.pendingEvents, term.Event{Type: term.EventInterrupt})
-		if g.prevTickKey {
-			g.echoLikely = true
-		}
+	if interruptPending && g.prevTickKey {
+		g.echoLikely = true
 	}
 
-	// The loop wakes on every vsync whether or not anything happened.
-	// Taking the UI lock to do nothing would contend, for no benefit,
-	// with the extension RPC goroutines that need it, and the loop holds
-	// it for the whole tick. An empty queue means no interrupt was
-	// pending either, so no draw and no echo wait can be owed.
-	if len(g.pendingEvents) == 0 && !needsDraw && !animationFrame && g.drag.idle() &&
+	g.needsDraw = g.needsDraw || interruptPending
+	// The loop wakes for input whether or not anything happened, and
+	// before a frame is due. Taking the UI lock to do nothing would
+	// contend, for no benefit, with the extension RPC goroutines that need
+	// it, and the loop holds it for the whole tick.
+	if len(g.pendingEvents) == 0 && !(g.needsDraw && g.frames.due()) && g.drag.idle() &&
 		!g.appIconPending && !g.windowTitlePending {
 		g.prevTickKey = false
-		g.iteration++
+		if g.needsDraw {
+			g.scheduleFrame()
+		}
 		return nil
 	}
-
-	// set context with default iteration
-	ctx := tui.ContextWithIteration(g.ctx, g.iteration)
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	// protect drag callback handler with mutex
 	// so it can safely update UI state
-	needsDraw = g.drag.poll() || needsDraw
+	g.needsDraw = g.drag.poll() || g.needsDraw
 
 	keyEvents := 0
 	sawInterrupt := interruptPending
@@ -745,29 +750,13 @@ func (g *GUI) Update() error {
 		switch ev.Type {
 		case term.EventInterrupt:
 			sawInterrupt = true
+			g.needsDraw = true
 			if ev.UserFunc != nil {
 				// Off the queue before it runs: Close runs the ticks left on
 				// it, and one that panicked must not run again.
 				g.pendingEvents[i].UserFunc = nil
 				ev.UserFunc()
-				needsDraw = true
-				continue
 			}
-			var payloadCtx context.Context
-			if ev.Raw == nil {
-				payloadCtx = context.Background() // no iterationID
-			} else {
-				if id, ok := tui.IterationFromRawBytes(ev.Raw); ok {
-					// override writer context with a specific iteration ID
-					// that might not be this tick's iteration ID
-					payloadCtx = tui.ContextWithIteration(g.ctx, id)
-				} else {
-					// override writer context with a user-payload
-					payloadCtx = term.ContextWithPayload(g.ctx, ev.Raw)
-				}
-			}
-			needsDraw, animationFrame = false, false
-			g.drawHandler(payloadCtx)
 		case term.EventError, term.EventResize:
 			/* not dispatched by GUI */
 		case term.EventMouse:
@@ -783,7 +772,7 @@ func (g *GUI) Update() error {
 			if ev.Type == term.EventKey {
 				keyEvents++
 			}
-			needsDraw = true
+			g.needsDraw = true
 			exit, _ := g.handler.Handle(ev)
 			if exit {
 				if ebiten.IsFocused() {
@@ -803,18 +792,17 @@ func (g *GUI) Update() error {
 	// bounded per tick, never per event, so backlogged repeat bursts
 	// cannot compound it (the per-event wait removed in ff378cf3af froze
 	// under key repeat).
-	if keyEvents == 1 && !sawInterrupt && g.echoLikely && len(g.updateChan) == 0 {
-		if g.awaitEchoInterrupt() && g.interruptPending.Swap(false) {
-			needsDraw, animationFrame = false, false
-			g.drawHandler(context.Background())
-		} else {
-			g.echoLikely = false
-		}
+	if keyEvents == 1 && !sawInterrupt && g.echoLikely && len(g.updateChan) == 0 &&
+		g.frames.due() {
+		g.echoLikely = g.awaitEchoInterrupt() && g.interruptPending.Swap(false)
 	}
-	if needsDraw {
-		g.drawHandler(ctx)
-	} else if animationFrame {
-		g.drawHandler(animframe.NewContext(g.ctx))
+	if g.needsDraw {
+		if g.frames.take() {
+			g.drew = true
+			g.drawHandler()
+		} else {
+			g.scheduleFrame()
+		}
 	}
 	// After the events, so an icon a UserFunc set shows in its own frame.
 	if g.appIconPending {
@@ -835,7 +823,6 @@ func (g *GUI) Update() error {
 	// keep payloads from previously-buffered events reachable until overwritten.
 	clear(g.pendingEvents)
 	g.pendingEvents = g.pendingEvents[:0]
-	g.iteration++
 	return nil
 }
 
@@ -1074,14 +1061,12 @@ func (g *GUI) LastPosition() (x, y int) {
 	return g.lastPositionX, g.lastPositionY
 }
 
-func (g *GUI) drawHandler(ctx context.Context) {
-	g.draws++
-	ctx = animframe.ContextWithDraw(ctx, g.draws)
+func (g *GUI) drawHandler() {
 	// Every draw redraws the whole handler, so whatever the device
 	// rendered for an earlier draw and not for this one is no longer
 	// placed, and End can free it.
 	g.shaders.Begin(pixelSize(g.fontManager), g.shaderTheme)
-	g.writer.SetContext(gshader.ContextWithDevice(frameContext(ctx, g.fontManager), g.shaders))
+	g.writer.SetContext(gshader.ContextWithDevice(frameContext(g.ctx, g.fontManager), g.shaders))
 	_ = g.writer.Clear(g.defaultAttr)
 	g.handler.Draw(g.writer)
 	g.shaders.End(g.shaderClock())
@@ -1157,6 +1142,9 @@ func (g *GUI) resize(width, height int, deviceScale float64) {
 	g.shaders.Invalidate()
 	g.cursorEffect.reset()
 	g.needsDraw = true
+	// Ebiten replaces the image of the window along with its size, and shows
+	// a blank one until the next render.
+	g.frames.free()
 }
 
 // renderCells is the shaderdevice.CellRenderer of the GUI's device: cells

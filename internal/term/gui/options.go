@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	ebiten "github.com/hajimehoshi/ebiten/v2"
 	"github.com/unstablebuild/rune-go-sdk/term"
@@ -93,6 +94,19 @@ func WithOpacity(fg, bg float64) Option {
 func WithBackgroundBlur(radius int) Option {
 	return func(g *GUI) error {
 		g.bgBlurRadius = radius
+		return nil
+	}
+}
+
+// WithMaxFPS sets how many times a second the GUI draws at most, 60 by
+// default. Input is handled as it comes regardless. It is an error if fps is
+// below 1.
+func WithMaxFPS(fps int) Option {
+	return func(g *GUI) error {
+		if fps < 1 {
+			return fmt.Errorf("max fps must be at least 1, got %d", fps)
+		}
+		g.frames.interval = time.Second / time.Duration(fps)
 		return nil
 	}
 }

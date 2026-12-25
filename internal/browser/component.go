@@ -44,7 +44,6 @@ import (
 	"unstable.build/rune/internal/debug"
 	thandler "unstable.build/rune/internal/handler"
 	hmarkdown "unstable.build/rune/internal/handler/markdown"
-	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 )
 
@@ -726,7 +725,7 @@ type statusSpinner struct {
 }
 
 func newStatusSpinner(interrupter term.Interrupter, fps int) *statusSpinner {
-	ctx, cancel := context.WithCancel(animframe.NewContext(context.Background()))
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &statusSpinner{cancel: cancel}
 	go debug.CapturePanicReport(func() {
 		ticker := time.NewTicker(time.Second / time.Duration(fps))
@@ -2872,7 +2871,7 @@ func (c *Component) startVeil() {
 	if c.config.Interrupter == nil || c.drag.cancel != nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(animframe.NewContext(context.Background()))
+	ctx, cancel := context.WithCancel(context.Background())
 	c.drag.cancel = cancel
 	interrupter := c.config.Interrupter
 	frame := &c.drag.frame
