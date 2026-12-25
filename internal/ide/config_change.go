@@ -220,9 +220,7 @@ var HUDLivePaths = [][]string{
 // reads, which workspacereload puts into effect in the workspace it
 // opens again.
 var workspaceReloadPaths = [][]string{
-	{"authorizer", "auto_authorize_commands"},
-	{"authorizer", "auto_authorize_extensions"},
-	{"authorizer", "auto_authorize_verified"},
+	{"authorizer"},
 	{"browser"},
 	{"command"},
 	{"console"},

@@ -23,8 +23,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/internal/llm"
+	"unstable.build/rune/internal/llm/gemini"
+	"unstable.build/rune/internal/llm/llmrouter"
+	"unstable.build/rune/internal/llm/llmsearch"
 	"unstable.build/rune/internal/llm/openai"
 )
 
@@ -121,7 +127,24 @@ func TestAliasCompleteNames(t *testing.T) {
 	assert.Contains(t, names, "compact")
 	assert.Contains(t, names, "dream")
 	assert.Contains(t, names, "policy")
+	assert.Contains(t, names, "authorizer")
 	assert.Contains(t, names, "fast")
+}
+
+func TestAliasListAuthorizerUnsetForGeminiDefault(t *testing.T) {
+	ctx := context.Background()
+	cfg := llm.DefaultConfig()
+	// Keep the Bedrock listing that precedes Gemini's off the network.
+	cfg.Bedrock.BaseURL = "http://127.0.0.1:1"
+	reg := newRegistryForTest(t)
+	search := llmsearch.New(llmsearch.DefaultConfig(), llmsearch.NewFakeEmbedderFactory(), reg, nopCloser{})
+	router := llmrouter.New(cfg, reg, storagestub.NewInMemoryService(), fakeLocalBackend{}, search)
+	t.Cleanup(func() { _ = router.Close() })
+	h := newAliasHandler(router)
+	require.NoError(t, router.SetAlias(ctx, llmapi.DefaultModel, "gemini/"+gemini.FlagshipModel()))
+
+	assert.Equal(t, "- **authorizer** → *(unset)*\n",
+		h.formatAlias(ctx, llmrouter.AuthorizerAlias, llmapi.ModelEntry{}, false))
 }
 
 func TestAliasCompleteSetModelTargets(t *testing.T) {

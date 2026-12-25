@@ -45,6 +45,10 @@ func ModelEntries() []llmapi.ModelEntry {
 // identical to the api-key provider's, so it tracks the Anthropic flagship.
 func FlagshipModel() string { return anthropic.FlagshipModel() }
 
+// SmallModel returns the provider's small, fast model identifier. It
+// tracks the Anthropic small model, as FlagshipModel does the flagship.
+func SmallModel() string { return anthropic.SmallModel() }
+
 // MaxOutputTokens returns the model's documented maximum output-token
 // ceiling. It mirrors the Anthropic catalog since the slugs are identical.
 func MaxOutputTokens(model string) int { return anthropic.MaxOutputTokens(model) }

@@ -349,6 +349,10 @@ func ModelEntries() []llmapi.ModelEntry {
 // map-random.
 func FlagshipModel() string { return GPT6Dot3Astra }
 
+// SmallModel returns the provider's small, fast model identifier, for
+// short decisions that do not need the flagship.
+func SmallModel() string { return GPT6Luna }
+
 // maxOutputTokens maps each model to its documented maximum output-token
 // (API max_completion_tokens / max_tokens) ceiling. Models absent from the
 // map have an unknown ceiling; MaxOutputTokens returns 0 for them.

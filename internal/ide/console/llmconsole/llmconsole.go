@@ -161,8 +161,9 @@ var commandManual = textapi.CommandManual{
 				"and can be used anywhere a model is accepted, including the " +
 				"model name you pass when opening a chat. An unset alias " +
 				"falls back to `default`; an unset `default` resolves to " +
-				"the latest authenticated provider's flagship model, and an " +
-				"unset `search` to the local embedding model.",
+				"the latest authenticated provider's flagship model, an " +
+				"unset `search` to the local embedding model, and an unset " +
+				"`authorizer` to the small model of `default`'s provider.",
 			Synopsis: "(list|set|remove) [<args>]",
 			Commands: []textapi.CommandManual{
 				{Name: "list", Summary: "List aliases and the models they resolve to."},

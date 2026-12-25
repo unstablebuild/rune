@@ -51,20 +51,57 @@ extensions:
 ## Too many permission prompts?
 
 Rune asks before Rune Agent runs workspace commands or uses other protected
-workspace APIs. If those prompts are getting a bit overwhelming, you can have
-Rune authorize workspace commands automatically:
+workspace APIs. By default, a model approves the agent's safe commands, so
+that Rune only asks you about the others. To be asked about every command
+instead:
 
 ```yaml
 authorizer:
-  auto_authorize_commands: true
+  mode: prompt
 ```
 
 `authorizer` is a top-level Rune setting, not part of
-`extensions.rune-agent.config`. This setting applies to workspace commands from
-other extensions and plugins too, so only enable it if you trust the code
-installed in Rune. Existing saved denials still apply.
+`extensions.rune-agent.config`, and `workspacereload` puts a change into
+effect. `authorizer.mode` decides the commands that no saved decision covers:
 
-Without it, choosing **Always** in a command prompt lets you pick which
+| Mode | Commands no saved decision covers |
+| --- | --- |
+| `model` (default) | The `authorizer` model lets a command run once when it only reads, builds, tests or edits files in the project. Rune asks you about the others. |
+| `prompt` | Rune asks you. |
+| `off` | They run without asking. |
+
+`off` replaces `authorizer.auto_authorize_commands: true`, which Rune no
+longer reads. While your config still sets `auto_authorize_commands`, Rune
+reports it and asks you about every command, whatever `mode` says; delete it
+and set `mode` to put a mode into effect.
+
+In every mode, saved decisions come first: a command you chose **Never** for
+is refused, and one an **Always** covers runs, without asking the model.
+`model` and `off` only cover extensions from a **verified publisher**, such as
+Rune Agent, and only while `authorizer.auto_authorize_verified` is on, which
+it is by default. Plugins and unverified extensions always ask before they
+run a command. See [Verified publishers](../develop/extensions.md#verified-publishers)
+for the full trust model.
+
+In `model` mode:
+
+- The model can only let a command run once. It never refuses a command and
+  never saves a decision. When it does not answer `run`, fails, or takes
+  longer than 5 seconds, Rune asks you.
+- Only the agent's own shell commands go to the model. MCP servers, their
+  `headersHelper` and hooks still ask, and so does a command
+  that runs a file that changed since you approved it.
+- Commands are sent to the provider of the `authorizer` model, by default the
+  small model of your `default` provider (see [Model aliases](./intro.md#model-aliases)).
+  The model sees the command, the directory it runs in and the programs it
+  runs. It does not see the conversation, nor what a script such as
+  `./build.sh` does. A provider without a small model, such as a local one,
+  has no `authorizer` model until you set one, and Rune asks you instead.
+- The mode reduces prompts; it is not a security boundary. Set `prompt` if
+  no command may run without you seeing it first, or if your commands must
+  not leave this machine.
+
+Choosing **Always** in a command prompt lets you pick which
 commands the approval covers, such as `git commit *`. Approvals are bound to
 the files the commands run, so Rune asks you to renew them when one of those
 files changes. See [Command approvals](../develop/extensions.md#command-approvals).
@@ -73,14 +110,8 @@ Rune separately grants non-command extension and plugin permissions
 automatically by default. Set `authorizer.auto_authorize_extensions` to `false`
 if you want Rune to prompt for those permissions too.
 
-`auto_authorize_commands` only silences command prompts for extensions from a
-**verified publisher** (and only when `authorizer.auto_authorize_verified` is
-also on, which it is by default). Unverified extensions always prompt before
-they run a command. See [Verified publishers](../develop/extensions.md#verified-publishers)
-for the full trust model.
-
 Models are configured host-side rather than in this block. Point the
-`default`, `query`, `compact`, `dream`, and `policy` aliases at real models with the
+`default`, `query`, `compact`, `dream`, `policy`, and `authorizer` aliases at real models with the
 `models alias` command (see [Model aliases](./intro.md#model-aliases)), and
 set the output token budget with `agent max_tokens`.
 

@@ -189,6 +189,15 @@ Command approvals saved by Rune versions before this check covered every
 program with the same name. Rune forgets them and tells you so, and asks
 again the next time an extension runs one of those commands.
 
+`authorizer.mode` decides who answers for a command of a verified publisher's
+extension that no saved decision covers: the `authorizer` model and then you,
+with `model`, the default; you, with `prompt`; or nobody, with `off`, and the
+command runs. The model can only let a command run once, never saves a
+decision, and only judges the shell commands of Rune Agent; Rune asks you
+whenever it does not allow one. A **Never** you saved is refused and an
+**Always** runs in every mode, and a changed file is always yours to renew.
+See [Too many permission prompts?](../agent/config.md#too-many-permission-prompts).
+
 You can review and undo the answers Rune has remembered from the
 [console](../learn/console.md) with the `authorizer` command:
 
@@ -215,20 +224,21 @@ top-level `authorizer` settings:
 ```yaml
 authorizer:
   auto_authorize_verified: true
-  auto_authorize_commands: true
+  mode: model
 ```
 
 - `auto_authorize_verified` (default `true`) grants an extension's
   non-command permissions automatically when it comes from a verified
   publisher, instead of prompting you.
-- Command execution is held to a stricter rule. Rune auto-authorizes a
-  workspace command **only when both** `auto_authorize_commands` **and**
-  `auto_authorize_verified` apply and the extension is from a verified
-  publisher. A verified publisher on its own never silences command
-  prompts, and `auto_authorize_commands` on its own applies only to
-  verified publishers — an unverified extension always prompts before it
-  runs a command. This keeps command execution, the most sensitive
-  capability, gated on provenance you can trust.
+- Command execution is held to a stricter rule. A workspace command runs
+  without prompting you **only when** `mode` is `model` or `off`,
+  `auto_authorize_verified` is on and the extension is from a verified
+  publisher. With `model`, the `authorizer` model must also allow the
+  command, once. A verified publisher on its own never silences command
+  prompts, and `mode` applies only to verified publishers: plugins and
+  unverified extensions always prompt before they run a command. This keeps
+  command execution, the most sensitive capability, gated on provenance you
+  can trust.
 
 Set `auto_authorize_verified` to `false` if you want Rune to prompt for
 verified publishers too.

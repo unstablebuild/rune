@@ -29,6 +29,11 @@ func TestFlagshipModelTracksAnthropic(t *testing.T) {
 	assert.Equal(t, anthropic.ClaudeOpus5Dot5, FlagshipModel())
 }
 
+func TestSmallModelTracksAnthropic(t *testing.T) {
+	assert.Equal(t, anthropic.SmallModel(), SmallModel())
+	assert.Equal(t, anthropic.ClaudeHaiku5Dot5, SmallModel())
+}
+
 func TestMaxOutputTokensMirrorsAnthropic(t *testing.T) {
 	model := anthropic.ClaudeOpus5
 	assert.Equal(t, anthropic.MaxOutputTokens(model), MaxOutputTokens(model))

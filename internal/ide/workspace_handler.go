@@ -43,6 +43,7 @@ import (
 	"github.com/unstablebuild/blue/release"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/pkgapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
@@ -126,6 +127,7 @@ import (
 	"unstable.build/rune/internal/text/textrpc"
 	"unstable.build/rune/internal/text/vi"
 	"unstable.build/rune/internal/workspace"
+	tworkspacerpc "unstable.build/rune/internal/workspace/workspacerpc"
 )
 
 const (
@@ -186,20 +188,23 @@ type workspaceManagerHandler struct {
 	// event loop stores and only reads back through it.
 	asyncStorage storageapi.Service
 	// indexesOpened is set once a workspace opened its indexes.
-	indexesOpened           atomic.Bool
-	workspace               workspace.WorkspaceManager
-	clip                    clipboard.Register
-	macro                   *idemacro.Recorder
-	macroPlayer             *idemacro.Player
-	events                  *eventRouter
-	tabsClickCallback       func(int) bool
-	extensionRunner         ExtensionsRunner
-	sponsorsURL             string
-	trust                   *pkgtrust.Store
-	sixDir                  string
-	extensionsStorage       storageapi.Service
-	configPath              string
-	llmRouter               *llmrouter.Router
+	indexesOpened     atomic.Bool
+	workspace         workspace.WorkspaceManager
+	clip              clipboard.Register
+	macro             *idemacro.Recorder
+	macroPlayer       *idemacro.Player
+	events            *eventRouter
+	tabsClickCallback func(int) bool
+	extensionRunner   ExtensionsRunner
+	sponsorsURL       string
+	trust             *pkgtrust.Store
+	sixDir            string
+	extensionsStorage storageapi.Service
+	configPath        string
+	llmRouter         *llmrouter.Router
+	// authorizerLLM calls the model of authorizer.mode model. Nil calls
+	// it through llmRouter.
+	authorizerLLM           llmapi.Service
 	frameCharSet            component.FrameCharSet
 	tabBarOffset            int
 	rightInset              int
@@ -3365,11 +3370,12 @@ func (h *workspaceManagerHandler) buildExtensions(
 			}
 		}()
 	}
+	authorizerMode := cfg.authorizerMode()
 	cmdAuthorizer, err := ideauthorizer.NewAuthorizer(
 		ed, promptOpener, promptStorage, cfg.scheduleNextTick, ex.tm,
 		h.trust, cwd, uri, ideauthorizer.Config{
 			AutoAuthorizeExtensions:        cfg.authorizerAutoAuthorizeExtensions(),
-			AutoAuthorizeCommands:          cfg.authorizerAutoAuthorizeCommands(),
+			AutoAuthorizeCommands:          authorizerMode == authorizerModeOff,
 			AutoAuthorizeVerifiedPublisher: cfg.authorizerAutoAuthorizeVerified(),
 			OnPromptWindow:                 ex.setStatusWindow,
 			WorkspaceConfigs:               h.workspaceTrust,
@@ -3379,6 +3385,15 @@ func (h *workspaceManagerHandler) buildExtensions(
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("new command authorizer: %w", err)
 	}
+	var startCommandAuthorizer tworkspacerpc.CommandAuthorizer = cmdAuthorizer
+	if authorizerMode == authorizerModeModel {
+		var models llmapi.Service = h.llmRouter
+		if h.authorizerLLM != nil {
+			models = h.authorizerLLM
+		}
+		startCommandAuthorizer = ideauthorizer.NewModelAuthorizer(cmdAuthorizer, models,
+			llmapi.ModelEntry{Name: llmrouter.AuthorizerAlias}, uri)
+	}
 	graphics := thandlerrpc.GraphicsConfig{
 		// The HUD's, so that a HUD reload reloads them too.
 		Shaders: h.frameGraphics().Image,
@@ -3387,7 +3402,7 @@ func (h *workspaceManagerHandler) buildExtensions(
 	res = extension.MergeResourceMap(res,
 		extension.EditorResources(ex.Browser(), ed, h.events.newPublisher(uri), graphics))
 	res = extension.MergeResourceMap(res,
-		extension.WorkspaceResources(cwd, cmdAuthorizer))
+		extension.WorkspaceResources(cwd, startCommandAuthorizer))
 	res = extension.MergeResourceMap(res,
 		extension.StorageResources(h.extensionsStorage))
 	res = extension.MergeResourceMap(res,

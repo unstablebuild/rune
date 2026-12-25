@@ -319,6 +319,21 @@ func ModelEntries() []llmapi.ModelEntry {
 // deterministic, unlike iterating ModelEntries() whose order is map-random.
 func FlagshipModel() string { return ClaudeOpus55 }
 
+// SmallModel returns the provider's small, fast model identifier, for
+// short decisions that do not need the flagship. Like FlagshipModel, it is
+// the US profile; SmallModelFor addresses other geographies.
+func SmallModel() string { return ClaudeHaiku55 }
+
+// SmallModelFor returns the small model's profile in the geography of
+// model, or of region when model names none.
+func SmallModelFor(model, region string) string {
+	bare := stripRegionPrefix(model)
+	if prefix := strings.TrimSuffix(model, bare); prefix != "" {
+		return prefix + stripRegionPrefix(SmallModel())
+	}
+	return RegionalProfile(SmallModel(), region)
+}
+
 // VerificationModelForRegion returns the flagship inference profile that
 // serves the given AWS region. Cross-region profiles are partitioned by
 // geography ("us.", "eu.", "apac."), so a key scoped to a European region

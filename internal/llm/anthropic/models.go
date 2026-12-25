@@ -233,3 +233,7 @@ func ModelEntries() []llmapi.ModelEntry {
 // deterministic, unlike iterating ModelEntries() whose order is
 // map-random.
 func FlagshipModel() string { return ClaudeOpus5Dot5 }
+
+// SmallModel returns the provider's small, fast model identifier, for
+// short decisions that do not need the flagship.
+func SmallModel() string { return ClaudeHaiku5Dot5 }

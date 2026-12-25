@@ -379,6 +379,8 @@ Which model the agent uses for each kind of work is controlled by named
 - `dream`: the model used for memory consolidation.
 - `policy`: the model that writes [turn policies](./config.md#turn-policies)
   outside the conversation.
+- `authorizer`: the model that lets safe shell commands run without asking
+  you, in the default [`authorizer.mode: model`](./config.md#too-many-permission-prompts).
 - `search`: the local embedding model
   [workspace search](./local-models.md#workspace-search) encodes queries
   with.
@@ -423,6 +425,20 @@ box, and signing in to a newer provider moves them over automatically.
 `search` is the exception: it never falls back to `default`, because
 searching needs an embedding model. Unset, it resolves to the
 `search.model` setting.
+
+`authorizer` never falls back to `default` either, because judging a
+command takes a small, fast model. Unset, it resolves to the small model of
+the provider `default` uses:
+
+| Provider of `default` | `authorizer` |
+| --- | --- |
+| `anthropic`, `claude` | `claude-haiku-5-5` |
+| `openai`, `codex` | `gpt-6-luna` |
+| `bedrock` | `claude-haiku-5-5`, in the geography of `default` or of your key, such as `eu.anthropic.claude-haiku-5-5` |
+| any other | none: set it with `models alias set authorizer <provider/model>` |
+
+Without an `authorizer` model, Rune asks you about every command.
+
 Set an alias explicitly whenever you want to pin a specific model
 instead.
 

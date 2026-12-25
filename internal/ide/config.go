@@ -137,6 +137,12 @@ const (
 	keyProgramStatus       = "program_status"
 	keyProgramStatusSounds = "sounds"
 
+	// authorizer.mode decides the commands that no saved decision settles:
+	// the user does, a model allows them or the user does, or they run.
+	authorizerModePrompt = "prompt"
+	authorizerModeModel  = "model"
+	authorizerModeOff    = "off"
+
 	// maxQuickMenuButtons caps the reserved column so a runaway config
 	// cannot produce more buttons than the window can display.
 	maxQuickMenuButtons = 24
@@ -4088,8 +4094,39 @@ func (c ideConfig) authorizerAutoAuthorizeExtensions() bool {
 	return c.authorizerAutoAuthorize("auto_authorize_extensions", true)
 }
 
-func (c ideConfig) authorizerAutoAuthorizeCommands() bool {
-	return c.authorizerAutoAuthorize("auto_authorize_commands", false)
+// authorizerMode returns authorizer.mode, authorizerModeModel when it is
+// missing. A malformed or unknown value is authorizerModePrompt, which
+// asks the user, and so is any value while the removed
+// auto_authorize_commands is still set: whatever it asked for, the user
+// has not chosen a mode yet.
+func (c ideConfig) authorizerMode() string {
+	cfg, ok := c.authorizer()
+	if !ok {
+		return authorizerModeModel
+	}
+	removed := false
+	cfg.Iterate(func(k string, _ any) { removed = removed || k == "auto_authorize_commands" })
+	if removed {
+		c.errors["authorizer.auto_authorize_commands"] = errors.New(
+			"authorizer.auto_authorize_commands was removed, and Rune asks about every command until " +
+				"you delete it; set authorizer.mode to model, prompt or off instead")
+		return authorizerModePrompt
+	}
+	mode, err := cfg.GetString("mode")
+	switch {
+	case err == config.ErrNotFound:
+		return authorizerModeModel
+	case err == nil && (mode == authorizerModePrompt || mode == authorizerModeModel || mode == authorizerModeOff):
+		return mode
+	case err == nil:
+		err = fmt.Errorf("unknown authorizer mode %q; use %s, %s or %s",
+			mode, authorizerModePrompt, authorizerModeModel, authorizerModeOff)
+	default:
+		err = fmt.Errorf("%w; use %s, %s or %s",
+			err, authorizerModePrompt, authorizerModeModel, authorizerModeOff)
+	}
+	c.errors["authorizer.mode"] = err
+	return authorizerModePrompt
 }
 
 func (c ideConfig) authorizerAutoAuthorizeVerified() bool {

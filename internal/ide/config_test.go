@@ -44,6 +44,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"gopkg.in/yaml.v3"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
@@ -1202,36 +1203,33 @@ func TestAuthorizerAutoAuthorize(t *testing.T) {
 		name           string
 		authorizer     any
 		wantExtensions bool
-		wantCommands   bool
+		wantMode       string
 		wantErrKeys    []string
 	}{
-		{"absent authorizer uses defaults", nil, true, false, nil},
-		{"absent keys use defaults", map[string]any{}, true, false, nil},
-		{"neither", map[string]any{
-			"auto_authorize_extensions": false,
-			"auto_authorize_commands":   false,
-		}, false, false, nil},
-		{"extensions only", map[string]any{
-			"auto_authorize_extensions": true,
-			"auto_authorize_commands":   false,
-		}, true, false, nil},
-		{"commands only", map[string]any{
-			"auto_authorize_extensions": false,
-			"auto_authorize_commands":   true,
-		}, false, true, nil},
-		{"both", map[string]any{
-			"auto_authorize_extensions": true,
-			"auto_authorize_commands":   true,
-		}, true, true, nil},
+		{"absent authorizer uses defaults", nil, true, authorizerModeModel, nil},
+		{"absent keys use defaults", map[string]any{}, true, authorizerModeModel, nil},
+		{"extensions off", map[string]any{"auto_authorize_extensions": false}, false, authorizerModeModel, nil},
+		{"mode prompt", map[string]any{"mode": "prompt"}, true, authorizerModePrompt, nil},
+		{"mode model", map[string]any{"mode": "model"}, true, authorizerModeModel, nil},
+		{"mode off", map[string]any{"mode": "off"}, true, authorizerModeOff, nil},
+		{"unknown mode prompts", map[string]any{"mode": "auto"}, true, authorizerModePrompt,
+			[]string{"authorizer.mode"}},
+		{"boolean mode prompts", map[string]any{"mode": false}, true, authorizerModePrompt,
+			[]string{"authorizer.mode"}},
+		{"removed commands key prompts", map[string]any{"auto_authorize_commands": true}, true,
+			authorizerModePrompt, []string{"authorizer.auto_authorize_commands"}},
+		{"removed commands key set false prompts", map[string]any{"auto_authorize_commands": false}, true,
+			authorizerModePrompt, []string{"authorizer.auto_authorize_commands"}},
+		{"removed commands key beside a mode prompts", map[string]any{
+			"auto_authorize_commands": true,
+			"mode":                    "off",
+		}, true, authorizerModePrompt, []string{"authorizer.auto_authorize_commands"}},
 		{"invalid extensions fails closed", map[string]any{
 			"auto_authorize_extensions": "yes",
-		}, false, false, []string{"authorizer.auto_authorize_extensions"}},
-		{"invalid commands fails closed", map[string]any{
-			"auto_authorize_commands": "yes",
-		}, true, false, []string{"authorizer.auto_authorize_commands"}},
+		}, false, authorizerModeModel, []string{"authorizer.auto_authorize_extensions"}},
 		{"legacy key is ignored", map[string]any{
 			"auto_authorize": true,
-		}, true, false, nil},
+		}, true, authorizerModeModel, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := map[string]any{}
@@ -1240,13 +1238,43 @@ func TestAuthorizerAutoAuthorize(t *testing.T) {
 			}
 			cfg := &ideConfig{cfg: m, errors: map[string]error{}}
 			assert.Equal(t, tc.wantExtensions, cfg.authorizerAutoAuthorizeExtensions())
-			assert.Equal(t, tc.wantCommands, cfg.authorizerAutoAuthorizeCommands())
+			assert.Equal(t, tc.wantMode, cfg.authorizerMode())
 			assert.Len(t, cfg.errors, len(tc.wantErrKeys))
 			for _, key := range tc.wantErrKeys {
 				assert.Error(t, cfg.errors[key])
 			}
 		})
 	}
+}
+
+func TestAuthorizerModeErrorsNameTheMode(t *testing.T) {
+	removed := &ideConfig{cfg: map[string]any{"authorizer": map[string]any{
+		"auto_authorize_commands": true,
+	}}, errors: map[string]error{}}
+	assert.Equal(t, authorizerModePrompt, removed.authorizerMode())
+	assert.ErrorContains(t, removed.errors["authorizer.auto_authorize_commands"], "authorizer.mode")
+
+	unknown := &ideConfig{cfg: map[string]any{"authorizer": map[string]any{
+		"mode": "auto",
+	}}, errors: map[string]error{}}
+	assert.Equal(t, authorizerModePrompt, unknown.authorizerMode())
+	assert.ErrorContains(t, unknown.errors["authorizer.mode"], "prompt, model or off")
+}
+
+func TestAuthorizerModeDefaultIsModel(t *testing.T) {
+	cfg := loadTestUserConfig(t)
+	assert.Equal(t, authorizerModeModel, cfg.authorizerMode())
+	assert.NotContains(t, cfg.errors, "authorizer.mode")
+	assert.NotContains(t, cfg.errors, "authorizer.auto_authorize_commands",
+		"the shipped defaults must not set the removed key")
+}
+
+func TestAuthorizerModeOffIsAStringInYAML(t *testing.T) {
+	var m map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte("authorizer:\n  mode: off\n"), &m))
+	cfg := &ideConfig{cfg: m, errors: map[string]error{}}
+	assert.Equal(t, authorizerModeOff, cfg.authorizerMode())
+	assert.Empty(t, cfg.errors)
 }
 
 func TestTerminalClipboardAccess(t *testing.T) {

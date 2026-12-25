@@ -37,10 +37,17 @@ import (
 // is the configured local embedding model.
 const SearchAlias = "search"
 
+// AuthorizerAlias is the alias of the model that decides whether an
+// agent's command may run without asking the user. Unset, it is the small
+// model of the provider behind `default`, and an error wrapping
+// llmapi.ErrModelNotFound for providers without one. It never falls back
+// to `default` itself.
+const AuthorizerAlias = "authorizer"
+
 // reservedAliasNames are the alias names the router recognizes even when
-// unset. An unset reserved alias other than `default` and `search`
-// resolves to whatever `default` resolves to; `default` itself falls
-// back to the latest authenticated provider's flagship model.
+// unset. An unset reserved alias other than `default`, `search` and
+// `authorizer` resolves to whatever `default` resolves to; `default`
+// itself falls back to the latest authenticated provider's flagship model.
 var reservedAliasNames = []string{
 	llmapi.DefaultModel,
 	"query",
@@ -48,6 +55,7 @@ var reservedAliasNames = []string{
 	"dream",
 	"policy",
 	SearchAlias,
+	AuthorizerAlias,
 }
 
 var reservedAliases = func() map[string]bool {
@@ -88,6 +96,13 @@ func (r *Router) resolveAlias(
 		}
 		return entry, true, nil
 	}
+	if model.Name == AuthorizerAlias {
+		entry, err := r.authorizerModel(ctx)
+		if err != nil {
+			return llmapi.ModelEntry{}, false, err
+		}
+		return entry, true, nil
+	}
 	// An unset reserved alias other than `default` defers to `default`,
 	// which is the single knob users set; only `default` itself falls
 	// back to the latest authenticated provider's flagship.
@@ -98,6 +113,74 @@ func (r *Router) resolveAlias(
 		return entry, true, nil
 	}
 	return llmapi.ModelEntry{}, false, nil
+}
+
+// authorizerModel resolves an unset AuthorizerAlias. The provider is taken
+// from `default` before any catalog lookup, because with a Bedrock key
+// outside the US the flagship that an unset `default` names is not found.
+func (r *Router) authorizerModel(ctx context.Context) (llmapi.ModelEntry, error) {
+	provider, defaultName, err := r.defaultProvider(ctx)
+	if err != nil {
+		return llmapi.ModelEntry{}, err
+	}
+	var small string
+	switch provider {
+	case ProviderOpenAI:
+		small = openai.SmallModel()
+	case ProviderCodex:
+		small = codex.SmallModel()
+	case ProviderAnthropic:
+		small = anthropic.SmallModel()
+	case ProviderClaude:
+		small = claude.SmallModel()
+	case ProviderBedrock:
+		return r.bedrockSmallModel(ctx, defaultName), nil
+	default:
+		return llmapi.ModelEntry{}, fmt.Errorf(
+			"%w: provider %q has no model for alias %q; run `models alias set %s <provider/model>`",
+			llmapi.ErrModelNotFound, provider, AuthorizerAlias, AuthorizerAlias)
+	}
+	entry, err := r.GetModel(ctx, llmapi.ModelEntry{Provider: provider, Name: small})
+	if err != nil {
+		return llmapi.ModelEntry{}, fmt.Errorf("llmrouter: alias %q: %s/%s: %w", AuthorizerAlias, provider, small, err)
+	}
+	return entry, nil
+}
+
+// defaultProvider returns the provider of the stored `default`, and the
+// model it names, or else the provider `default` falls back to.
+func (r *Router) defaultProvider(ctx context.Context) (provider, model string, err error) {
+	entry, ok, err := r.aliasStore.get(ctx, llmapi.DefaultModel)
+	if err != nil {
+		return "", "", err
+	}
+	if ok {
+		return entry.Provider, entry.Name, nil
+	}
+	if provider, ok := r.latestAuthenticatedProvider(ctx); ok {
+		return provider, "", nil
+	}
+	if entry, ok := r.firstModel(ctx); ok {
+		return entry.Provider, "", nil
+	}
+	return "", "", fmt.Errorf(
+		"%w: no provider for alias %q; run `models alias set %s <provider/model>`",
+		llmapi.ErrModelNotFound, AuthorizerAlias, AuthorizerAlias)
+}
+
+// bedrockSmallModel builds the entry without a catalog lookup: the static
+// catalog only names US profiles, and a cancelled live listing would be
+// cached as a failure.
+func (r *Router) bedrockSmallModel(ctx context.Context, defaultName string) llmapi.ModelEntry {
+	_, region, err := r.store.activeWithRegion(ctx, ProviderBedrock)
+	if err != nil {
+		region = ""
+	}
+	return llmapi.ModelEntry{
+		Name:          bedrock.SmallModelFor(defaultName, region),
+		Provider:      ProviderBedrock,
+		ContextWindow: bedrock.AvailableModels()[bedrock.SmallModel()],
+	}
 }
 
 func flagshipFor(provider string) (string, bool) {
@@ -120,6 +203,19 @@ func flagshipFor(provider string) (string, bool) {
 }
 
 func (r *Router) latestAuthenticatedFlagship(ctx context.Context) (llmapi.ModelEntry, bool) {
+	if provider, ok := r.latestAuthenticatedProvider(ctx); ok {
+		if name, ok := flagshipFor(provider); ok {
+			if entry, err := r.GetModel(ctx, llmapi.ModelEntry{Provider: provider, Name: name}); err == nil {
+				return entry, true
+			}
+		}
+	}
+	return r.firstModel(ctx)
+}
+
+// latestAuthenticatedProvider returns the hosted provider the user signed
+// in to most recently.
+func (r *Router) latestAuthenticatedProvider(ctx context.Context) (string, bool) {
 	type candidate struct {
 		provider string
 		authAt   time.Time
@@ -159,14 +255,10 @@ func (r *Router) latestAuthenticatedFlagship(ctx context.Context) (llmapi.ModelE
 			}
 		}
 	}
-	if best != nil {
-		if name, ok := flagshipFor(best.provider); ok {
-			if entry, err := r.GetModel(ctx, llmapi.ModelEntry{Provider: best.provider, Name: name}); err == nil {
-				return entry, true
-			}
-		}
+	if best == nil {
+		return "", false
 	}
-	return r.firstModel(ctx)
+	return best.provider, true
 }
 
 func (r *Router) firstModel(ctx context.Context) (llmapi.ModelEntry, bool) {

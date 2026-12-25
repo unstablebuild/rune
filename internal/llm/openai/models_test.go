@@ -29,6 +29,12 @@ func TestFlagshipModelInCatalog(t *testing.T) {
 	assert.Equal(t, GPT6Dot3Astra, FlagshipModel())
 }
 
+func TestSmallModelInCatalog(t *testing.T) {
+	_, ok := AvailableModels()[SmallModel()]
+	assert.True(t, ok, "small model %q must be in the catalog", SmallModel())
+	assert.Equal(t, GPT6Luna, SmallModel())
+}
+
 func TestGPT6AstraCatalog(t *testing.T) {
 	assert.Equal(t, 1050000, AvailableModels()[GPT6Astra])
 	assert.Equal(t, 128000, MaxOutputTokens(GPT6Astra))

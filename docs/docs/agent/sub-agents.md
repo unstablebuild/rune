@@ -267,8 +267,10 @@ escape its rules by starting an unrestricted one.
 
 Tool rules only decide what a sub-agent can try. They never approve
 anything on your behalf. A command that a pattern allows still goes
-through Rune's command permission prompt, as any command the agent runs
-does.
+through Rune's command authorization, as any command the agent runs
+does: Rune asks you unless a saved decision covers it, or, with
+[`authorizer.mode`](./config.md#too-many-permission-prompts) set to
+`model` or `off`, the `authorizer` model or the mode lets it run.
 
 To let a sub-agent work without interruptions, approve its commands once.
 Choose **Always** in the prompt, and pick a scope that matches the pattern,

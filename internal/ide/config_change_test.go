@@ -228,6 +228,30 @@ acp:
 		}))
 	})
 
+	t.Run("authorizer takes workspacereload", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range []struct {
+			name, old, cur string
+			want           []string
+		}{
+			{
+				name: "the mode",
+				old:  "authorizer:\n  mode: prompt\n",
+				cur:  "authorizer:\n  mode: model\n",
+				want: []string{"authorizer.mode"},
+			},
+			{
+				name: "the removed key",
+				old:  "authorizer:\n  auto_authorize_commands: true\n  mode: prompt\n",
+				cur:  "authorizer:\n  mode: off\n",
+				want: []string{"authorizer.auto_authorize_commands", "authorizer.mode"},
+			},
+		} {
+			change := ConfigChange{Old: parse(t, tt.old), New: parse(t, tt.cur)}
+			assert.Equal(t, configChangeSummary{workspaceReload: tt.want}, change.summarize(nil), tt.name)
+		}
+	})
+
 	t.Run("a nil tree is empty", func(t *testing.T) {
 		t.Parallel()
 		fromNothing := ConfigChange{New: parse(t, cur)}

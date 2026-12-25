@@ -146,7 +146,7 @@ surface:
 - `terminal.*`, including the plugin bar and `terminal.clipboard`
 - `extensions`: every extension process is stopped and started again
 - `debugger.*` adapters, `lsp.*` language-server settings and `console.*`
-- `search.*` indexing and the `authorizer` auto-authorize settings
+- `search.*` indexing and the `authorizer` settings
 - `meta_open_url`
 
 Only the focused workspace is reloaded; other workspace tabs keep running with

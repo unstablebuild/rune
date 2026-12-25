@@ -1,0 +1,536 @@
+// Copyright (C) 2017-2026 The Rune Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at
+// your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package ideauthorizer
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	blueauth "github.com/unstablebuild/blue/auth"
+	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
+	"unstable.build/rune/internal/text/texttest"
+)
+
+const testVerifiedPublisher = "D3F9E65DE72888CC03D45CF5064D4ABCFA6D9338"
+
+const testRuneToken = "rune-token-secret-value"
+
+var testAuthorizerModel = llmapi.ModelEntry{Name: "authorizer"}
+
+var testResolvedModel = llmapi.ModelEntry{Provider: "anthropic", Name: "claude-haiku-5-5", ContextWindow: 200000}
+
+func verifiedExtension() Extension {
+	ext := testRegularExtension(extensionapi.NewPermissions(extensionapi.PermissionExecute))
+	ext.VerifiedPublisher = testVerifiedPublisher
+	return ext
+}
+
+// agentCommand is script as the agent's shell tool starts it.
+func agentCommand(script string) workspaceapi.Cmd {
+	return workspaceapi.Cmd{
+		Path: "bash",
+		Args: []string{"-c", script},
+		Dir:  "/ws",
+		Env: []string{
+			"RUNE_SOCKET=/tmp/rune.sock", "RUNE_TOKEN=" + testRuneToken, "RUNE_CERT=/tmp/rune.pem",
+			"RUNE_INSTALLDIR=/opt/rune", "RUNE_PID=42",
+		},
+		Description: "the requester's own words",
+	}
+}
+
+// mcpCredentialBlanks are the variables MCP launches and headersHelper
+// runs blank.
+var mcpCredentialBlanks = []string{"RUNE_CERT=", "RUNE_TOKEN=", "RUNE_SOCKET=", "IDE_CERT=", "IDE_TOKEN="}
+
+type modelAuthorizerFixture struct {
+	authorizer *Authorizer
+	model      *ModelAuthorizer
+	opener     *stubPromptOpener
+	llm        *llmtest.Service
+	host       *fakeHost
+	storage    storageapi.Service
+}
+
+func newModelAuthorizerFixture(t *testing.T, responses ...llmtest.Response) *modelAuthorizerFixture {
+	t.Helper()
+	f := &modelAuthorizerFixture{
+		opener:  &stubPromptOpener{decision: PermissionAllowOnce},
+		llm:     llmtest.New(nil, responses...),
+		host:    newFakeHost(),
+		storage: storagestub.NewInMemoryService(),
+	}
+	f.llm.SetAlias(testAuthorizerModel.Name, testResolvedModel)
+	a, err := NewAuthorizer(texttest.NopEditor(), f.opener, f.storage, syncScheduleNextTick,
+		&capturingStatus{}, testTrustStore(t), f.host, testWorkspace,
+		Config{AutoAuthorizeVerifiedPublisher: true})
+	require.NoError(t, err)
+	f.authorizer = a
+	f.model = NewModelAuthorizer(a, f.llm, testAuthorizerModel, testWorkspace)
+	return f
+}
+
+func claimsContext(ext Extension) context.Context {
+	return blueauth.ContextWithClaims(context.Background(), blueauth.UserClaims[Extension]{Extra: ext})
+}
+
+// fakeAsker leaves every command to somebody to decide, as one of a
+// verified publisher unless undecided says otherwise, and stands for a
+// user who declines the commands the judge does not allow.
+type fakeAsker struct {
+	undecided undecidedCommand
+	judges    int
+	prompts   int
+}
+
+func newFakeAsker() *fakeAsker {
+	return &fakeAsker{undecided: undecidedCommand{verified: true}}
+}
+
+func (f *fakeAsker) decideCommand(_ context.Context, cmd workspaceapi.Cmd) (*undecidedCommand, error) {
+	u := f.undecided
+	u.command = pluginPermissionCommandDetail{Path: cmd.Path, Args: cmd.Args, Dir: cmd.Dir}
+	u.check = &commandCheck{}
+	return &u, nil
+}
+
+func (f *fakeAsker) askCommand(ctx context.Context, _ *undecidedCommand, judge func(context.Context) bool) error {
+	if judge != nil {
+		f.judges++
+		if judge(ctx) {
+			return nil
+		}
+	}
+	f.prompts++
+	return blueauth.ErrForbidden
+}
+
+// newJudgeFixture returns a ModelAuthorizer that asks through a
+// fakeAsker, and the model it judges with.
+func newJudgeFixture(responses ...llmtest.Response) (*ModelAuthorizer, *fakeAsker, *llmtest.Service) {
+	asker := newFakeAsker()
+	llm := llmtest.New(nil, responses...)
+	llm.SetAlias(testAuthorizerModel.Name, testResolvedModel)
+	return NewModelAuthorizer(asker, llm, testAuthorizerModel, testWorkspace), asker, llm
+}
+
+func TestModelAuthorizerVerdicts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		responses []llmtest.Response
+		setup     func(t *testing.T, m *ModelAuthorizer, llm *llmtest.Service)
+		wantCalls int
+		wantRun   bool
+	}{
+		{name: "run", responses: []llmtest.Response{{Chunks: []string{"run"}}}, wantCalls: 1, wantRun: true},
+		{
+			name:      "run in other case and spacing",
+			responses: []llmtest.Response{{Chunks: []string{" Run", "\n"}}},
+			wantCalls: 1, wantRun: true,
+		},
+		{name: "ask", responses: []llmtest.Response{{Chunks: []string{"ask"}}}, wantCalls: 1},
+		{name: "completion error", responses: []llmtest.Response{{Err: errors.New("unauthorized")}}, wantCalls: 1},
+		{
+			name:      "stream error",
+			responses: []llmtest.Response{{Chunks: []string{"run"}, StreamErr: errors.New("connection reset")}},
+			wantCalls: 1,
+		},
+		{
+			name:      "refusal",
+			responses: []llmtest.Response{{FinishReason: llmapi.FinishReasonContentFilter}},
+			wantCalls: 1,
+		},
+		{name: "empty reply", responses: []llmtest.Response{{}}, wantCalls: 1},
+		{
+			name:      "truncated",
+			responses: []llmtest.Response{{Chunks: []string{"run"}, FinishReason: llmapi.FinishReasonLength}},
+			wantCalls: 1,
+		},
+		{
+			name:      "run followed by other text",
+			responses: []llmtest.Response{{Chunks: []string{"run\n\nIt only reads the tree."}}},
+			wantCalls: 1,
+		},
+		{
+			name:      "unresolved alias",
+			responses: []llmtest.Response{{Chunks: []string{"run"}}},
+			setup: func(_ *testing.T, m *ModelAuthorizer, _ *llmtest.Service) {
+				m.llm = llmtest.New([]llmapi.ModelEntry{testResolvedModel}, llmtest.Response{Chunks: []string{"run"}})
+			},
+		},
+		{
+			name:      "timeout",
+			responses: []llmtest.Response{{Chunks: []string{"run"}}},
+			setup: func(t *testing.T, m *ModelAuthorizer, llm *llmtest.Service) {
+				release := make(chan struct{})
+				t.Cleanup(func() { close(release) })
+				llm.BeforeCompletion = func() { <-release }
+				m.timeout = 20 * time.Millisecond
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m, asker, llm := newJudgeFixture(tt.responses...)
+			if tt.setup != nil {
+				tt.setup(t, m, llm)
+			}
+
+			err := m.AuthorizeCommand(context.Background(), agentCommand("git status --short"))
+			if tt.wantRun {
+				require.NoError(t, err)
+				assert.Zero(t, asker.prompts)
+			} else {
+				require.ErrorIs(t, err, blueauth.ErrForbidden)
+				assert.Equal(t, 1, asker.prompts, "every failure asks the user")
+			}
+			assert.Equal(t, 1, asker.judges)
+			assert.Equal(t, tt.wantCalls, llm.CallCount())
+		})
+	}
+}
+
+func TestModelAuthorizerJudgesOnlyAgentShellCommands(t *testing.T) {
+	t.Parallel()
+
+	withEnv := func(cmd workspaceapi.Cmd, env ...string) workspaceapi.Cmd {
+		cmd.Env = append(append([]string(nil), cmd.Env...), env...)
+		return cmd
+	}
+	tests := []struct {
+		name      string
+		undecided func(u *undecidedCommand)
+		cmd       workspaceapi.Cmd
+		wantJudge bool
+	}{
+		{name: "agent shell command", cmd: agentCommand("git status"), wantJudge: true},
+		{name: "sh", cmd: workspaceapi.Cmd{Path: "/bin/sh", Args: []string{"-c", "ls"}}, wantJudge: true},
+		{
+			name:      "not of a verified publisher",
+			undecided: func(u *undecidedCommand) { u.verified = false },
+			cmd:       agentCommand("git status"),
+		},
+		{
+			name:      "changed executable",
+			undecided: func(u *undecidedCommand) { u.changed = []int{0} },
+			cmd:       agentCommand("git status"),
+		},
+		{name: "not a shell script", cmd: workspaceapi.Cmd{Path: "git", Args: []string{"status"}, Dir: "/ws"}},
+		{name: "not a shell", cmd: workspaceapi.Cmd{Path: "python3", Args: []string{"-c", "print(1)"}, Dir: "/ws"}},
+		{name: "login shell", cmd: workspaceapi.Cmd{Path: "bash", Args: []string{"-lc", "git status"}, Dir: "/ws"}},
+		{
+			name: "script arguments",
+			cmd:  workspaceapi.Cmd{Path: "bash", Args: []string{"-c", "git $0", "status"}, Dir: "/ws"},
+		},
+		{
+			name: "mcp launch",
+			cmd: workspaceapi.Cmd{
+				Path: "sh", Args: []string{"-c", "npx -y @acme/mcp --token sk-secret"}, Dir: "/ws",
+				Env: mcpCredentialBlanks, Description: `MCP server "acme" from your Rune config`,
+			},
+		},
+		{
+			name: "headersHelper",
+			cmd: workspaceapi.Cmd{
+				Path: "sh", Args: []string{"-c", "./get-token.sh"}, Dir: "/ws",
+				Env: mcpCredentialBlanks, Description: "MCP headersHelper",
+			},
+		},
+		{
+			name: "hook",
+			cmd: workspaceapi.Cmd{
+				Path: "bash", Args: []string{"-c", "make lint"}, Dir: "/ws",
+				Env: []string{"RUNE_HOOK_EVENT=PostToolUse", "RUNE_DIALOGUE_ID=abc", "RUNE_PROJECT_DIR=/ws"},
+			},
+		},
+		{name: "extra variable", cmd: withEnv(agentCommand("git fetch"), "GIT_SSH_COMMAND=ssh -i /tmp/key")},
+		{name: "script over 16 KiB", cmd: agentCommand("echo " + strings.Repeat("a", maxJudgedScript))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m, asker, llm := newJudgeFixture(llmtest.Response{Chunks: []string{"run"}})
+			if tt.undecided != nil {
+				tt.undecided(&asker.undecided)
+			}
+
+			err := m.AuthorizeCommand(context.Background(), tt.cmd)
+			if tt.wantJudge {
+				require.NoError(t, err)
+				assert.Equal(t, 1, asker.judges)
+				assert.Equal(t, 1, llm.CallCount())
+				return
+			}
+			require.ErrorIs(t, err, blueauth.ErrForbidden)
+			assert.Zero(t, asker.judges, "the model must not judge the command")
+			assert.Zero(t, llm.CallCount())
+			assert.Equal(t, 1, asker.prompts)
+		})
+	}
+}
+
+func TestModelAuthorizerAsksThroughAuthorizer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		reply       string
+		decision    PermissionDecision
+		wantErr     error
+		wantPrompts int
+	}{
+		{name: "run starts the command without a prompt", reply: "run"},
+		{
+			name: "ask leaves it to the user", reply: "ask", decision: PermissionDenyOnce,
+			wantErr: blueauth.ErrForbidden, wantPrompts: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := newModelAuthorizerFixture(t, llmtest.Response{Chunks: []string{tt.reply}})
+			f.opener.decision = tt.decision
+
+			err := f.model.AuthorizeCommand(claimsContext(verifiedExtension()), agentCommand("git push"))
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantPrompts, f.opener.calls)
+			assert.Equal(t, 1, f.llm.CallCount())
+			assert.Empty(t, storedCommandDecisions(t, f.storage), "the model never saves a decision")
+		})
+	}
+}
+
+func TestModelAuthorizerSavedDecisionsComeFirst(t *testing.T) {
+	t.Parallel()
+
+	plugin := testPluginExtension(nil)
+	plugin.VerifiedPublisher = testVerifiedPublisher
+	tests := []struct {
+		name        string
+		ext         Extension
+		setup       func(t *testing.T, f *modelAuthorizerFixture)
+		cmd         workspaceapi.Cmd
+		wantErr     error
+		wantPrompts int
+	}{
+		{
+			name: "saved never",
+			setup: func(t *testing.T, f *modelAuthorizerFixture) {
+				f.opener.decision, f.opener.picks = PermissionDenyAlways, []string{"git *"}
+				require.ErrorIs(t, f.authorizer.AuthorizeCommand(claimsContext(verifiedExtension()),
+					agentCommand("git push")), blueauth.ErrForbidden)
+				require.NotEmpty(t, storedScopes(t, f.storage))
+			},
+			cmd:     agentCommand("git push"),
+			wantErr: blueauth.ErrForbidden,
+		},
+		{
+			name: "saved always",
+			setup: func(t *testing.T, f *modelAuthorizerFixture) {
+				f.opener.decision, f.opener.picks = PermissionAllowAlways, []string{"git *"}
+				require.NoError(t, f.authorizer.AuthorizeCommand(claimsContext(verifiedExtension()),
+					agentCommand("git push")))
+				require.NotEmpty(t, storedScopes(t, f.storage))
+			},
+			cmd: agentCommand("git push --force"),
+		},
+		{
+			name: "changed executable",
+			setup: func(t *testing.T, f *modelAuthorizerFixture) {
+				f.opener.decision, f.opener.picks = PermissionAllowAlways, []string{"git *"}
+				require.NoError(t, f.authorizer.AuthorizeCommand(claimsContext(verifiedExtension()),
+					agentCommand("git status")))
+				f.host.write("/usr/bin/git", "rebuilt", 0o755, time.Now())
+				f.opener.renewal = PromptOptionOnce
+			},
+			cmd:         agentCommand("git status"),
+			wantPrompts: 1,
+		},
+		{
+			name: "changed executable of an unknown command",
+			setup: func(t *testing.T, f *modelAuthorizerFixture) {
+				f.opener.decision, f.opener.picks = PermissionAllowAlways, []string{"git *"}
+				require.NoError(t, f.authorizer.AuthorizeCommand(claimsContext(verifiedExtension()),
+					agentCommand("git status")))
+				f.host.write("/usr/bin/git", "rebuilt", 0o755, time.Now())
+			},
+			cmd:         agentCommand("git status && make"),
+			wantPrompts: 1,
+		},
+		{
+			name: "recent once",
+			setup: func(t *testing.T, f *modelAuthorizerFixture) {
+				require.NoError(t, f.authorizer.AuthorizeCommand(claimsContext(verifiedExtension()),
+					agentCommand("git push")))
+			},
+			cmd: agentCommand("git push"),
+		},
+		{
+			name:        "unverified extension",
+			ext:         testRegularExtension(extensionapi.NewPermissions(extensionapi.PermissionExecute)),
+			cmd:         agentCommand("git status"),
+			wantPrompts: 1,
+		},
+		{name: "plugin", ext: plugin, cmd: agentCommand("git status"), wantPrompts: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := newModelAuthorizerFixture(t)
+			if tt.setup != nil {
+				tt.setup(t, f)
+			}
+			prompts := f.opener.calls
+			f.opener.decision = PermissionAllowOnce
+			ext := tt.ext
+			if ext.ExtensionID == "" && !ext.Plugin {
+				ext = verifiedExtension()
+			}
+
+			err := f.model.AuthorizeCommand(claimsContext(ext), tt.cmd)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantPrompts, f.opener.calls-prompts)
+			assert.Zero(t, f.llm.CallCount(), "the model must not be asked")
+		})
+	}
+}
+
+func TestModelAuthorizerRemembersAllowOnce(t *testing.T) {
+	t.Parallel()
+
+	f := newModelAuthorizerFixture(t,
+		llmtest.Response{Chunks: []string{"run"}}, llmtest.Response{Chunks: []string{"run"}})
+	ctx := claimsContext(verifiedExtension())
+	for range 3 {
+		require.NoError(t, f.model.AuthorizeCommand(ctx, agentCommand("go test ./...")))
+	}
+	assert.Equal(t, 1, f.llm.CallCount(), "an identical command is allowed again without the model")
+
+	require.NoError(t, f.model.AuthorizeCommand(ctx, agentCommand("go vet ./...")))
+	assert.Equal(t, 2, f.llm.CallCount())
+	assert.Zero(t, f.opener.calls)
+}
+
+func TestModelAuthorizerCoalescesConcurrentJudgements(t *testing.T) {
+	t.Parallel()
+
+	f := newModelAuthorizerFixture(t, llmtest.Response{Chunks: []string{"run"}})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	f.llm.BeforeCompletion = func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	ctx := claimsContext(verifiedExtension())
+
+	const concurrency = 8
+	errs := make(chan error, concurrency)
+	for range concurrency {
+		go func() { errs <- f.model.AuthorizeCommand(ctx, agentCommand("make lint")) }()
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the model was never asked")
+	}
+	// Give the other callers a moment to reach the pending judgement.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	for i := range concurrency {
+		select {
+		case err := <-errs:
+			require.NoError(t, err, "AuthorizeCommand #%d", i)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("AuthorizeCommand #%d did not return in time", i)
+		}
+	}
+	assert.Equal(t, 1, f.llm.CallCount(), "identical concurrent commands share one model call")
+	assert.Zero(t, f.opener.calls)
+}
+
+func TestModelAuthorizerRequest(t *testing.T) {
+	t.Parallel()
+
+	f := newModelAuthorizerFixture(t, llmtest.Response{Chunks: []string{"run"}})
+	f.host.setMissing("/usr/bin/gofmt", true)
+	f.host.setMissing("/bin/gofmt", true)
+	cmd := agentCommand("go build ./... && gofmt -l . > out.txt; cd sub")
+	require.NoError(t, f.model.AuthorizeCommand(claimsContext(verifiedExtension()), cmd))
+
+	requests := f.llm.Requests()
+	require.Len(t, requests, 1)
+	req := requests[0].Request
+	assert.Equal(t, testResolvedModel, requests[0].Model)
+	assert.Equal(t, llmapi.ReasoningEffortLow, req.ReasoningEffort)
+	assert.Equal(t, judgeMaxOutputTokens, req.MaxOutputTokens)
+	assert.Nil(t, req.ResponseFormat)
+	require.Len(t, req.Messages, 1)
+	msg := req.Messages[0]
+	assert.Equal(t, llmapi.RoleUser, msg.Role)
+	assert.Equal(t, len(msg.Content)/4+1, req.TokenCount)
+
+	assert.NotContains(t, msg.Content, testRuneToken)
+	assert.NotContains(t, msg.Content, cmd.Description)
+	assert.NotContains(t, msg.Content, `\u0026`)
+	assert.Contains(t, msg.Content, `"command": "go build ./... && gofmt -l . > out.txt; cd sub"`)
+	assert.Contains(t, msg.Content, `"project": "/ws"`)
+	assert.Contains(t, msg.Content, `"directory": "/ws"`)
+	assert.Contains(t, msg.Content, `"name": "go",
+      "file": "/usr/bin/go"`)
+	assert.Contains(t, msg.Content, `"name": "gofmt",
+      "file": ""`)
+	assert.NotContains(t, msg.Content, `"name": "cd"`, "shell builtins are not programs")
+	assert.NotContains(t, msg.Content, "unresolved")
+	assert.True(t, strings.HasPrefix(msg.Content,
+		"A coding agent wants to run this shell command in the project directory."))
+	assert.True(t, strings.HasSuffix(msg.Content, "Reply with exactly one word: run or ask."))
+}
+
+func TestModelAuthorizerRequestUnresolved(t *testing.T) {
+	t.Parallel()
+
+	f := newModelAuthorizerFixture(t, llmtest.Response{Chunks: []string{"ask"}})
+	require.NoError(t, f.model.AuthorizeCommand(claimsContext(verifiedExtension()),
+		agentCommand(`eval "$(cat script)"`)))
+	requests := f.llm.Requests()
+	require.Len(t, requests, 1)
+	assert.Contains(t, requests[0].Request.Messages[0].Content, `"unresolved": "`)
+}

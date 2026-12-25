@@ -28,6 +28,7 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -58,12 +59,14 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/config/configrpc"
 	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/docmarshal/docbson"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	sdkworkspacerpc "github.com/unstablebuild/rune-go-sdk/api/workspaceapi/workspacerpc"
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler"
@@ -73,7 +76,10 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"golang.org/x/oauth2"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
+	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/browser/browsertest"
 	"unstable.build/rune/internal/cell"
@@ -101,6 +107,7 @@ import (
 	"unstable.build/rune/internal/ide/plugin"
 	"unstable.build/rune/internal/ide/vctrl/testgit"
 	"unstable.build/rune/internal/llm/llamaserver"
+	"unstable.build/rune/internal/llm/llmrouter"
 	"unstable.build/rune/internal/localstorage"
 	"unstable.build/rune/internal/localstorage/writeasync"
 	"unstable.build/rune/internal/sounds"
@@ -10232,7 +10239,7 @@ func TestPendingWorkspaceScheduleRejectTearsDown(t *testing.T) {
 }
 
 func TestWorkspaceConfigRequiresTrust(t *testing.T) {
-	const wsConfig = "authorizer:\n  auto_authorize_commands: true\neditor:\n  tabspaces: 2\n"
+	const wsConfig = "authorizer:\n  mode: off\neditor:\n  tabspaces: 2\n"
 	tests := []struct {
 		name        string
 		answer      int
@@ -10259,7 +10266,7 @@ func TestWorkspaceConfigRequiresTrust(t *testing.T) {
 
 			for build := range 2 {
 				cfg := buildWorkspaceWithConfig(t, m, uri, wsConfig)
-				assert.Equal(t, tt.wantApplied, cfg.authorizerAutoAuthorizeCommands(), "build %d", build)
+				assert.Equal(t, tt.wantApplied, cfg.authorizerMode() == authorizerModeOff, "build %d", build)
 				assert.Equal(t, tt.wantApplied, cfg.editorTabspaces() == 2, "build %d", build)
 			}
 			require.Len(t, prompts, 1, "one answer holds for the session")
@@ -10284,8 +10291,24 @@ func TestWorkspaceConfigRequiresTrust(t *testing.T) {
 		require.NoError(t, err)
 
 		cfg := buildWorkspaceWithConfig(t, m, uri, "")
-		assert.True(t, cfg.authorizerAutoAuthorizeCommands())
+		assert.Equal(t, authorizerModeOff, cfg.authorizerMode())
 		assert.Equal(t, 2, cfg.editorTabspaces())
+	})
+
+	t.Run("the removed commands key is reported and prompts", func(t *testing.T) {
+		m := newTestWorkspaceManagerHandlerWithDir(t, defaultCfg(), "", nopShutdownShaderConfig())
+		t.Cleanup(func() { _ = m.Close() })
+		m.workspaceConfigFilename = ".rune/config.yaml"
+		m.workspaceTrust.prompt = func(context.Context, string, []string) (int, error) {
+			return workspaceTrustOnce, nil
+		}
+		uri, err := workspaceapi.ParseURI("memory://" + t.TempDir())
+		require.NoError(t, err)
+
+		cfg := buildWorkspaceWithConfig(t, m, uri, "authorizer:\n  auto_authorize_commands: true\n")
+		assert.ErrorContains(t, cfg.errors["authorizer.auto_authorize_commands"], "authorizer.mode",
+			"opening the workspace reports the removed key")
+		assert.Equal(t, authorizerModePrompt, cfg.authorizerMode())
 	})
 
 	t.Run("the authorizer command revokes trust", func(t *testing.T) {
@@ -10301,7 +10324,7 @@ func TestWorkspaceConfigRequiresTrust(t *testing.T) {
 		}
 		uri, err := workspaceapi.ParseURI("memory:///repo")
 		require.NoError(t, err)
-		require.True(t, buildWorkspaceWithConfig(t, m, uri, wsConfig).authorizerAutoAuthorizeCommands())
+		require.Equal(t, authorizerModeOff, buildWorkspaceWithConfig(t, m, uri, wsConfig).authorizerMode())
 
 		m.mu.Lock()
 		authorizer, ok := m.focusEx().comp.REPLCommand("authorizer")
@@ -10320,8 +10343,8 @@ func TestWorkspaceConfigRequiresTrust(t *testing.T) {
 
 		assert.Contains(t, run(append([]string{"revoke"}, strings.Fields(decision)...)...), "Revoked")
 		assert.Contains(t, run("list"), "No workspace config decisions.")
-		assert.False(t, buildWorkspaceWithConfig(t, m, uri, wsConfig).authorizerAutoAuthorizeCommands(),
-			"a revoked workspace asks again")
+		assert.Equal(t, authorizerModeModel, buildWorkspaceWithConfig(t, m, uri, wsConfig).authorizerMode(),
+			"a revoked workspace asks again, and its config does not apply")
 		assert.Empty(t, answers)
 	})
 }
@@ -10733,14 +10756,16 @@ func TestBuildExtensionsFailureClosesOwnedResources(t *testing.T) {
 }
 
 // authorizerCapturingRunner is an ExtensionsRunner that keeps the
-// authorizer each workspace's extensions are served with.
+// authorizer and the resources each workspace's extensions are served
+// with.
 type authorizerCapturingRunner struct {
 	mu          sync.Mutex
 	authorizers map[string]extensionv2.ServerAuthorizer
+	resources   map[string]map[extensionapi.Permission]extension.ResourceRegistrar
 }
 
 func (r *authorizerCapturingRunner) WorkspaceExtensionsRunner(
-	uri workspaceapi.URI, _ map[extensionapi.Permission]extension.ResourceRegistrar,
+	uri workspaceapi.URI, resources map[extensionapi.Permission]extension.ResourceRegistrar,
 	authorizer extensionv2.ServerAuthorizer, _ extensionv2.TrustVerifier,
 	_, _ string, _ browser.Notifications, _, _ schemeapi.Executor,
 	_ extension.Grantor, _ text.Editor, _ ideauthorizer.PromptOpener,
@@ -10749,6 +10774,10 @@ func (r *authorizerCapturingRunner) WorkspaceExtensionsRunner(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.authorizers[uri.String()] = authorizer
+	if r.resources == nil {
+		r.resources = map[string]map[extensionapi.Permission]extension.ResourceRegistrar{}
+	}
+	r.resources[uri.String()] = resources
 	return fnRunner{fn: func(string, string, config.Config) error { return nil }}, nil
 }
 
@@ -10760,10 +10789,16 @@ func (r *authorizerCapturingRunner) authorizer(uri workspaceapi.URI) extensionv2
 
 // commandAuthorizerTest drives the command authorizer of a file
 // workspace, the one in focus, as an extension running tool, an
-// executable on PATH.
+// executable on PATH. The workspace records the shell commands it is
+// asked to start instead of starting them.
 type commandAuthorizerTest struct {
-	m *testWorkspaceManagerHandler
-	h *safeHandler
+	m      *testWorkspaceManagerHandler
+	h      *safeHandler
+	dir    string
+	uri    workspaceapi.URI
+	runner *authorizerCapturingRunner
+	// started are the shell commands the workspace was asked to start.
+	started *startedCommands
 	// authorize asks to run tool with args, and returns the outcome.
 	authorize func(args ...string) <-chan error
 	// waitFor waits for text to be on screen.
@@ -10773,7 +10808,9 @@ type commandAuthorizerTest struct {
 	screen func() string
 }
 
-func newCommandAuthorizerTest(t *testing.T) commandAuthorizerTest {
+// newCommandAuthorizerTest opens the workspace with authorizer.mode
+// mode. llm, when not nil, serves the authorizer model.
+func newCommandAuthorizerTest(t *testing.T, mode string, llm llmapi.Service) commandAuthorizerTest {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
@@ -10782,30 +10819,33 @@ func newCommandAuthorizerTest(t *testing.T) commandAuthorizerTest {
 	t.Setenv("PATH", bin+string(filepath.ListSeparator)+os.Getenv("PATH"))
 
 	cfg := defaultConfigWithWrap(false)
+	cfg.cfg["authorizer"] = map[string]any{"mode": mode}
 	mu, sched, drain := buildTestSchedulerForCfg(t, &cfg)
 	manager := workspace.NewManager(config.NopConfig(), sched)
 	require.NoError(t, manager.RegisterScheme(workspace.MemoryScheme,
 		workspace.NewMemoryScheme))
+	started := &startedCommands{}
 	require.NoError(t, manager.RegisterScheme(workspace.FileScheme,
-		workspace.NewFileScheme))
+		func(ctx context.Context, cfg config.Config, uri workspaceapi.URI) (schemeapi.Scheme, error) {
+			s, err := workspace.NewFileScheme(ctx, cfg, uri)
+			if err != nil {
+				return nil, err
+			}
+			return startRecordingScheme{Scheme: s, started: started}, nil
+		}))
 	uri, err := workspaceapi.ParseURI("file://" + dir)
 	require.NoError(t, err)
 	runner := &authorizerCapturingRunner{authorizers: map[string]extensionv2.ServerAuthorizer{}}
 	m := newTestWorkspaceManagerHandlerWithManagerMu(t, manager, mu, drain,
-		&uri, cfg, runner, nil, t.TempDir(), nil, nopShutdownShaderConfig())
+		&uri, cfg, runner, nil, t.TempDir(), nil, nopShutdownShaderConfig(),
+		func(h *workspaceManagerHandler) { h.authorizerLLM = llm })
 	t.Cleanup(func() { _ = m.Close() })
 	m.quiesce()
 
 	authorizer, ok := runner.authorizer(uri).(*ideauthorizer.Authorizer)
 	require.True(t, ok, "the workspace's extensions are served with the command authorizer")
 	ctx := blueauth.ContextWithClaims(context.Background(),
-		blueauth.UserClaims[ideauthorizer.Extension]{Extra: ideauthorizer.Extension{
-			Metadata: extensionapi.Metadata{
-				DeveloperID: "dev-id", ExtensionID: "test-extension",
-				ExtensionName: "Test Extension",
-				Permissions:   extensionapi.NewPermissions(extensionapi.PermissionExecute),
-			},
-		}})
+		blueauth.UserClaims[ideauthorizer.Extension]{Extra: testCommandExtension()})
 	authorize := func(args ...string) <-chan error {
 		done := make(chan error, 1)
 		go debug.CapturePanicReport(func() {
@@ -10840,12 +10880,166 @@ func newCommandAuthorizerTest(t *testing.T) commandAuthorizerTest {
 		return err
 	}
 	return commandAuthorizerTest{
-		m: m, h: h, authorize: authorize, waitFor: waitFor, await: await, screen: screen,
+		m: m, h: h, dir: dir, uri: uri, runner: runner, started: started,
+		authorize: authorize, waitFor: waitFor, await: await, screen: screen,
+	}
+}
+
+func testCommandExtension() ideauthorizer.Extension {
+	return ideauthorizer.Extension{Metadata: extensionapi.Metadata{
+		DeveloperID: "dev-id", ExtensionID: "test-extension",
+		ExtensionName: "Test Extension",
+		Permissions:   extensionapi.NewPermissions(extensionapi.PermissionExecute),
+	}}
+}
+
+// executor returns an Executor that starts commands as ext through the
+// workspace's Execute resource, over gRPC, as an extension does. The
+// claims stand in for the extension runner's authentication.
+func (a commandAuthorizerTest) executor(t *testing.T, ext ideauthorizer.Extension) *sdkworkspacerpc.Client {
+	t.Helper()
+	a.runner.mu.Lock()
+	res := a.runner.resources[a.uri.String()][extensionapi.PermissionExecute]
+	a.runner.mu.Unlock()
+	require.NotNil(t, res, "the workspace's extensions may execute commands")
+	claims := blueauth.UserClaims[ideauthorizer.Extension]{Extra: ext}
+	server := grpc.NewServer(grpc.StreamInterceptor(func(
+		srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler,
+	) error {
+		return handler(srv, claimsServerStream{ServerStream: ss,
+			ctx: blueauth.ContextWithClaims(ss.Context(), claims)})
+	}))
+	closer, err := res.Register(server, new(sync.Mutex))
+	require.NoError(t, err)
+	listener := bufconn.Listen(1 << 20)
+	go debug.CapturePanicReport(func() { _ = server.Serve(listener) })
+	conn, err := grpc.NewClient("passthrough:///executor",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }))
+	require.NoError(t, err)
+	client := sdkworkspacerpc.NewClient(context.Background(), conn)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = conn.Close()
+		server.Stop()
+		_ = closer.Close()
+	})
+	return client
+}
+
+type claimsServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s claimsServerStream) Context() context.Context { return s.ctx }
+
+// startedCommands records the shell commands a startRecordingScheme is
+// asked to start.
+type startedCommands struct {
+	mu   sync.Mutex
+	cmds []workspaceapi.Cmd
+}
+
+func (s *startedCommands) snapshot() []workspaceapi.Cmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.cmds)
+}
+
+// startRecordingScheme records the shell commands it is asked to start
+// instead of starting them, so that a test runs none. It starts the
+// others, such as the git of the workspace's version control.
+type startRecordingScheme struct {
+	schemeapi.Scheme
+	started *startedCommands
+}
+
+func (s startRecordingScheme) StartCommand(ctx context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+	if path.Base(cmd.Path) != "bash" {
+		return s.Scheme.StartCommand(ctx, cmd)
+	}
+	s.started.mu.Lock()
+	defer s.started.mu.Unlock()
+	s.started.cmds = append(s.started.cmds, cmd)
+	return workspaceapi.Pid(len(s.started.cmds)), nil
+}
+
+func TestBuildExtensionsModelAuthorizerStartsCommands(t *testing.T) {
+	verified := testCommandExtension()
+	verified.VerifiedPublisher = "D3F9E65DE72888CC03D45CF5064D4ABCFA6D9338"
+	for _, tt := range []struct {
+		name        string
+		mode        string
+		ext         ideauthorizer.Extension
+		reply       string
+		wantPrompt  bool
+		wantStarted bool
+		wantCalls   int
+	}{
+		{name: "the model allows", mode: authorizerModeModel, ext: verified, reply: "run",
+			wantStarted: true, wantCalls: 1},
+		{name: "the model asks", mode: authorizerModeModel, ext: verified, reply: "ask",
+			wantPrompt: true, wantCalls: 1},
+		{name: "the model fails", mode: authorizerModeModel, ext: verified, reply: "",
+			wantPrompt: true, wantCalls: 1},
+		{name: "unverified publisher", mode: authorizerModeModel, ext: testCommandExtension(), reply: "run",
+			wantPrompt: true},
+		{name: "prompt mode", mode: authorizerModePrompt, ext: verified, reply: "run", wantPrompt: true},
+		{name: "off mode", mode: authorizerModeOff, ext: verified, reply: "ask", wantStarted: true},
+		{name: "off mode, unverified publisher", mode: authorizerModeOff, ext: testCommandExtension(),
+			reply: "run", wantPrompt: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			llm := llmtest.New(nil, llmtest.Response{Chunks: []string{tt.reply}})
+			llm.SetAlias(llmrouter.AuthorizerAlias,
+				llmapi.ModelEntry{Provider: "anthropic", Name: "claude-haiku-5-5", ContextWindow: 200000})
+			a := newCommandAuthorizerTest(t, tt.mode, llm)
+			exec := a.executor(t, tt.ext)
+			cmd := workspaceapi.Cmd{
+				Path: "bash", Args: []string{"-c", "tool sub && tool other"}, Dir: a.dir,
+				Env:         []string{"RUNE_SOCKET=/tmp/rune.sock", "RUNE_TOKEN=secret-token"},
+				Description: "the requester's own words",
+			}
+
+			done := make(chan error, 1)
+			go debug.CapturePanicReport(func() {
+				_, err := exec.StartCommand(context.Background(), cmd)
+				done <- err
+			})
+			if tt.wantPrompt {
+				a.waitFor("Choosing Always or Never lets you pick")
+				a.h.Handle(term.Event{Type: term.EventKey, Ch: 'N'})
+				assert.ErrorContains(t, a.await(done), "authorize start command")
+			} else {
+				require.NoError(t, a.await(done))
+				assert.NotContains(t, a.screen(), "Choosing Always or Never lets you pick")
+			}
+
+			started := a.started.snapshot()
+			if tt.wantStarted {
+				require.Len(t, started, 1)
+				assert.Equal(t, cmd.Args, started[0].Args)
+			} else {
+				assert.Empty(t, started)
+			}
+			requests := llm.Requests()
+			require.Len(t, requests, tt.wantCalls)
+			if tt.wantCalls == 0 {
+				return
+			}
+			prompt := requests[0].Request.Messages[0].Content
+			assert.Contains(t, prompt, `"command": "tool sub && tool other"`)
+			assert.Contains(t, prompt, `"project": "`+a.uri.Path()+`"`)
+			assert.Contains(t, prompt, `"file": "`+filepath.Join(a.dir, "bin", "tool")+`"`)
+			assert.NotContains(t, prompt, "secret-token")
+			assert.NotContains(t, prompt, cmd.Description)
+		})
 	}
 }
 
 func TestBuildExtensionsCommandAuthorizerAsksWhatAlwaysCovers(t *testing.T) {
-	a := newCommandAuthorizerTest(t)
+	a := newCommandAuthorizerTest(t, authorizerModePrompt, nil)
 	done := a.authorize("sub", "arg")
 	a.waitFor("Choosing Always or Never lets you pick")
 	a.h.Handle(term.Event{Type: term.EventKey, Ch: 'A'})
@@ -10868,7 +11062,7 @@ func TestBuildExtensionsCommandAuthorizerAsksWhatAlwaysCovers(t *testing.T) {
 }
 
 func TestBuildExtensionsCommandAuthorizerNotifiesUnseenPrompts(t *testing.T) {
-	a := newCommandAuthorizerTest(t)
+	a := newCommandAuthorizerTest(t, authorizerModePrompt, nil)
 	notes := &recordingNotifications{}
 	a.m.locked(func() {
 		w := a.m.workspaces[a.m.focus]

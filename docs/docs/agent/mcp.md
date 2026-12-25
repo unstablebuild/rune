@@ -101,8 +101,10 @@ to the server's own address. Requests that take the conversation to other
 hosts, such as redirects, go out without them.
 
 `headersHelper` runs on the workspace host, from the workspace root, and
-asks for your approval like every other command the agent runs. It has
-ten seconds to print its headers.
+asks for your approval unless a saved decision covers it, even with
+[`authorizer.mode: model`](./config.md#too-many-permission-prompts), whose
+model never judges it; only `authorizer.mode: off` runs it without asking.
+It has ten seconds to print its headers.
 
 ```json
 {
@@ -177,7 +179,9 @@ environment, address, headers, `headersHelper` or `oauth` settings.
 Trusting a local server does not replace Rune's
 [command approvals](../develop/extensions.md#command-approvals): starting
 it, and running a `headersHelper`, still goes through them. The approval
-prompt names the MCP server the command starts.
+prompt names the MCP server the command starts. The `authorizer` model of
+`authorizer.mode: model` never judges these commands, so they ask in that
+mode too, but `authorizer.mode: off` runs them without asking.
 
 Servers you declare in your own Rune config are trusted without asking.
 

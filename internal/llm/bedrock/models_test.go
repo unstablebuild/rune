@@ -38,6 +38,30 @@ func TestFlagshipModel_IsInCatalog(t *testing.T) {
 	assert.Equal(t, ClaudeOpus55, FlagshipModel())
 }
 
+func TestSmallModel_IsInCatalog(t *testing.T) {
+	_, ok := AvailableModels()[SmallModel()]
+	assert.True(t, ok)
+	assert.Equal(t, ClaudeHaiku55, SmallModel())
+}
+
+func TestSmallModelFor(t *testing.T) {
+	tests := []struct {
+		name, model, region, want string
+	}{
+		{"no model, no region", "", "", ClaudeHaiku55},
+		{"no model, european region", "", "eu-west-1", "eu.anthropic.claude-haiku-5-5"},
+		{"no model, asian region", "", "ap-southeast-2", "apac.anthropic.claude-haiku-5-5"},
+		{"profile wins over region", "eu.anthropic.claude-opus-5-5", "us-east-1", "eu.anthropic.claude-haiku-5-5"},
+		{"global profile", "global.anthropic.claude-opus-5-5", "eu-west-1", "global.anthropic.claude-haiku-5-5"},
+		{"foundation model uses region", "anthropic.claude-3-haiku-20240307-v1:0", "eu-west-1", "eu.anthropic.claude-haiku-5-5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, SmallModelFor(tt.model, tt.region))
+		})
+	}
+}
+
 func TestNewModelsCatalog(t *testing.T) {
 	tests := []struct {
 		model     string

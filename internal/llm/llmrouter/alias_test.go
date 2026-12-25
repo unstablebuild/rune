@@ -24,7 +24,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"unstable.build/rune/internal/llm"
 	"unstable.build/rune/internal/llm/anthropic"
+	"unstable.build/rune/internal/llm/bedrock"
+	"unstable.build/rune/internal/llm/claude"
+	"unstable.build/rune/internal/llm/codex"
 	"unstable.build/rune/internal/llm/gemini"
 	"unstable.build/rune/internal/llm/openai"
 )
@@ -164,4 +169,173 @@ func TestRouterAlias_SearchDefaultsToEmbeddingModel(t *testing.T) {
 	got, err = r.GetModel(ctx, llmapi.ModelEntry{Name: SearchAlias})
 	require.NoError(t, err)
 	assert.Equal(t, ProviderOpenAI, got.Provider, "a set search alias wins")
+}
+
+// newAuthorizerTestRouter is newTestRouter with Bedrock pinned at a closed
+// loopback endpoint, so that a stored Bedrock key never reaches AWS.
+func newAuthorizerTestRouter(t *testing.T) *Router {
+	t.Helper()
+	cfg := llm.DefaultConfig()
+	cfg.Gemini.APIKey = "test-key"
+	cfg.Gemini.BaseURL = "http://127.0.0.1:1"
+	cfg.Bedrock.BaseURL = "http://127.0.0.1:1"
+	return newRouter(t, cfg, storagestub.NewInMemoryService(), &fakeLocalService{})
+}
+
+func TestRouterAlias_AuthorizerSetWins(t *testing.T) {
+	ctx := context.Background()
+	r := newAuthorizerTestRouter(t)
+	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5))
+	require.NoError(t, r.SetAlias(ctx, AuthorizerAlias, "anthropic/"+anthropic.ClaudeOpus4Dot8))
+
+	got, err := r.GetModel(ctx, llmapi.ModelEntry{Name: AuthorizerAlias})
+	require.NoError(t, err)
+	assert.Equal(t, ProviderAnthropic, got.Provider)
+	assert.Equal(t, anthropic.ClaudeOpus4Dot8, got.Name)
+}
+
+func TestRouterAlias_AuthorizerSmallModelOfDefault(t *testing.T) {
+	tests := []struct {
+		name     string
+		setup    func(t *testing.T, r *Router)
+		provider string
+		model    string
+	}{
+		{
+			name:     "stored openai default",
+			setup:    storeDefault(ProviderOpenAI, openai.GPT5Dot5),
+			provider: ProviderOpenAI,
+			model:    openai.SmallModel(),
+		},
+		{
+			name:     "stored anthropic default",
+			setup:    storeDefault(ProviderAnthropic, anthropic.ClaudeOpus4Dot8),
+			provider: ProviderAnthropic,
+			model:    anthropic.SmallModel(),
+		},
+		{
+			name:     "stored codex default",
+			setup:    storeDefault(ProviderCodex, codex.FlagshipModel()),
+			provider: ProviderCodex,
+			model:    codex.SmallModel(),
+		},
+		{
+			name:     "stored claude default",
+			setup:    storeDefault(ProviderClaude, claude.FlagshipModel()),
+			provider: ProviderClaude,
+			model:    claude.SmallModel(),
+		},
+		{
+			name:     "stored bedrock default",
+			setup:    storeDefault(ProviderBedrock, bedrock.FlagshipModel()),
+			provider: ProviderBedrock,
+			model:    bedrock.SmallModel(),
+		},
+		{
+			name: "stored european bedrock default with a us key",
+			setup: func(t *testing.T, r *Router) {
+				require.NoError(t, r.store.add(context.Background(), ProviderBedrock, "k", "key", "us-east-1"))
+				storeDefault(ProviderBedrock, "eu.anthropic.claude-opus-5-5")(t, r)
+			},
+			provider: ProviderBedrock,
+			model:    "eu.anthropic.claude-haiku-5-5",
+		},
+		{
+			name:     "openai sign-in",
+			setup:    addKey(ProviderOpenAI, ""),
+			provider: ProviderOpenAI,
+			model:    openai.SmallModel(),
+		},
+		{
+			name:     "anthropic sign-in",
+			setup:    addKey(ProviderAnthropic, ""),
+			provider: ProviderAnthropic,
+			model:    anthropic.SmallModel(),
+		},
+		{
+			name: "codex sign-in",
+			setup: func(t *testing.T, r *Router) {
+				require.NoError(t, codex.SaveCredential(context.Background(), r.storage,
+					codex.Credential{AccessToken: "token", LastRefresh: time.Now()}))
+			},
+			provider: ProviderCodex,
+			model:    codex.SmallModel(),
+		},
+		{
+			name: "claude sign-in",
+			setup: func(t *testing.T, r *Router) {
+				require.NoError(t, claude.SaveCredential(context.Background(), r.storage,
+					claude.Credential{AccessToken: "token", LastRefresh: time.Now()}))
+			},
+			provider: ProviderClaude,
+			model:    claude.SmallModel(),
+		},
+		{
+			name:     "bedrock sign-in",
+			setup:    addKey(ProviderBedrock, "us-east-1"),
+			provider: ProviderBedrock,
+			model:    bedrock.SmallModel(),
+		},
+		{
+			name:     "european bedrock sign-in",
+			setup:    addKey(ProviderBedrock, "eu-west-1"),
+			provider: ProviderBedrock,
+			model:    "eu.anthropic.claude-haiku-5-5",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := newAuthorizerTestRouter(t)
+			tt.setup(t, r)
+
+			got, err := r.GetModel(ctx, llmapi.ModelEntry{Name: AuthorizerAlias})
+			require.NoError(t, err)
+			assert.Equal(t, tt.provider, got.Provider)
+			assert.Equal(t, tt.model, got.Name)
+			assert.Positive(t, got.ContextWindow)
+		})
+	}
+}
+
+func TestRouterAlias_AuthorizerHasNoDefaultForOtherProviders(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, r *Router)
+	}{
+		{"stored gemini default", storeDefault(ProviderGemini, gemini.FlagshipModel())},
+		{"gemini sign-in", addKey(ProviderGemini, "")},
+		{"stored custom default", storeDefault(ProviderCustom, "my-model")},
+		{"stored ollama default", storeDefault(ProviderOllama, "llama3")},
+		{"stored llamacpp default", storeDefault(ProviderLocal, searchModel)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := newAuthorizerTestRouter(t)
+			tt.setup(t, r)
+
+			_, err := r.GetModel(ctx, llmapi.ModelEntry{Name: AuthorizerAlias})
+			require.ErrorIs(t, err, llmapi.ErrModelNotFound)
+			assert.Contains(t, err.Error(), "models alias set authorizer <provider/model>")
+
+			_, err = r.CreateCompletion(ctx, llmapi.ModelEntry{Name: AuthorizerAlias}, llmapi.Request{})
+			require.ErrorIs(t, err, llmapi.ErrModelNotFound, "never falls back to default")
+		})
+	}
+}
+
+func storeDefault(provider, name string) func(t *testing.T, r *Router) {
+	return func(t *testing.T, r *Router) {
+		t.Helper()
+		require.NoError(t, r.aliasStore.set(context.Background(), llmapi.DefaultModel,
+			llmapi.ModelEntry{Provider: provider, Name: name, ContextWindow: 1000}))
+	}
+}
+
+func addKey(provider, region string) func(t *testing.T, r *Router) {
+	return func(t *testing.T, r *Router) {
+		t.Helper()
+		require.NoError(t, r.store.add(context.Background(), provider, "k", "key", region))
+	}
 }

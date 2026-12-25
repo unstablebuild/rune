@@ -397,9 +397,38 @@ func (a *Authorizer) authorizePlugin(
 func (a *Authorizer) AuthorizeCommand(
 	ctx context.Context, cmd workspaceapi.Cmd,
 ) error {
+	u, err := a.decideCommand(ctx, cmd)
+	if u == nil || err != nil {
+		return err
+	}
+	return a.askCommand(ctx, u, nil)
+}
+
+// undecidedCommand is a command that no saved or recent decision settles.
+type undecidedCommand struct {
+	ext         Extension
+	identity    pluginPermissionIdentity
+	perm        extensionapi.Permission
+	resource    string
+	onceKey     string
+	command     pluginPermissionCommandDetail
+	description string
+	check       *commandCheck
+	changed     []int
+	renew       bool // covered, and only changed executables need the user
+	// verified reports an extension, not a plugin, of a verified
+	// publisher, which the mode of command authorization covers.
+	verified bool
+}
+
+// decideCommand returns nil, nil when cmd may run, an error when it may
+// not, and the command when somebody has to decide.
+func (a *Authorizer) decideCommand(
+	ctx context.Context, cmd workspaceapi.Cmd,
+) (*undecidedCommand, error) {
 	claims, ok := blueauth.ClaimsFromContext[Extension](ctx)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	command := pluginPermissionCommandDetail{
 		Path: cmd.Path,
@@ -417,7 +446,7 @@ func (a *Authorizer) AuthorizeCommand(
 		onceKey = pluginPermissionOnceKey(identity, perm, &command)
 	} else {
 		if _, ok := claims.Extra.Permissions[perm]; !ok {
-			return blueauth.ErrForbidden
+			return nil, blueauth.ErrForbidden
 		}
 		identity = extensionPermissionIdentity(claims.Extra)
 		prefix = extensionPermissionStorageKey(claims.Extra, perm)
@@ -425,51 +454,93 @@ func (a *Authorizer) AuthorizeCommand(
 	}
 	c, err := a.checkCommand(ctx, prefix, command, cmd.Env)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if c.denied {
-		return blueauth.ErrForbidden
+		return nil, blueauth.ErrForbidden
 	}
 	unknown := c.unknownExecutables()
 	changed := c.changedExecutables()
 	if c.covered && len(unknown) == 0 && len(changed) == 0 {
-		return nil
+		return nil, nil
 	}
+	verified := !claims.Extra.Plugin && a.verified(claims.Extra)
 	// Commands run silently only when the operator opted into
 	// auto-authorizing commands AND the extension is from a verified
 	// publisher; either alone still prompts.
-	if a.config.AutoAuthorizeCommands && !claims.Extra.Plugin && a.verified(claims.Extra) {
-		return nil
+	if a.config.AutoAuthorizeCommands && verified {
+		return nil, nil
 	}
 	if done, err := a.onceDecided(onceKey); done {
-		return err
+		return nil, err
 	}
+	return &undecidedCommand{
+		ext:         claims.Extra,
+		identity:    identity,
+		perm:        perm,
+		resource:    resource,
+		onceKey:     onceKey,
+		command:     command,
+		description: cmd.Description,
+		check:       c,
+		changed:     changed,
+		renew:       c.covered && len(unknown) == 0,
+		verified:    verified,
+	}, nil
+}
+
+// askCommand asks the user about u, unless judge, which may be nil,
+// allows it first.
+func (a *Authorizer) askCommand(
+	ctx context.Context, u *undecidedCommand, judge func(context.Context) bool,
+) error {
 	if a.prompter == nil {
 		return blueauth.ErrForbidden
 	}
-	req := permissionRequest(claims.Extra, identity, perm, resource)
-	req.CommandPath = command.Path
-	req.CommandArgs = append([]string(nil), command.Args...)
-	req.CommandDir = command.Dir
-	req.CommandDescription = cmd.Description
+	c := u.check
+	req := permissionRequest(u.ext, u.identity, u.perm, u.resource)
+	req.CommandPath = u.command.Path
+	req.CommandArgs = append([]string(nil), u.command.Args...)
+	req.CommandDir = u.command.Dir
+	req.CommandDescription = u.description
 	req.Programs = c.programSummaries()
 	req.CommandRemember = c.remember()
 	req.CommandOnceReason = c.plan.Reason
 	req.RecursiveDeletes = c.recursiveDeletes()
 	run := func(ctx context.Context) (PermissionDecision, error) {
-		return a.approveCommand(ctx, c, req, identity, perm)
+		return a.approveCommand(ctx, c, req, u.identity, u.perm)
 	}
-	if c.covered && len(unknown) == 0 {
-		renewal := RenewalRequest{Requester: requesterName(req), Changes: c.executableChanges(changed)}
+	if u.renew {
+		renewal := RenewalRequest{Requester: requesterName(req), Changes: c.executableChanges(u.changed)}
 		run = func(ctx context.Context) (PermissionDecision, error) {
-			return a.renewExecutables(ctx, c, changed, renewal)
+			return a.renewExecutables(ctx, c, u.changed, renewal)
 		}
 	}
-	decision, err := a.coalescedPrompt(ctx, onceKey, run)
+	ask := run
+	if judge != nil {
+		// Waiters reach applyDecision only after the pending prompt is
+		// gone, so a caller arriving in between would judge again
+		// unless the allow is remembered here, and looked up first.
+		ask = func(ctx context.Context) (PermissionDecision, error) {
+			if decision, ok := a.getOnceDecision(u.onceKey, time.Now()); ok {
+				if decision == pluginPermissionDecisionAllow {
+					return PermissionAllowOnce, nil
+				}
+				return PermissionDenyOnce, nil
+			}
+			if judge(ctx) {
+				a.setOnceDecision(u.onceKey, u.identity, u.perm, &u.command,
+					pluginPermissionDecisionAllow, time.Now())
+				return PermissionAllowOnce, nil
+			}
+			return run(ctx)
+		}
+	}
+	decision, err := a.coalescedPrompt(ctx, u.onceKey, ask)
 	if err != nil {
 		return err
 	}
-	return a.applyDecision(onceKey, identity, perm, &command, decision)
+	return a.applyDecision(u.onceKey, u.identity, u.perm, &u.command, decision)
 }
 
 // approveCommand asks the user whether the command of c may run and, when

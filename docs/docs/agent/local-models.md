@@ -191,6 +191,12 @@ available `provider/model` name, including your local ones next to your
 hosted providers, so you can mix and match: a local model for quick,
 private edits and a hosted one for heavier work.
 
+With a local `default`, the `authorizer` alias has no model of its own, so
+in the default [`authorizer.mode: model`](./config.md#too-many-permission-prompts)
+Rune asks you about every command until you set one, for example
+`models alias set authorizer anthropic/claude-haiku-5-5`. Local models judge
+disguised commands poorly, so prefer a small hosted model.
+
 ## Configuration
 
 All local-model settings live under `models.local`. The defaults are

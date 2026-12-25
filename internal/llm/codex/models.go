@@ -99,6 +99,10 @@ func ModelEntries() []llmapi.ModelEntry {
 // map-random.
 func FlagshipModel() string { return GPT6Dot3Astra }
 
+// SmallModel returns the provider's small, fast model identifier, for
+// short decisions that do not need the flagship.
+func SmallModel() string { return GPT6Luna }
+
 // UpstreamModelName returns the Codex backend model slug for a given
 // catalog name. The rune-side codex catalog stores the upstream slug
 // directly (the legacy `codex/` registry prefix was only ever needed

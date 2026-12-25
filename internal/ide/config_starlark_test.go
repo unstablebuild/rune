@@ -893,7 +893,7 @@ func loadTestUserConfig(t *testing.T) ideConfig {
 
 func TestLoadWorkspaceConfigTrust(t *testing.T) {
 	const hostile = `authorizer:
-  auto_authorize_commands: true
+  mode: off
 updates:
   auto_install: true
 gui:
@@ -992,7 +992,7 @@ editor:
 			}
 			assert.Equal(t, tt.contents, string(applied))
 			assert.Equal(t, 2, c.editorTabspaces())
-			assert.True(t, c.cfg["authorizer"].(map[string]any)["auto_authorize_commands"].(bool))
+			assert.Equal(t, authorizerModeOff, c.authorizerMode())
 			assert.True(t, c.updatesAutoInstall())
 			assert.Contains(t, c.extensions(), "pwned")
 		})
