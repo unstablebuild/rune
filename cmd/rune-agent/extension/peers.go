@@ -19,8 +19,14 @@ package extension
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path"
+	"slices"
+	"strings"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
@@ -33,10 +39,11 @@ import (
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 )
 
-// consultTools are the only tools of the copy of an agent that another
-// consults. They read past conversations, memories and the web, and
-// nothing of the workspace, so that the copy of a dialogue of any
-// workspace, whose files may not even be on this host, runs alike.
+// consultTools are the only tools of the copy of an agent of another
+// workspace that an agent consults. They read past conversations, memories
+// and the web, and nothing of the workspace, so that the copy of a
+// dialogue of any workspace, whose files may not even be on this host,
+// runs alike.
 var consultTools = func() toolpolicy.Policy {
 	p, err := toolpolicy.Parse([]string{
 		"list_conversations", "search_conversations", "recall_conversation", "web_search",
@@ -47,16 +54,16 @@ var consultTools = func() toolpolicy.Policy {
 	return p
 }()
 
-// peerSpawner runs the copies of the agents consulted, and knows the
-// sub-agents that consult them.
+// peerSpawner runs the copies of the agents consulted and the agents
+// invited, and knows the sub-agents that consult them.
 type peerSpawner interface {
 	agent.Spawner
 	agentools.SiblingLister
 }
 
 // peerHost opens the conversations of the agents of a chat, its own and
-// its sub-agents', with copies of the agents of other dialogues, which the
-// chat's spawner runs.
+// its sub-agents', with copies of the agents of other dialogues and with
+// invited agents, which the chat's spawner runs.
 type peerHost struct {
 	h       *aiEditorHandler
 	spawner peerSpawner
@@ -107,10 +114,11 @@ func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerCon
 			return nil, fmt.Errorf("get dialogue %s: %w", c.copyID, err)
 		}
 	}
-	// d is now the copy, or the dialogue the first Send copies.
+	// d is now the copy, or the dialogue the first Send copies. Only a
+	// dialogue of this workspace can reach its files.
 	c.model = p.model(ctx, d.Model)
 	ws, ok := d.Workspace()
-	c.omitInstructions = !ok || !ws.Equal(p.h.cwd)
+	c.consultOnly = !ok || !ws.Equal(p.h.cwd)
 	c.chat, _ = p.h.runningChat(to)
 	return c, nil
 }
@@ -147,15 +155,75 @@ func (p *peerHost) model(ctx context.Context, model string) string {
 	return llmarg.Qualify(entry)
 }
 
+// Invite implements agentools.Peers. The invited agent's chat is a new
+// chat of this workspace that records from as its peer. Its first message
+// points it to a transcript of the conversation ctx carries, written to
+// the data directory of the workspace host, where its tools read, and
+// comes with a read of the transcript's latest part, so the agent can read
+// on.
+func (p *peerHost) Invite(ctx context.Context, from, model string) (agentools.PeerConversation, error) {
+	if p.h.transcriptsDir == "" {
+		return nil, errors.New("this workspace has no data directory for the transcript of your conversation")
+	}
+	entry, err := llmarg.Resolve(ctx, p.h.llmSvc, model)
+	if err != nil {
+		return nil, err
+	}
+	id := dialoguemanager.GenerateUniqueID(ctx, p.h.dialogueStore, "")
+	c := &invitedConversation{
+		spawner:    p.spawner,
+		from:       from,
+		id:         id,
+		model:      llmarg.Qualify(entry),
+		transcript: path.Join(p.h.transcriptsDir, id+".md"),
+	}
+	_, history := agentools.ForkConversation(agent.Conversation(ctx))
+	lines, sections := transcript(from, history)
+	if err := p.writeFile(c.transcript, strings.Join(lines, "\n")); err != nil {
+		return nil, fmt.Errorf("write the transcript for %s: %w", id, err)
+	}
+	c.read = transcriptRead(c.transcript, lines, sections)
+	err = p.h.dialogueStore.Create(ctx, dialoguemanager.Dialogue{
+		ID:           id,
+		AgentID:      chatAgentID,
+		Model:        c.model,
+		WorkspaceURI: p.h.cwd.String(),
+		Peer:         from,
+		Messages: []llmapi.Message{{
+			Role: llmapi.RoleSystem, Content: p.h.systemPrompt + agent.ProviderToolAddendum(entry.Provider),
+		}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create dialogue %s: %w", id, err)
+	}
+	return c, nil
+}
+
+func (p *peerHost) writeFile(name, content string) error {
+	if err := p.h.fs.MkdirAll(path.Dir(name), 0o700); err != nil {
+		return err
+	}
+	f, err := p.h.fs.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(f, content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // peerConversation is a conversation of the agent of the dialogue from
 // with a copy of the agent of the dialogue to.
 type peerConversation struct {
 	spawner  peerSpawner
 	from, to string
 	model    string
-	// omitInstructions keeps this workspace's project instructions from
-	// the copy of a dialogue of another.
-	omitInstructions bool
+	// consultOnly is set for the copy of a dialogue of another workspace,
+	// which gets neither the tools nor the project instructions of this
+	// one.
+	consultOnly bool
 	// copyID is the copy's dialogue, once known.
 	copyID string
 	// system and history seed the copy the first Send makes.
@@ -168,14 +236,18 @@ type peerConversation struct {
 // Send implements agentools.PeerConversation. The copy runs as a turn of
 // the caller, whose cancellation ends it and whose chat shows its prompts.
 func (c *peerConversation) Send(ctx context.Context, text string) (iterator.Iterator[agent.Event], error) {
+	tools := agentools.NoPeers
+	if c.consultOnly {
+		tools = consultTools
+	}
 	req := agent.RunRequest{
 		Label:                   c.from,
 		Model:                   c.model,
-		Message:                 agentools.PeerMessage(c.from, text),
+		Message:                 agentools.PeerMessage(c.from, text, c.consultOnly),
 		DisplayMessage:          text,
 		Sender:                  agent.PeerSender(c.from),
-		Tools:                   consultTools,
-		OmitProjectInstructions: c.omitInstructions,
+		Tools:                   tools,
+		OmitProjectInstructions: c.consultOnly,
 		Cleanup:                 "keep",
 	}
 	if c.copyID == "" {
@@ -192,9 +264,14 @@ func (c *peerConversation) Send(ctx context.Context, text string) (iterator.Iter
 	return handle.Events, nil
 }
 
-// Copy implements agentools.PeerConversation.
-func (c *peerConversation) Copy() string {
+// Dialogue implements agentools.PeerConversation.
+func (c *peerConversation) Dialogue() string {
 	return c.copyID
+}
+
+// ConsultOnly implements agentools.PeerConversation.
+func (c *peerConversation) ConsultOnly() bool {
+	return c.consultOnly
 }
 
 // Show implements agentools.PeerConversation in the views of the chat of
@@ -223,3 +300,170 @@ func (c *peerConversation) Show(_ context.Context, cev agent.ChildEvent) {
 
 // Close implements agentools.PeerConversation.
 func (c *peerConversation) Close() {}
+
+// invitedConversation is a conversation of the agent of the dialogue from
+// with an agent invited in the chat id.
+type invitedConversation struct {
+	spawner         peerSpawner
+	from, id, model string
+	// transcript is the path of the transcript of the conversation of
+	// from, and read the read of its latest part that the first message
+	// comes with.
+	transcript string
+	read       agent.ToolCallResult
+	invited    bool
+}
+
+// Send implements agentools.PeerConversation. The invited agent runs as a
+// turn of the caller, whose cancellation ends it and whose chat shows its
+// prompts.
+func (c *invitedConversation) Send(ctx context.Context, text string) (iterator.Iterator[agent.Event], error) {
+	req := agent.RunRequest{
+		DialogueID:     c.id,
+		Label:          c.from,
+		Model:          c.model,
+		Message:        agentools.AgentMessage(c.from, text),
+		DisplayMessage: text,
+		Sender:         agent.PeerSender(c.from),
+		Tools:          agentools.NoPeers,
+		Cleanup:        "keep",
+	}
+	if !c.invited {
+		req.Message = agentools.InviteMessage(c.from, text, c.transcript)
+		req.ToolCallResults = []agent.ToolCallResult{c.read}
+	}
+	handle, err := c.spawner.Run(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	c.invited = true
+	return handle.Events, nil
+}
+
+// Dialogue implements agentools.PeerConversation.
+func (c *invitedConversation) Dialogue() string {
+	return c.id
+}
+
+// ConsultOnly implements agentools.PeerConversation.
+func (c *invitedConversation) ConsultOnly() bool {
+	return false
+}
+
+// Show implements agentools.PeerConversation. The invited agent's chat is
+// new, so it shows nothing.
+func (c *invitedConversation) Show(context.Context, agent.ChildEvent) {}
+
+// Close implements agentools.PeerConversation.
+func (c *invitedConversation) Close() {}
+
+const (
+	// transcriptPageLines and transcriptPageBytes bound the part of a
+	// transcript that an invited agent is first given.
+	transcriptPageLines = 400
+	transcriptPageBytes = 32 << 10
+)
+
+// transcript renders messages, the conversation of the agent of the
+// dialogue id, as markdown for another agent to read, with a section per
+// message, oldest first. It returns the document's lines and the indexes
+// of those that start a section.
+func transcript(id string, messages []llmapi.Message) (lines []string, sections []int) {
+	toolNames := make(map[string]string)
+	for _, m := range messages {
+		for _, tc := range m.ToolCalls {
+			toolNames[tc.ID] = tc.Function.Name
+		}
+	}
+	add := func(section string) {
+		lines = append(lines, strings.Split(section, "\n")...)
+	}
+	add(fmt.Sprintf("# Conversation of %[1]s\n\nThe conversation of the Rune agent of %[1]s, "+
+		"oldest message first: the messages it was sent, its own, the tools it called and "+
+		"their results.\n", id))
+	for _, m := range messages {
+		var b strings.Builder
+		switch m.Role {
+		case llmapi.RoleUser:
+			if from, ok := agent.PeerFromSender(m.Name); ok {
+				fmt.Fprintf(&b, "## Agent of %s\n\n", from)
+			} else {
+				b.WriteString("## User\n\n")
+			}
+			b.WriteString(messageText(m))
+			b.WriteString("\n")
+		case llmapi.RoleAssistant:
+			b.WriteString("## Assistant\n\n")
+			if m.Content != "" {
+				b.WriteString(m.Content)
+				b.WriteString("\n\n")
+			}
+			for _, tc := range m.ToolCalls {
+				fmt.Fprintf(&b, "Tool call `%s`:\n\n", tc.Function.Name)
+				writePreviewCode(&b, "json", indentJSON(tc.Function.Arguments))
+			}
+		case llmapi.RoleTool:
+			fmt.Fprintf(&b, "## Result of `%s`\n\n", cmp.Or(m.Name, toolNames[m.ToolCallID], "a tool"))
+			writePreviewCode(&b, "text", messageText(m))
+		default:
+			continue
+		}
+		sections = append(sections, len(lines))
+		add(strings.TrimRight(b.String(), "\n") + "\n")
+	}
+	return lines, sections
+}
+
+// messageText returns the text of m that its model read, with its images
+// marked.
+func messageText(m llmapi.Message) string {
+	if len(m.MultiContent) == 0 {
+		return m.Content
+	}
+	parts := make([]string, 0, len(m.MultiContent))
+	for _, p := range m.MultiContent {
+		if p.Type == llmapi.ContentPartTypeText {
+			parts = append(parts, p.Text)
+		} else {
+			parts = append(parts, "[image]")
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func indentJSON(s string) string {
+	var v any
+	if json.Unmarshal([]byte(s), &v) != nil {
+		return s
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return s
+	}
+	return string(b)
+}
+
+// transcriptRead returns a read_file call of the latest part of the
+// transcript lines at name, and its result as the tool returns it: from
+// the earliest section that fits in a page, or the page's lines when the
+// last section does not.
+func transcriptRead(name string, lines []string, sections []int) agent.ToolCallResult {
+	start, size := len(lines), 0
+	for start > 0 && len(lines)-start < transcriptPageLines {
+		size += min(len(lines[start-1]), agent.DefaultMaxLineBytes) + 1
+		if size > transcriptPageBytes {
+			break
+		}
+		start--
+	}
+	if i, _ := slices.BinarySearch(sections, start); start > 0 && i < len(sections) {
+		start = sections[i]
+	}
+	start = min(start, len(lines)-1)
+	var b strings.Builder
+	for i := start; i < len(lines); i++ {
+		fmt.Fprintf(&b, "L%d: %s\n", i+1, agent.TruncateLine(lines[i], agent.DefaultMaxLineBytes))
+	}
+	args, _ := json.Marshal(map[string]any{"path": name, "offset": start + 1, "limit": len(lines) - start})
+	return agent.ToolCallResult{ToolName: "read_file", Arguments: string(args), Content: b.String()}
+}

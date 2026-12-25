@@ -323,6 +323,11 @@ func newCommandEventHandler(
 	} else {
 		ret.imagesDir = dir
 	}
+	if dir, err := workspaceDataDir(ctx, w, "transcripts"); err != nil {
+		slog.Warn("talk_to_agent cannot invite models", "error", err)
+	} else {
+		ret.transcriptsDir = dir
+	}
 	ret.memoryPath = memoryPath
 	ret.cwd = cwd
 	ret.fs = fs
@@ -680,6 +685,9 @@ type aiEditorHandler struct {
 	browserDir     string
 	userDataDir    string
 	imagesDir      string
+	// transcriptsDir holds, on the workspace host, the transcripts of
+	// the conversations of the agents that invite others.
+	transcriptsDir string
 	memoryDataPath string
 	exec           workspaceapi.Executor
 	lsp            semanticapi.LSP
@@ -1568,6 +1576,34 @@ func (h *aiEditorHandler) showChat(win browserapi.Window, c *chat) error {
 	return nil
 }
 
+// openChatBeside shows the chat id in a split of the focused window, or
+// focuses the window that shows it already. A chat that is not running
+// resumes with the model it was stored with, as OpenResource resumes it.
+func (h *aiEditorHandler) openChatBeside(id string) error {
+	var uri workspaceapi.URI
+	if s, ok := h.runningChat(id); ok {
+		uri = s.shownURI()
+	} else {
+		d, err := h.dialogueStore.Get(h.ctx, id)
+		if err != nil {
+			return fmt.Errorf("get dialogue %s: %w", id, err)
+		}
+		if uri, err = getModelUri(id, cmp.Or(d.Model, h.defaultModel)); err != nil {
+			return err
+		}
+	}
+	tab, err := h.o.Open(uri)
+	if err != nil {
+		return err
+	}
+	win, err := h.wm.Focus()
+	if err != nil {
+		return err
+	}
+	_, err = h.wm.Split(browserapi.OrientationDefault, win, tab)
+	return err
+}
+
 // chat is a view of an agent chat: its content, which closes the view
 // when closed, and the identity it goes by as a tab.
 type chat struct {
@@ -1682,7 +1718,7 @@ func (h *aiEditorHandler) startChat(
 
 	// Create per-session spawner for sub-agent support.
 	sessionKey := d.ID
-	agentID := "default"
+	agentID := chatAgentID
 	serviceFactory := func(
 		model string,
 	) (llmapi.Service, llmapi.ModelEntry, error) {
@@ -1860,6 +1896,9 @@ func (h *aiEditorHandler) startChat(
 	return s, nil
 }
 
+// chatAgentID is the agent of the chats.
+const chatAgentID = "default"
+
 // openChatTab creates the rune-agent chat tab. The visible tab label is the
 // dialogue's petname ID (e.g. "rolling-fox"), not the internal
 // "rune-agent://<model>/<id>" URI, which would not be useful to users. The
@@ -1996,11 +2035,17 @@ func webBrowserDir(ctx context.Context, root installRoot) (string, error) {
 }
 
 func imageGenDir(ctx context.Context, root installRoot) (string, error) {
+	return workspaceDataDir(ctx, root, "generated_images")
+}
+
+// workspaceDataDir returns the directory name under the data directory of
+// the workspace host, where the workspace's tools can read its files.
+func workspaceDataDir(ctx context.Context, root installRoot, name string) (string, error) {
 	dataDir, err := root.FindInstalledResource(ctx, ".")
 	if err != nil {
 		return "", fmt.Errorf("resolve the data directory on the workspace host: %w", err)
 	}
-	return path.Join(dataDir, "generated_images"), nil
+	return path.Join(dataDir, name), nil
 }
 
 func getModelUri(id, model string) (workspaceapi.URI, error) {

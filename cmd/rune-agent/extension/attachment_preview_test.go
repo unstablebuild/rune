@@ -31,6 +31,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/internal/component/markdown"
 	mdhandler "unstable.build/rune/internal/handler/markdown"
@@ -411,6 +412,33 @@ func TestToolCallPreviewMarkdown(t *testing.T) {
 			want: "# query_file_ast\n\n" + block("query", "(identifier) @id") +
 				"## Arguments\n\n" + block("json", "{\n  \"captures\": null,\n  \"path\": \"a.go\"\n}") + waiting,
 		},
+		{
+			name: "talking with an agent opens its chat",
+			details: dialoguetui.ToolCallDetails{Name: agent.TalkToAgentToolName,
+				Summary: "Conversation with rolling-fox", Args: `{"conversation":"rolling-fox"}`},
+			want: "# talk_to_agent\n\n[Open in chat](#open-in-chat)\n\n" + block("text", "Conversation with rolling-fox") +
+				"## Arguments\n\n" + block("json", "{\n  \"conversation\": \"rolling-fox\"\n}") + waiting,
+		},
+		{
+			name: "inviting an agent opens its chat once it is known",
+			details: dialoguetui.ToolCallDetails{Name: agent.TalkToAgentToolName, Args: `{"model":"acme/m2"}`,
+				Output: "Conversation with lucky-elk ended after 1 rounds.", Done: true},
+			want: "# talk_to_agent\n\n[Open in chat](#open-in-chat)\n\n## Arguments\n\n" +
+				block("json", "{\n  \"model\": \"acme/m2\"\n}") +
+				"## Result\n\n" + block("text", "Conversation with lucky-elk ended after 1 rounds."),
+		},
+		{
+			name:    "inviting an agent that is not known yet",
+			details: dialoguetui.ToolCallDetails{Name: agent.TalkToAgentToolName, Args: `{"model":"acme/m2"}`},
+			want:    "# talk_to_agent\n\n## Arguments\n\n" + block("json", "{\n  \"model\": \"acme/m2\"\n}") + waiting,
+		},
+		{
+			name: "a conversation that did not start",
+			details: dialoguetui.ToolCallDetails{Name: agent.TalkToAgentToolName, Args: `{"conversation":"x"}`,
+				Output: "error: there is no dialogue x", Done: true, IsError: true},
+			want: "# talk_to_agent\n\n## Arguments\n\n" + block("json", "{\n  \"conversation\": \"x\"\n}") +
+				"## Error\n\n" + block("text", "error: there is no dialogue x"),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, toolCallPreviewMarkdown(tc.details))
@@ -612,6 +640,7 @@ func TestAttachmentContentPartsV1Roundtrip(t *testing.T) {
 		dialoguetui.NewResolvedSymbolAttachment(
 			"value", "## Definition\n- `scope.go:3`"),
 		dialoguetui.NewConversationAttachment("rolling-fox"),
+		dialoguetui.NewModelAttachment("acme/m2"),
 	}
 	finalized := make([]finalizedAttachment, len(sent))
 	for i, a := range sent {
@@ -619,12 +648,14 @@ func TestAttachmentContentPartsV1Roundtrip(t *testing.T) {
 	}
 
 	parts := h.attachmentContentParts(context.Background(), finalized)
-	require.Len(t, parts, 3)
+	require.Len(t, parts, 4)
 	for _, p := range parts {
 		assert.Contains(t, p.Text, attachmentPartV1Prefix)
 	}
 	assert.Contains(t, parts[2].Text,
-		`Rune Agent chat rolling-fox. To consult its agent, call talk_to_agent with conversation "rolling-fox".`)
+		`Rune Agent chat rolling-fox. To talk to its agent, call talk_to_agent with conversation "rolling-fox".`)
+	assert.Contains(t, parts[3].Text,
+		`Model acme/m2. To talk to a new agent that runs it, call talk_to_agent with model "acme/m2".`)
 
 	msg := llmapi.Message{
 		Role:    llmapi.RoleUser,

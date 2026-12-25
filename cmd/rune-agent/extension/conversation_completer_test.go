@@ -22,9 +22,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
+	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 )
 
 func TestConversationCompleter(t *testing.T) {
@@ -59,7 +61,9 @@ func TestConversationCompleter(t *testing.T) {
 	} {
 		require.NoError(t, store.Create(t.Context(), d))
 	}
-	h := &aiEditorHandler{cwd: cwd, dialogueStore: store}
+	h := &aiEditorHandler{cwd: cwd, dialogueStore: store, llmSvc: llmtest.New([]llmapi.ModelEntry{
+		{Provider: "acme", Name: "m2"}, {Provider: "acme", Name: "m1"},
+	})}
 	shown := &chatSession{id: "shown-chat", views: []*chatView{{}}}
 	h.openChats.Store(shown.id, shown)
 	h.openChats.Store("detached-chat", &chatSession{id: "detached-chat"})
@@ -70,12 +74,15 @@ func TestConversationCompleter(t *testing.T) {
 	got, err := iterator.ToSlice(t.Context(), it)
 	require.NoError(t, err)
 	icon := string(dialoguetui.ConversationIcon) + " "
+	model := string(dialoguetui.ModelIcon) + " "
 	assert.Equal(t, []string{
 		icon + "detached-chat", icon + "shown-chat",
 		icon + "new-chat", icon + "old-chat", icon + "new-chat-fork",
 		icon + "legacy-chat", icon + "far-new", icon + "far-old", icon + "far-new-fork",
-	}, got, "running chats first, then this workspace's, then the rest, each lot originals before "+
-		"copies and the most recently updated first; never this chat, sub-agents or archives")
+		model + "acme/m2", model + "acme/m1",
+	}, got, "the agents of running chats first, then this workspace's, then the rest, each lot "+
+		"originals before copies and the most recently updated first, never this chat's, "+
+		"sub-agents' or archives'; then the models of the catalog")
 
 	tests := []struct {
 		candidate string
@@ -83,7 +90,9 @@ func TestConversationCompleter(t *testing.T) {
 		ok        bool
 	}{
 		{candidate: icon + "new-chat", want: dialoguetui.NewConversationAttachment("new-chat"), ok: true},
+		{candidate: model + "acme/m2", want: dialoguetui.NewModelAttachment("acme/m2"), ok: true},
 		{candidate: icon},
+		{candidate: model},
 		{candidate: string(dialoguetui.SymbolIcon) + " new-chat"},
 	}
 	for _, tt := range tests {

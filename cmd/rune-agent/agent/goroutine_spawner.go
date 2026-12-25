@@ -405,6 +405,9 @@ func (s *GoroutineSpawner) Run(
 	if req.Sender != "" {
 		runOpts = append(runOpts, WithSender(req.Sender))
 	}
+	if len(req.ToolCallResults) > 0 {
+		runOpts = append(runOpts, WithToolCallResults(req.ToolCallResults))
+	}
 	inner := ag.Run(runCtx, dialogueID, req.Message, runOpts...)
 	end := func() {}
 	if req.DialogueID == "" && !fork {

@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -59,6 +60,7 @@ const (
 	attachmentKindSymbol       attachmentPartKind = "symbol"
 	attachmentKindImage        attachmentPartKind = "image"
 	attachmentKindConversation attachmentPartKind = "conversation"
+	attachmentKindModel        attachmentPartKind = "model"
 )
 
 const (
@@ -72,10 +74,15 @@ const (
 // body.
 const attachmentPartV1Prefix = "Rune attachment v1: "
 
-// conversationAttachmentFormat is the body of an '@' chat attachment, with
-// the chat's ID as its argument.
+// conversationAttachmentFormat is the body of an '@' agent attachment,
+// with its dialogue's ID as its argument.
 const conversationAttachmentFormat = "Rune Agent chat %[1]s. " +
-	"To consult its agent, call talk_to_agent with conversation %[1]q."
+	"To talk to its agent, call talk_to_agent with conversation %[1]q."
+
+// modelAttachmentFormat is the body of an '@' model attachment, with the
+// model as its argument.
+const modelAttachmentFormat = "Model %[1]s. " +
+	"To talk to a new agent that runs it, call talk_to_agent with model %[1]q."
 
 // attachmentPartMeta is the JSON header of a canonical v1 attachment
 // content part. It is the durable record of what was attached to a turn,
@@ -88,6 +95,7 @@ type attachmentPartMeta struct {
 	Path         string             `json:"path,omitempty"`
 	Symbol       string             `json:"symbol,omitempty"`
 	Conversation string             `json:"conversation,omitempty"`
+	Model        string             `json:"model,omitempty"`
 	Status       string             `json:"status"`
 	Error        string             `json:"error,omitempty"`
 }
@@ -137,6 +145,8 @@ func attachmentFromV1(meta attachmentPartMeta, body string) dialoguetui.Attachme
 		return dialoguetui.NewResolvedSymbolAttachment(name, body)
 	case attachmentKindConversation:
 		return dialoguetui.NewConversationAttachment(meta.Conversation)
+	case attachmentKindModel:
+		return dialoguetui.NewModelAttachment(meta.Model)
 	}
 	path := meta.Path
 	if path == "" {
@@ -194,6 +204,14 @@ func (h *aiEditorHandler) attachmentContentParts(
 			meta.Status = attachmentStatusOK
 			parts = append(parts, textPart(encodeAttachmentPart(meta,
 				fmt.Sprintf(conversationAttachmentFormat, a.Conversation))))
+			continue
+		}
+		if a.Kind == dialoguetui.AttachmentModel {
+			meta.Kind = attachmentKindModel
+			meta.Model = a.Model
+			meta.Status = attachmentStatusOK
+			parts = append(parts, textPart(encodeAttachmentPart(meta,
+				fmt.Sprintf(modelAttachmentFormat, a.Model))))
 			continue
 		}
 		meta.Path = a.Path
@@ -256,7 +274,7 @@ func (p attachmentPreviewer) OpenAttachment(a dialoguetui.Attachment) {
 func (h *aiEditorHandler) openAttachmentPreview(a dialoguetui.Attachment) {
 	var err error
 	switch a.Kind {
-	case dialoguetui.AttachmentConversation:
+	case dialoguetui.AttachmentConversation, dialoguetui.AttachmentModel:
 		return
 	case dialoguetui.AttachmentSymbol:
 		content := a.Content
@@ -300,9 +318,10 @@ func (h *aiEditorHandler) openFileAttachment(path string) error {
 // definition, references and documentation, rendered by the markdown
 // handler to keep links, folds and code highlighting. onClose, if not nil,
 // is called with the returned window once the preview is released, which
-// does not close the window: it may already show other content.
+// does not close the window: it may already show other content. opts
+// configure the markdown handler.
 func (h *aiEditorHandler) openMarkdownPreview(
-	content string, onClose func(browserapi.Window),
+	content string, onClose func(browserapi.Window), opts ...mdhandler.Option,
 ) (browserapi.Window, error) {
 	cfg := defaultMarkdownConfig()
 	cfg.Parser = h.parser
@@ -310,7 +329,7 @@ func (h *aiEditorHandler) openMarkdownPreview(
 	if err != nil {
 		return nil, err
 	}
-	mdh := mdhandler.New(md)
+	mdh := mdhandler.New(md, opts...)
 	// Keep a margin around rendered content without breaking the markdown
 	// handler's mouse coordinates, selection, or scrolling.
 	padded := newPreviewSpan(mdh)
@@ -366,6 +385,19 @@ func (p *toolCallPreviewer) OpenToolCall(details dialoguetui.ToolCallDetails) {
 			return
 		}
 	}
+	var opts []mdhandler.Option
+	if chat := previewChat(details); chat != "" {
+		opts = append(opts, mdhandler.WithOnLinkClick(func(u *url.URL) bool {
+			if u.String() != openInChatLink {
+				return false
+			}
+			p.mu.Lock()
+			win := p.open[details.Key]
+			p.mu.Unlock()
+			go debug.CapturePanicReport(func() { p.openChat(win, chat) })
+			return true
+		}))
+	}
 	win, err := p.h.openMarkdownPreview(toolCallPreviewMarkdown(details),
 		func(closed browserapi.Window) {
 			p.mu.Lock()
@@ -375,7 +407,7 @@ func (p *toolCallPreviewer) OpenToolCall(details dialoguetui.ToolCallDetails) {
 			if p.open[details.Key] == closed {
 				delete(p.open, details.Key)
 			}
-		})
+		}, opts...)
 	if err != nil {
 		_, _ = p.h.n.Notify(browserapi.LevelError,
 			"preview %s: %v", details.Name, err)
@@ -384,6 +416,31 @@ func (p *toolCallPreviewer) OpenToolCall(details dialoguetui.ToolCallDetails) {
 	p.mu.Lock()
 	p.open[details.Key] = win
 	p.mu.Unlock()
+}
+
+// openChat closes the preview, when it is still open, and opens the chat
+// id beside the window it covered.
+func (p *toolCallPreviewer) openChat(preview browserapi.Window, id string) {
+	if preview != nil {
+		// One the user closed meanwhile fails to close again.
+		_ = p.h.wm.CloseWindow(preview)
+	}
+	if err := p.h.openChatBeside(id); err != nil {
+		_, _ = p.h.n.Notify(browserapi.LevelError, "open agent chat %s: %v", id, err)
+	}
+}
+
+// openInChatLink is the target of the link with which the preview of a
+// talk_to_agent call opens the chat of the agent it talked with.
+const openInChatLink = "#open-in-chat"
+
+// previewChat returns the chat that the preview of the tool call details
+// opens: the one of the agent a talk_to_agent call talked with, or "".
+func previewChat(details dialoguetui.ToolCallDetails) string {
+	if details.Name != agent.TalkToAgentToolName {
+		return ""
+	}
+	return agentools.TalkedTo(details.Args, details.Output)
 }
 
 // toolPreviewField names a string field of a JSON object that a preview
@@ -447,6 +504,9 @@ func (f toolPreviewField) split(raw string) (value, rest string, ok bool) {
 func toolCallPreviewMarkdown(details dialoguetui.ToolCallDetails) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n\n", details.Name)
+	if previewChat(details) != "" {
+		fmt.Fprintf(&b, "[Open in chat](%s)\n\n", openInChatLink)
+	}
 	spec := toolPreviews[details.Name]
 	if code, rest, ok := spec.args.split(details.Args); ok {
 		// The summary is omitted because every whitelisted tool derives

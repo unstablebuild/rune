@@ -213,11 +213,11 @@ func TestTalkToAgentBetweenChats(t *testing.T) {
 				name    string
 				text    string
 			}{
-				{fox, 0, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Pick a name for X.")},
+				{fox, 0, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Pick a name for X.", false)},
 				{owl, 1, "agent:rolling-fox", "How about owl?"},
-				{fox, 1, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Owl it is, agreed?")},
+				{fox, 1, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Owl it is, agreed?", false)},
 				{owl, 2, "agent:rolling-fox", "<agent-message from=\"rolling-fox\">\nAgreed.\n</agent-message>"},
-				{fox, 2, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Still owl?")},
+				{fox, 2, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Still owl?", false)},
 			} {
 				got := lastMessage(want.marker, want.request)
 				assert.Equal(t, llmapi.RoleUser, got.Role)
@@ -231,8 +231,10 @@ func TestTalkToAgentBetweenChats(t *testing.T) {
 				return m.Role == llmapi.RoleAssistant && m.Content == "Agreed."
 			}), "the second conversation continues the copy of rolling-fox")
 			for _, req := range foxRequests {
-				assert.Equal(t, []string{"list_conversations", "web_search"}, requestTools(req.Request),
-					"the copy of rolling-fox only consults")
+				tools := requestTools(req.Request)
+				assert.Contains(t, tools, "bash", "the copy of a chat of this workspace has its tools")
+				assert.NotContains(t, tools, agent.TalkToAgentToolName)
+				assert.NotContains(t, tools, agentools.ListPeersToolName)
 			}
 			forkTools := requestTools(owlRequests[1].Request)
 			assert.Contains(t, forkTools, "end_conversation")
@@ -347,11 +349,12 @@ func TestTalkToAgentBetweenSubAgents(t *testing.T) {
 
 	consulted := betaRequests[1].Request.Messages
 	assert.Contains(t, modelText(consulted[len(consulted)-1]),
-		agentools.PeerMessage("sub-agent-alpha", "Where do the docs go?"))
+		agentools.PeerMessage("sub-agent-alpha", "Where do the docs go?", false))
 	assert.True(t, slices.ContainsFunc(consulted, func(m llmapi.Message) bool {
 		return m.Role == llmapi.RoleAssistant && m.Content == "Wrote docs/api.md."
 	}), "the copy of beta knows its work")
-	assert.Equal(t, []string{"list_conversations", "web_search"}, requestTools(betaRequests[1].Request))
+	assert.Contains(t, requestTools(betaRequests[1].Request), "bash")
+	assert.NotContains(t, requestTools(betaRequests[1].Request), agent.TalkToAgentToolName)
 	assert.NotContains(t, requestTools(alphaRequests[2].Request), agent.TalkToAgentToolName,
 		"the copy of alpha opens no conversation of its own")
 	result, ok := findToolResult(alphaRequests[3].Request.Messages, "talk-1")
@@ -364,6 +367,94 @@ func TestTalkToAgentBetweenSubAgents(t *testing.T) {
 	assert.True(t, copied.SubAgent)
 	assert.Equal(t, "sub-agent-beta", copied.ForkOf)
 	assert.Equal(t, "sub-agent-alpha", copied.Peer)
+}
+
+func TestTalkToAgentInvitesAModel(t *testing.T) {
+	const owl, guest = "owl-agent", "guest-agent"
+	const width, height = 80, 30
+	router := newAgentRouter(inviteTestModels, owl, guest)
+	router.script(owl,
+		llmtest.Response{
+			ToolCalls: []llmapi.ToolCall{{
+				ID: "call-1", Type: llmapi.ToolTypeFunction,
+				Function: llmapi.FunctionCall{Name: agent.TalkToAgentToolName,
+					Arguments: `{"conversation":null,"model":"test/other-model","message":"Is owl a good name?"}`},
+			}},
+			FinishReason: llmapi.FinishReasonToolCall,
+		},
+		// The copy of quiet-owl that carries the conversation.
+		llmtest.Response{
+			ToolCalls: []llmapi.ToolCall{{
+				ID: "end-1", Type: llmapi.ToolTypeFunction,
+				Function: llmapi.FunctionCall{Name: "end_conversation", Arguments: `{"summary":"Owl is fine."}`},
+			}},
+			FinishReason: llmapi.FinishReasonToolCall,
+		},
+		llmtest.Response{Chunks: []string{"The guest likes owl."}},
+	)
+	router.script(guest, llmtest.Response{Chunks: []string{"Owl reads well."}})
+	h := newPeerTestHandler(t, router)
+	h.systemPrompt = guest
+	seedChat(t, h, peerFromID, owl)
+	owlChat := openChat(t, h, peerFromID, width, height)
+
+	typeInto(t, owlChat, "ask @other")
+	awaitScreen(t, owlChat, width, height, "test/other-model")
+	typeInto(t, owlChat, "<enter>")
+	awaitScreen(t, owlChat, width, height, "ask @test/other-model")
+	typeInto(t, owlChat, "<enter>")
+	awaitScreen(t, owlChat, width, height, "The guest likes owl.",
+		"talk_to_agent Conversation with test/other-model", "Owl reads well.")
+
+	list, err := h.dialogueStore.List(t.Context())
+	require.NoError(t, err)
+	all, err := iterator.ToSlice(t.Context(), list)
+	require.NoError(t, err)
+	var invited []dialoguemanager.DialogueHeader
+	for _, d := range all {
+		if d.Peer == peerFromID && d.ForkOf == "" {
+			invited = append(invited, d)
+		}
+	}
+	require.Len(t, invited, 1, "one agent is invited, in a chat of its own")
+	guestID := invited[0].ID
+	d, err := h.dialogueStore.Get(t.Context(), guestID)
+	require.NoError(t, err)
+	assert.Equal(t, "test/other-model", d.Model)
+	assert.False(t, d.SubAgent)
+	assert.Equal(t, h.cwd.String(), d.WorkspaceURI)
+
+	owlRequests, guestRequests := router.requests(owl), router.requests(guest)
+	require.Len(t, owlRequests, 3)
+	require.Len(t, guestRequests, 1)
+	asked := owlRequests[0].Request.Messages
+	assert.Contains(t, modelText(asked[len(asked)-1]), `call talk_to_agent with model "test/other-model"`)
+	invite := guestRequests[0]
+	assert.Equal(t, "other-model", invite.Model.Name)
+	tools := requestTools(invite.Request)
+	assert.Contains(t, tools, "bash", "the invited agent has the chat's tools")
+	assert.NotContains(t, tools, agent.TalkToAgentToolName)
+	path := filepath.Join(h.transcriptsDir, guestID+".md")
+	msgs := invite.Request.Messages
+	assert.Contains(t, modelText(msgs[len(msgs)-3]), agentools.InviteMessage(peerFromID, "Is owl a good name?", path))
+	require.Len(t, msgs[len(msgs)-2].ToolCalls, 1)
+	assert.Equal(t, "read_file", msgs[len(msgs)-2].ToolCalls[0].Function.Name)
+	assert.Contains(t, msgs[len(msgs)-1].Content, ": ask <attachment-1>")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "## User\n\nask <attachment-1>\n\n",
+		"the transcript holds what the model of quiet-owl read")
+	assert.Contains(t, string(data), `call talk_to_agent with model "test/other-model".`)
+
+	result, ok := findToolResult(owlRequests[2].Request.Messages, "call-1")
+	require.True(t, ok)
+	assert.Contains(t, result, "Conversation with "+guestID+" ended after 1 rounds.\n\nOwl is fine.")
+	assert.Contains(t, result, "and "+guestID+", in its own dialogue.")
+	assert.Equal(t, guestID, agentools.TalkedTo(`{"model":"test/other-model"}`, result))
+
+	chats, err := (&conversationCompleter{h: h, id: peerFromID}).chats(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, chats, guestID, "the invited agent's chat is listed")
 }
 
 func TestAddMessageGeneratedImageReplay(t *testing.T) {
@@ -860,6 +951,56 @@ func TestHandleChatShowsRunningChat(t *testing.T) {
 	s, ok := h.runningChat(dialogueID)
 	require.True(t, ok)
 	assert.Len(t, s.shownIn(), 2)
+}
+
+func TestOpenChatBeside(t *testing.T) {
+	const id = "lucky-elk"
+	uri := func(model string) string {
+		u, err := getModelUri(id, model)
+		require.NoError(t, err)
+		return u.String()
+	}
+	tests := []struct {
+		name    string
+		stored  *dialoguemanager.Dialogue
+		running bool
+		want    string
+		wantErr string
+	}{
+		{
+			name:   "a chat stored with its model",
+			stored: &dialoguemanager.Dialogue{ID: id, Model: "test/other-model"},
+			want:   uri("test/other-model"),
+		},
+		{name: "a chat stored without one", stored: &dialoguemanager.Dialogue{ID: id}, want: uri("test-model")},
+		{name: "a running chat", running: true},
+		{name: "no chat", wantErr: "get dialogue lucky-elk"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, _ := newChatTestHandler(t, llmtest.New(sessionTestModels), newMemDialogueStore())
+			opener := h.o.(*recordingOpener)
+			if tt.stored != nil {
+				require.NoError(t, h.dialogueStore.Create(t.Context(), *tt.stored))
+			}
+			want := tt.want
+			if tt.running {
+				s, _ := openBareChat(t, h, id)
+				want = s.shownURI().String()
+			}
+
+			err := h.openChatBeside(id)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, opener.openedURIs())
+				return
+			}
+			require.NoError(t, err)
+			got := opener.openedURIs()
+			require.Len(t, got, 1)
+			assert.Equal(t, want, got[0].String())
+		})
+	}
 }
 
 func TestHandleChatTracksTabURIForActivity(t *testing.T) {

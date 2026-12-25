@@ -1226,6 +1226,54 @@ func TestGoroutineSpawnerRunForks(t *testing.T) {
 	}
 }
 
+func TestGoroutineSpawnerRunToolCallResults(t *testing.T) {
+	cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", Model: "m", AllowAny: true}})
+	svc := &mockService{responses: []mockResponse{stopResponse("ok")}}
+	store := newMockStore()
+	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+		ID: "quiet-owl", Messages: []llmapi.Message{{Role: llmapi.RoleSystem, Content: "you are quiet-owl"}},
+	}))
+	spawner := NewGoroutineSpawner(
+		store,
+		func(string) (llmapi.Service, llmapi.ModelEntry, error) {
+			return svc, llmapi.ModelEntry{Name: "test"}, nil
+		},
+		cfg, skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+		NoMemory(), "", "session", "agent", dirURI("/work"), noopPrompter{},
+	)
+
+	handle, err := spawner.Run(t.Context(), RunRequest{
+		DialogueID: "quiet-owl",
+		Message:    "read this",
+		Cleanup:    "keep",
+		ToolCallResults: []ToolCallResult{
+			{ToolName: "read_file", Arguments: `{"path":"t.md"}`, Content: "L1: hi\n"},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", consumeReply(t, handle))
+
+	sent := svc.requests[0].Messages
+	require.GreaterOrEqual(t, len(sent), 3)
+	tail := sent[len(sent)-3:]
+	assert.Equal(t, llmapi.RoleUser, tail[0].Role)
+	require.Len(t, tail[1].ToolCalls, 1)
+	assert.Equal(t, "read_file", tail[1].ToolCalls[0].Function.Name)
+	assert.JSONEq(t, `{"path":"t.md"}`, tail[1].ToolCalls[0].Function.Arguments)
+	assert.Equal(t, llmapi.RoleTool, tail[2].Role)
+	assert.Equal(t, "L1: hi\n", tail[2].Content)
+
+	d, ok := store.getDialogue("quiet-owl")
+	require.True(t, ok)
+	var roles []llmapi.Role
+	for _, m := range d.Messages {
+		roles = append(roles, m.Role)
+	}
+	assert.Equal(t, []llmapi.Role{
+		llmapi.RoleSystem, llmapi.RoleUser, llmapi.RoleAssistant, llmapi.RoleTool, llmapi.RoleAssistant,
+	}, roles)
+}
+
 func TestGoroutineSpawnerSiblings(t *testing.T) {
 	cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", Model: "m", AllowAny: true}})
 	var responses []mockResponse

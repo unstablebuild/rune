@@ -275,21 +275,32 @@ Choose **Always** in the prompt, and pick a scope that matches the pattern,
 such as `mycli a *`. From then on, the sub-agent runs matching commands
 without asking. See [Command approvals](../develop/extensions.md#command-approvals).
 
-## Working with another chat
+## Working with other agents
 
-The agent of one chat can consult the agent of another chat, of any
-workspace, to settle a question or finish a task together. Type `@` at a
-word boundary in the composer to list the chats: running ones first, then
-this workspace's, then the rest. Accept one to insert it as `@rolling-fox`.
-That tells the agent the chat's ID and that it can call `talk_to_agent`:
+The agent of one chat can talk with another agent to settle a question,
+compare approaches or finish a task together: the agent of another chat,
+of any workspace, or a new agent running another model. Type `@` at a
+word boundary in the composer to list both, agents first:
+
+- **Agents**, marked 󰚩: the agents of the other chats. Running chats come
+  first, then this workspace's, then the rest.
+- **Models**, marked 󰧑: the models of your providers, as
+  `claude/claude-opus-5-6`.
+
+Accept one to insert it as `@rolling-fox` or `@claude/claude-opus-5-6`.
+That tells the agent what to pass to `talk_to_agent`, as `conversation`
+or as `model`:
 
 ```
 Talk to the agent @rolling-fox and together agree on a name for the new command
 ```
 
-Neither chat's own agent takes part, and the other chat does not start.
-Each side of the conversation is a copy of a chat's agent, with that
-chat's instructions and conversation so far:
+```
+@claude/claude-opus-5-6 what do you think about this approach?
+```
+
+Your chat's own agent does not take part: the conversation runs between
+a copy of your chat's agent and the other agent.
 
 - **Your chat's copy** is made when `talk_to_agent` runs, with your chat's
   model and all its tools except `talk_to_agent`. It sends each message
@@ -297,15 +308,44 @@ chat's instructions and conversation so far:
   work the conversation calls for, and ends it with `end_conversation`.
   Its summary of what was decided and done becomes the result of
   `talk_to_agent`.
-- **The other chat's copy** only advises. It is made from the other
-  chat's stored conversation, with that chat's model, or the default one
-  if that model is no longer available. It answers from what its
-  conversation knows, and its only tools search past conversations,
-  memories and the web: it cannot read files, run commands, change
-  anything or start agents. That is why a chat of another workspace, even
-  a remote one, can be consulted. It is not given this workspace's
-  `AGENTS.md`. Its reply to each message is the final message of its
-  turn. Any prompt it raises shows in your chat.
+- **The other agent** answers each message with the final message of its
+  turn. Any prompt it raises shows in your chat. It never gets
+  `talk_to_agent` or `list_peers`, so it never starts conversations of its
+  own. Who it is depends on what you named, as the next sections tell.
+
+The conversation ends after ten replies from the other agent if your
+chat's copy has not ended it by then.
+
+**In your chat**, a `talk_to_agent` row shows the conversation,
+"Conversation with rolling-fox". Under it, one row per turn alternates
+between the two agents, with that turn's tool calls nested under it and
+its message as its output. The last row is the summary, which names the
+dialogues of both sides. These rows show only while the conversation
+runs and the chat stays open. Reopening the chat that started it shows
+the summary as the result of `talk_to_agent`.
+
+Click the `talk_to_agent` row to see its arguments and result. Its
+**Open in chat** link opens the chat of the other agent beside yours:
+the chat you named, not its copy, or the chat of the agent you invited,
+once the conversation ends.
+
+**Interrupting.** Interrupting the chat that started the conversation, or
+closing it, stops both sides and ends the conversation with an error.
+
+### Talking to a chat's agent
+
+Naming a chat does not start it, and its agent does not take part. The
+other side is a copy of that chat's agent, made from its stored
+conversation, with that chat's instructions and model, or the default
+model if that one is no longer available.
+
+- **A chat of this workspace**: the copy has your chat's tools, so it can
+  read files, run commands and tests, and change the workspace.
+- **A chat of another workspace**, even a remote one, only advises: its
+  files may not be on this machine, so it answers from what its
+  conversation knows. Its only tools search past conversations, memories
+  and the web, and it is not given this workspace's `AGENTS.md`. Your
+  chat's copy is told to do any work itself.
 
 The copies are dialogues of their own, named as `/fork` names copies:
 `rolling-fox-fork`, then `rolling-fox-fork-2`, and `quiet-owl-fork` for
@@ -323,26 +363,35 @@ again. That copy does not see what the chat did after it was made. Naming
 a copy, as in `@rolling-fox-fork`, continues it when it was made for your
 chat. Otherwise the copy itself is copied.
 
-**In your chat**, a `talk_to_agent` row shows the conversation,
-"Conversation with rolling-fox". Under it, one row per turn alternates
-between the two chats, with that turn's tool calls nested under it and
-its message as its output. The last row is the summary, which names the
-dialogues of both copies. When the other chat is open in this workspace,
-its tab shows the same rows under "Conversation with quiet-owl". These
-rows show only while the conversation runs and the chat stays open.
-Reopening the chat that started it shows the summary as the result of
-`talk_to_agent`.
-
-The conversation ends after ten replies from the other chat's copy if
-your chat's copy has not ended it by then.
+When the other chat is open in this workspace, its tab shows the
+conversation's rows too, under "Conversation with quiet-owl". The other
+chat runs no part of it, so neither interrupting nor closing it affects
+the conversation.
 
 Any chat, copy or sub-agent's dialogue can be consulted, but not archived
 dialogues or the chats of [ACP agents](../learn/acp.md).
 
-**Interrupting.** Interrupting the chat that started the conversation, or
-closing it, stops both copies and ends the conversation with an error.
-The other chat runs no part of it, so neither interrupting nor closing it
-affects the conversation.
+### Talking to a model
+
+Naming a model invites a new agent that runs it, in a new chat of this
+workspace with a name of its own, such as `lucky-elk`. It is a chat's
+agent like any other: it has the system prompt, `AGENTS.md` and tools of
+your chats, so it can investigate, run tests and change the workspace, as
+your permissions allow. Nothing tells it how to answer, so you can compare
+what different models make of the same problem.
+
+It has not seen your conversation, so its first message says which chat
+invited it and where a transcript of your chat's conversation so far is:
+a markdown file under the data directory of the workspace's host, with a
+section per message and tool call. The message comes with a `read_file`
+of the transcript's latest part, so the agent starts from the recent
+messages and can read further back when it needs to.
+
+Each `talk_to_agent` with a model invites a new agent. The invited
+agent's chat stays, and records your chat as the one it talked with.
+Open it with **Open in chat** or `chat <id>` to go on talking to it
+yourself. It is listed with the other chats, so `@lucky-elk` names it
+as any chat, and gets a copy of its agent.
 
 ### Sub-agents working together
 
@@ -359,10 +408,9 @@ copy of the conversation that started it. An ID that names no dialogue
 returns an error that points the sub-agent to `list_peers`.
 
 A sub-agent with tool rules, such as a skill with `allowed-tools`, gets
-`list_peers` and `talk_to_agent` only if its rules allow them. The copies
-a conversation makes never get `talk_to_agent`, so they never start
-conversations of their own. Copies of sub-agents' dialogues are not
-listed, as sub-agents' dialogues are not.
+`list_peers` and `talk_to_agent` only if its rules allow them. The agents
+of a conversation carry the sub-agent's tool rules too. Copies of
+sub-agents' dialogues are not listed, as sub-agents' dialogues are not.
 
 ## Claude Code compatibility
 

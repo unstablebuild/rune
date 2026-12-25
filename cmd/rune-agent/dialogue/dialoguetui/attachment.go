@@ -37,9 +37,12 @@ const (
 	// AttachmentSymbol is a workspace symbol expanded into definition,
 	// reference and documentation context when the message is sent.
 	AttachmentSymbol
-	// AttachmentConversation is another chat of the workspace, whose ID
-	// the model is told along with how to talk to its agent.
+	// AttachmentConversation is another agent's dialogue, whose ID the
+	// model is told along with how to talk to its agent.
 	AttachmentConversation
+	// AttachmentModel is a model, which the model is told along with how
+	// to invite an agent that runs it.
+	AttachmentModel
 )
 
 // Attachment is a file queued to be sent along with the next user
@@ -72,6 +75,8 @@ type Attachment struct {
 	// Conversation is the chat's dialogue ID when Kind is
 	// AttachmentConversation.
 	Conversation string
+	// Model is the model, as provider/name, when Kind is AttachmentModel.
+	Model string
 	// Content is the inline text a non-file attachment contributes to the
 	// next user message: a virtual attachment's body when ID is set, or
 	// an already-resolved symbol snapshot when Kind is AttachmentSymbol.
@@ -93,9 +98,11 @@ const (
 	// SymbolIcon marks a workspace symbol picked from the '#'
 	// completion list.
 	SymbolIcon = '\U000F0295'
-	// ConversationIcon marks another chat of the workspace, picked from
-	// the '@' completion list, and the messages its agent sends.
+	// ConversationIcon marks another agent, picked from the '@'
+	// completion list, and the messages it sends.
 	ConversationIcon = '\U000F06A9'
+	// ModelIcon marks a model picked from the '@' completion list.
+	ModelIcon = '\U000F09D1'
 	// removeAttachmentIcon is the affordance for dropping a pending
 	// attachment, rendered at the right edge of its tab.
 	removeAttachmentIcon = 'ˣ'
@@ -169,6 +176,18 @@ func NewConversationAttachment(id string) Attachment {
 		Icon:         ConversationIcon,
 		Kind:         AttachmentConversation,
 		Conversation: id,
+	}
+}
+
+// NewModelAttachment builds an Attachment for the model, as provider/name,
+// picked from the '@' completion list.
+func NewModelAttachment(model string) Attachment {
+	return Attachment{
+		Name:  truncateAttachmentName(model),
+		Label: "@" + model,
+		Icon:  ModelIcon,
+		Kind:  AttachmentModel,
+		Model: model,
 	}
 }
 

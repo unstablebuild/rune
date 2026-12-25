@@ -18,6 +18,10 @@ package extension
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -52,6 +56,8 @@ func newPeerTestHandler(t *testing.T, svc llmapi.Service) *aiEditorHandler {
 	h, _ := newChatTestHandler(t, svc, newMemDialogueStore())
 	h.cwd = dirURI("/workspace")
 	h.baseTools = peerTestTools
+	h.fs = testLocalFS{root: t.TempDir()}
+	h.transcriptsDir = filepath.Join(t.TempDir(), "transcripts")
 	return h
 }
 
@@ -90,6 +96,21 @@ type fakeSiblingSpawner struct {
 }
 
 func (s fakeSiblingSpawner) Siblings(string) (string, []agent.PeerAgent) { return s.parent, nil }
+
+// inviteTestModels are the models of the tests of invitations: the chats'
+// own, and other-model, which they invite.
+var inviteTestModels = append(slices.Clone(sessionTestModels), llmapi.ModelEntry{Provider: "test", Name: "other-model"})
+
+// inviteContext returns a context that carries the conversation of the
+// agent that invites another, as it calls talk_to_agent.
+func inviteContext(ctx context.Context) context.Context {
+	return agent.WithConversation(ctx, []llmapi.Message{
+		{Role: llmapi.RoleSystem, Content: "owl"},
+		{Role: llmapi.RoleUser, Content: "Which name?"},
+		{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{{ID: "call-1",
+			Function: llmapi.FunctionCall{Name: agent.TalkToAgentToolName}}}},
+	})
+}
 
 func TestPeerTargetError(t *testing.T) {
 	cwd := dirURI("/work")
@@ -237,7 +258,7 @@ func TestPeerHostOpenResumes(t *testing.T) {
 			conv, err := newTestPeerHost(t, h, peerFromID).Open(t.Context(), peerFromID, tt.to)
 			require.NoError(t, err)
 			defer conv.Close()
-			assert.Equal(t, tt.want, conv.Copy())
+			assert.Equal(t, tt.want, conv.Dialogue())
 		})
 	}
 }
@@ -290,13 +311,21 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 		model            string
 		wantModel        string
 		wantInstructions bool
+		wantTools        []string
 	}{
-		{name: "a chat of the workspace", workspace: "/workspace", wantModel: "test-model", wantInstructions: true},
-		{name: "a chat of another workspace", workspace: "/elsewhere", wantModel: "test-model"},
+		{
+			name: "a chat of the workspace", workspace: "/workspace", wantModel: "test-model", wantInstructions: true,
+			wantTools: []string{"bash", "list_conversations", "read_file", "web_search"},
+		},
+		{
+			name: "a chat of another workspace", workspace: "/elsewhere", wantModel: "test-model",
+			wantTools: []string{"list_conversations", "web_search"},
+		},
 		{name: "a chat on another model", workspace: "/workspace", model: "other-model", wantModel: "other-model",
-			wantInstructions: true},
+			wantInstructions: true, wantTools: []string{"bash", "list_conversations", "read_file", "web_search"}},
 		{name: "a chat on a model that is gone", workspace: "/workspace", model: "gone-model",
-			wantModel: "test-model", wantInstructions: true},
+			wantModel: "test-model", wantInstructions: true,
+			wantTools: []string{"bash", "list_conversations", "read_file", "web_search"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -318,22 +347,24 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 			p := newTestPeerHost(t, h, peerFromID)
 			conv, err := p.Open(t.Context(), peerFromID, peerToID)
 			require.NoError(t, err)
-			assert.Empty(t, conv.Copy())
+			assert.Empty(t, conv.Dialogue())
+			consultOnly := !tt.wantInstructions
+			assert.Equal(t, consultOnly, conv.ConsultOnly())
 
 			events, err := conv.Send(t.Context(), "Pick a name.")
 			require.NoError(t, err)
 			assert.Equal(t, "How about owl?", drainTurn(t, events))
-			copyID := conv.Copy()
+			copyID := conv.Dialogue()
 			assert.Equal(t, peerToID+"-fork", copyID)
 			events, err = conv.Send(t.Context(), "Owl it is.")
 			require.NoError(t, err)
 			assert.Equal(t, "Glad we agree.", drainTurn(t, events))
-			assert.Equal(t, copyID, conv.Copy(), "the copy carries the whole conversation")
+			assert.Equal(t, copyID, conv.Dialogue(), "the copy carries the whole conversation")
 			conv.Close()
 
 			again, err := p.Open(t.Context(), peerFromID, peerToID)
 			require.NoError(t, err)
-			assert.Equal(t, copyID, again.Copy(), "a later conversation continues the copy")
+			assert.Equal(t, copyID, again.Dialogue(), "a later conversation continues the copy")
 			events, err = again.Send(t.Context(), "Still owl?")
 			require.NoError(t, err)
 			assert.Equal(t, "Still owl.", drainTurn(t, events))
@@ -349,8 +380,8 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 			require.Len(t, requests, 3)
 			for _, req := range requests {
 				assert.Equal(t, tt.wantModel, req.Model.Name)
-				assert.Equal(t, []string{"list_conversations", "web_search"}, requestTools(req.Request),
-					"the copy only consults")
+				assert.Equal(t, tt.wantTools, requestTools(req.Request),
+					"only the copy of a chat of this workspace can reach its files")
 			}
 			first := requests[0].Request.Messages
 			var known []llmapi.Message
@@ -362,7 +393,7 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 			assert.Equal(t, history, known, "the copy knows the chat's conversation")
 			asked := first[len(first)-1]
 			assert.Equal(t, "agent:quiet-owl", asked.Name)
-			assert.Contains(t, modelText(asked), agentools.PeerMessage(peerFromID, "Pick a name."))
+			assert.Contains(t, modelText(asked), agentools.PeerMessage(peerFromID, "Pick a name.", consultOnly))
 			if tt.wantInstructions {
 				assert.Contains(t, modelText(asked), "Follow AGENTS.md.")
 			} else {
@@ -439,6 +470,214 @@ func TestPeerConversationShowsRowInRunningChat(t *testing.T) {
 				}
 			}
 			assert.Equal(t, []string{"call-1:peer"}, detached, "the chat's turns do not end the conversation's row")
+		})
+	}
+}
+
+func TestPeerHostInvite(t *testing.T) {
+	tests := []struct {
+		name      string
+		model     string
+		// noDataDir leaves the workspace host without a data directory.
+		noDataDir bool
+		wantModel string
+		wantErr   string
+	}{
+		{name: "a model", model: "test/other-model", wantModel: "test/other-model"},
+		{name: "a model's bare name", model: "other-model", wantModel: "test/other-model"},
+		{name: "an unknown model", model: "test/gone-model", wantErr: `model "test/gone-model" is not available`},
+		{name: "no data directory", model: "test/other-model", noDataDir: true,
+			wantErr: "this workspace has no data directory for the transcript of your conversation"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newPeerTestHandler(t, llmtest.New(inviteTestModels))
+			h.systemPrompt = "You are a Rune agent."
+			if tt.noDataDir {
+				h.transcriptsDir = ""
+			}
+			conv, err := newTestPeerHost(t, h, peerFromID).Invite(inviteContext(t.Context()), peerFromID, tt.model)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				if h.transcriptsDir != "" {
+					entries, _ := os.ReadDir(h.transcriptsDir)
+					assert.Empty(t, entries, "no transcript is written")
+				}
+				list, err := h.dialogueStore.List(t.Context())
+				require.NoError(t, err)
+				all, err := iterator.ToSlice(t.Context(), list)
+				require.NoError(t, err)
+				assert.Empty(t, all, "no chat is made")
+				return
+			}
+			require.NoError(t, err)
+			defer conv.Close()
+			id := conv.Dialogue()
+			require.NotEmpty(t, id)
+			assert.False(t, conv.ConsultOnly(), "an invited agent has the chats' tools")
+
+			d, err := h.dialogueStore.Get(t.Context(), id)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantModel, d.Model)
+			assert.Equal(t, chatAgentID, d.AgentID)
+			assert.Equal(t, h.cwd.String(), d.WorkspaceURI)
+			assert.False(t, d.SubAgent, "the invited agent's dialogue is a chat")
+			assert.Empty(t, d.ForkOf)
+			assert.Equal(t, peerFromID, d.Peer)
+			assert.Equal(t, []llmapi.Message{{
+				Role: llmapi.RoleSystem, Content: "You are a Rune agent." + agent.ProviderToolAddendum("test"),
+			}}, d.Messages)
+			data, err := os.ReadFile(filepath.Join(h.transcriptsDir, id+".md"))
+			require.NoError(t, err)
+			assert.Contains(t, string(data), "## User\n\nWhich name?\n")
+			assert.NotContains(t, string(data), agent.TalkToAgentToolName, "the call inviting it is not part of it")
+		})
+	}
+}
+
+func TestInvitedConversationAnswersInItsChat(t *testing.T) {
+	svc := llmtest.New(inviteTestModels,
+		llmtest.Response{Chunks: []string{"Use owl."}},
+		llmtest.Response{Chunks: []string{"Sure."}},
+	)
+	h := newPeerTestHandler(t, svc)
+	h.systemPrompt = "You are a Rune agent."
+	conv, err := newTestPeerHost(t, h, peerFromID).Invite(inviteContext(t.Context()), peerFromID, "test/other-model")
+	require.NoError(t, err)
+	id := conv.Dialogue()
+	events, err := conv.Send(t.Context(), "Pick a name.")
+	require.NoError(t, err)
+	assert.Equal(t, "Use owl.", drainTurn(t, events))
+	events, err = conv.Send(t.Context(), "Owl it is.")
+	require.NoError(t, err)
+	assert.Equal(t, "Sure.", drainTurn(t, events))
+	assert.Equal(t, id, conv.Dialogue(), "the invited agent answers in its chat")
+	conv.Close()
+
+	requests := svc.Requests()
+	require.Len(t, requests, 2)
+	for _, req := range requests {
+		assert.Equal(t, "other-model", req.Model.Name)
+		assert.Equal(t, []string{"bash", "list_conversations", "read_file", "web_search"}, requestTools(req.Request),
+			"the invited agent has the chats' tools")
+	}
+	path := filepath.Join(h.transcriptsDir, id+".md")
+	first := requests[0].Request.Messages
+	require.GreaterOrEqual(t, len(first), 4)
+	assert.Equal(t, "You are a Rune agent.", first[0].Content)
+	invite, call, read := first[len(first)-3], first[len(first)-2], first[len(first)-1]
+	assert.Equal(t, "agent:quiet-owl", invite.Name)
+	assert.Contains(t, modelText(invite), agentools.InviteMessage(peerFromID, "Pick a name.", path))
+	assert.Contains(t, modelText(invite), "Follow AGENTS.md.")
+	require.Len(t, call.ToolCalls, 1)
+	assert.Equal(t, "read_file", call.ToolCalls[0].Function.Name)
+	var args struct {
+		Path          string
+		Offset, Limit int
+	}
+	require.NoError(t, json.Unmarshal([]byte(call.ToolCalls[0].Function.Arguments), &args))
+	assert.Equal(t, path, args.Path)
+	assert.Equal(t, 1, args.Offset, "a short transcript is read whole")
+	assert.Equal(t, llmapi.RoleTool, read.Role)
+	assert.True(t, strings.HasPrefix(read.Content, "L1: # Conversation of quiet-owl\n"), read.Content)
+	assert.Contains(t, read.Content, ": Which name?\n")
+	second := requests[1].Request.Messages
+	assert.Contains(t, modelText(second[len(second)-1]), agentools.AgentMessage(peerFromID, "Owl it is."))
+
+	d, err := h.dialogueStore.Get(t.Context(), id)
+	require.NoError(t, err)
+	var got []string
+	for _, m := range d.Messages[1:] {
+		got = append(got, string(m.Role)+" "+m.Name+": "+m.Content)
+	}
+	assert.Equal(t, []string{
+		"user agent:quiet-owl: Pick a name.",
+		"assistant : ",
+		"tool read_file: " + read.Content,
+		"assistant : Use owl.",
+		"user agent:quiet-owl: Owl it is.",
+		"assistant : Sure.",
+	}, got)
+	_, running := h.runningChat(id)
+	assert.False(t, running)
+}
+
+func TestTranscript(t *testing.T) {
+	lines, sections := transcript(peerFromID, []llmapi.Message{
+		{Role: llmapi.RoleSystem, Content: "owl"},
+		{Role: llmapi.RoleUser, Content: "Name X."},
+		{Role: llmapi.RoleUser, Name: agent.PeerSender(peerToID), Content: "Owl?", MultiContent: []llmapi.ContentPart{
+			{Type: llmapi.ContentPartTypeText, Text: "<agent-message from=\"rolling-fox\">\nOwl?\n</agent-message>"},
+		}},
+		{Role: llmapi.RoleAssistant, Content: "Let me check.", ToolCalls: []llmapi.ToolCall{
+			{ID: "c1", Function: llmapi.FunctionCall{Name: "bash", Arguments: `{"command":"ls"}`}},
+		}},
+		{Role: llmapi.RoleTool, ToolCallID: "c1", Content: "a.go\nb.go"},
+		{Role: llmapi.RoleUser, MultiContent: []llmapi.ContentPart{
+			{Type: llmapi.ContentPartTypeText, Text: "See this."},
+			{Type: llmapi.ContentPartTypeImageURL},
+		}},
+		{Role: llmapi.RoleAssistant, Content: "Owl."},
+	})
+	want := strings.Join([]string{
+		"# Conversation of quiet-owl\n\nThe conversation of the Rune agent of quiet-owl, oldest message " +
+			"first: the messages it was sent, its own, the tools it called and their results.\n",
+		"## User\n\nName X.\n",
+		"## Agent of rolling-fox\n\n<agent-message from=\"rolling-fox\">\nOwl?\n</agent-message>\n",
+		"## Assistant\n\nLet me check.\n\nTool call `bash`:\n\n````json\n{\n  \"command\": \"ls\"\n}\n````\n",
+		"## Result of `bash`\n\n````text\na.go\nb.go\n````\n",
+		"## User\n\nSee this.\n\n[image]\n",
+		"## Assistant\n\nOwl.\n",
+	}, "\n")
+	assert.Equal(t, want, strings.Join(lines, "\n"))
+	var headings []string
+	for _, i := range sections {
+		headings = append(headings, lines[i])
+	}
+	assert.Equal(t, []string{
+		"## User", "## Agent of rolling-fox", "## Assistant", "## Result of `bash`", "## User", "## Assistant",
+	}, headings)
+}
+
+func TestTranscriptRead(t *testing.T) {
+	// doc returns n lines of width bytes, with a section every each lines
+	// from first.
+	doc := func(n, width, first, each int) ([]string, []int) {
+		lines := make([]string, n)
+		for i := range lines {
+			lines[i] = strings.Repeat("x", width)
+		}
+		var sections []int
+		for i := first; i < n; i += each {
+			sections = append(sections, i)
+		}
+		return lines, sections
+	}
+	tests := []struct {
+		name                  string
+		n, width, first, each int
+		wantOffset, wantLimit int
+	}{
+		{name: "a page reads whole", n: 10, width: 1, first: 4, each: 3, wantOffset: 1, wantLimit: 10},
+		{name: "from the first section in the page", n: 1000, width: 1, first: 0, each: 130,
+			wantOffset: 651, wantLimit: 350},
+		{name: "a last section longer than a page", n: 1000, width: 1, first: 4, each: 1000,
+			wantOffset: 601, wantLimit: 400},
+		{name: "long lines fill the page sooner", n: 100, width: 1000, first: 0, each: 10,
+			wantOffset: 41, wantLimit: 60},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lines, sections := doc(tt.n, tt.width, tt.first, tt.each)
+			read := transcriptRead("/data/t.md", lines, sections)
+			assert.Equal(t, "read_file", read.ToolName)
+			assert.JSONEq(t, fmt.Sprintf(`{"path":"/data/t.md","offset":%d,"limit":%d}`, tt.wantOffset, tt.wantLimit),
+				read.Arguments)
+			got := strings.Split(strings.TrimSuffix(read.Content, "\n"), "\n")
+			require.Len(t, got, tt.wantLimit)
+			line := agent.TruncateLine(lines[0], agent.DefaultMaxLineBytes)
+			assert.Equal(t, fmt.Sprintf("L%d: %s", tt.wantOffset, line), got[0])
+			assert.Equal(t, fmt.Sprintf("L%d: %s", tt.n, line), got[len(got)-1])
 		})
 	}
 }

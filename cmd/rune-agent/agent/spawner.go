@@ -89,10 +89,13 @@ type RunRequest struct {
 	// Sender, when set, marks Message as written by someone other than
 	// the caller (see WithSender).
 	Sender string
+	// ToolCallResults follow Message as tool calls the sub-agent made and
+	// their results (see WithToolCallResults).
+	ToolCallResults []ToolCallResult
 }
 
 // TalkToAgentToolName names the tool with which an agent talks with a copy
-// of the agent of another dialogue.
+// of the agent of another dialogue, or with a new agent of another model.
 const TalkToAgentToolName = "talk_to_agent"
 
 // PeerAgent is a sub-agent that runs beside another for the same parent.

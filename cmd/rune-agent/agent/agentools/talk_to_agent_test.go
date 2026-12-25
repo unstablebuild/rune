@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -30,13 +31,16 @@ import (
 )
 
 // fakePeerConversation answers each message with the next of turns, or
-// fails with sendErr, and records what its chat is shown.
+// fails with sendErr, and records what its chat is shown. With an id, it
+// is an invited agent's.
 type fakePeerConversation struct {
-	turns   [][]agent.Event
-	sendErr error
-	sent    []string
-	shown   []agent.ChildEvent
-	closed  bool
+	turns       [][]agent.Event
+	sendErr     error
+	id          string
+	consultOnly bool
+	sent        []string
+	shown       []agent.ChildEvent
+	closed      bool
 }
 
 func (c *fakePeerConversation) Send(_ context.Context, text string) (iterator.Iterator[agent.Event], error) {
@@ -48,12 +52,17 @@ func (c *fakePeerConversation) Send(_ context.Context, text string) (iterator.It
 	return newMockEventIterator(c.turns[i]...), nil
 }
 
-func (c *fakePeerConversation) Copy() string {
+func (c *fakePeerConversation) Dialogue() string {
+	if c.id != "" {
+		return c.id
+	}
 	if len(c.sent) == 0 || c.sendErr != nil {
 		return ""
 	}
 	return "sub-agent-copy"
 }
+
+func (c *fakePeerConversation) ConsultOnly() bool { return c.consultOnly }
 
 func (c *fakePeerConversation) Show(_ context.Context, ev agent.ChildEvent) {
 	c.shown = append(c.shown, ev)
@@ -62,13 +71,21 @@ func (c *fakePeerConversation) Show(_ context.Context, ev agent.ChildEvent) {
 func (c *fakePeerConversation) Close() { c.closed = true }
 
 type fakePeers struct {
-	conv     *fakePeerConversation
-	err      error
-	from, to string
+	conv            *fakePeerConversation
+	err             error
+	from, to, model string
 }
 
 func (p *fakePeers) Open(_ context.Context, from, to string) (PeerConversation, error) {
 	p.from, p.to = from, to
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.conv, nil
+}
+
+func (p *fakePeers) Invite(_ context.Context, from, model string) (PeerConversation, error) {
+	p.from, p.model = from, model
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -165,6 +182,20 @@ func TestTalkToAgent(t *testing.T) {
 			wantForks: 1,
 		},
 		{
+			name: "a copy named directly",
+			peer: &fakePeerConversation{id: "rolling-fox", turns: [][]agent.Event{peerReply("r1")}},
+			fork: []forkTurn{{end: `{"summary":"agreed"}`}},
+			want: []string{
+				"It was carried by your copy, in dialogue sub-agent-fork, " +
+					"and rolling-fox, in its own dialogue.",
+			},
+			wantPeer: []string{
+				"It was carried by this chat, and a copy of quiet-owl, in dialogue sub-agent-fork.",
+			},
+			wantSent:  []string{"hello"},
+			wantForks: 1,
+		},
+		{
 			name:      "continues until the copy ends it",
 			peer:      &fakePeerConversation{turns: [][]agent.Event{peerReply("r1"), peerReply("r2")}},
 			fork:      []forkTurn{{text: "m2"}, {end: `{"summary":"done"}`}},
@@ -256,6 +287,7 @@ func TestTalkToAgent(t *testing.T) {
 			}
 			assert.Equal(t, "quiet-owl", peers.from)
 			assert.Equal(t, "rolling-fox", peers.to)
+			assert.Empty(t, peers.model)
 			assert.Len(t, spawner.reqs, tt.wantForks)
 			if tt.peer == nil {
 				return
@@ -301,8 +333,9 @@ func TestTalkToAgentForkRequests(t *testing.T) {
 	assert.Empty(t, first.DialogueID)
 	assert.Equal(t, "quiet-owl", first.ForkOf, "the copy carrying the conversation is a copy of the caller")
 	assert.Equal(t, "rolling-fox", first.Peer)
-	assert.Equal(t, fmt.Sprintf(forkFirstFormat, "rolling-fox", "hello", "r1"), first.Message)
-	assert.Contains(t, first.Message, "rolling-fox can only advise", "the copy does the work itself")
+	assert.Equal(t, fmt.Sprintf(forkFirstFormat,
+		"a copy of the Rune agent of rolling-fox, which knows its conversation", "rolling-fox", "hello", "r1", ""),
+		first.Message)
 	assert.Equal(t, "r1", first.DisplayMessage)
 	for _, req := range spawner.reqs {
 		assert.Equal(t, "acme/m1", req.Model)
@@ -320,6 +353,129 @@ func TestTalkToAgentForkRequests(t *testing.T) {
 	assert.Nil(t, second.InitialMessages)
 	assert.Equal(t, "<agent-message from=\"rolling-fox\">\nr2\n</agent-message>", second.Message)
 	assert.Equal(t, "r2", second.DisplayMessage)
+}
+
+func TestTalkToAgentIntroducesThePeer(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      string
+		peer      *fakePeerConversation
+		wantTo    string
+		wantModel string
+		want      string
+		wantNot   string
+	}{
+		{
+			name:    "a copy with the caller's tools",
+			args:    `{"conversation":"rolling-fox","model":null,"message":"hello"}`,
+			peer:    &fakePeerConversation{},
+			wantTo:  "rolling-fox",
+			want:    "talking on its behalf with a copy of the Rune agent of rolling-fox, which knows its conversation.",
+			wantNot: "can only advise",
+		},
+		{
+			name:   "a copy that only consults",
+			args:   `{"conversation":"rolling-fox","message":"hello"}`,
+			peer:   &fakePeerConversation{consultOnly: true},
+			wantTo: "rolling-fox",
+			want:   "rolling-fox can only advise: it cannot read files, run commands or change anything",
+		},
+		{
+			name:      "an invited agent",
+			args:      `{"conversation":null,"model":"acme/m2","message":"hello"}`,
+			peer:      &fakePeerConversation{id: "lucky-elk"},
+			wantModel: "acme/m2",
+			want: "talking on its behalf with lucky-elk, a new Rune agent running acme/m2 that you invited, " +
+				"which was given a transcript of this conversation.",
+			wantNot: "can only advise",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.peer.turns = [][]agent.Event{peerReply("r1")}
+			peers := &fakePeers{conv: tt.peer}
+			spawner := &fakeForkSpawner{turns: []forkTurn{{end: `{"summary":"done"}`}}}
+			tool := NewTalkToAgent(spawner, make(chan agent.ChildEvent, 64), peers)
+
+			res := tool.Execute(talkContext(context.Background()), tt.args)
+			require.False(t, res.IsError, res.Content)
+
+			assert.Equal(t, tt.wantTo, peers.to)
+			assert.Equal(t, tt.wantModel, peers.model)
+			require.Len(t, spawner.reqs, 1)
+			req := spawner.reqs[0]
+			to := tt.peer.Dialogue()
+			if tt.wantTo != "" {
+				to = tt.wantTo
+			}
+			assert.Equal(t, to, req.Label)
+			assert.Equal(t, to, req.Peer)
+			assert.Contains(t, req.Message, tt.want)
+			if tt.wantNot != "" {
+				assert.NotContains(t, req.Message, tt.wantNot)
+			}
+			assert.Equal(t, to, TalkedTo(tt.args, res.Content), "the result names the agent talked with")
+		})
+	}
+}
+
+func TestTalkToAgentArguments(t *testing.T) {
+	tests := []struct {
+		name string
+		args string
+	}{
+		{name: "neither conversation nor model", args: `{"message":"hello"}`},
+		{name: "both conversation and model", args: `{"conversation":"rolling-fox","model":"acme/m2","message":"hello"}`},
+		{name: "no message", args: `{"conversation":"rolling-fox"}`},
+		{name: "not JSON", args: `{`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			peers := &fakePeers{conv: &fakePeerConversation{}}
+			spawner := &fakeForkSpawner{}
+			tool := NewTalkToAgent(spawner, make(chan agent.ChildEvent, 64), peers)
+
+			res := tool.Execute(talkContext(context.Background()), tt.args)
+
+			assert.True(t, res.IsError)
+			assert.Contains(t, res.Content, "error: ")
+			assert.Empty(t, peers.from, "no conversation is opened")
+			assert.Empty(t, spawner.reqs)
+		})
+	}
+}
+
+func TestTalkedTo(t *testing.T) {
+	tests := []struct {
+		name   string
+		args   string
+		output string
+		want   string
+	}{
+		{name: "a named dialogue", args: `{"conversation":"rolling-fox"}`, want: "rolling-fox"},
+		{
+			name: "a named dialogue once ended", args: `{"conversation":"rolling-fox","model":null}`,
+			output: "Conversation with rolling-fox ended after 1 rounds.", want: "rolling-fox",
+		},
+		{name: "an invited agent while it runs", args: `{"model":"acme/m2"}`},
+		{
+			name: "an invited agent once ended", args: `{"conversation":null,"model":"acme/m2"}`,
+			output: "Conversation with lucky-elk ended after 2 rounds.\n\ndone", want: "lucky-elk",
+		},
+		{
+			name: "an invited agent once failed", args: `{"model":"acme/m2"}`,
+			output: "The conversation with lucky-elk failed: rate limited.", want: "lucky-elk",
+		},
+		{name: "an invitation that failed", args: `{"model":"acme/m9"}`, output: "error: no model acme/m9"},
+		{name: "a dialogue that could not be opened", args: `{"conversation":"x"}`, output: "error: there is no dialogue x"},
+		{name: "both", args: `{"conversation":"rolling-fox","model":"acme/m2"}`},
+		{name: "invalid", args: `{`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, TalkedTo(tt.args, tt.output))
+		})
+	}
 }
 
 // shownRow is how a chat shows an event of a conversation.
@@ -455,11 +611,29 @@ func TestForkConversation(t *testing.T) {
 }
 
 func TestPeerMessage(t *testing.T) {
-	text := PeerMessage("quiet-owl", "hello")
-	assert.Contains(t, text, "<agent-message from=\"quiet-owl\">\nhello\n</agent-message>")
-	assert.Contains(t, text, "not from the user")
-	assert.Contains(t, text, "in a copy of this conversation made for quiet-owl")
-	assert.Contains(t, text, "You cannot read files, run commands or change anything")
+	const consult = "you cannot read files, run commands or change anything"
+	for _, consultOnly := range []bool{false, true} {
+		t.Run(fmt.Sprint("consult only: ", consultOnly), func(t *testing.T) {
+			text := PeerMessage("quiet-owl", "hello", consultOnly)
+			assert.True(t, strings.HasPrefix(text, "<agent-message from=\"quiet-owl\">\nhello\n</agent-message>\n\n"))
+			assert.Contains(t, text, "not from the user")
+			assert.Contains(t, text, "in a copy of this conversation made for quiet-owl")
+			assert.Contains(t, text, "sent back to quiet-owl as your reply.")
+			if consultOnly {
+				assert.Contains(t, text, consult)
+			} else {
+				assert.Contains(t, text, "made for quiet-owl. Your final message")
+				assert.NotContains(t, text, consult)
+			}
+		})
+	}
+}
+
+func TestInviteMessage(t *testing.T) {
+	text := InviteMessage("quiet-owl", "hello", "/data/transcripts/lucky-elk.md")
+	assert.True(t, strings.HasPrefix(text, "<agent-message from=\"quiet-owl\">\nhello\n</agent-message>\n\n"))
+	assert.Contains(t, text, "not from the user: it invited you")
+	assert.Contains(t, text, "The transcript of its conversation so far is in /data/transcripts/lucky-elk.md.")
 	assert.Contains(t, text, "sent back to quiet-owl as your reply.")
 }
 

@@ -425,7 +425,7 @@ an optional `fg` (foreground color), `bg` (background color), and `flags`
 | `completion_focus_element_attr` | The selected row in the `#` and `@` completion list. |
 | `completion_element_attr` | Unselected rows in the `#` and `@` completion list. |
 | `completion_radar_color` | The radar sweep drawn over the composer while `#` and `@` candidates load. |
-| `inline_attachment_attr` | A file, symbol or chat name inserted into the composer from `#` and `@` completion. |
+| `inline_attachment_attr` | A file, symbol, chat or model name inserted into the composer from `#` and `@` completion. |
 
 The `completion_*_attr` keys default to the command prompt's styling so both
 search overlays look the same. `completion_radar_color` defaults to a neutral

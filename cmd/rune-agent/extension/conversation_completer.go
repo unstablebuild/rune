@@ -26,50 +26,74 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
+	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 )
 
 // conversationCompleter backs the '@' completion band of the chat id with
-// the other chats, of every workspace, whose agents it can consult.
+// what talk_to_agent talks with: the agents of the other chats, of every
+// workspace, and the models, whose new agents it can invite.
 type conversationCompleter struct {
 	h  *aiEditorHandler
 	id string
 }
 
-// Candidates lists the chats that talk_to_agent accepts from the chat c.id,
-// sub-agents' dialogues aside: running ones first, then those of this
-// workspace, then the rest, originals before copies, each lot most
-// recently updated first. The store is read on the first Next, off the
-// event loop.
+// Candidates lists the agents, then the models. The agents are those of
+// the chats that talk_to_agent accepts from the chat c.id, sub-agents'
+// dialogues aside: running ones first, then those of this workspace, then
+// the rest, originals before copies, each lot most recently updated first.
+// The models are those of the catalog, in its order. They are listed on
+// the first Next, off the event loop.
 func (c *conversationCompleter) Candidates(
 	context.Context, string,
 ) (iterator.Iterator[string], error) {
-	return &chatCandidates{c: c}, nil
+	return &peerCandidates{c: c}, nil
 }
 
-// chatCandidates iterates over the candidates of a conversationCompleter.
-type chatCandidates struct {
-	c      *conversationCompleter
-	loaded bool
-	ids    []string
-	err    error
+// peerCandidates iterates over the candidates of a conversationCompleter.
+type peerCandidates struct {
+	c          *conversationCompleter
+	loaded     bool
+	candidates []string
+	err        error
 }
 
-func (it *chatCandidates) Next(ctx context.Context) (string, bool) {
+func (it *peerCandidates) Next(ctx context.Context) (string, bool) {
 	if !it.loaded {
 		it.loaded = true
-		it.ids, it.err = it.c.chats(ctx)
+		it.candidates, it.err = it.c.candidates(ctx)
 	}
-	if len(it.ids) == 0 {
+	if len(it.candidates) == 0 {
 		return "", false
 	}
-	id := it.ids[0]
-	it.ids = it.ids[1:]
-	return string(dialoguetui.ConversationIcon) + " " + id, true
+	candidate := it.candidates[0]
+	it.candidates = it.candidates[1:]
+	return candidate, true
 }
 
-func (it *chatCandidates) Err() error { return it.err }
+func (it *peerCandidates) Err() error { return it.err }
 
-func (it *chatCandidates) Close() error { return nil }
+func (it *peerCandidates) Close() error { return nil }
+
+// candidates returns the candidates of Candidates. A catalog that fails to
+// list leaves the agents listed.
+func (c *conversationCompleter) candidates(ctx context.Context) ([]string, error) {
+	ids, err := c.chats(ctx)
+	if err != nil {
+		return nil, err
+	}
+	candidates := make([]string, 0, len(ids))
+	for _, id := range ids {
+		candidates = append(candidates, string(dialoguetui.ConversationIcon)+" "+id)
+	}
+	models, err := iterator.ToSlice(ctx, c.h.llmSvc.Models())
+	for _, m := range models {
+		candidates = append(candidates, string(dialoguetui.ModelIcon)+" "+llmarg.Qualify(m))
+	}
+	if err != nil {
+		return candidates, fmt.Errorf("list models: %w", err)
+	}
+	return candidates, nil
+}
 
 func (c *conversationCompleter) chats(ctx context.Context) ([]string, error) {
 	it, err := c.h.dialogueStore.List(ctx)
@@ -129,12 +153,14 @@ func compareBool(a, b bool) int {
 	return -1
 }
 
-// Resolve strips the icon prefix Candidates added and builds the chat's
-// attachment.
+// Resolve strips the icon prefix Candidates added and builds the
+// attachment of the agent or model.
 func (c *conversationCompleter) Resolve(candidate string) (dialoguetui.Attachment, bool) {
-	id, ok := strings.CutPrefix(candidate, string(dialoguetui.ConversationIcon)+" ")
-	if !ok || id == "" {
-		return dialoguetui.Attachment{}, false
+	if id, ok := strings.CutPrefix(candidate, string(dialoguetui.ConversationIcon)+" "); ok && id != "" {
+		return dialoguetui.NewConversationAttachment(id), true
 	}
-	return dialoguetui.NewConversationAttachment(id), true
+	if model, ok := strings.CutPrefix(candidate, string(dialoguetui.ModelIcon)+" "); ok && model != "" {
+		return dialoguetui.NewModelAttachment(model), true
+	}
+	return dialoguetui.Attachment{}, false
 }
