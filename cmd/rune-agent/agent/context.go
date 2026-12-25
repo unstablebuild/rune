@@ -38,6 +38,7 @@ const (
 	toolPolicyKey
 	outputsKey
 	policyHostKey
+	recallReporterKey
 )
 
 // WithParentToolCallID returns a context carrying the parent tool call ID.

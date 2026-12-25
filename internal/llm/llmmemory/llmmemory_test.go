@@ -252,6 +252,9 @@ func TestTagAndFile(t *testing.T) {
 	assert.Equal(t, "testing-pattern", Tag("testingPattern"))
 	assert.Equal(t, "bug-fix", Tag("bugFix"))
 	assert.Equal(t, "architecture", Tag("architecture"))
+	assert.Equal(t, "api-design", Tag("apiDesign"))
+	assert.Equal(t, "http-api-client", Tag("httpAPIClient"))
+	assert.Equal(t, "oauth2-flow", Tag("oauth2Flow"))
 	assert.Equal(t, "commit_style.go", File("commit-style"))
 }
 

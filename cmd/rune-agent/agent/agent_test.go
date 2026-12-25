@@ -6083,6 +6083,118 @@ func (m staticMemory) Recall(_ context.Context, _ []string, _ string, _ string) 
 	return m.memories, nil
 }
 
+// dialogueMemory records the dialogue ID each recall's context carries.
+type dialogueMemory struct {
+	dialogues []string
+}
+
+func (m *dialogueMemory) Recall(ctx context.Context, _ []string, _ string, _ string) ([]Memory, error) {
+	m.dialogues = append(m.dialogues, DialogueIDFromContext(ctx))
+	return nil, nil
+}
+
+func TestRecallKnowsTheDialogue(t *testing.T) {
+	mem := &dialogueMemory{}
+	ag := NewAgent(&mockService{responses: []mockResponse{stopResponse("ok")}}, NewRegistry(),
+		noSkills(), newMockStore(), mem, Config{})
+
+	events := collectEvents(t, ag.Run(context.Background(), "d1", "hello"))
+
+	require.True(t, hasEventType(events, EventDone))
+	assert.Equal(t, []string{"d1"}, mem.dialogues)
+}
+
+// recallFunc is a MemoryRecaller that recalls with f.
+type recallFunc func(ctx context.Context) ([]Memory, error)
+
+func (f recallFunc) Recall(ctx context.Context, _ []string, _ string, _ string) ([]Memory, error) {
+	return f(ctx)
+}
+
+func TestRecallProgress(t *testing.T) {
+	found := []Memory{{ID: "m1", Content: "One"}}
+	tests := []struct {
+		name string
+		// report has the recall report a stage, and slow has it then wait
+		// for its progress to show before it reports another.
+		report, slow bool
+		memories     []Memory
+		err          error
+		want         []string
+	}{
+		{
+			name: "a slow recall shows what it does, then what it found", report: true, slow: true,
+			memories: found,
+			want:     []string{"progress: searching memories", "progress: compiling memories", "recall [m1] searched by meaning"},
+		},
+		{
+			name: "a slow recall that finds nothing says so", report: true, slow: true,
+			want: []string{"progress: searching memories", "progress: compiling memories", "recall [] searched by meaning"},
+		},
+		{
+			name: "a slow recall that fails says why", report: true, slow: true, err: errors.New("timed out"),
+			want: []string{"progress: searching memories", "progress: compiling memories", "recall [] searched by meaning: timed out"},
+		},
+		{
+			name: "a quick recall shows only what it found", report: true, memories: found,
+			want: []string{"recall [m1] "},
+		},
+		{name: "a quick recall that finds nothing shows nothing", report: true},
+		{
+			name: "a quick recall that fails says why", report: true, err: errors.New("go: not found"),
+			want: []string{"recall [] : go: not found"},
+		},
+		{name: "a recall that never got under way keeps its failure to the log", err: errors.New("no memory module")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shown := make(chan struct{})
+			mem := recallFunc(func(ctx context.Context) ([]Memory, error) {
+				if tt.report {
+					ReportRecall(ctx, RecallProgress{Stage: "searching memories"})
+				}
+				if tt.slow {
+					<-shown
+					ReportRecall(ctx, RecallProgress{Stage: "compiling memories", Note: "searched by meaning"})
+				}
+				return tt.memories, tt.err
+			})
+			ag := NewAgent(&mockService{responses: []mockResponse{stopResponse("ok")}}, NewRegistry(),
+				noSkills(), newMockStore(), mem, Config{})
+			before := time.Now()
+
+			it := ag.Run(context.Background(), "d1", "hello")
+			var got []string
+			for {
+				ev, ok := it.Next(context.Background())
+				if !ok {
+					break
+				}
+				switch ev.Type {
+				case EventMemoryRecallProgress:
+					if len(got) == 0 {
+						close(shown)
+					}
+					assert.False(t, ev.MemoryStart.Before(before), "progress counts from the recall's start")
+					got = append(got, "progress: "+ev.Text)
+				case EventMemoryRecall:
+					ids := make([]string, len(ev.Memories))
+					for i, m := range ev.Memories {
+						ids[i] = m.ID
+					}
+					line := fmt.Sprintf("recall %v %s", ids, ev.Text)
+					if ev.Error != nil {
+						line += ": " + ev.Error.Error()
+					}
+					got = append(got, line)
+					assert.Positive(t, ev.MemoryDuration)
+				}
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestCachePrefixStability(t *testing.T) {
 	// Simulates a realistic 4-iteration coding session:
 	//   0: LLM calls read_file

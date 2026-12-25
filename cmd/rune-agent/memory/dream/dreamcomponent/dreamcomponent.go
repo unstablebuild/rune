@@ -55,6 +55,7 @@ const (
 	kindTool
 	kindError
 	kindDone
+	kindNote
 )
 
 // entry is the rendered state for a single dream.Progress event.
@@ -77,6 +78,7 @@ const (
 	glyphPhaseFinish = "✓"
 	glyphDone        = "■"
 	glyphSubStep     = "└─"
+	glyphNote        = "•"
 )
 
 var (
@@ -152,6 +154,8 @@ func glyphForEntry(e *entry) (string, term.Attributes) {
 		return glyphDone, doneAttr
 	case kindError:
 		return glyphError, errorAttr
+	case kindNote:
+		return glyphNote, subStepAttr
 	}
 	return glyphSuccess, successAttr
 }

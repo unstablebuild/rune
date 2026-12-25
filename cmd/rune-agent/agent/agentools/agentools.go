@@ -98,10 +98,17 @@ func SessionTools(
 	}
 }
 
-// MemoryTools returns tools related to the memory system.
-// Only registered when the memory workspace is available.
-func MemoryTools(exec workspaceapi.Executor, memoryPath string) []agent.Tool {
-	return []agent.Tool{NewRecallConversation(exec, memoryPath)}
+// MemoryTools returns remember, which searches the memory module in
+// memoryPath, and recall_conversation, which reads the conversation a
+// memory came from. Both fail gracefully until the module exists.
+func MemoryTools(
+	fs workspaceapi.FileSystem, searcher searchapi.Searcher, store dialoguemanager.Store,
+	memoryPath, transcriptsDir string,
+) []agent.Tool {
+	return []agent.Tool{
+		NewRemember(searcher, fs, memoryPath),
+		NewRecallConversation(fs, store, memoryPath, transcriptsDir),
+	}
 }
 
 // TurnTools returns the tools that work with the agent loop's turn
@@ -117,11 +124,16 @@ func TurnTools(author agent.PolicyAuthor) []agent.Tool {
 	return tools
 }
 
-// ConversationTools returns tools for introspecting stored conversations.
-// Always registered; tools fail gracefully if the store is empty.
-func ConversationTools(store dialoguemanager.Store, fs walkdir.Reader, sessionsDir string) []agent.Tool {
+// ConversationTools returns list_conversations, remember_deeply and
+// search_conversations, over the transcripts the store writes in
+// transcriptsDir. Always registered; tools fail gracefully if the store is
+// empty.
+func ConversationTools(
+	store dialoguemanager.Store, fs workspaceapi.FileSystem, searcher searchapi.Searcher, transcriptsDir string,
+) []agent.Tool {
 	return []agent.Tool{
-		&listConversationsTool{store: store, sessionsDir: sessionsDir},
-		&searchConversationsTool{fs: fs, sessionsDir: sessionsDir},
+		&listConversationsTool{store: store, transcriptsDir: transcriptsDir},
+		&rememberDeeplyTool{searcher: searcher, store: store, fs: fs, transcriptsDir: transcriptsDir},
+		&searchConversationsTool{searcher: searcher, store: store, fs: fs, transcriptsDir: transcriptsDir},
 	}
 }

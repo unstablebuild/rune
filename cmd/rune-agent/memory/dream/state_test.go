@@ -18,8 +18,12 @@ package dream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,24 +37,29 @@ func TestDreamState(t *testing.T) {
 
 		state, err := store.load(context.Background())
 		require.NoError(t, err)
-		assert.NotNil(t, state.Dreamed)
-		assert.Empty(t, state.Dreamed)
+		assert.Equal(t, DreamState{}, state)
 	})
 
-	t.Run("save and load round-trip", func(t *testing.T) {
+	t.Run("the state from before exchange records is read once", func(t *testing.T) {
 		storage := &mockStorage{data: make(map[string]any)}
 		store := newDreamState(storage)
 		ctx := context.Background()
+		storage.data[dreamStateID] = &legacyDreamState{Dreamed: map[string]int64{"d1": 1, "d2": 3}}
 
-		state := DreamState{
-			Dreamed: map[string]int64{"d1": 1, "d2": 3},
-		}
-		require.NoError(t, store.save(ctx, state))
-
-		loaded, err := store.load(ctx)
+		dreamed, err := store.loadLegacyDreamed(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), loaded.Dreamed["d1"])
-		assert.Equal(t, int64(3), loaded.Dreamed["d2"])
+		assert.Equal(t, map[string]int64{"d1": 1, "d2": 3}, dreamed)
+
+		require.NoError(t, store.save(ctx, DreamState{RefinedAt: time.Unix(10, 0)}))
+		dreamed, err = store.loadLegacyDreamed(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, dreamed)
+	})
+
+	t.Run("no state has nothing from before exchange records", func(t *testing.T) {
+		dreamed, err := newDreamState(&mockStorage{}).loadLegacyDreamed(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, dreamed)
 	})
 
 	t.Run("load propagates backend error", func(t *testing.T) {
@@ -66,101 +75,22 @@ func TestDreamState(t *testing.T) {
 		storage := &mockStorage{setErr: errors.New("write fail")}
 		store := newDreamState(storage)
 
-		err := store.save(context.Background(), DreamState{Dreamed: map[string]int64{}})
+		err := store.save(context.Background(), DreamState{})
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "write fail")
 	})
 
-	t.Run("SchemaVersion zero normalizes to 1 on load", func(t *testing.T) {
-		storage := &mockStorage{data: make(map[string]any)}
-		store := newDreamState(storage)
-
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: 0,
-			Dreamed:       map[string]int64{"d1": 1},
-		}
-
-		loaded, err := store.load(context.Background())
-		require.NoError(t, err)
-		assert.Equal(t, 1, loaded.SchemaVersion)
-	})
-
-	t.Run("SchemaVersion round-trips through save and load", func(t *testing.T) {
+	t.Run("RefinedAt round-trips through save and load", func(t *testing.T) {
 		storage := &mockStorage{data: make(map[string]any)}
 		store := newDreamState(storage)
 		ctx := context.Background()
 
-		state := DreamState{
-			SchemaVersion: 5,
-			Dreamed:       map[string]int64{"d1": 1},
-		}
-		require.NoError(t, store.save(ctx, state))
+		at := time.Date(2026, 3, 4, 5, 6, 7, 8, time.UTC)
+		require.NoError(t, store.save(ctx, DreamState{RefinedAt: at}))
 
 		loaded, err := store.load(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, 5, loaded.SchemaVersion)
-	})
-
-	t.Run("load initializes nil Dreamed map", func(t *testing.T) {
-		storage := &mockStorage{data: make(map[string]any)}
-		store := newDreamState(storage)
-		ctx := context.Background()
-
-		// Save a state with nil Dreamed to simulate stored data without the field.
-		storage.data[dreamStateID] = &DreamState{}
-
-		loaded, err := store.load(ctx)
-		require.NoError(t, err)
-		assert.NotNil(t, loaded.Dreamed)
-	})
-
-	t.Run("load initializes nil PhasesRun map", func(t *testing.T) {
-		storage := &mockStorage{data: make(map[string]any)}
-		store := newDreamState(storage)
-		ctx := context.Background()
-
-		storage.data[dreamStateID] = &DreamState{
-			Dreamed: map[string]int64{"d1": 1},
-		}
-
-		loaded, err := store.load(ctx)
-		require.NoError(t, err)
-		assert.NotNil(t, loaded.PhasesRun)
-	})
-
-	t.Run("LastExtract round-trips through save and load", func(t *testing.T) {
-		storage := &mockStorage{data: make(map[string]any)}
-		store := newDreamState(storage)
-		ctx := context.Background()
-
-		state := DreamState{
-			Dreamed:     map[string]int64{"d1": 1},
-			LastExtract: 42,
-			PhasesRun:   map[string]int64{},
-		}
-		require.NoError(t, store.save(ctx, state))
-
-		loaded, err := store.load(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, int64(42), loaded.LastExtract)
-	})
-
-	t.Run("PhasesRun round-trips through save and load", func(t *testing.T) {
-		storage := &mockStorage{data: make(map[string]any)}
-		store := newDreamState(storage)
-		ctx := context.Background()
-
-		state := DreamState{
-			Dreamed:     map[string]int64{},
-			LastExtract: 5,
-			PhasesRun:   map[string]int64{"quality": 3, "deduplicate": 5},
-		}
-		require.NoError(t, store.save(ctx, state))
-
-		loaded, err := store.load(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, int64(3), loaded.PhasesRun["quality"])
-		assert.Equal(t, int64(5), loaded.PhasesRun["deduplicate"])
+		assert.True(t, at.Equal(loaded.RefinedAt))
 	})
 }
 
@@ -213,13 +143,17 @@ func (m *mockStorage) Get(_ context.Context, id string, doc any) error {
 	if !ok {
 		return storageapi.ErrNotFound
 	}
-	// Copy the stored state into doc.
-	if dst, ok := doc.(*DreamState); ok {
-		if src, ok := v.(*DreamState); ok {
-			*dst = *src
-		}
+	return copyDoc(v, doc)
+}
+
+// copyDoc decodes src into dst the way a storage backend would, so that a
+// document read back into another type keeps only the fields both share.
+func copyDoc(src, dst any) error {
+	data, err := json.Marshal(src)
+	if err != nil {
+		return err
 	}
-	return nil
+	return json.Unmarshal(data, dst)
 }
 
 func (m *mockStorage) Delete(_ context.Context, id string) error {
@@ -230,8 +164,26 @@ func (m *mockStorage) Delete(_ context.Context, id string) error {
 }
 
 func (m *mockStorage) List(_ context.Context, _ []storageapi.Filter) (storageapi.Iterator, error) {
-	return nil, nil
+	docs := make([]any, 0, len(m.data))
+	for _, id := range slices.Sorted(maps.Keys(m.data)) {
+		docs = append(docs, m.data[id])
+	}
+	return &mockDocIterator{docs: docs}, nil
 }
+
+type mockDocIterator struct {
+	docs []any
+}
+
+func (it *mockDocIterator) HasNext() bool { return len(it.docs) > 0 }
+
+func (it *mockDocIterator) NextTo(doc any) error {
+	next := it.docs[0]
+	it.docs = it.docs[1:]
+	return copyDoc(next, doc)
+}
+
+func (it *mockDocIterator) Close() error { return nil }
 
 func (m *mockStorage) Partition(name string) (storageapi.Service, error) {
 	if m.parts == nil {

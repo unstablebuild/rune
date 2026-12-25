@@ -1,0 +1,61 @@
+package main
+
+import (
+	"context"
+	"time"
+)
+
+type TableDrivenTests struct{}
+
+func (TableDrivenTests) ID() string      { return "table-driven-tests" }
+func (TableDrivenTests) Content() string { return "Use table-driven tests with named sub-tests." }
+func (TableDrivenTests) goIdiom()        {}
+func (TableDrivenTests) testingPattern() {}
+func (TableDrivenTests) FetchConversation(ctx context.Context) (Dialogue, error) {
+	return FetchDialogue(ctx, "d-table")
+}
+
+func init() { Register(TableDrivenTests{}) }
+
+type VenvPerProject struct{}
+
+func (VenvPerProject) ID() string      { return "venv-per-project" }
+func (VenvPerProject) Content() string { return "Keep one virtual environment per Python project." }
+func (VenvPerProject) pythonIdiom()    {}
+func (VenvPerProject) FetchConversation(ctx context.Context) (Dialogue, error) {
+	return FetchDialogue(ctx, "d-venv")
+}
+
+func init() { Register(VenvPerProject{}) }
+
+type RebaseBeforeMerge struct{}
+
+func (RebaseBeforeMerge) ID() string      { return "rebase-before-merge" }
+func (RebaseBeforeMerge) Content() string { return "Rebase feature branches before merging them." }
+func (RebaseBeforeMerge) userPreference() {}
+func (RebaseBeforeMerge) gitWorkflow()    {}
+func (RebaseBeforeMerge) FetchConversation(ctx context.Context) (Dialogue, error) {
+	return FetchDialogue(ctx, "d-rebase")
+}
+
+func init() { Register(RebaseBeforeMerge{}) }
+
+type IteratorDeadlock struct{}
+
+func (IteratorDeadlock) ID() string      { return "iterator-deadlock" }
+func (IteratorDeadlock) Content() string { return "An unclosed iterator deadlocked the stream." }
+func (IteratorDeadlock) bugFix()         {}
+func (IteratorDeadlock) OccurredAt() time.Time {
+	return time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
+}
+func (IteratorDeadlock) TriggerOn() Trigger {
+	return Trigger{Files: []string{"iterator.go"}, Errors: []string{"deadlock"}}
+}
+func (IteratorDeadlock) SurfaceBefore() []string { return []string{"streaming"} }
+func (IteratorDeadlock) Confidence() Confidence  { return Confirmed }
+func (IteratorDeadlock) Scope() Scope            { return Scope{Languages: []string{"go"}} }
+func (IteratorDeadlock) FetchConversation(ctx context.Context) (Dialogue, error) {
+	return FetchDialogue(ctx, "d-iterator")
+}
+
+func init() { Register(IteratorDeadlock{}) }

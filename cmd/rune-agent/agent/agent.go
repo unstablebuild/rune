@@ -738,16 +738,26 @@ func (a *Agent) run(
 	// (see below). Memory is recalled once per Run; "every turn" means
 	// every user message / Run() call.
 	recallStart := time.Now()
-	memories, memErr := a.memory.Recall(ctx, a.resourceFiles(), displayMessage,
+	recall := newRecallReporter(ctx, ch, recallStart, recallShowAfter)
+	recallCtx := WithRecallReports(WithDialogueID(ctx, dialogueID), recall.report)
+	memories, memErr := a.memory.Recall(recallCtx, a.resourceFiles(), displayMessage,
 		a.config.Workspace.Path())
 	recallDuration := time.Since(recallStart)
+	reported, shown, note := recall.finish()
 	if memErr != nil {
 		log.Warn("memory recall failed", "error", memErr)
 	} else {
 		log.Debug("memory recall", "count", len(memories), "duration", recallDuration)
 	}
-	if len(memories) > 0 {
-		emit(ctx, ch, Event{Type: EventMemoryRecall, Memories: memories, MemoryDuration: recallDuration})
+	// A recall that never got under way, such as one with no memory
+	// module, keeps its failure to the log.
+	failed := memErr != nil && reported
+	if ctx.Err() == nil && (len(memories) > 0 || shown || failed) {
+		ev := Event{Type: EventMemoryRecall, Memories: memories, MemoryDuration: recallDuration, Text: note}
+		if failed {
+			ev.Error = memErr
+		}
+		emit(ctx, ch, ev)
 	}
 	memoryContent := FormatMemoryContent(memories)
 

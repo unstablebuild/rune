@@ -60,8 +60,7 @@ func entryFromProgress(p dream.Progress) *entry {
 			status: statusSuccess,
 			label:  phaseLabel(p.Message),
 		}
-	case dream.ProgressReprocessing,
-		dream.ProgressAnalyzing,
+	case dream.ProgressAnalyzing,
 		dream.ProgressWriting,
 		dream.ProgressVerifying,
 		dream.ProgressFixing:
@@ -101,6 +100,13 @@ func entryFromProgress(p dream.Progress) *entry {
 			label:   fallback(p.Message, "error"),
 			indent:  1,
 			isError: true,
+		}
+	case dream.ProgressNote:
+		return &entry{
+			kind:   kindNote,
+			status: statusSuccess,
+			label:  p.Message,
+			indent: 1,
 		}
 	case dream.ProgressDone:
 		return &entry{

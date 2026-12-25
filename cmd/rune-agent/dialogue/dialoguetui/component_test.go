@@ -959,6 +959,16 @@ func TestComponentApplyEvent(t *testing.T) {
 		{name: "detached tool call", ev: MessageEvent{
 			Type: MessageEventToolCall, ToolCallID: "c1", ToolName: "talk_to_agent", Detached: true,
 		}, applied: true, shown: "talk_to_agent"},
+		{
+			name:    "memory recall progress",
+			ev:      MessageEvent{Type: MessageEventMemoryRecallProgress, Text: "ranking", ToolStartTime: time.Now()},
+			applied: true, shown: "recalling memories",
+		},
+		{
+			name:    "memory recall failure",
+			ev:      MessageEvent{Type: MessageEventMemoryRecall, Text: "boom", IsError: true},
+			applied: true, shown: "memory recall · boom",
+		},
 		{name: "prompt", ev: MessageEvent{Type: MessageEventPrompt, PromptTitle: "pick"}},
 		{name: "prompt dismiss", ev: MessageEvent{Type: MessageEventPromptDismiss}},
 		{name: "busy", ev: MessageEvent{Type: MessageEventBusy, Busy: true}},

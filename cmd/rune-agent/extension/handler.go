@@ -244,16 +244,16 @@ func newCommandEventHandler(
 	}
 	tools = append(tools, agentools.NewSkillTool(skillRegistry, nil, nil))
 
+	db := w.Storage(ctx)
+	sessionsDir := filepath.Join(w.DataDir(ctx), "sessions")
+	transcriptsDir := dialoguemanager.TranscriptsDir(sessionsDir)
+	dialogueStore := dialoguemanager.NewStore(db, sessionsDir)
+	outputStore := dialoguemanager.NewOutputStore(sessionsDir)
 	// Always register memory tools — the workspace may be bootstrapped
 	// after the extension starts. Tools fail gracefully at runtime.
 	memoryPath := filepath.Join(w.DataDir(ctx), "memory")
-	tools = append(tools, agentools.MemoryTools(executor, memoryPath)...)
-
-	db := w.Storage(ctx)
-	sessionsDir := filepath.Join(w.DataDir(ctx), "sessions")
-	dialogueStore := dialoguemanager.NewStore(db, sessionsDir)
-	outputStore := dialoguemanager.NewOutputStore(sessionsDir)
-	tools = append(tools, agentools.ConversationTools(dialogueStore, fs, sessionsDir)...)
+	tools = append(tools, agentools.MemoryTools(fs, searcher, dialogueStore, memoryPath, transcriptsDir)...)
+	tools = append(tools, agentools.ConversationTools(dialogueStore, fs, searcher, transcriptsDir)...)
 	autoCompactRatio, err := pconfig.GetFloat("auto_compact_ratio")
 	if err != nil && !errors.Is(err, config.ErrNotFound) {
 		slog.Warn("get 'auto_compact_ratio' from config", "error", err)
@@ -329,6 +329,12 @@ func newCommandEventHandler(
 		ret.transcriptsDir = dir
 	}
 	ret.memoryPath = memoryPath
+	ret.searcher = searcher
+	if log, logErr := memory.NewRecallLog(db); logErr != nil {
+		slog.Warn("open memory recall log", "error", logErr)
+	} else {
+		ret.recallLog = log
+	}
 	ret.cwd = cwd
 	ret.fs = fs
 	ret.exec = executor
@@ -740,10 +746,15 @@ type aiEditorHandler struct {
 	lsp            semanticapi.LSP
 	parser         syntaxapi.Parser
 	memoryPath     string
-	cwd            workspaceapi.URI
-	fs             workspaceapi.FileSystem
-	executor       workspaceapi.Executor
-	gitID          gitIdentity
+	// searcher finds memories by their content for recall, and
+	// recallLog records the memories recall injects; nil when the
+	// partition could not be opened.
+	searcher  searchapi.Searcher
+	recallLog *memory.RecallLog
+	cwd       workspaceapi.URI
+	fs        workspaceapi.FileSystem
+	executor  workspaceapi.Executor
+	gitID     gitIdentity
 	// hostConfig fetches the IDE's configuration, whose debugger block
 	// lists the languages with a debug adapter.
 	hostConfig  func(context.Context) config.Config
@@ -1567,6 +1578,8 @@ func (h *aiEditorHandler) newAgentShell() textapi.REPLHandler {
 		agentshell.WithEffort(h.getDefaultEffort, h.setDefaultEffort),
 		agentshell.WithMaxTokens(h.getDefaultMaxTokens, h.setDefaultMaxTokens),
 		agentshell.WithDreamModel(dreamModelAlias),
+		agentshell.WithSearcher(h.searcher),
+		agentshell.WithRecallLog(h.recallLog),
 	}
 	if h.auditStore != nil {
 		opts = append(opts, agentshell.WithAuditStore(h.auditStore))
@@ -1782,6 +1795,8 @@ func (h *aiEditorHandler) startChat(
 	cmdShellOpts := []agentshell.Option{
 		agentshell.WithMCPInfo(mcpCommands{Manager: h.mcpManager, h: h}),
 		agentshell.WithMaxTokens(func() int { return chatAgent.MaxOutputTokens() }, nil),
+		agentshell.WithSearcher(h.searcher),
+		agentshell.WithRecallLog(h.recallLog),
 	}
 	if h.auditStore != nil {
 		cmdShellOpts = append(cmdShellOpts, agentshell.WithAuditStore(h.auditStore))
@@ -1825,7 +1840,7 @@ func (h *aiEditorHandler) startChat(
 		exitPlan.GeneratePlanPath = h.generatePlanPath
 	}
 	memRecaller := memory.NewGuardedRecaller(
-		memory.NewRecaller(h.fs, h.executor, h.memoryPath), h.config,
+		memory.NewRecaller(h.fs, h.executor, h.memoryPath, h.searcher, h.recallLog), h.config,
 	)
 	spawner := agent.NewGoroutineSpawner(
 		h.dialogueStore, serviceFactory,
@@ -2808,6 +2823,10 @@ func createAgentCompletions(
 							DroppedToolCallIDs: cev.Event.DroppedToolCallIDs,
 						}
 					case agent.EventMemoryRecall:
+						// A sub-agent's recall shows only what it found.
+						if len(cev.Event.Memories) == 0 {
+							continue
+						}
 						msg = agentMemoriesToTUI(cev.Event)
 					case agent.EventCompacted:
 						if cev.Event.ArchivedDialogueID != "" && onCompacted != nil {
@@ -2994,7 +3013,21 @@ func createAgentCompletions(
 					break
 				}
 				switch ev.Type {
+				case agent.EventMemoryRecallProgress:
+					setPhase(phaseRecalling)
+					syncComp.tab.setTitle(statusTitleRecalling)
+					select {
+					case tx <- dialoguetui.MessageEvent{
+						Type:          dialoguetui.MessageEventMemoryRecallProgress,
+						Text:          ev.Text,
+						ToolStartTime: ev.MemoryStart,
+					}:
+					case <-ctx.Done():
+						return
+					}
 				case agent.EventMemoryRecall:
+					setPhase(phaseSending)
+					syncComp.tab.setTitle(statusTitleSending)
 					select {
 					case tx <- agentMemoriesToTUI(ev):
 					case <-ctx.Done():
@@ -3245,9 +3278,14 @@ func agentMemoriesToTUI(ev agent.Event) dialoguetui.MessageEvent {
 	for i, m := range ev.Memories {
 		entries[i] = dialoguetui.MemoryRecallEntry{ID: m.ID, Content: m.Content}
 	}
-	return dialoguetui.MessageEvent{
+	msg := dialoguetui.MessageEvent{
 		Type:           dialoguetui.MessageEventMemoryRecall,
+		Text:           ev.Text,
 		Memories:       entries,
 		MemoryDuration: ev.MemoryDuration,
 	}
+	if ev.Error != nil {
+		msg.Text, msg.IsError = ev.Error.Error(), true
+	}
+	return msg
 }

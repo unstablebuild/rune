@@ -29,10 +29,10 @@ const memoryRecallEnabledKey = "memory_recall_enabled"
 
 // GuardedRecaller gates an inner agent.MemoryRecaller behind the
 // memory_recall_enabled config property. Recall delegates to the inner
-// recaller only when the property is explicitly true; when it is false,
-// absent, or unreadable, Recall returns (nil, nil) without invoking the
-// inner recaller. The property is resolved on every call, so edits to
-// the config take effect without restarting the session.
+// recaller when the property is true or absent; when it is false or
+// unreadable, Recall returns (nil, nil) without invoking the inner
+// recaller. The property is resolved on every call, so edits to the
+// config take effect without restarting the session.
 type GuardedRecaller struct {
 	inner   agent.MemoryRecaller
 	enabled configedit.Bool
@@ -60,10 +60,11 @@ func (g *GuardedRecaller) Recall(
 	ctx context.Context, files []string, task string, workspaceRoot string,
 ) ([]agent.Memory, error) {
 	v, err := g.enabled.Resolve(ctx)
-	if err != nil {
-		if !errors.Is(err, configedit.ErrNotFound) {
-			slog.Warn("get memory_recall_enabled from config", "error", err)
-		}
+	switch {
+	case errors.Is(err, configedit.ErrNotFound):
+		v = true
+	case err != nil:
+		slog.Warn("get memory_recall_enabled from config", "error", err)
 		return nil, nil
 	}
 	if !v {

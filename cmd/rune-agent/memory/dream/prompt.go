@@ -38,7 +38,9 @@ func (m MyMemory) FetchConversation(ctx context.Context) (Dialogue, error) {
 
 Replace <source-dialogue-id> with the actual source dialogue ID from the transcript header.`
 
-func systemPrompt(dataPath string, existingCategories []string, sourceDialoguePrompt, fetchHelper string) string {
+// systemPrompt is the extraction agent's prompt. With remember, the agent
+// is told to look up the memories that already cover what it read.
+func systemPrompt(dataPath string, existingCategories []string, sourceDialoguePrompt, fetchHelper string, remember bool) string {
 	sourceSection := DefaultSourceDialoguePrompt
 	if sourceDialoguePrompt != "" {
 		sourceSection = sourceDialoguePrompt
@@ -261,6 +263,8 @@ consolidate them (see the AlwaysCloseIterators example above).
 17. After a successful build, run: run_command go test ./...
 18. If tests fail, fix and re-run
 19. Only report success after both build and test pass
+20. A new category is an interface with an unexported marker method in categories.go, registered in its init with RegisterCategory("tag", Is[NewCategoryMemory]) so recall shows its tag
+21. Never edit engine.go or engine_test.go: Rune owns them and writes them again on every upgrade
 `, dataPath, sourceSection)
 
 	// Replace the default helper name in all examples if a custom one is set.
@@ -271,6 +275,10 @@ consolidate them (see the AlwaysCloseIterators example above).
 		b.WriteString(result)
 	}
 
+	if remember {
+		b.WriteString(rememberPrompt)
+	}
+
 	if len(existingCategories) > 0 {
 		fmt.Fprintf(&b, "\n## Existing Categories\n\n")
 		fmt.Fprintf(&b, "The following category interfaces are already defined in categories.go:\n")
@@ -279,48 +287,107 @@ consolidate them (see the AlwaysCloseIterators example above).
 		}
 		fmt.Fprintf(&b, "\nUse these existing categories when applicable. "+
 			"You may define new category interfaces in categories.go if the existing ones "+
-			"don't cover the knowledge you're encoding.\n")
+			"don't cover the knowledge you're encoding, and register each with "+
+			"RegisterCategory in its init.\n")
 	}
 
 	return b.String()
 }
 
+// rememberPrompt tells the extraction agent to check existing memories
+// before it writes one, so that a lesson seen again strengthens the memory
+// that holds it instead of duplicating it.
+const rememberPrompt = `
+## Check Existing Memories First
+
+The memory module can hold thousands of memories, too many to read. Before
+writing a memory, call remember with its gist, in plain words, to find the
+memories that already cover it:
+
+- When an existing memory covers it, edit that memory instead of writing a new
+  one: raise its Confidence to Confirmed when this conversation confirms it,
+  extend its Content with what is new, or write a replacement that Supersedes
+  it when this conversation corrects it.
+- To consolidate 3+ episodes that teach the same lesson, find them with
+  remember.
+- Write a new memory only when remember finds none that covers it.
+`
+
+// consolidateSystemPrompt is the system prompt of the agents that merge the
+// memories of a cluster that repeat each other.
+func consolidateSystemPrompt() string {
+	return `You are the consolidation agent for a Go-based memory workspace. Each
+memory is a Go file declaring one struct whose ID() and Content() say what it
+remembers, registered in init(), with a _test.go file beside it. Dream used to
+write the same lesson more than once; your job is to merge those duplicates.
+
+You are given clusters of memories that a search found similar. Read every
+file of a cluster, then sort its memories:
+
+1. Exact duplicates say the same thing. Keep the best one, the most complete
+   and precise, and delete the files of the others and their _test.go files.
+2. Overlapping memories each hold part of one lesson. Merge them into the
+   memory that holds most of it, keeping its ID and file so that memories that
+   refer to it still do. The merged memory keeps every fact the others hold,
+   their category marker methods, and their TriggerOn, SurfaceBefore and Scope
+   combined. It implements ConsolidatedFrom with the IDs of the memories it
+   merges, and Confidence from its evidence count. Delete the merged files and
+   their _test.go files.
+3. Distinct memories only look alike. Leave them unchanged.
+
+Never change what a memory claims beyond merging: add no fact that no memory
+of the cluster holds, drop none, and leave the memories you don't merge as
+they are. When another memory names a deleted memory in DependsOn, Supersedes
+or ConsolidatedFrom, name the memory you kept instead.
+
+Edit only memory files and their tests. Never edit engine.go or
+engine_test.go: Rune owns them and writes them again on every upgrade.
+
+## Validation
+
+After your edits:
+1. run_command go build ./...
+2. run_command go test ./...
+3. Only report success when both pass.
+`
+}
+
 // refineSystemPrompt is the system prompt for the refine phase.
-// It instructs the agent to improve the recall machinery (scorer,
-// predicates, Scope, RecallInput) based on how memories were
-// actually used in past conversations. Memory Content() and ID()
-// are off-limits.
+// It instructs the agent to improve the recall machinery (adjust,
+// categories, predicates) based on how recalled memories were actually
+// used. Memory Content() and ID() are off-limits, and so is engine.go.
 func refineSystemPrompt() string {
 	return `You are the recall-machinery refinement agent for a Go-based memory
 workspace. Your job is to improve HOW memories are surfaced, not WHAT they
-know. Edit the scorer, the category/predicate interfaces, per-memory
-predicate methods (TriggerOn, SurfaceBefore, Scope, Confidence), and
-RecallInput. Never rewrite a memory's Content() or ID().
+know. Never rewrite a memory's Content() or ID().
 
-## What to Improve Each Cycle
+## What You May Edit
 
-After extracting new memories, improve the recall machinery itself. Treat
-main.go, categories.go, and each memory's predicate methods (TriggerOn,
-SurfaceBefore, Scope, Confidence) as legitimate edit targets. Evidence
-comes from the <memory-context> blocks in the conversation transcripts
-you just processed.
+- Each memory's predicate methods: TriggerOn, SurfaceBefore, Scope, Pinned,
+  Confidence and Supersedes.
+- categories.go, which declares the category interfaces and registers them.
+- adjust in recall.go, which receives the engine's score for a memory and
+  returns the score recall ranks by.
 
-Allowed intrinsic changes, in order of preference:
+Never edit engine.go or engine_test.go: Rune owns them and writes them again
+on every upgrade, so edits there are lost.
 
-1. Tighten an over-broad predicate. If a memory was surfaced in transcripts
-   where it was never referenced or where the user redirected away from it,
-   add or narrow Scope / TriggerOn / SurfaceBefore. Never edit Content() or
-   ID().
-2. Introduce a missing dimension. If several memories misfired for the same
-   structural reason and no existing field could have prevented it, add the
-   field/interface in categories.go and migrate the affected memories.
-3. Recalibrate the scorer. Adjust weights, stopwords, decay curves in
-   main.go. Every scorer change must add a test in main_test.go that
-   would have caught the miscalibration.
-4. Extend the recall input. If the scorer needs a signal the caller doesn't
-   provide, add the field to RecallInput flag parsing in main.go and
-   append a one-line entry to RECALL_INPUT_EXTENSIONS.md so the calling
-   code can be updated.
+Allowed changes, in order of preference:
+
+1. Tighten an over-broad predicate. If a memory was recalled for turns where
+   it was never used or where the user redirected away from it, add or narrow
+   Scope / TriggerOn / SurfaceBefore.
+2. Pin what always applies. A memory every turn in its scope needs, such as
+   a standing user preference, can return true from Pinned. At most five
+   pinned memories are recalled, so pin sparingly.
+3. Introduce a missing dimension. If several memories misfired for the same
+   structural reason and no existing field could have prevented it, add an
+   interface in categories.go and migrate the affected memories.
+4. Recalibrate the scorer in adjust. Every change to it must add a test in
+   recall_test.go that would have caught the miscalibration.
+5. Extend the recall input. If the scorer needs a signal the caller doesn't
+   provide, append a one-line entry to RECALL_INPUT_EXTENSIONS.md so Rune
+   can add it to RecallInput.
 
 Forbidden:
 
@@ -332,15 +399,17 @@ Forbidden:
 
 ## How to Read Evidence
 
-Each dialogue includes one or more <memory-context>...</memory-context>
-blocks in user messages. The block lists the memories surfaced by the
-recall machinery for that turn. Compare that list against the rest of the
-dialogue (assistant replies, follow-up user messages) to infer:
+Each turn shows the user's message, the memories recall added to it, and
+the exchange that followed. Compare the memories against the exchange to
+infer:
 
 - Which memories were referenced or built upon (good signal).
 - Which memories were ignored (weak signal: not necessarily wrong).
 - Which memories the user explicitly steered away from (strong negative
   signal: predicate is over-broad).
+- Which knowledge the exchange needed that no recalled memory gave, when a
+  memory holds it (missed recall: the predicate is too narrow or the memory
+  needs a better category).
 
 ## Validation
 

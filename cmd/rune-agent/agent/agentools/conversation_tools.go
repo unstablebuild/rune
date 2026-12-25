@@ -18,19 +18,21 @@ package agentools
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 
-	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	sdkiterator "github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
-	"unstable.build/rune/internal/workspace/walkdir"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 // conversationAuditPrefix is the key prefix used for audit entries in
@@ -38,16 +40,17 @@ import (
 // unexported.
 const conversationAuditPrefix = "audit:"
 
-// sessionScanBufferSize caps the per-line scan buffer used by
-// search_conversations when calling walkdir.ReadLines. Session JSON files
-// are serialized on a single line; the largest observed session on disk
-// is ~34 MB, so 64 MiB leaves comfortable headroom. The scanner grows
-// toward this cap only for the lines that need it.
-const sessionScanBufferSize = 64 * 1024 * 1024
+const (
+	searchConversationsDefaultLimit = 50
+	searchConversationsMaxLimit     = 200
+	searchConversationsPerFile      = 5
+	// matchTextLimit is the most runes of a matching line shown.
+	matchTextLimit = 300
+)
 
 type listConversationsTool struct {
-	store       dialoguemanager.Store
-	sessionsDir string
+	store          dialoguemanager.Store
+	transcriptsDir string
 }
 
 func (t *listConversationsTool) NeedsDeterministicOrder() bool { return false }
@@ -57,15 +60,14 @@ func (t *listConversationsTool) Definition() llmapi.Tool {
 		Type: llmapi.ToolTypeFunction,
 		Function: llmapi.FunctionDefinition{
 			Name: "list_conversations",
-			Description: `List past user to agent conversation sessions.
+			Description: `List past user to agent conversations.
 
-Returns a table with conversation ID, workspace, session file path, and last
-updated time for each stored dialogue session. Each session is a JSON file
-containing messages from a prior interaction between the user and an agent.
-
-Use read_file on the returned file path to read the raw conversation JSON.
-Prefer search_conversations when looking for a specific topic across all
-sessions.`,
+Returns a table with conversation ID, workspace, transcript path, and last
+updated time for each stored conversation. Each transcript is a Markdown file
+of the conversation, tool calls and their shortened output included: read_file
+it with an offset and limit. Use search_conversations to find exact names,
+errors or code across all conversations, and remember_deeply to search them by
+meaning.`,
 			Parameters: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -105,10 +107,8 @@ func (t *listConversationsTool) Execute(ctx context.Context, _ string) agent.Too
 		if count > 0 {
 			sb.WriteByte('\n')
 		}
-		messagesPath := filepath.Join(t.sessionsDir,
-			base64.RawURLEncoding.EncodeToString([]byte(h.ID))+".json")
 		fmt.Fprintf(&sb, "%s  workspace=%s  path=%s  updated=%s",
-			h.ID, h.WorkspaceURI, messagesPath,
+			h.ID, h.WorkspaceURI, filepath.Join(t.transcriptsDir, dialoguemanager.TranscriptName(h.ID)),
 			h.UpdatedAt.Format("2006-01-02T15:04:05Z"))
 		count++
 	}
@@ -120,12 +120,18 @@ func (t *listConversationsTool) Execute(ctx context.Context, _ string) agent.Too
 }
 
 type searchConversationsTool struct {
-	fs          walkdir.Reader
-	sessionsDir string
+	searcher       searchapi.Searcher
+	store          dialoguemanager.Store
+	fs             workspaceapi.FileSystem
+	transcriptsDir string
 }
 
 type searchConversationsArgs struct {
-	Pattern string `json:"pattern"`
+	Pattern            string `json:"pattern"`
+	IgnoreCase         bool   `json:"ignore_case"`
+	Conversation       string `json:"conversation"`
+	Limit              *int   `json:"limit"`
+	MaxPerConversation *int   `json:"max_per_conversation"`
 }
 
 func (t *searchConversationsTool) NeedsDeterministicOrder() bool { return false }
@@ -135,21 +141,36 @@ func (t *searchConversationsTool) Definition() llmapi.Tool {
 		Type: llmapi.ToolTypeFunction,
 		Function: llmapi.FunctionDefinition{
 			Name: "search_conversations",
-			Description: `Search across all past conversation sessions for a regex pattern.
-
-Returns matching lines formatted as "filename:line:content", capped at 200
-results. The pattern uses Go regex (RE2) syntax.
-
-Use to find where a topic, file, function, or error was previously discussed
-— without reading every conversation. More efficient than list_conversations
-+ read_file when you know what to search for but not which session
-contains it.`,
+			Description: `Search all your past conversations with the user by regular expression, line by
+line, including tool calls and their (shortened) output. Use it for exact names,
+error messages, paths, commands and code; use remember_deeply to search by
+meaning. Returns matching lines grouped by conversation, each with its line
+number and the message it belongs to. Each conversation is a Markdown transcript
+file: read_file its path with an offset to read around a match. The current
+conversation is excluded.`,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"pattern": map[string]any{
 						"type":        "string",
-						"description": "Go regex (RE2) pattern to search for.",
+						"description": "Go RE2 regular expression matched against each transcript line.",
+					},
+					"ignore_case": map[string]any{
+						"type":        "boolean",
+						"description": "Match case-insensitively (default false).",
+					},
+					"conversation": map[string]any{
+						"type":        "string",
+						"description": "Only this conversation and its archived copies.",
+					},
+					"limit": map[string]any{
+						"type": "integer",
+						"description": fmt.Sprintf("Most matching lines to return (default %d, at most %d).",
+							searchConversationsDefaultLimit, searchConversationsMaxLimit),
+					},
+					"max_per_conversation": map[string]any{
+						"type":        "integer",
+						"description": fmt.Sprintf("Most matching lines from one conversation (default %d).", searchConversationsPerFile),
 					},
 				},
 				"required":             []string{"pattern"},
@@ -170,98 +191,111 @@ func (t *searchConversationsTool) Summary(arguments string) string {
 func (t *searchConversationsTool) Execute(ctx context.Context, arguments string) agent.ToolResult {
 	var args searchConversationsArgs
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
-		return agent.ToolResult{
-			Content: fmt.Sprintf("error: invalid arguments: %v", err),
-			IsError: true,
-		}
+		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
 	}
 	if args.Pattern == "" {
-		return agent.ToolResult{
-			Content: "error: pattern is required",
-			IsError: true,
+		return agent.ToolResult{Content: "error: pattern is required", IsError: true}
+	}
+	if _, err := regexp.Compile(args.Pattern); err != nil {
+		return agent.ToolResult{Content: fmt.Sprintf("error: invalid regex: %v", err), IsError: true}
+	}
+	limit := clampLimit(args.Limit, searchConversationsDefaultLimit, searchConversationsMaxLimit)
+	req := searchapi.RegexpRequest{
+		Pattern:    args.Pattern,
+		IgnoreCase: args.IgnoreCase,
+		Limit:      limit,
+		MaxPerFile: clampLimit(args.MaxPerConversation, searchConversationsPerFile, limit),
+	}
+	if args.Conversation != "" {
+		roots, err := conversationRoots(ctx, t.store, args.Conversation)
+		if err != nil {
+			return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 		}
+		req.Roots = roots
 	}
 
-	re, err := regexp.Compile(args.Pattern)
+	it, err := t.searcher.RegexpSearchDirectory(ctx, conversationsDirectory(t.transcriptsDir), req)
+	if errors.Is(err, searchapi.ErrUnsupported) {
+		return agent.ToolResult{Content: fmt.Sprintf("search_conversations is unavailable here: %v", err)}
+	}
 	if err != nil {
-		return agent.ToolResult{
-			Content: fmt.Sprintf("error: invalid regex: %v", err),
-			IsError: true,
-		}
+		return agent.ToolResult{Content: fmt.Sprintf("error: search conversations: %v", err), IsError: true}
 	}
-
-	walkCtx := boundedWalkdirContext(ctx)
-	// Session JSON files are serialized on a single line and routinely exceed
-	// walkdir's default 64 KiB scan buffer; without a larger cap,
-	// walkdir.ReadLines silently drops them via bufio.ErrTooLong and
-	// search_conversations would miss real matches. 64 MiB comfortably
-	// covers observed sessions (largest seen ~34 MB) with room to grow.
-	walkCtx = walkdir.ContextWithScanBufferSize(walkCtx, sessionScanBufferSize)
-	paths, err := walkdir.ListFiles(walkCtx, t.fs, t.sessionsDir)
+	results, err := sdkiterator.ToSlice(ctx, it)
+	_ = it.Close()
 	if err != nil {
-		return agent.ToolResult{
-			Content: fmt.Sprintf("error: listing files: %v", err),
-			IsError: true,
-		}
+		return agent.ToolResult{Content: fmt.Sprintf("error: search conversations: %v", err), IsError: true}
 	}
 
-	// Only include *.json files and skip audit sessions.
-	filtered := iterator.Filter(paths, func(path string) bool {
-		if filepath.Ext(path) != ".json" {
-			return false
+	current := agent.DialogueIDFromContext(ctx)
+	var blocks []string
+	for start := 0; start < len(results); {
+		end := start
+		for end < len(results) && results[end].Path == results[start].Path {
+			end++
 		}
-		base := strings.TrimSuffix(filepath.Base(path), ".json")
-		if id, err := decodeSessionFilename(base); err == nil {
-			if strings.HasPrefix(id, conversationAuditPrefix) {
-				return false
-			}
+		if block, ok := t.conversationMatches(results[start:end], current); ok {
+			blocks = append(blocks, block)
 		}
-		return true
-	})
-
-	lines, err := walkdir.ReadLines(walkCtx, t.fs, filtered)
-	if err != nil {
-		return agent.ToolResult{
-			Content: fmt.Sprintf("error: reading files: %v", err),
-			IsError: true,
-		}
+		start = end
 	}
-	defer func() { _ = lines.Close() }()
-
-	var results []string
-	truncated := false
-	for {
-		line, ok := lines.Next(ctx)
-		if !ok {
-			break
-		}
-		content := contentAfterLineNum(line)
-		if re.MatchString(content) {
-			results = append(results, line)
-			if len(results) >= maxSearchResults {
-				truncated = true
-				break
-			}
-		}
+	if len(blocks) == 0 {
+		return agent.ToolResult{Content: "No matching lines in past conversations."}
 	}
-
-	if len(results) == 0 {
-		return agent.ToolResult{Content: "No matches found."}
+	out := strings.Join(blocks, "\n\n")
+	if len(results) >= limit {
+		out += "\n\n(more matches: narrow the pattern or pass conversation)"
 	}
-
-	output := strings.Join(results, "\n")
-	if truncated {
-		output += fmt.Sprintf("\n\n(results capped at %d matches)", maxSearchResults)
-	}
-	return agent.ToolResult{Content: output}
+	return agent.ToolResult{Content: out}
 }
 
-// decodeSessionFilename decodes a base64url-encoded session filename
-// back to the original dialogue ID.
-func decodeSessionFilename(encoded string) (string, error) {
-	b, err := base64.RawURLEncoding.DecodeString(encoded)
+// conversationMatches renders the matches in one transcript, attributing
+// each line to its message; false for the current conversation or a file
+// that is not a transcript.
+func (t *searchConversationsTool) conversationMatches(matches []searchapi.RegexpResult, current string) (string, bool) {
+	path := filepath.Join(t.transcriptsDir, filepath.FromSlash(matches[0].Path))
+	f, err := t.fs.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
-		return "", err
+		return "", false
 	}
-	return string(b), nil
+	h, msgs, err := llmconversation.ReadTranscript(f)
+	_ = f.Close()
+	if err != nil || h.ID == current {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteString(conversationHeading(h, path))
+	for _, m := range matches {
+		where := "header"
+		if msg, ok := messageAt(msgs, m.Line); ok {
+			where = fmt.Sprintf("%d %s", msg.N, msg.Role)
+			if msg.Tool != "" {
+				where += " " + msg.Tool
+			}
+		}
+		fmt.Fprintf(&b, "\nL%d [%s]: %s", m.Line, where, matchText(m))
+	}
+	return b.String(), true
+}
+
+// matchText cuts a matching line to matchTextLimit runes around its first
+// match.
+func matchText(m searchapi.RegexpResult) string {
+	runes := []rune(m.Text)
+	if len(runes) <= matchTextLimit {
+		return m.Text
+	}
+	at := 0
+	if len(m.Spans) > 0 {
+		at = len([]rune(m.Text[:min(m.Spans[0][0], len(m.Text))]))
+	}
+	start := min(max(at-matchTextLimit/3, 0), len(runes)-matchTextLimit)
+	text := string(runes[start : start+matchTextLimit])
+	if start > 0 {
+		text = "…" + text
+	}
+	if start+matchTextLimit < len(runes) {
+		text += "…"
+	}
+	return text
 }

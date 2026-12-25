@@ -373,6 +373,109 @@ func testAgentToolCompactReportsCompactingPhase(t *testing.T, onCompacted func(s
 // relevant behaviour here is asking the run loop to compact.
 type compactStubTool struct{}
 
+// phaseMemory is a recall that reports a stage, then waits until the
+// chat's bar reads RECALLING, and sends the phase it saw.
+type phaseMemory struct {
+	s    syncComponent
+	seen chan string
+}
+
+func (m phaseMemory) Recall(ctx context.Context, _ []string, _ string, _ string) ([]agent.Memory, error) {
+	agent.ReportRecall(ctx, agent.RecallProgress{Stage: "compiling memories", Note: "searched by meaning"})
+	phase := ""
+	for deadline := time.Now().Add(5 * time.Second); phase != phaseRecalling && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+		phase = m.s.comp.StatusBarState().Phase
+	}
+	m.seen <- phase
+	return []agent.Memory{{ID: "m1", Content: "One"}}, nil
+}
+
+func TestMemoryRecallReportsRecallingPhase(t *testing.T) {
+	entry := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 128_000}
+	svc := llmtest.New([]llmapi.ModelEntry{entry}, llmtest.Response{Chunks: []string{"ok"}})
+	s := newStatusBarSyncComponent()
+	t.Cleanup(func() { _ = s.comp.Close() })
+	mem := phaseMemory{s: s, seen: make(chan string, 1)}
+	store := newMemDialogueStore()
+	ag := agent.NewAgent(svc, agent.NewRegistry(),
+		skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+		store, mem, agent.Config{SystemPrompt: "test", Model: entry, SessionKey: "d1"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	tx := make(chan dialoguetui.MessageEvent, 64)
+	rx := make(chan completionRequest, 1)
+	rx <- completionRequest{displayText: "go", modelText: "go", ctx: ctx}
+	var mu sync.Mutex
+	var recalls []dialoguetui.MessageEvent
+	go func() {
+		for ev := range tx {
+			if ev.Type == dialoguetui.MessageEventMemoryRecallProgress || ev.Type == dialoguetui.MessageEventMemoryRecall {
+				mu.Lock()
+				recalls = append(recalls, ev)
+				mu.Unlock()
+			}
+		}
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		createAgentCompletions(ctx, cancel, tx, rx, ag, nopSpawner{},
+			nil, skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+			"d1", s, nil, store)
+	}()
+
+	assert.Equal(t, phaseRecalling, <-mem.seen)
+	require.Eventually(t, func() bool { return svc.CallCount() >= 1 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(recalls) == 2
+	}, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, dialoguetui.MessageEventMemoryRecallProgress, recalls[0].Type)
+	assert.Equal(t, "compiling memories", recalls[0].Text)
+	assert.False(t, recalls[0].ToolStartTime.IsZero(), "the chat counts from the recall's start")
+	assert.Equal(t, dialoguetui.MessageEventMemoryRecall, recalls[1].Type)
+	assert.Equal(t, "searched by meaning", recalls[1].Text)
+	assert.Equal(t, []dialoguetui.MemoryRecallEntry{{ID: "m1", Content: "One"}}, recalls[1].Memories)
+}
+
+func TestAgentMemoriesToTUI(t *testing.T) {
+	tests := []struct {
+		name string
+		ev   agent.Event
+		want dialoguetui.MessageEvent
+	}{
+		{
+			name: "found",
+			ev: agent.Event{Type: agent.EventMemoryRecall, Memories: []agent.Memory{{ID: "m1", Content: "One"}},
+				MemoryDuration: time.Second, Text: "searched by words"},
+			want: dialoguetui.MessageEvent{Type: dialoguetui.MessageEventMemoryRecall,
+				Memories: []dialoguetui.MemoryRecallEntry{{ID: "m1", Content: "One"}}, MemoryDuration: time.Second,
+				Text: "searched by words"},
+		},
+		{
+			name: "failed",
+			ev: agent.Event{Type: agent.EventMemoryRecall, MemoryDuration: time.Second, Text: "searched by words",
+				Error: errors.New("timed out compiling memories")},
+			want: dialoguetui.MessageEvent{Type: dialoguetui.MessageEventMemoryRecall,
+				Memories: []dialoguetui.MemoryRecallEntry{}, MemoryDuration: time.Second,
+				Text: "timed out compiling memories", IsError: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, agentMemoriesToTUI(tt.ev))
+		})
+	}
+}
+
 func (compactStubTool) Definition() llmapi.Tool {
 	return llmapi.Tool{
 		Type:     llmapi.ToolTypeFunction,

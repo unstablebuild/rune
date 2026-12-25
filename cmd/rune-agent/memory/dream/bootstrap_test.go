@@ -32,14 +32,15 @@ func TestBootstrap(t *testing.T) {
 		dir := t.TempDir()
 		fsys := newOSFileSystem()
 
-		result, err := bootstrap(fsys, dir)
+		result, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 		assert.Equal(t, actionCreated, result.Action)
 
-		for _, name := range []string{"go.mod", "categories.go", "main.go", "main_test.go", "conversation.go", "claude.go", "version"} {
+		for _, name := range []string{"go.mod", "categories.go", "engine.go", "engine_test.go", "recall.go", "conversation.go", "claude.go", "version"} {
 			_, err := os.Stat(filepath.Join(dir, name))
 			assert.NoError(t, err, "expected %s to exist", name)
 		}
+		assert.NoFileExists(t, filepath.Join(dir, "main.go"))
 
 		data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 		require.NoError(t, err)
@@ -51,11 +52,11 @@ func TestBootstrap(t *testing.T) {
 		fsys := newOSFileSystem()
 
 		// Bootstrap first.
-		_, err := bootstrap(fsys, dir)
+		_, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 
 		// Second call should be a no-op.
-		result, err := bootstrap(fsys, dir)
+		result, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 		assert.Equal(t, actionNoop, result.Action)
 	})
@@ -68,7 +69,7 @@ func TestBootstrap(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module memories\n\ngo 1.25.6\n"), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "version"), []byte("1\n"), 0o644))
 
-		result, err := bootstrap(fsys, dir)
+		result, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 		assert.Equal(t, actionUpgraded, result.Action)
 
@@ -82,6 +83,59 @@ func TestBootstrap(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("an upgrade keeps an existing categories.go and recall.go", func(t *testing.T) {
+		dir := copyFixture(t, "v4")
+		recall := "package main\n\nfunc adjust(m Memory, in RecallInput, score float64) float64 { return 2 * score }\n"
+		writeTestFile(t, dir, "recall.go", recall)
+
+		result, err := bootstrap(newOSFileSystem(), dir, nil)
+		require.NoError(t, err)
+		assert.Equal(t, bootstrapResult{Action: actionUpgraded, FromVersion: 4}, result)
+
+		assert.Equal(t, recall, string(readTestFile(t, dir, "recall.go")))
+		assert.Equal(t, v4Tags, registrations(t, readTestFile(t, dir, "categories.go")))
+		engine, err := templateFS.ReadFile("template/engine.go.tmpl")
+		require.NoError(t, err)
+		assert.Equal(t, string(engine), string(readTestFile(t, dir, "engine.go")))
+		assert.NoFileExists(t, filepath.Join(dir, "main.go"))
+		assert.Equal(t, "5\n", string(readTestFile(t, dir, "version")))
+	})
+
+	t.Run("an upgrade rewrites Rune's files and keeps the module's", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, name := range []string{"categories.go", "recall.go", "engine.go", "conversation.go"} {
+			writeTestFile(t, dir, name, "package main\n// edited\n")
+		}
+
+		require.NoError(t, writeTemplates(newOSFileSystem(), dir, moduleOwned))
+
+		for name, kept := range map[string]bool{"categories.go": true, "recall.go": true, "engine.go": false, "conversation.go": false} {
+			assert.Equal(t, kept, string(readTestFile(t, dir, name)) == "package main\n// edited\n", name)
+		}
+	})
+
+	t.Run("beforeUpgrade runs before the upgrade changes any file", func(t *testing.T) {
+		dir := copyFixture(t, "v4")
+		var mainKept bool
+
+		_, err := bootstrap(newOSFileSystem(), dir, func() error {
+			_, statErr := os.Stat(filepath.Join(dir, "main.go"))
+			mainKept = statErr == nil
+			return nil
+		})
+		require.NoError(t, err)
+		assert.True(t, mainKept)
+	})
+
+	t.Run("an error from beforeUpgrade stops the upgrade", func(t *testing.T) {
+		dir := copyFixture(t, "v4")
+
+		_, err := bootstrap(newOSFileSystem(), dir, func() error { return assert.AnError })
+		require.ErrorIs(t, err, assert.AnError)
+		assert.FileExists(t, filepath.Join(dir, "main.go"))
+		assert.Equal(t, "4\n", string(readTestFile(t, dir, "version")))
+	})
+
 	t.Run("upgrades when version file is missing", func(t *testing.T) {
 		dir := t.TempDir()
 		fsys := newOSFileSystem()
@@ -89,7 +143,7 @@ func TestBootstrap(t *testing.T) {
 		// Create go.mod without version file (simulates pre-versioning workspace).
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module memories\n\ngo 1.25.6\n"), 0o644))
 
-		result, err := bootstrap(fsys, dir)
+		result, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 		assert.Equal(t, actionUpgraded, result.Action)
 	})
@@ -98,7 +152,7 @@ func TestBootstrap(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "a", "b", "c")
 		fsys := newOSFileSystem()
 
-		result, err := bootstrap(fsys, dir)
+		result, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 		assert.Equal(t, actionCreated, result.Action)
 
@@ -113,7 +167,7 @@ func TestBootstrap(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module memories\n\ngo 1.25.6\n"), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "version"), []byte("1\n"), 0o644))
 
-		result, err := bootstrap(fsys, dir)
+		result, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 		assert.Equal(t, actionUpgraded, result.Action)
 		assert.Equal(t, 1, result.FromVersion)
@@ -123,7 +177,7 @@ func TestBootstrap(t *testing.T) {
 		dir := t.TempDir()
 		fsys := newOSFileSystem()
 
-		result, err := bootstrap(fsys, dir)
+		result, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 		assert.Equal(t, actionCreated, result.Action)
 		assert.Equal(t, 0, result.FromVersion)
@@ -133,7 +187,7 @@ func TestBootstrap(t *testing.T) {
 		dir := t.TempDir()
 		fsys := newOSFileSystem()
 
-		_, err := bootstrap(fsys, dir)
+		_, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 
 		convData, readErr := os.ReadFile(filepath.Join(dir, "conversation.go"))
@@ -151,7 +205,7 @@ func TestBootstrap(t *testing.T) {
 		}
 		dir := t.TempDir()
 		fsys := newOSFileSystem()
-		_, err := bootstrap(fsys, dir)
+		_, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 
 		assertGoCommand(t, dir, "mod", "tidy")
@@ -164,7 +218,7 @@ func TestBootstrap(t *testing.T) {
 		}
 		dir := t.TempDir()
 		fsys := newOSFileSystem()
-		_, err := bootstrap(fsys, dir)
+		_, err := bootstrap(fsys, dir, nil)
 		require.NoError(t, err)
 
 		assertGoCommand(t, dir, "mod", "tidy")

@@ -339,6 +339,9 @@ func categories(m Memory) []string {
 	if _, ok := m.(GoIdiomMemory); ok {
 		cats = append(cats, "go-idiom")
 	}
+	if _, ok := m.(PythonIdiomMemory); ok {
+		cats = append(cats, "python-idiom")
+	}
 	if _, ok := m.(TestingPatternMemory); ok {
 		cats = append(cats, "testing-pattern")
 	}
@@ -368,6 +371,9 @@ func categories(m Memory) []string {
 	}
 	if _, ok := m.(DesignDecisionMemory); ok {
 		cats = append(cats, "design-decision")
+	}
+	if _, ok := m.(GitWorkflowMemory); ok {
+		cats = append(cats, "git-workflow")
 	}
 	return cats
 }

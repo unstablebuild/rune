@@ -20,20 +20,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 )
 
 const dreamStateID = "dream-state"
 
-// DreamState tracks which dialogues have been processed by the dream system.
+// DreamState tracks when the dream phases ran. Which exchanges dream has
+// processed is kept per dialogue by exchangeStore.
 //
 //nolint:revive // Preserved imported API name for compatibility and clarity.
 type DreamState struct {
-	SchemaVersion int              // template version memories were last processed under
-	Dreamed       map[string]int64 // dialogue ID → version that was dreamed
-	LastExtract   int64            // incremented when extraction produces new memories
-	PhasesRun     map[string]int64 // phase name → LastExtract value it last ran at
+	// RefinedAt is when refine last started; the recall log entries since
+	// are the evidence it has not read.
+	RefinedAt time.Time
+	// Consolidated is set once consolidation has gone through every
+	// category; until then, ConsolidatedCategories are those it has.
+	Consolidated           bool
+	ConsolidatedCategories []string
+}
+
+// legacyDreamState is the dream state before exchanges were recorded, when
+// Dreamed mapped each dreamed dialogue's ID to the version dreamed.
+type legacyDreamState struct {
+	Dreamed map[string]int64
 }
 
 type dreamStateStore struct {
@@ -47,23 +58,11 @@ func newDreamState(backend storageapi.Service) *dreamStateStore {
 func (s *dreamStateStore) load(ctx context.Context) (DreamState, error) {
 	var state DreamState
 	err := s.backend.Get(ctx, dreamStateID, &state)
+	if errors.Is(err, storageapi.ErrNotFound) {
+		return DreamState{}, nil
+	}
 	if err != nil {
-		if errors.Is(err, storageapi.ErrNotFound) {
-			return DreamState{
-				Dreamed:   make(map[string]int64),
-				PhasesRun: make(map[string]int64),
-			}, nil
-		}
 		return DreamState{}, fmt.Errorf("load dream state: %w", err)
-	}
-	if state.SchemaVersion == 0 {
-		state.SchemaVersion = 1
-	}
-	if state.Dreamed == nil {
-		state.Dreamed = make(map[string]int64)
-	}
-	if state.PhasesRun == nil {
-		state.PhasesRun = make(map[string]int64)
 	}
 	return state, nil
 }
@@ -74,4 +73,18 @@ func (s *dreamStateStore) save(ctx context.Context, state DreamState) error {
 		return fmt.Errorf("save dream state: %w", err)
 	}
 	return nil
+}
+
+// loadLegacyDreamed returns the Dreamed map a state saved before exchanges
+// were recorded still holds; nil once a save has dropped it.
+func (s *dreamStateStore) loadLegacyDreamed(ctx context.Context) (map[string]int64, error) {
+	var legacy legacyDreamState
+	err := s.backend.Get(ctx, dreamStateID, &legacy)
+	if errors.Is(err, storageapi.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load dream state: %w", err)
+	}
+	return legacy.Dreamed, nil
 }

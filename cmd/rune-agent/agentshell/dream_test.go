@@ -88,6 +88,40 @@ func TestAgentShell_DreamCommand_NoPanic(t *testing.T) {
 	require.Positive(t, count, "dream emitted no progress events")
 }
 
+func TestParseDreamArgs(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		args    []string
+		want    dreamArgs
+		wantErr string
+	}{
+		{name: "defaults", want: dreamArgs{model: "dream"}},
+		{name: "model", args: []string{"--model", "openai/gpt-5"}, want: dreamArgs{model: "openai/gpt-5"}},
+		{name: "consolidate", args: []string{"--consolidate"}, want: dreamArgs{model: "dream", consolidate: true}},
+		{
+			name: "dry run",
+			args: []string{"--dry-run", "--consolidate", "--debug"},
+			want: dreamArgs{model: "dream", consolidate: true, dryRun: true, debug: true},
+		},
+		{name: "dry run alone", args: []string{"--dry-run"}, wantErr: "--dry-run requires --consolidate"},
+		{name: "model without value", args: []string{"--model"}, wantErr: "--model requires a value"},
+		{name: "unknown", args: []string{"--fast"}, wantErr: "unknown argument: --fast"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseDreamArgs(tt.args, "dream")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestAgentShell_New_PanicsWithoutMemoryDataPath(t *testing.T) {
 	t.Parallel()
 

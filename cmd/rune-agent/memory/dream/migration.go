@@ -87,6 +87,41 @@ After any edits:
 3. Only report success when both pass.`,
 		Description: "Added optional Scope dimension and workspace-aware recall filter",
 	},
+	5: {
+		From: 4, To: 5,
+		FixPrompt: `You are a code migration agent. The memory module was reorganised so that
+Rune upgrades no longer overwrite the categories and recall tuning dream adds:
+
+- engine.go replaces main.go and main_test.go. It holds the recall engine and the
+  contract types (Memory, Dialogue, Message, Trigger, EpisodicMemory, Confidence,
+  Confident, Scope, ScopedMemory, Pinned, DependsOn, Supersedes, ConsolidatedFrom,
+  RecallInput). Rune owns engine.go and engine_test.go: never edit them.
+- categories.go holds only the category interfaces, each registered in an init
+  function with RegisterCategory("tag", Is[SomeCategoryMemory]).
+- recall.go holds adjust(m Memory, in RecallInput, score float64) float64, the
+  hook that tunes recall.
+
+The upgrade already moved the category interfaces and their tags into
+categories.go. Fix what still fails to compile:
+
+1. A memory or test file that uses a type or function main.go or categories.go
+   used to declare: use the one engine.go declares now. If a field or interface
+   dream had added to a contract type is gone, define a new interface or type in
+   categories.go instead and update the memories that used it.
+2. A category interface that memories implement but categories.go lacks: declare
+   it in categories.go and register it with RegisterCategory.
+3. A scorer change dream had made in main.go: express it in adjust in recall.go.
+4. A memory file that declares a name engine.go now declares: rename the
+   memory's helper, never the engine's.
+
+Do NOT modify Content() or ID() of any memory.
+
+After any edits:
+1. Run: run_command go build ./...
+2. Run: run_command go test ./...
+3. Only report success when both pass.`,
+		Description: "Moved the engine to engine.go and kept categories and recall tuning in module-owned files",
+	},
 }
 
 func init() {

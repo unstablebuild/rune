@@ -1,0 +1,580 @@
+package main
+
+// This file is the recall engine and the contract every memory follows.
+// Rune owns it and writes it again on every upgrade of the memory module,
+// so edits here are lost: add categories in categories.go and tune recall
+// in recall.go, which upgrades never overwrite.
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Memory is the base interface for all memories.
+// Every memory must have a unique, stable identifier and
+// return its knowledge as human-readable text via Content.
+// FetchConversation retrieves the source dialogue from storage.
+type Memory interface {
+	ID() string
+	Content() string
+	FetchConversation(ctx context.Context) (Dialogue, error)
+}
+
+// Dialogue holds a conversation retrieved from storage.
+type Dialogue struct {
+	ID       string
+	Messages []Message
+}
+
+// Message is a single message in a conversation.
+type Message struct {
+	Role    string
+	Content string
+}
+
+// Trigger holds structured activation conditions for episodic memories.
+type Trigger struct {
+	Files   []string // surface when touching these files
+	Errors  []string // surface when seeing these errors
+	Actions []string // surface when doing these activities
+}
+
+// EpisodicMemory extends Memory with temporal context and triggers.
+// OccurredAt returns when the episode happened.
+// TriggerOn returns structured conditions that surface this memory.
+// SurfaceBefore returns activity descriptions for anticipatory recall.
+type EpisodicMemory interface {
+	Memory
+	OccurredAt() time.Time
+	TriggerOn() Trigger
+	SurfaceBefore() []string
+}
+
+// Confidence represents the certainty level of a memory.
+type Confidence int
+
+const (
+	Tentative Confidence = iota // observed once
+	Confirmed                   // observed multiple times
+	Certain                     // user explicitly confirmed
+)
+
+// Confident is implemented by memories that declare their certainty level.
+// Memories that do not implement this default to Tentative.
+type Confident interface {
+	Confidence() Confidence
+}
+
+// Scope declares where a memory applies. An empty field means
+// "applies anywhere along that dimension". Recall leaves out a scoped
+// memory when the turn is in none of its Workspaces, when none of the
+// turn's files is in one of its Languages, or when none of the turn's
+// files matches one of its PathGlobs. Languages and PathGlobs pass when
+// the turn names no files. Recall does not check Repos.
+type Scope struct {
+	Workspaces []string // workspace roots this memory applies to
+	Repos      []string // repo names or origins
+	Languages  []string // programming languages, such as "go" or "python"
+	PathGlobs  []string // path.Match patterns for files relative to a workspace root
+}
+
+// ScopedMemory is implemented by memories whose applicability is
+// limited to particular workspaces, repos, languages, or paths.
+// Memories that do not implement it are unscoped and always pass.
+type ScopedMemory interface {
+	Scope() Scope
+}
+
+// Pinned is implemented by memories that apply to every turn in their
+// scope. Up to maxPinned of them are recalled ahead of scored memories,
+// in registration order, and count toward the budget; a superseded
+// memory is never pinned.
+type Pinned interface {
+	Pinned() bool
+}
+
+// DependsOn indicates this memory depends on other memories by ID.
+type DependsOn interface {
+	DependsOn() []string
+}
+
+// Supersedes indicates this memory replaces older memories by ID.
+type Supersedes interface {
+	Supersedes() []string
+}
+
+// ConsolidatedFrom indicates this memory was merged from multiple memories by ID.
+type ConsolidatedFrom interface {
+	ConsolidatedFrom() []string
+}
+
+// RecallInput is what the caller knows about the current turn.
+type RecallInput struct {
+	Files      []string           // files the turn touches
+	Errors     []string           // error messages the turn shows
+	Task       string             // what the user asked for
+	Workspaces []string           // roots of the workspaces the turn can reach
+	Candidates map[string]float64 // memory ID → weight in (0,1] from a search of memory contents
+}
+
+const maxPinned = 5
+
+var registry []Memory
+
+// Register adds a memory to the global registry.
+// Call this from init() functions in memory files.
+func Register(m Memory) {
+	registry = append(registry, m)
+}
+
+type category struct {
+	tag string
+	is  func(Memory) bool
+}
+
+var categoryTable []category
+
+// RegisterCategory adds a category: recall tags a memory with tag when
+// is reports true for it. Pass Is[SomeCategoryMemory] for a category
+// interface. Tags are shown in the order categories are registered. Call
+// it from init functions in categories.go.
+func RegisterCategory(tag string, is func(Memory) bool) {
+	categoryTable = append(categoryTable, category{tag: tag, is: is})
+}
+
+// Is reports whether m implements T.
+func Is[T any](m Memory) bool {
+	_, ok := m.(T)
+	return ok
+}
+
+func main() {
+	var (
+		files          string
+		errs           string
+		task           string
+		budget         int
+		listCategories bool
+		workspaceRoot  string
+		workspaces     string
+		candidates     string
+	)
+
+	flag.StringVar(&files, "files", "", "comma-separated list of current file paths")
+	flag.StringVar(&errs, "errors", "", "comma-separated list of current error messages")
+	flag.StringVar(&task, "task", "", "description of current task")
+	flag.IntVar(&budget, "budget", 10, "maximum number of memories to surface")
+	flag.BoolVar(&listCategories, "list-categories", false, "list all memories with their categories")
+	flag.StringVar(&workspaceRoot, "workspace-root", "", "absolute path of the current workspace root")
+	flag.StringVar(&workspaces, "workspaces", "", "comma-separated list of reachable workspace roots")
+	flag.StringVar(&candidates, "candidates", "", "comma-separated id=weight pairs, weights in (0,1], from a search of memory contents")
+	flag.Parse()
+
+	if listCategories {
+		for _, m := range registry {
+			fmt.Printf("%s: (%s) %s\n", m.ID(), strings.Join(categories(m), ", "), m.Content())
+		}
+		return
+	}
+
+	cands, err := parseCandidates(candidates)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "-candidates: %v\n", err)
+		os.Exit(2)
+	}
+	in := RecallInput{
+		Files:      splitCSV(files),
+		Errors:     splitCSV(errs),
+		Task:       task,
+		Workspaces: splitCSV(workspaces),
+		Candidates: cands,
+	}
+	if workspaceRoot != "" && !contains(in.Workspaces, workspaceRoot) {
+		in.Workspaces = append(in.Workspaces, workspaceRoot)
+	}
+
+	for _, m := range recall(in, budget) {
+		fmt.Printf("[%s] (%s) %s\n", m.ID(), strings.Join(categories(m), ", "), m.Content())
+	}
+}
+
+// recall returns the memories to surface for a turn: pinned memories
+// first, then the best scored memories up to budget, then the memories
+// those depend on.
+func recall(in RecallInput, budget int) []Memory {
+	superseded := make(map[string]bool)
+	byID := make(map[string]Memory)
+	for _, m := range registry {
+		byID[m.ID()] = m
+		if s, ok := m.(Supersedes); ok {
+			for _, id := range s.Supersedes() {
+				superseded[id] = true
+			}
+		}
+	}
+
+	type scored struct {
+		memory Memory
+		score  float64
+	}
+	var pinned []Memory
+	var results []scored
+	for _, m := range registry {
+		if superseded[m.ID()] || !inScope(m, in) {
+			continue
+		}
+		if p, ok := m.(Pinned); ok && p.Pinned() && len(pinned) < maxPinned {
+			pinned = append(pinned, m)
+			continue
+		}
+		if s := adjust(m, in, score(m, in)); s > 0 {
+			results = append(results, scored{memory: m, score: s})
+		}
+	}
+	sort.SliceStable(results, func(i, j int) bool { return results[i].score > results[j].score })
+
+	var selected []Memory
+	for _, m := range pinned {
+		if len(selected) < budget {
+			selected = append(selected, m)
+		}
+	}
+	for _, r := range results {
+		if len(selected) >= budget {
+			break
+		}
+		selected = append(selected, r.memory)
+	}
+
+	chosen := make(map[string]bool)
+	for _, m := range selected {
+		chosen[m.ID()] = true
+	}
+	for _, m := range selected {
+		dep, ok := m.(DependsOn)
+		if !ok {
+			continue
+		}
+		for _, id := range dep.DependsOn() {
+			if chosen[id] || superseded[id] {
+				continue
+			}
+			if d, found := byID[id]; found {
+				selected = append(selected, d)
+				chosen[id] = true
+			}
+		}
+	}
+	return selected
+}
+
+// score computes a relevance score for a memory against the current turn.
+// File matches score highest (3), error matches next (2), action and
+// anticipatory matches score 1 each, and a search candidate adds 4 times
+// its weight. The raw score is multiplied by temporal relevance so older
+// episodic memories fade.
+func score(m Memory, in RecallInput) float64 {
+	s := 0.0
+
+	if ep, ok := m.(EpisodicMemory); ok {
+		trigger := ep.TriggerOn()
+
+		for _, f := range trigger.Files {
+			for _, cf := range in.Files {
+				if containsFold(cf, f) || containsFold(f, cf) {
+					s += 3
+				}
+			}
+		}
+
+		for _, e := range trigger.Errors {
+			for _, ce := range in.Errors {
+				if containsFold(ce, e) {
+					s += 2
+				}
+			}
+		}
+
+		for _, a := range trigger.Actions {
+			if containsFold(in.Task, a) {
+				s++
+			}
+		}
+
+		for _, before := range ep.SurfaceBefore() {
+			if containsFold(in.Task, before) {
+				s++
+			}
+		}
+	}
+
+	if len(in.Candidates) > 0 {
+		s += 4 * in.Candidates[m.ID()]
+	} else {
+		s += idWordScore(m, in)
+	}
+
+	return s * relevance(m)
+}
+
+// idWordScore matches the words of a memory's ID against the turn, for
+// callers without search candidates. Stopwords are skipped because they
+// appear in almost every conversation and would otherwise dominate the
+// score with noise. The contribution is capped at 2 so that ID-word
+// coincidence cannot beat a real trigger match (file=3, error=2).
+func idWordScore(m Memory, in RecallInput) float64 {
+	turn := strings.ToLower(strings.Join(append(append(append([]string(nil), in.Files...), in.Errors...), in.Task), " "))
+	idWords := strings.FieldsFunc(m.ID(), func(r rune) bool {
+		return r == '-' || r == '_'
+	})
+	hits := 0
+	for _, w := range idWords {
+		lw := strings.ToLower(w)
+		if idStopwords[lw] {
+			continue
+		}
+		if strings.Contains(turn, lw) {
+			hits++
+		}
+	}
+	return float64(min(hits, 2))
+}
+
+// idStopwords are words that appear in many memory IDs and the
+// surrounding agent context. Matching them is pure noise.
+var idStopwords = map[string]bool{
+	"memory": true,
+	"agent":  true,
+	"rune":   true,
+	"the":    true,
+	"for":    true,
+	"and":    true,
+	"with":   true,
+	"in":     true,
+	"of":     true,
+	"to":     true,
+	"a":      true,
+	"is":     true,
+}
+
+// relevance computes temporal decay. Semantic memories don't decay.
+// Episodic memories decay with half-lives based on confidence:
+// Tentative = 90 days, Confirmed = 180 days, Certain = no decay.
+func relevance(m Memory) float64 {
+	ep, ok := m.(EpisodicMemory)
+	if !ok {
+		return 1.0
+	}
+
+	conf := Tentative
+	if c, ok := m.(Confident); ok {
+		conf = c.Confidence()
+	}
+
+	if conf == Certain {
+		return 1.0
+	}
+
+	age := time.Since(ep.OccurredAt()).Hours()
+	halfLife := 90 * 24.0
+	if conf == Confirmed {
+		halfLife = 180 * 24.0
+	}
+
+	return math.Exp(-0.693 * age / halfLife)
+}
+
+// containsFold reports whether s contains substr, case-insensitive.
+func containsFold(s, substr string) bool {
+	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
+}
+
+// inScope reports whether a memory's declared Scope is compatible
+// with the turn, as the Scope doc comment describes.
+func inScope(m Memory, in RecallInput) bool {
+	scoped, ok := m.(ScopedMemory)
+	if !ok {
+		return true
+	}
+	scope := scoped.Scope()
+	return inWorkspaces(scope.Workspaces, in.Workspaces) &&
+		inLanguages(scope.Languages, in.Files) &&
+		inPathGlobs(scope.PathGlobs, in)
+}
+
+func inWorkspaces(declared, workspaces []string) bool {
+	if len(declared) == 0 || len(workspaces) == 0 {
+		return true
+	}
+	for _, d := range declared {
+		if contains(workspaces, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// languages maps file extensions to the language names a Scope uses.
+var languages = map[string]string{
+	".go":    "go",
+	".py":    "python",
+	".ts":    "typescript",
+	".tsx":   "typescript",
+	".js":    "javascript",
+	".jsx":   "javascript",
+	".mjs":   "javascript",
+	".rs":    "rust",
+	".zig":   "zig",
+	".c":     "c",
+	".h":     "c",
+	".cc":    "cpp",
+	".cpp":   "cpp",
+	".cxx":   "cpp",
+	".hpp":   "cpp",
+	".lua":   "lua",
+	".java":  "java",
+	".kt":    "kotlin",
+	".rb":    "ruby",
+	".swift": "swift",
+	".sh":    "shell",
+	".bash":  "shell",
+	".md":    "markdown",
+	".proto": "protobuf",
+	".sql":   "sql",
+}
+
+// languageAliases folds other common spellings into the names above.
+var languageAliases = map[string]string{
+	"golang": "go",
+	"py":     "python",
+	"ts":     "typescript",
+	"js":     "javascript",
+	"c++":    "cpp",
+	"bash":   "shell",
+	"sh":     "shell",
+}
+
+func inLanguages(declared, files []string) bool {
+	turn := make(map[string]bool)
+	for _, f := range files {
+		if lang, ok := languages[strings.ToLower(filepath.Ext(f))]; ok {
+			turn[lang] = true
+		}
+	}
+	if len(declared) == 0 || len(turn) == 0 {
+		return true
+	}
+	for _, d := range declared {
+		lang := strings.ToLower(d)
+		if alias, ok := languageAliases[lang]; ok {
+			lang = alias
+		}
+		if turn[lang] {
+			return true
+		}
+	}
+	return false
+}
+
+func inPathGlobs(globs []string, in RecallInput) bool {
+	rels := relativeFiles(in)
+	if len(globs) == 0 || len(rels) == 0 {
+		return true
+	}
+	for _, g := range globs {
+		for _, rel := range rels {
+			if ok, _ := path.Match(g, rel); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// relativeFiles returns the turn's files relative to the workspace that
+// holds them, with slashes. A relative file is kept as it is; an absolute
+// file outside every workspace is left out.
+func relativeFiles(in RecallInput) []string {
+	var rels []string
+	for _, f := range in.Files {
+		if !filepath.IsAbs(f) {
+			rels = append(rels, filepath.ToSlash(filepath.Clean(f)))
+			continue
+		}
+		for _, w := range in.Workspaces {
+			rel, err := filepath.Rel(w, f)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				rels = append(rels, filepath.ToSlash(rel))
+				break
+			}
+		}
+	}
+	return rels
+}
+
+// parseCandidates parses "id=weight,…". Weights above 1 count as 1, and
+// pairs with a weight of 0 or less are dropped.
+func parseCandidates(s string) (map[string]float64, error) {
+	cands := make(map[string]float64)
+	for _, pair := range splitCSV(s) {
+		i := strings.LastIndex(pair, "=")
+		if i <= 0 {
+			return nil, fmt.Errorf("%q is not id=weight", pair)
+		}
+		w, err := strconv.ParseFloat(pair[i+1:], 64)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not id=weight: %w", pair, err)
+		}
+		if w > 0 {
+			cands[pair[:i]] = min(w, 1)
+		}
+	}
+	return cands, nil
+}
+
+// splitCSV splits a comma-separated string, trimming whitespace and
+// dropping empty entries.
+func splitCSV(s string) []string {
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	var result []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// categories returns the category tags for a memory, in the order they
+// were registered.
+func categories(m Memory) []string {
+	var cats []string
+	for _, c := range categoryTable {
+		if c.is(m) {
+			cats = append(cats, c.tag)
+		}
+	}
+	return cats
+}

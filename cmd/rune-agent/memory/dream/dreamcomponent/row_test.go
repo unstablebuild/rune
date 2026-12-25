@@ -77,6 +77,11 @@ func TestNew_Render(t *testing.T) {
 			expected: "└─ ✗ boom                               ",
 		},
 		{
+			name:     "note indents under the phase",
+			event:    dream.Progress{Type: dream.ProgressNote, Message: "bug-fix cluster: a, b"},
+			expected: "└─ • bug-fix cluster: a, b              ",
+		},
+		{
 			name:     "done renders the terminal block glyph",
 			event:    dream.Progress{Type: dream.ProgressDone, Message: "Dream complete"},
 			expected: "■ Dream complete                        ",

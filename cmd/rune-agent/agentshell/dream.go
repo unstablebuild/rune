@@ -29,6 +29,42 @@ import (
 	"unstable.build/rune/cmd/rune-agent/memory/dream/dreamcomponent"
 )
 
+const dreamUsage = "usage: dream [--model MODEL] [--consolidate [--dry-run]] [--debug]"
+
+// dreamArgs are the arguments of the dream command.
+type dreamArgs struct {
+	model                      string
+	debug, consolidate, dryRun bool
+}
+
+// parseDreamArgs parses the dream command's args; model is the one to use
+// without --model.
+func parseDreamArgs(args []string, model string) (dreamArgs, error) {
+	a := dreamArgs{model: model}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--model":
+			if i+1 >= len(args) {
+				return dreamArgs{}, fmt.Errorf("--model requires a value")
+			}
+			i++
+			a.model = args[i]
+		case "--debug":
+			a.debug = true
+		case "--consolidate":
+			a.consolidate = true
+		case "--dry-run":
+			a.dryRun = true
+		default:
+			return dreamArgs{}, fmt.Errorf("unknown argument: %s\n%s", args[i], dreamUsage)
+		}
+	}
+	if a.dryRun && !a.consolidate {
+		return dreamArgs{}, fmt.Errorf("--dry-run requires --consolidate\n%s", dreamUsage)
+	}
+	return a, nil
+}
+
 func (s *shell) handleDream(
 	ctx context.Context, args []string, pw repl.ProgressWriter,
 ) (iterator.Iterator[component.Responsive], error) {
@@ -36,22 +72,11 @@ func (s *shell) handleDream(
 	if model == "" {
 		model = s.defaultModel
 	}
-	debug := false
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--model":
-			if i+1 >= len(args) {
-				return nil, fmt.Errorf("--model requires a value")
-			}
-			i++
-			model = args[i]
-		case "--debug":
-			debug = true
-		default:
-			return nil, fmt.Errorf(
-				"unknown argument: %s\nusage: dream [--model MODEL] [--debug]", args[i])
-		}
+	a, err := parseDreamArgs(args, model)
+	if err != nil {
+		return nil, err
 	}
+	model, debug := a.model, a.debug
 
 	svc, err := s.serviceForModel(model)
 	if err != nil {
@@ -73,6 +98,10 @@ func (s *shell) handleDream(
 		Notifications: s.notifications,
 		DataPath:      s.memoryDataPath,
 		Model:         entry,
+		Search:        s.search,
+		RecallLog:     s.recallLog,
+		Consolidate:   a.consolidate,
+		DryRun:        a.dryRun,
 	}
 
 	it, err := dream.Dream(ctx, deps)
@@ -146,8 +175,6 @@ func progressTypeName(t dream.ProgressType) string {
 		return "fixing"
 	case dream.ProgressMigrating:
 		return "migrating"
-	case dream.ProgressReprocessing:
-		return "reprocessing"
 	case dream.ProgressToolCall:
 		return "tool-call"
 	case dream.ProgressToolResult:
@@ -160,6 +187,8 @@ func progressTypeName(t dream.ProgressType) string {
 		return "phase-finish"
 	case dream.ProgressDone:
 		return "done"
+	case dream.ProgressNote:
+		return "note"
 	}
 	return fmt.Sprintf("type(%d)", int(t))
 }

@@ -30,6 +30,7 @@ import (
 // status palette, so these must match the palette's keys.
 const (
 	phaseSending     = "SENDING"
+	phaseRecalling   = "RECALLING"
 	phaseThinking    = "REASONING"
 	phaseReceiving   = "RECEIVING"
 	phaseToolCalling = "EXECUTING"

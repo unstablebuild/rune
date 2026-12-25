@@ -18,7 +18,9 @@ package agentools
 
 import (
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 )
@@ -43,4 +45,29 @@ func writeFile(wfs workspaceapi.FileSystem, path string, data []byte, perm os.Fi
 		return writeErr
 	}
 	return closeErr
+}
+
+// DirFS returns the directory root of a workspace file system as an fs.FS
+// that can also read directories.
+func DirFS(wfs workspaceapi.FileSystem, root string) fs.ReadDirFS {
+	return dirFS{fs: wfs, root: root}
+}
+
+type dirFS struct {
+	fs   workspaceapi.FileSystem
+	root string
+}
+
+func (d dirFS) Open(name string) (fs.File, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	return d.fs.OpenFile(filepath.Join(d.root, filepath.FromSlash(name)), os.O_RDONLY, 0)
+}
+
+func (d dirFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
+	}
+	return d.fs.ReadDir(filepath.Join(d.root, filepath.FromSlash(name)))
 }

@@ -42,7 +42,9 @@ const (
 	MessageEventWarning
 	// MessageEventToolsDropped signals that tool results were dropped from history.
 	MessageEventToolsDropped
-	// MessageEventMemoryRecall signals a memory was recalled for this conversation.
+	// MessageEventMemoryRecall signals how memory recall ended: the
+	// memories it found, with how it found them in Text or, with IsError,
+	// why it failed in Text.
 	MessageEventMemoryRecall
 	// MessageEventTaskProgress signals a task progress update.
 	MessageEventTaskProgress
@@ -64,6 +66,9 @@ const (
 	// MessageEventUserMessage renders a user message sent from elsewhere,
 	// such as another viewer of the same session or a replayed transcript.
 	MessageEventUserMessage
+	// MessageEventMemoryRecallProgress signals what memory recall is
+	// doing, in Text, since ToolStartTime.
+	MessageEventMemoryRecallProgress
 )
 
 // MessageEvent is a structured event sent through the display channel.
@@ -113,6 +118,16 @@ type MessageEvent struct {
 type MemoryRecallEntry struct {
 	ID      string
 	Content string
+}
+
+// MemoryRecall is how a memory recall ended.
+type MemoryRecall struct {
+	Memories []MemoryRecallEntry
+	Duration time.Duration
+	// Note says how recall searched, such as "searched by meaning".
+	Note string
+	// Err, when not empty, says why recall failed.
+	Err string
 }
 
 // PromptEventOption describes an option in a prompt event.

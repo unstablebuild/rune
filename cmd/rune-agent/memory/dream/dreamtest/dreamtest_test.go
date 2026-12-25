@@ -99,7 +99,7 @@ func TestDream_E2E_SingleDialogueWithToolCall(t *testing.T) {
 	handlertest.RunHandlerSequence(t, f.flush, testWidth, testHeight, []handlertest.SequenceTestCase{
 		{
 			InputSequence: "dream<enter>",
-			Expected: f.expected(0,
+			Expected: f.expected(2,
 				"dream> dream",
 				"✓ initializing memory workspace",
 				"⚙ Phase: Extract memories from conversations",
@@ -108,8 +108,6 @@ func TestDream_E2E_SingleDialogueWithToolCall(t *testing.T) {
 				"└─ ✗ read_file (in 250ms)",
 				"⚙ verifying memories (1/1 conversations)",
 				"✓ Phase: Extract memories from conversations",
-				"⚙ Phase: Refine recall machinery",
-				"✓ Phase: Refine recall machinery",
 				"■ Dream complete",
 				"dream> \u2590",
 			),
@@ -145,7 +143,7 @@ func TestDream_E2E_LifecycleFrames(t *testing.T) {
 	handlertest.RunHandlerSequence(t, f.flush, testWidth, testHeight, []handlertest.SequenceTestCase{
 		{
 			InputSequence: "dream<enter>",
-			Expected: f.expected(1,
+			Expected: f.expected(3,
 				"dream> dream",
 				"✓ initializing memory workspace",
 				"⚙ Phase: Extract memories from conversations",
@@ -153,24 +151,22 @@ func TestDream_E2E_LifecycleFrames(t *testing.T) {
 				"⚙ extracting memories (1/1 conversations)",
 				"⚙ verifying memories (1/1 conversations)",
 				"✓ Phase: Extract memories from conversations",
-				"⚙ Phase: Refine recall machinery",
-				"✓ Phase: Refine recall machinery",
 				"■ Dream complete",
 				"dream> \u2590",
 			),
 		},
 		{
-			// Re-dream after success runs a no-op: bootstrap is noop,
-			// extract finds the dialogue already dreamed, refine
-			// already ran for this LastExtract epoch. Output from the
-			// first run is still visible above the second prompt.
+			// Re-dream after success runs a no-op: bootstrap is noop
+			// and extract finds the dialogue already dreamed. Without
+			// a recall log, refine never runs. Output from the first
+			// run is still visible above the second prompt.
 			InputSequence: "dream<enter>",
 			Expected: f.expected(0,
+				"⚙ Phase: Extract memories from conversations",
+				"⚙ conversation \"d1\" (1/1 conversations)",
 				"⚙ extracting memories (1/1 conversations)",
 				"⚙ verifying memories (1/1 conversations)",
 				"✓ Phase: Extract memories from conversations",
-				"⚙ Phase: Refine recall machinery",
-				"✓ Phase: Refine recall machinery",
 				"■ Dream complete",
 				"dream> dream",
 				"✓ initializing memory workspace",
@@ -230,7 +226,7 @@ func TestDream_E2E_InProgress(t *testing.T) {
 	handlertest.RunHandlerSequence(t, f.flush, testWidth, testHeight, []handlertest.SequenceTestCase{
 		{
 			InputSequence: "<c-l>",
-			Expected: f.expected(1,
+			Expected: f.expected(3,
 				"dream> dream",
 				"✓ initializing memory workspace",
 				"⚙ Phase: Extract memories from conversations",
@@ -238,8 +234,6 @@ func TestDream_E2E_InProgress(t *testing.T) {
 				"⚙ extracting memories (1/1 conversations)",
 				"⚙ verifying memories (1/1 conversations)",
 				"✓ Phase: Extract memories from conversations",
-				"⚙ Phase: Refine recall machinery",
-				"✓ Phase: Refine recall machinery",
 				"■ Dream complete",
 				"dream> \u2590",
 			),
@@ -266,7 +260,7 @@ func TestDream_E2E_ViaShellInterp(t *testing.T) {
 	handlertest.RunHandlerSequence(t, f.flush, testWidth, testHeight, []handlertest.SequenceTestCase{
 		{
 			InputSequence: "agent<space>dream<enter>",
-			Expected: f.expected(1,
+			Expected: f.expected(3,
 				"> agent dream",
 				"✓ initializing memory workspace",
 				"⚙ Phase: Extract memories from conversations",
@@ -274,8 +268,6 @@ func TestDream_E2E_ViaShellInterp(t *testing.T) {
 				"⚙ extracting memories (1/1 conversations)",
 				"⚙ verifying memories (1/1 conversations)",
 				"✓ Phase: Extract memories from conversations",
-				"⚙ Phase: Refine recall machinery",
-				"✓ Phase: Refine recall machinery",
 				"■ Dream complete",
 				"> \u2590",
 			),

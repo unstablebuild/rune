@@ -120,12 +120,16 @@ func Parse(name string, src []byte) (Memory, error) {
 }
 
 // Tag is the category tag of a marker method name: "testingPattern" is
-// "testing-pattern".
+// "testing-pattern", and an acronym stays one word, so "httpAPIClient" is
+// "http-api-client".
 func Tag(method string) string {
+	runes := []rune(method)
 	var b strings.Builder
-	for i, r := range method {
+	for i, r := range runes {
 		if unicode.IsUpper(r) {
-			if i > 0 {
+			afterWord := i > 0 && (unicode.IsLower(runes[i-1]) || unicode.IsDigit(runes[i-1]))
+			endsAcronym := i > 0 && unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if afterWord || endsAcronym {
 				b.WriteByte('-')
 			}
 			r = unicode.ToLower(r)

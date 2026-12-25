@@ -252,7 +252,7 @@ func TestTurnToolCallAtMemoryRecall(t *testing.T) {
 		turn := newTestTurn()
 		turn.root = true
 		turn.SetCollapseMode(mode)
-		turn.AddMemoryRecall([]MemoryRecallEntry{{ID: "note", Content: "full memory content"}}, 0)
+		turn.AddMemoryRecall(MemoryRecall{Memories: []MemoryRecallEntry{{ID: "note", Content: "full memory content"}}})
 		pos := findText(t, drawTurn(turn, 60), 60, "note")
 		got, ok := turn.ToolCallAt(term.Coordinates{X: pos.X + 1, Y: pos.Y})
 		assert.True(t, ok)
@@ -811,9 +811,177 @@ func TestTurnHoverColorsOnlyToolName(t *testing.T) {
 	}
 }
 
+// recallTurn returns a turn in mode whose clock reads start+elapsed.
+func recallTurn(mode collapseMode, start time.Time, elapsed time.Duration) *Turn {
+	turn := newTestTurn()
+	turn.SetCollapseMode(mode)
+	turn.now = func() time.Time { return start.Add(elapsed) }
+	return turn
+}
+
+func TestTurnMemoryRecallInProgress(t *testing.T) {
+	start := time.Now()
+	for _, tc := range []struct {
+		name  string
+		mode  collapseMode
+		frame string
+	}{
+		{"collapsed", collapseModeCollapsed, "└─ 󰍛  recalling memories 1s · compiling memories  "},
+		{"expanded", collapseModeExpanded, "󰍛  recalling memories 1s · compiling memories     "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := recallTurn(tc.mode, start, 1500*time.Millisecond)
+			turn.UpdateMemoryRecall("searching memories", start)
+			turn.UpdateMemoryRecall("compiling memories", start)
+			turn.Resize(50, 1)
+			comptest.TestComponent(t, turn, term.NewStringWriter(50, 1), []comptest.TestCase{{Expected: tc.frame}})
+			_, ok := turn.ToolCallAt(findText(t, drawTurn(turn, 50), 50, "recalling"))
+			assert.False(t, ok, "a recall in progress has nothing to show yet")
+		})
+	}
+}
+
+func TestTurnMemoryRecallShimmers(t *testing.T) {
+	start := time.Now()
+	const center = 5
+	turn := recallTurn(collapseModeExpanded, start, (shimmerPad+center)*shimmerStep)
+	turn.UpdateMemoryRecall("ranking memories", start)
+	w := drawTurn(turn, 50)
+	label := findText(t, w, 50, recallingLabel)
+	attr := func(i int) term.Attributes { return w.Cells()[label.X+i].Attributes() }
+
+	assert.Equal(t, defaultToolArgsAttr, attr(0), "the label is dim")
+	assert.Equal(t, term.Attributes{Fg: term.ColorPurple, Attrs: term.AttrBold}, attr(center-2), "the light glows at its edges")
+	for i := center - 1; i <= center+1; i++ {
+		assert.Equal(t, term.Attributes{Attrs: term.AttrBold}, attr(i), "the light is bright at %d", i)
+	}
+	assert.Equal(t, term.Attributes{Fg: term.ColorPurple, Attrs: term.AttrBold}, attr(center+2))
+	assert.Equal(t, defaultToolArgsAttr, attr(center+3))
+
+	turn.now = func() time.Time { return start.Add(recallPulse / 4) }
+	assert.Equal(t, term.Attributes{Fg: term.ColorPurple, Attrs: term.AttrBold}, drawTurn(turn, 50).Cells()[0].Attributes(),
+		"the icon is bright in the first half of its pulse")
+
+	turn.now = func() time.Time { return start.Add(recallPulse * 3 / 4) }
+	assert.Equal(t, term.Attributes{Fg: term.ColorPurple}, drawTurn(turn, 50).Cells()[0].Attributes(),
+		"and dim in the second")
+}
+
+func TestTurnMemoryRecallEnds(t *testing.T) {
+	start := time.Now()
+	found := []MemoryRecallEntry{{ID: "alpha", Content: "Alpha"}, {ID: "beta", Content: "Beta"}}
+	for _, tc := range []struct {
+		name   string
+		end    func(*Turn)
+		frame  string
+		height int
+	}{
+		{
+			name: "with memories",
+			end: func(turn *Turn) {
+				turn.AddMemoryRecall(MemoryRecall{Memories: found, Duration: 3 * time.Second, Note: "searched by meaning"})
+			},
+			frame: "└─ 󰍛  memory recall 3s · searched by meaning    \n" +
+				"   ├─ 󰍛  alpha                                  \n" +
+				"   └─ 󰍛  beta                                   ",
+			height: 3,
+		},
+		{
+			name: "with nothing relevant",
+			end: func(turn *Turn) {
+				turn.AddMemoryRecall(MemoryRecall{Duration: 2 * time.Second, Note: "searched by words"})
+			},
+			frame:  "└─ 󰍛  memory recall 2s · nothing relevant · sear",
+			height: 1,
+		},
+		{
+			name: "with a failure",
+			end: func(turn *Turn) {
+				turn.AddMemoryRecall(MemoryRecall{Duration: 30 * time.Second, Err: "timed out compiling memories\nmore"})
+			},
+			frame:  "└─ ✗ memory recall 30s · timed out compiling mem",
+			height: 1,
+		},
+		{
+			name:   "with the turn",
+			end:    func(turn *Turn) { turn.completeRunning() },
+			frame:  "└─ ✗ memory recall 2s · canceled                ",
+			height: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := recallTurn(collapseModeCollapsed, start, 1500*time.Millisecond)
+			turn.UpdateMemoryRecall("ranking memories", start)
+			tc.end(turn)
+			turn.Resize(48, tc.height)
+			comptest.TestComponent(t, turn, term.NewStringWriter(48, tc.height), []comptest.TestCase{{Expected: tc.frame}})
+			assert.Nil(t, turn.runningRecall())
+		})
+	}
+}
+
+func TestTurnMemoryRecallColors(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		recall               MemoryRecall
+		icon, label, summary term.Attributes
+	}{
+		{
+			name:   "with memories",
+			recall: MemoryRecall{Memories: []MemoryRecallEntry{{ID: "alpha"}}, Duration: time.Second, Note: "searched by meaning"},
+			icon:   defaultMemoryAttr, summary: defaultToolArgsAttr,
+		},
+		{
+			name:   "with nothing relevant",
+			recall: MemoryRecall{Duration: time.Second},
+			icon:   defaultDroppedAttr, label: defaultDroppedAttr, summary: defaultDroppedAttr,
+		},
+		{
+			name:   "with a failure",
+			recall: MemoryRecall{Duration: time.Second, Err: "boom"},
+			icon:   defaultErrorAttr, summary: defaultToolArgsAttr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := recallTurn(collapseModeCollapsed, time.Now(), time.Second)
+			turn.UpdateMemoryRecall("ranking memories", time.Now())
+			turn.AddMemoryRecall(tc.recall)
+			w := drawTurn(turn, 60)
+			cell := func(text string) term.Attributes {
+				return w.Cells()[findText(t, w, 60, text).X].Attributes()
+			}
+			assert.Equal(t, tc.icon, w.Cells()[collapsedIndent].Attributes())
+			assert.Equal(t, tc.label, cell("memory recall"))
+			assert.Equal(t, tc.summary, cell("·"))
+		})
+	}
+}
+
+func TestTurnMemoryRecallWithoutProgress(t *testing.T) {
+	turn := newTestTurn()
+	turn.AddMemoryRecall(MemoryRecall{Duration: time.Second})
+	assert.False(t, turn.HasTools(), "a quick recall that found nothing shows nothing")
+
+	turn.AddMemoryRecall(MemoryRecall{Memories: []MemoryRecallEntry{{ID: "alpha"}}})
+	turn.AddMemoryRecall(MemoryRecall{Memories: []MemoryRecallEntry{{ID: "beta"}}})
+	assert.Equal(t, []string{"memory-recall", "memory-recall-2"}, turn.toolOrder, "each recall keeps its memories")
+}
+
+func TestTurnMemoryRecallAnimates(t *testing.T) {
+	for _, mode := range []collapseMode{collapseModeCollapsed, collapseModeExpanded} {
+		turn := NewTurn(&ComponentConfig{}, term.NopInterrupter())
+		t.Cleanup(turn.Close)
+		turn.SetCollapseMode(mode)
+		turn.UpdateMemoryRecall("ranking memories", time.Now())
+		assert.NotNil(t, turn.animation, "a recall in progress moves in either view")
+		turn.AddMemoryRecall(MemoryRecall{Memories: []MemoryRecallEntry{{ID: "alpha"}}})
+		assert.Nil(t, turn.animation)
+	}
+}
+
 func TestTurnHoverExpandedMemoryChild(t *testing.T) {
 	turn := newTestTurn()
-	turn.AddMemoryRecall([]MemoryRecallEntry{{ID: "note", Content: "full memory"}}, 0)
+	turn.AddMemoryRecall(MemoryRecall{Memories: []MemoryRecallEntry{{ID: "note", Content: "full memory"}}})
 	turn.Resize(40, turn.Height(40))
 	child := turn.tools["memory-recall"].childTurn.tools["note"]
 	assert.True(t, turn.setHovered(child))

@@ -148,6 +148,14 @@ var DefaultStatuses = map[string]StatusBarStatusConfig{
 			Frames: SpinnerFrames("⡘⡌⠆⢃⢡⠰"),
 		},
 	},
+	"RECALLING": {
+		Attrs: term.Attributes{
+			Fg: term.ColorWhite, Bg: term.ColorPurple, Attrs: term.AttrBold,
+		},
+		Animation: StatusBarAnimation{
+			Frames: SpinnerFrames("⠀⠁⠃⠇⡇⣇⣧⣷⣿⣶⣤⣀"),
+		},
+	},
 	"REASONING": {
 		Attrs: term.Attributes{
 			Fg: term.ColorWhite, Bg: term.ColorNavy, Attrs: term.AttrBold,

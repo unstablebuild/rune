@@ -1,0 +1,11 @@
+package main
+
+// adjust has the last word on a memory's score for one turn: it receives
+// the score the engine computed from triggers, search candidates and
+// decay, and returns the score recall ranks by. A memory whose adjusted
+// score is 0 or less is not recalled, unless it is pinned. Dream tunes
+// this function from evidence of how recalled memories were used, and
+// Rune upgrades never overwrite this file.
+func adjust(m Memory, in RecallInput, score float64) float64 {
+	return score
+}

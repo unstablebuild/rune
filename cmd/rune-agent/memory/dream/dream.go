@@ -19,21 +19,22 @@ package dream
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
@@ -44,8 +45,10 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/configedit"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
+	"unstable.build/rune/cmd/rune-agent/memory"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/vctrl/gitenv"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 // ProgressType describes the kind of progress being reported.
@@ -64,8 +67,6 @@ const (
 	ProgressFixing // Re-running agent to fix failed tests
 	// ProgressMigrating reports migration after schema upgrades.
 	ProgressMigrating // Fixing compilation after schema upgrade
-	// ProgressReprocessing reports re-dreaming old dialogues after schema changes.
-	ProgressReprocessing // Re-dreaming old dialogues for new schema
 	// ProgressToolCall reports an agent tool invocation.
 	ProgressToolCall // Agent invoked a tool
 	// ProgressToolResult reports completion of an agent tool.
@@ -78,6 +79,8 @@ const (
 	ProgressPhaseFinish // Phase completed successfully
 	// ProgressDone reports completion of all dialogue processing.
 	ProgressDone // Finished all dialogues
+	// ProgressNote reports what a phase found, or why it did nothing.
+	ProgressNote // A finding or the reason a phase did nothing
 )
 
 // Progress reports forward movement of the dream process.
@@ -109,6 +112,18 @@ type Deps struct {
 	DataPath       string                   // memory workspace root
 	Model          llmapi.ModelEntry        // resolved LLM model entry (passed to agent config)
 	MaxFixAttempts int                      // 0 uses defaultMaxFixAttempts
+	// Search, when set, gives the dream agents remember, so that they find
+	// the memories that already cover what they read.
+	Search searchapi.Searcher
+	// RecallLog holds the memories recall added to each turn, from which
+	// refine learns; without it refine never runs.
+	RecallLog *memory.RecallLog
+	// Consolidate runs consolidation even when it has finished, starting
+	// over.
+	Consolidate bool
+	// DryRun only reports what consolidation would merge: no other phase
+	// runs, and no agent.
+	DryRun bool
 
 	// SourceDialoguePrompt, if set, replaces the default "Source Dialogue
 	// Tracking" section in the system prompt. Use this to describe the
@@ -129,102 +144,99 @@ const (
 )
 
 // Phase represents a processing phase in the dream pipeline.
-// Extract is Phase 1; future quality/validation phases follow.
 type Phase struct {
 	Name        string
 	Description string
-	Run         func(ctx context.Context, ch chan<- Progress, deps Deps,
+	// Ready reports whether the phase has work; a nil Ready always has.
+	Ready func(ctx context.Context, deps Deps, state DreamState) (bool, error)
+	Run   func(ctx context.Context, ch chan<- Progress, deps Deps,
 		state *DreamState, stateStore *dreamStateStore) error
 }
 
 // phases holds the registered pipeline phases in execution order.
-// Future issues will append to this slice (deduplicate, consolidate, etc.).
 var phases = []Phase{
 	{
 		Name:        "extract",
 		Description: "Extract memories from conversations",
 		Run:         runExtractPhase,
 	},
-	// refine runs after extract and uses the dialogues already walked
-	// in this epoch as evidence for improving the recall machinery
-	// (scorer, predicates, Scope, RecallInput).
-	NewAgentPhase(
-		"refine",
-		"Refine recall machinery",
-		refineSystemPrompt(),
-		buildRefineUserPrompt,
-	),
+	consolidatePhase(),
+	refinePhase(),
 }
 
 // NewAgentPhase creates a Phase that runs a single agent with the given
 // system prompt and user prompt. If userPrompt returns "", the phase is
 // skipped. After the agent runs, the phase verifies and retries on failure.
 func NewAgentPhase(name, description, systemPrompt string,
-	userPrompt func(ctx context.Context, deps Deps) (string, error)) Phase {
+	userPrompt func(ctx context.Context, deps Deps, state DreamState) (string, error)) Phase {
 	return Phase{
 		Name:        name,
 		Description: description,
 		Run: func(ctx context.Context, ch chan<- Progress, deps Deps,
 			state *DreamState, stateStore *dreamStateStore) error {
-			msg, err := userPrompt(ctx, deps)
+			msg, err := userPrompt(ctx, deps, *state)
 			if err != nil {
 				return fmt.Errorf("user prompt: %w", err)
 			}
 			if msg == "" {
 				return nil
 			}
-
-			cwd, err := deps.FS.URI(deps.DataPath)
-			if err != nil {
-				return fmt.Errorf("resolve cwd URI: %w", err)
-			}
-			tools, _ := agentools.DefaultTools(deps.FS, deps.Exec, cwd, deps.LSP, agentools.NoIndex(), agentools.Config{}, configedit.NopConfig())
-			registry := agent.NewRegistry(tools...)
-			skillRegistry := skills.NewRegistry(deps.FS, cwd, nil, deps.Notifications)
-			store := newEphemeralStore()
-
-			ag := agent.NewAgent(deps.LLM, registry, skillRegistry, store, agent.NoMemory(), agent.Config{
-				MaxIterations: dreamMaxIterations,
-				SystemPrompt:  systemPrompt,
-				Model:         deps.Model,
-			})
-
-			dialogueID := uuid.New().String()
-
-			if err := runAgent(ctx, ch, ag, dialogueID, "", msg); err != nil {
-				return fmt.Errorf("agent: %w", err)
-			}
-
-			maxFix := deps.MaxFixAttempts
-			if maxFix == 0 {
-				maxFix = defaultMaxFixAttempts
-			}
-
-			for attempt := range maxFix {
-				verifyErr := verify(ctx, deps.Exec, deps.DataPath)
-				if verifyErr == nil {
-					return nil
-				}
-
-				slog.Warn("phase verify failed, running agent to fix",
-					"struct", "dream", "phase", name,
-					"attempt", attempt+1, "maxAttempts", maxFix,
-					"error", verifyErr)
-
-				fixPrompt := fmt.Sprintf("`go test ./...` failed.\n"+
-					"Fix the code so the tests pass.\n\n"+
-					"```\n%s\n```", verifyErr)
-				if err := runAgent(ctx, ch, ag, dialogueID, "", fixPrompt); err != nil {
-					return fmt.Errorf("fix agent (attempt %d/%d): %w", attempt+1, maxFix, err)
-				}
-			}
-
-			if err := verify(ctx, deps.Exec, deps.DataPath); err != nil {
-				return fmt.Errorf("verify after %d fix attempts: %w", maxFix, err)
-			}
-			return nil
+			return runAgentPhase(ctx, ch, deps, name, systemPrompt, msg)
 		},
 	}
+}
+
+// runAgentPhase runs an agent of phase name on msg, then verifies the
+// module, running the agent again to fix it up to deps.MaxFixAttempts times.
+func runAgentPhase(ctx context.Context, ch chan<- Progress, deps Deps, name, systemPrompt, msg string) error {
+	cwd, err := deps.FS.URI(deps.DataPath)
+	if err != nil {
+		return fmt.Errorf("resolve cwd URI: %w", err)
+	}
+	registry := agent.NewRegistry(dreamTools(deps, cwd)...)
+	skillRegistry := skills.NewRegistry(deps.FS, cwd, nil, deps.Notifications)
+	store := newEphemeralStore()
+
+	ag := agent.NewAgent(deps.LLM, registry, skillRegistry, store, agent.NoMemory(), agent.Config{
+		MaxIterations: dreamMaxIterations,
+		SystemPrompt:  systemPrompt,
+		Model:         deps.Model,
+	})
+
+	dialogueID := uuid.New().String()
+
+	if err := runAgent(ctx, ch, ag, dialogueID, "", msg); err != nil {
+		return fmt.Errorf("agent: %w", err)
+	}
+
+	maxFix := deps.MaxFixAttempts
+	if maxFix == 0 {
+		maxFix = defaultMaxFixAttempts
+	}
+
+	for attempt := range maxFix {
+		verifyErr := verify(ctx, deps.Exec, deps.DataPath)
+		if verifyErr == nil {
+			return nil
+		}
+
+		slog.Warn("phase verify failed, running agent to fix",
+			"struct", "dream", "phase", name,
+			"attempt", attempt+1, "maxAttempts", maxFix,
+			"error", verifyErr)
+
+		fixPrompt := fmt.Sprintf("`go test ./...` failed.\n"+
+			"Fix the code so the tests pass.\n\n"+
+			"```\n%s\n```", verifyErr)
+		if err := runAgent(ctx, ch, ag, dialogueID, "", fixPrompt); err != nil {
+			return fmt.Errorf("fix agent (attempt %d/%d): %w", attempt+1, maxFix, err)
+		}
+	}
+
+	if err := verify(ctx, deps.Exec, deps.DataPath); err != nil {
+		return fmt.Errorf("verify after %d fix attempts: %w", maxFix, err)
+	}
+	return nil
 }
 
 // Dream processes unprocessed dialogues and extracts durable memories.
@@ -279,7 +291,21 @@ func validateDeps(deps Deps) error {
 func runDream(ctx context.Context, ch chan<- Progress, deps Deps) error {
 	// Bootstrap.
 	emit(ctx, ch, Progress{Type: ProgressBootstrap, Message: "initializing memory workspace"})
-	bsResult, err := bootstrap(deps.FS, deps.DataPath)
+	// Git is required for the validation phase's worktree fork but the
+	// pipeline degrades gracefully without it.
+	hasGit := gitAvailable()
+	bsResult, err := bootstrap(deps.FS, deps.DataPath, func() error {
+		if !hasGit {
+			return nil
+		}
+		// An upgrade rewrites files the user or dream may have edited
+		// since the last commit; keep them in history first.
+		if err := ensureGitRepo(ctx, deps.FS, deps.Exec, deps.DataPath); err != nil {
+			return fmt.Errorf("ensure git repo: %w", err)
+		}
+		return gitCommitAll(ctx, deps.Exec, deps.DataPath,
+			fmt.Sprintf("memory module before upgrade to v%d", templateVersion))
+	})
 	if err != nil {
 		return fmt.Errorf("bootstrap: %w", err)
 	}
@@ -309,9 +335,6 @@ func runDream(ctx context.Context, ch chan<- Progress, deps Deps) error {
 	}
 
 	// Ensure memory workspace is a git repository when git is available.
-	// Git is required for the validation phase's worktree fork but the
-	// pipeline degrades gracefully without it.
-	hasGit := gitAvailable()
 	if hasGit {
 		if err := ensureGitRepo(ctx, deps.FS, deps.Exec, deps.DataPath); err != nil {
 			return fmt.Errorf("ensure git repo: %w", err)
@@ -337,10 +360,15 @@ func runDream(ctx context.Context, ch chan<- Progress, deps Deps) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Skip non-extract phases that have already processed the current
-		// extraction epoch, or when no extraction has produced memories yet.
-		if phase.Name != "extract" {
-			if state.LastExtract == 0 || state.PhasesRun[phase.Name] >= state.LastExtract {
+		if deps.DryRun && phase.Name != consolidatePhaseName {
+			continue
+		}
+		if phase.Ready != nil {
+			ready, err := phase.Ready(ctx, deps, state)
+			if err != nil {
+				return fmt.Errorf("phase %s: %w", phase.Name, err)
+			}
+			if !ready {
 				continue
 			}
 		}
@@ -352,14 +380,6 @@ func runDream(ctx context.Context, ch chan<- Progress, deps Deps) error {
 
 		if err := phase.Run(ctx, ch, deps, &state, stateStore); err != nil {
 			return fmt.Errorf("phase %s: %w", phase.Name, err)
-		}
-
-		// Track when non-extract phases last ran.
-		if phase.Name != "extract" {
-			state.PhasesRun[phase.Name] = state.LastExtract
-			if err := stateStore.save(ctx, state); err != nil {
-				return fmt.Errorf("save state after phase %s: %w", phase.Name, err)
-			}
 		}
 
 		emit(ctx, ch, Progress{
@@ -384,91 +404,49 @@ func runDream(ctx context.Context, ch chan<- Progress, deps Deps) error {
 	return nil
 }
 
-// runExtractPhase implements Phase 1: process dialogues into memories.
+const (
+	// activeDialogueAge is how recently a dialogue may have changed and still
+	// wait for the next dream, since the user may still be adding to it.
+	activeDialogueAge = 10 * time.Minute
+	// chunkLimit is the most runes of new exchanges one extraction run reads.
+	chunkLimit = 60000
+	// contextExchanges is how many earlier exchanges precede a chunk, so the
+	// agent knows what the new ones follow.
+	contextExchanges = 2
+)
+
+// runExtractPhase implements Phase 1: process dialogues into memories. Each
+// exchange is processed once, whichever dialogue it is in: those a fork, an
+// archived copy or a grown dialogue repeats have fingerprints already seen.
 func runExtractPhase(ctx context.Context, ch chan<- Progress, deps Deps,
 	state *DreamState, stateStore *dreamStateStore) error {
 	log := slog.With("struct", "dream")
+
+	exchanges, err := newExchangeStore(deps.Storage)
+	if err != nil {
+		return err
+	}
+	records, err := exchanges.records(ctx)
+	if err != nil {
+		return err
+	}
+	if err := seedExchanges(ctx, ch, deps, state, stateStore, exchanges, records); err != nil {
+		return fmt.Errorf("record processed conversations: %w", err)
+	}
+	seen := fingerprintSet{}
+	for _, r := range records {
+		seen.addRecord(r)
+	}
 
 	// Discover existing categories via LSP.
 	existingCategories := discoverCategories(ctx, deps.LSP)
 	log.Debug("discovered categories", "count", len(existingCategories))
 
-	// Reprocessing phase: IDs come from state.Dreamed (bounded, already in memory).
-	needsReprocess := state.SchemaVersion < templateVersion
-	var reprocessIDs []string
-	reprocessSet := make(map[string]bool)
-	if needsReprocess {
-		for id := range state.Dreamed {
-			reprocessIDs = append(reprocessIDs, id)
-			reprocessSet[id] = true
-		}
-		sort.Strings(reprocessIDs)
-	}
-	reprocessTotal := len(reprocessIDs)
-
-	var reprocessed, extracted int
-	for idx, id := range reprocessIDs {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		d, err := deps.Store.Get(ctx, id)
-		if errors.Is(err, storageapi.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("get dialogue %s: %w", id, err)
-		}
-		emit(ctx, ch, Progress{
-			Type:       ProgressReprocessing,
-			DialogueID: d.ID,
-			Message:    fmt.Sprintf("Re-processing conversation %q for schema upgrade", d.ID),
-			Progress:   idx,
-			Total:      reprocessTotal,
-			Units:      "conversations",
-		})
-		if rpErr := dreamDialogue(ctx, ch, deps, d, existingCategories, idx, reprocessTotal); rpErr != nil {
-			log.Warn("re-processing dialogue failed, skipping",
-				"dialogueID", d.ID, "error", rpErr)
-			emit(ctx, ch, Progress{
-				Type:       ProgressError,
-				DialogueID: d.ID,
-				Message:    fmt.Sprintf("Failed to re-process conversation %q: %s", d.ID, rpErr),
-				Progress:   idx,
-				Total:      reprocessTotal,
-				Units:      "conversations",
-			})
-			reprocessed++
-			continue
-		}
-		state.Dreamed[d.ID] = d.Version
-		if err := stateStore.save(ctx, *state); err != nil {
-			return fmt.Errorf("save state: %w", err)
-		}
-		reprocessed++
-		extracted++
-	}
-
-	if needsReprocess {
-		state.SchemaVersion = templateVersion
-		if err := stateStore.save(ctx, *state); err != nil {
-			return fmt.Errorf("save state: %w", err)
-		}
-	}
-
-	// Safety net: ensure SchemaVersion is current even if re-processing
-	// did not run (e.g. no previously-dreamed dialogues).
-	if state.SchemaVersion < templateVersion {
-		state.SchemaVersion = templateVersion
-		if err := stateStore.save(ctx, *state); err != nil {
-			return fmt.Errorf("save state: %w", err)
-		}
-	}
-
 	// Pre-collect new/updated dialogue headers so callers (and the
 	// REPL ProgressWriter) know the total work up front. Without this
 	// total, percentage-style progress bars cannot render meaningful
 	// numbers for the new-dialogue branch.
-	newHeaders, err := collectNewHeaders(ctx, deps.Store, state, reprocessSet)
+	newHeaders, err := collectNewHeaders(ctx, deps.Store, records, time.Now())
 	if err != nil {
 		return fmt.Errorf("list dialogues: %w", err)
 	}
@@ -492,7 +470,9 @@ func runExtractPhase(ctx context.Context, ch chan<- Progress, deps Deps,
 			Total:      newTotal,
 			Units:      "conversations",
 		})
-		if err := dreamDialogue(ctx, ch, deps, d, existingCategories, idx, newTotal); err != nil {
+		err = dreamDialogue(ctx, ch, deps, d, existingCategories, idx, newTotal,
+			records[d.ID], seen, exchanges)
+		if err != nil {
 			log.Warn("dream dialogue failed, skipping",
 				"dialogueID", d.ID, "error", err)
 			emit(ctx, ch, Progress{
@@ -503,37 +483,65 @@ func runExtractPhase(ctx context.Context, ch chan<- Progress, deps Deps,
 				Total:      newTotal,
 				Units:      "conversations",
 			})
-			continue
-		}
-		state.Dreamed[d.ID] = h.Version
-		if err := stateStore.save(ctx, *state); err != nil {
-			return fmt.Errorf("save state: %w", err)
-		}
-		extracted++
-	}
-
-	// Increment LastExtract only when extraction actually produced new memories.
-	// Failed attempts are not counted so downstream phases are not triggered
-	// until real content exists.
-	if extracted > 0 {
-		state.LastExtract++
-		if err := stateStore.save(ctx, *state); err != nil {
-			return fmt.Errorf("save state: %w", err)
 		}
 	}
 
 	return nil
 }
 
-// collectNewHeaders enumerates dialogue headers via deps.Store.List and
-// returns those that need (re-)dreaming because they have not been
-// processed for their current version. Reprocessing IDs are filtered
-// out so they are not processed twice. The full slice is buffered in
-// memory so callers know the total up front; the dialogue store is
-// expected to contain at most thousands of headers.
+// seedExchanges records the exchanges of every dialogue the state from
+// before exchange records says was dreamed at its current version, then
+// drops that state. Dialogues that changed since are left to be processed
+// as new.
+func seedExchanges(ctx context.Context, ch chan<- Progress, deps Deps, state *DreamState,
+	stateStore *dreamStateStore, exchanges *exchangeStore, records map[string]dialogueRecord) error {
+	dreamed, err := stateStore.loadLegacyDreamed(ctx)
+	if err != nil || len(dreamed) == 0 {
+		return err
+	}
+	emit(ctx, ch, Progress{Type: ProgressBootstrap, Message: "recording processed conversations"})
+	it, err := deps.Store.List(ctx)
+	if err != nil {
+		return err
+	}
+	headers, err := iterator.ToSlice(ctx, it)
+	_ = it.Close()
+	if err != nil {
+		return err
+	}
+	for _, h := range headers {
+		v, ok := dreamed[h.ID]
+		if _, done := records[h.ID]; done || !ok || v != h.Version {
+			continue
+		}
+		d, err := deps.Store.Get(ctx, h.ID)
+		if err != nil {
+			slog.Warn("dream: read dreamed dialogue", "dialogueID", h.ID, "error", err)
+			continue
+		}
+		msgs := llmconversation.FromLLM(d.Messages)
+		var fps []uint64
+		for _, ex := range llmconversation.Exchanges(msgs) {
+			fps = append(fps, llmconversation.Fingerprint(msgs, ex))
+		}
+		r := dialogueRecord{ID: d.ID, Version: d.Version, Exchanges: encodeFingerprints(fps)}
+		if err := exchanges.save(ctx, r); err != nil {
+			return err
+		}
+		records[d.ID] = r
+	}
+	return stateStore.save(ctx, *state)
+}
+
+// collectNewHeaders enumerates dialogue headers via store.List and returns
+// those with exchanges dream has not processed: their Version differs from
+// the one their record was completed at. Sub-agent dialogues, whose result
+// already is in their parent's, and dialogues changed in the last
+// activeDialogueAge are left out. The full slice is buffered in memory so
+// callers know the total up front; the dialogue store is expected to
+// contain at most thousands of headers.
 func collectNewHeaders(
-	ctx context.Context, store dialoguemanager.Store,
-	state *DreamState, reprocessSet map[string]bool,
+	ctx context.Context, store dialoguemanager.Store, records map[string]dialogueRecord, now time.Time,
 ) ([]dialoguemanager.DialogueHeader, error) {
 	it, err := store.List(ctx)
 	if err != nil {
@@ -541,29 +549,145 @@ func collectNewHeaders(
 	}
 	defer func() { _ = it.Close() }()
 	filtered := iterator.Filter(it, func(h dialoguemanager.DialogueHeader) bool {
-		if reprocessSet[h.ID] {
+		if h.SubAgent || now.Sub(h.UpdatedAt) < activeDialogueAge {
 			return false
 		}
-		dreamedVersion, ok := state.Dreamed[h.ID]
-		return !ok || h.Version > dreamedVersion
+		r, ok := records[h.ID]
+		return !ok || r.Version != h.Version
 	})
 	return iterator.ToSlice(ctx, filtered)
 }
 
+// dreamDialogue extracts memories from the exchanges of d that no dialogue
+// has had processed, in chunks of at most chunkLimit runes, and records each
+// chunk's exchanges once it verifies, so that a failure resumes after the
+// last verified chunk. Exchanges that restate history, such as compaction
+// summaries, are recorded without being processed. It reports whether an
+// agent ran.
 func dreamDialogue(
 	ctx context.Context, ch chan<- Progress, deps Deps,
 	d dialoguemanager.Dialogue, existingCategories []string,
-	index, total int,
+	index, total int, rec dialogueRecord, seen fingerprintSet, exchanges *exchangeStore,
 ) error {
-	transcript := formatTranscript(d)
-	prompt := systemPrompt(deps.DataPath, existingCategories, deps.SourceDialoguePrompt, deps.FetchHelper)
+	msgs := llmconversation.FromLLM(d.Messages)
+	exs := llmconversation.Exchanges(msgs)
+	done := fingerprintSet{}
+	done.addRecord(rec)
+	var fresh []int
+	fps := make([]uint64, len(exs))
+	for i, ex := range exs {
+		fps[i] = llmconversation.Fingerprint(msgs, ex)
+		if seen[fps[i]] || done[fps[i]] || llmconversation.Context(msgs, ex) {
+			done[fps[i]] = true
+			continue
+		}
+		if !slices.ContainsFunc(fresh, func(j int) bool { return fps[j] == fps[i] }) {
+			fresh = append(fresh, i)
+		}
+	}
+	record := func(version int64) error {
+		recorded := make([]uint64, 0, len(done))
+		for fp := range done {
+			recorded = append(recorded, fp)
+		}
+		slices.Sort(recorded)
+		return exchanges.save(ctx, dialogueRecord{ID: d.ID, Version: version, Exchanges: encodeFingerprints(recorded)})
+	}
+	if len(fresh) == 0 {
+		return record(d.Version)
+	}
+
+	chunks := chunkExchanges(msgs, exs, fresh)
+	for ci, chunk := range chunks {
+		msg := chunkMessage(d.ID, msgs, exs, chunk)
+		if err := extractChunk(ctx, ch, deps, d.ID, existingCategories, msg, index, total); err != nil {
+			return err
+		}
+		for _, i := range chunk {
+			done[fps[i]] = true
+			seen[fps[i]] = true
+		}
+		version := rec.Version
+		if ci == len(chunks)-1 {
+			version = d.Version
+		}
+		if err := record(version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chunkExchanges groups the exchanges fresh indexes, in order, into chunks
+// of at most chunkLimit runes of rendered text. An exchange longer than
+// that is a chunk of its own, cut when rendered.
+func chunkExchanges(msgs []llmconversation.Message, exs []llmconversation.Exchange, fresh []int) [][]int {
+	var chunks [][]int
+	size := 0
+	for _, i := range fresh {
+		n := min(utf8.RuneCountInString(renderExchange(msgs, exs[i])), chunkLimit)
+		if len(chunks) == 0 || size+n > chunkLimit {
+			chunks = append(chunks, nil)
+			size = 0
+		}
+		chunks[len(chunks)-1] = append(chunks[len(chunks)-1], i)
+		size += n
+	}
+	return chunks
+}
+
+// chunkMessage is the extraction agent's message for one chunk, preceded by
+// the exchanges that come right before it in the dialogue.
+func chunkMessage(id string, msgs []llmconversation.Message, exs []llmconversation.Exchange, chunk []int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Source dialogue ID: %s\n\n", id)
+	var before []string
+	for i := chunk[0] - 1; i >= 0 && len(before) < contextExchanges; i-- {
+		if !llmconversation.Context(msgs, exs[i]) {
+			before = append([]string{llmconversation.Cut(renderExchange(msgs, exs[i]), llmconversation.OutputLimit)}, before...)
+		}
+	}
+	if len(before) > 0 {
+		b.WriteString("Already processed, context only:\n\n")
+		b.WriteString(strings.Join(before, "\n"))
+		b.WriteString("\n")
+	}
+	b.WriteString("Analyze these exchanges of the conversation and extract durable memories:\n\n")
+	parts := make([]string, len(chunk))
+	for k, i := range chunk {
+		parts[k] = llmconversation.Cut(renderExchange(msgs, exs[i]), chunkLimit)
+	}
+	b.WriteString(strings.Join(parts, "\n"))
+	return b.String()
+}
+
+func renderExchange(msgs []llmconversation.Message, ex llmconversation.Exchange) string {
+	return llmconversation.Render(msgs, ex.First, ex.Last)
+}
+
+// dreamTools are the tools every dream agent gets: the default tools over
+// the memory module, and remember when deps can search it.
+func dreamTools(deps Deps, cwd workspaceapi.URI) []agent.Tool {
+	tools, _ := agentools.DefaultTools(deps.FS, deps.Exec, cwd, deps.LSP, agentools.NoIndex(), agentools.Config{}, configedit.NopConfig())
+	if deps.Search != nil {
+		tools = append(tools, agentools.NewRemember(deps.Search, deps.FS, deps.DataPath))
+	}
+	return tools
+}
+
+// extractChunk runs the extraction agent on msg, then verifies the module,
+// running the agent again to fix it up to deps.MaxFixAttempts times.
+func extractChunk(
+	ctx context.Context, ch chan<- Progress, deps Deps, sourceID string,
+	existingCategories []string, msg string, index, total int,
+) error {
+	prompt := systemPrompt(deps.DataPath, existingCategories, deps.SourceDialoguePrompt, deps.FetchHelper, deps.Search != nil)
 
 	cwd, err := deps.FS.URI(deps.DataPath)
 	if err != nil {
 		return fmt.Errorf("resolve cwd URI: %w", err)
 	}
-	tools, _ := agentools.DefaultTools(deps.FS, deps.Exec, cwd, deps.LSP, agentools.NoIndex(), agentools.Config{}, configedit.NopConfig())
-	registry := agent.NewRegistry(tools...)
+	registry := agent.NewRegistry(dreamTools(deps, cwd)...)
 	skillRegistry := skills.NewRegistry(deps.FS, cwd, nil, deps.Notifications)
 	store := newEphemeralStore()
 
@@ -577,7 +701,7 @@ func dreamDialogue(
 
 	emit(ctx, ch, Progress{
 		Type:       ProgressWriting,
-		DialogueID: d.ID,
+		DialogueID: sourceID,
 		Message:    "extracting memories",
 		Progress:   index,
 		Total:      total,
@@ -586,10 +710,7 @@ func dreamDialogue(
 
 	preReads := preReadWorkspaceFiles(deps.FS, deps.DataPath)
 
-	err = runAgent(ctx, ch, ag, dialogueID, d.ID,
-		fmt.Sprintf("Source dialogue ID: %s\n\nAnalyze this conversation and extract durable memories:\n\n%s", d.ID, transcript),
-		agent.WithToolCallResults(preReads),
-	)
+	err = runAgent(ctx, ch, ag, dialogueID, sourceID, msg, agent.WithToolCallResults(preReads))
 	if err != nil {
 		return fmt.Errorf("agent: %w", err)
 	}
@@ -605,7 +726,7 @@ func dreamDialogue(
 		}
 		emit(ctx, ch, Progress{
 			Type:       ProgressVerifying,
-			DialogueID: d.ID,
+			DialogueID: sourceID,
 			Message:    "verifying memories",
 			Progress:   index,
 			Total:      total,
@@ -618,13 +739,13 @@ func dreamDialogue(
 		}
 
 		slog.Warn("verification failed, running agent to fix",
-			"struct", "dream", "dialogueID", d.ID,
+			"struct", "dream", "dialogueID", sourceID,
 			"attempt", attempt+1, "maxAttempts", maxFix,
 			"error", verifyErr)
 
 		emit(ctx, ch, Progress{
 			Type:       ProgressFixing,
-			DialogueID: d.ID,
+			DialogueID: sourceID,
 			Message:    fmt.Sprintf("fixing tests (attempt %d/%d)", attempt+1, maxFix),
 			Progress:   index,
 			Total:      total,
@@ -634,7 +755,7 @@ func dreamDialogue(
 		fixPrompt := fmt.Sprintf("`go test ./...` failed in the memory workspace.\n"+
 			"Fix the code so the tests pass.\n\n"+
 			"```\n%s\n```", verifyErr)
-		if err := runAgent(ctx, ch, ag, dialogueID, d.ID, fixPrompt); err != nil {
+		if err := runAgent(ctx, ch, ag, dialogueID, sourceID, fixPrompt); err != nil {
 			return fmt.Errorf("fix agent (attempt %d/%d): %w", attempt+1, maxFix, err)
 		}
 	}
@@ -642,7 +763,7 @@ func dreamDialogue(
 	// Final verify after last fix attempt.
 	emit(ctx, ch, Progress{
 		Type:       ProgressVerifying,
-		DialogueID: d.ID,
+		DialogueID: sourceID,
 		Message:    "final verification",
 		Progress:   index,
 		Total:      total,
@@ -848,8 +969,7 @@ func fixUpgradeCompat(ctx context.Context, ch chan<- Progress, deps Deps, fromVe
 		if err != nil {
 			return fmt.Errorf("resolve cwd URI: %w", err)
 		}
-		tools, _ := agentools.DefaultTools(deps.FS, deps.Exec, cwd, deps.LSP, agentools.NoIndex(), agentools.Config{}, configedit.NopConfig())
-		reg := agent.NewRegistry(tools...)
+		reg := agent.NewRegistry(dreamTools(deps, cwd)...)
 		skillReg := skills.NewRegistry(deps.FS, cwd, nil, deps.Notifications)
 		store := newEphemeralStore()
 
@@ -941,10 +1061,8 @@ func discoverCategories(ctx context.Context, lsp semanticapi.LSP) []string {
 // Pre-reading them avoids redundant read_file tool calls.
 var workspaceFiles = []string{
 	"categories.go",
-	"claude.go",
 	"conversation.go",
-	"main.go",
-	"main_test.go",
+	"engine.go",
 }
 
 // preReadWorkspaceFiles reads the standard workspace files from disk
@@ -969,19 +1087,6 @@ func preReadWorkspaceFiles(fs workspaceapi.FileSystem, dataPath string) []agent.
 		})
 	}
 	return results
-}
-
-// formatTranscript formats a dialogue into a readable transcript,
-// skipping system role messages.
-func formatTranscript(d dialoguemanager.Dialogue) string {
-	var b strings.Builder
-	for _, msg := range d.Messages {
-		if msg.Role == llmapi.RoleSystem {
-			continue
-		}
-		fmt.Fprintf(&b, "### %s\n\n%s\n\n", msg.Role, msg.Content)
-	}
-	return b.String()
 }
 
 func emit(ctx context.Context, ch chan<- Progress, p Progress) {

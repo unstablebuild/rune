@@ -18,20 +18,31 @@ package memory
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/llm/llmmemory"
 )
 
-const recallTimeout = 30 * time.Second
+const (
+	recallTimeout = 30 * time.Second
+	maxCandidates = 30
+)
 
 // Available reports whether the memory workspace at dataPath is
 // bootstrapped (go.mod exists) and ready to query.
@@ -47,17 +58,32 @@ type Recaller struct {
 	fs       workspaceapi.FileSystem
 	exec     workspaceapi.Executor
 	dataPath string
+	search   searchapi.Searcher
+	log      *RecallLog
+}
+
+// Directory is the memory module in dataPath as the searcher indexes it.
+func Directory(dataPath string) searchapi.Directory {
+	return searchapi.Directory{
+		Path:   dataPath,
+		Format: llmmemory.SearchFormat,
+		Title:  "Rune Agent's memories",
+	}
 }
 
 // NewRecaller creates a Recaller for the memory workspace at dataPath.
+// With a search, recall also matches memories by their content; with a
+// log, it records the memories it injects. Either may be nil.
 func NewRecaller(
 	fs workspaceapi.FileSystem, exec workspaceapi.Executor, dataPath string,
+	search searchapi.Searcher, log *RecallLog,
 ) *Recaller {
-	return &Recaller{fs: fs, exec: exec, dataPath: dataPath}
+	return &Recaller{fs: fs, exec: exec, dataPath: dataPath, search: search, log: log}
 }
 
 // Recall returns relevant memories for the given context, or an error
-// if the workspace is not bootstrapped or the query engine fails.
+// if the workspace is not bootstrapped or the query engine fails. A
+// failed search of memory contents only loses its candidates.
 func (r *Recaller) Recall(
 	ctx context.Context, files []string, task string, workspaceRoot string,
 ) ([]agent.Memory, error) {
@@ -68,11 +94,101 @@ func (r *Recaller) Recall(
 		Files:         files,
 		Task:          task,
 		WorkspaceRoot: workspaceRoot,
+		Candidates:    r.candidates(ctx, files, task),
 	})
 	if err != nil {
 		return nil, err
 	}
-	return parseMemories(raw), nil
+	memories := parseMemories(raw)
+	if r.log != nil && len(memories) > 0 {
+		ids := make([]string, len(memories))
+		for i, m := range memories {
+			ids[i] = m.ID
+		}
+		if err := r.log.Append(ctx, RecallEntry{
+			DialogueID: agent.DialogueIDFromContext(ctx),
+			At:         time.Now(),
+			Task:       task,
+			Memories:   ids,
+		}); err != nil {
+			slog.Warn("memory recall log", "error", err)
+		}
+	}
+	return memories, nil
+}
+
+// candidates searches the memories' contents for the task and the
+// files' names, and weighs each memory found by its rank: 1 for the best
+// down to 1/n for the last of n.
+func (r *Recaller) candidates(ctx context.Context, files []string, task string) map[string]float64 {
+	if r.search == nil {
+		return nil
+	}
+	agent.ReportRecall(ctx, agent.RecallProgress{Stage: "searching memories"})
+	words := []string{task}
+	for _, f := range files {
+		words = append(words, filepath.Base(f))
+	}
+	query := strings.Join(words, " ")
+	if q := []rune(query); len(q) > maxRecallTaskRunes {
+		query = string(q[:maxRecallTaskRunes])
+	}
+	it, st, err := r.search.SearchDirectory(ctx, Directory(r.dataPath),
+		searchapi.SemanticRequest{Query: query, Meaning: true, Limit: maxCandidates})
+	if err != nil {
+		slog.Debug("memory candidates", "error", err)
+		return nil
+	}
+	defer func() { _ = it.Close() }()
+	var paths []string
+	for {
+		hit, ok := it.Next(ctx)
+		if !ok {
+			break
+		}
+		paths = append(paths, hit.Path)
+	}
+	if err := it.Err(); err != nil {
+		slog.Debug("memory candidates", "error", err)
+		return nil
+	}
+	note := "searched by meaning"
+	if st.WordsOnly {
+		note = "searched by words"
+	}
+	if st.Indexing {
+		// The index answers from what it has read so far, so the note
+		// says why a memory may be missing.
+		progress, _, _ := strings.Cut(st.Message, " · ")
+		note += " · " + progress
+	}
+	agent.ReportRecall(ctx, agent.RecallProgress{Note: note})
+
+	cands := make(map[string]float64)
+	for rank, p := range paths {
+		m, err := r.parse(p)
+		if err != nil {
+			slog.Debug("memory candidate", "path", p, "error", err)
+			continue
+		}
+		if _, seen := cands[m.ID]; !seen {
+			cands[m.ID] = 1 - float64(rank)/float64(len(paths))
+		}
+	}
+	return cands
+}
+
+func (r *Recaller) parse(rel string) (llmmemory.Memory, error) {
+	f, err := r.fs.OpenFile(filepath.Join(r.dataPath, rel), os.O_RDONLY, 0)
+	if err != nil {
+		return llmmemory.Memory{}, err
+	}
+	defer func() { _ = f.Close() }()
+	src, err := io.ReadAll(f)
+	if err != nil {
+		return llmmemory.Memory{}, err
+	}
+	return llmmemory.Parse(filepath.Base(rel), src)
 }
 
 // parseMemories parses the output of the memory recall engine into
@@ -113,11 +229,16 @@ type RecallInput struct {
 	Budget        int // 0 uses default (10).
 	WorkspaceRoot string
 	Workspaces    []string
+	// Candidates are memories found by searching their contents, each
+	// with a weight in (0,1].
+	Candidates map[string]float64
 }
 
 // Recall runs the memory query engine (`go run .`) with the given
 // context flags and returns the formatted output. Returns ("", nil)
-// if the engine produces no output (no memories matched).
+// if the engine produces no output (no memories matched). It reports
+// whether it is compiling the engine or ranking the memories through
+// agent.ReportRecall.
 func Recall(
 	ctx context.Context, exec workspaceapi.Executor,
 	dataPath string, input RecallInput,
@@ -127,7 +248,9 @@ func Recall(
 		budget = 10
 	}
 
-	args := []string{"run", "."}
+	// -v names each package as its compile starts, which is how recall
+	// tells compiling from ranking.
+	args := []string{"run", "-v", "."}
 	if len(input.Files) > 0 {
 		args = append(args, "-files", strings.Join(input.Files, ","))
 	}
@@ -143,28 +266,26 @@ func Recall(
 	if len(input.Workspaces) > 0 {
 		args = append(args, "-workspaces", strings.Join(input.Workspaces, ","))
 	}
+	if len(input.Candidates) > 0 {
+		args = append(args, "-candidates", formatCandidates(input.Candidates))
+	}
 	args = append(args, "-budget", strconv.Itoa(budget))
 
-	out, err := runGoCommand(ctx, exec, dataPath, args)
-	if err != nil {
-		return "", fmt.Errorf("memory recall: %w", err)
-	}
-	return out, nil
+	agent.ReportRecall(ctx, agent.RecallProgress{Stage: "ranking memories"})
+	return runGoCommand(ctx, exec, dataPath, args)
 }
 
-// FetchConversation runs the memory query engine with
-// `-conversation <id>` and returns the original conversation
-// transcript for the given memory.
-func FetchConversation(
-	ctx context.Context, exec workspaceapi.Executor,
-	dataPath string, memoryID string,
-) (string, error) {
-	args := []string{"run", ".", "-conversation", memoryID}
-	out, err := runGoCommand(ctx, exec, dataPath, args)
-	if err != nil {
-		return "", fmt.Errorf("fetch conversation %s: %w", memoryID, err)
+// formatCandidates writes candidates as "id=weight,…", heaviest first.
+func formatCandidates(cands map[string]float64) string {
+	ids := slices.Collect(maps.Keys(cands))
+	slices.SortFunc(ids, func(a, b string) int {
+		return cmp.Or(cmp.Compare(cands[b], cands[a]), strings.Compare(a, b))
+	})
+	pairs := make([]string, len(ids))
+	for i, id := range ids {
+		pairs[i] = id + "=" + strconv.FormatFloat(cands[id], 'g', 3, 64)
 	}
-	return out, nil
+	return strings.Join(pairs, ",")
 }
 
 // runGoCommand executes `go <args>` in the memory workspace directory,
@@ -174,19 +295,20 @@ func runGoCommand(
 	ctx context.Context, exec workspaceapi.Executor,
 	dataPath string, args []string,
 ) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, recallTimeout)
+	runCtx, cancel := context.WithTimeout(ctx, recallTimeout)
 	defer cancel()
 
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	stderr := &goStderr{ctx: ctx}
 	watcher := workspaceapi.ChanProcessWatcher(make(chan error, 1))
 
-	_, err := exec.Start(ctx, workspaceapi.Cmd{
+	_, err := exec.Start(runCtx, workspaceapi.Cmd{
 		Path:    "go",
 		Args:    args,
 		Dir:     dataPath,
 		Env:     os.Environ(),
 		Stdout:  &stdout,
-		Stderr:  &stderr,
+		Stderr:  stderr,
 		Watcher: watcher,
 	})
 	if err != nil {
@@ -196,13 +318,21 @@ func runGoCommand(
 	select {
 	case procErr := <-watcher.WatchProcess():
 		if procErr != nil {
-			return "", fmt.Errorf("%w\n%s", procErr, stderr.String())
+			out := stderr.String()
+			what := "the memory engine failed"
+			if strings.HasPrefix(out, "# ") {
+				what = "compiling memories failed"
+			}
+			return "", fmt.Errorf("%s: %w\n%s", what, procErr, out)
 		}
-	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "", fmt.Errorf("timed out after %v", recallTimeout)
+	case <-runCtx.Done():
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			if stderr.compiling() {
+				return "", errors.New("timed out compiling memories")
+			}
+			return "", errors.New("timed out ranking memories")
 		}
-		return "", ctx.Err()
+		return "", runCtx.Err()
 	}
 
 	out := strings.TrimSpace(stdout.String())
@@ -210,4 +340,73 @@ func runGoCommand(
 		return "", nil
 	}
 	return out, nil
+}
+
+// goStderr keeps what `go run -v` writes to stderr but for the package
+// paths -v names as their compile starts: the first one reports that
+// recall is compiling the memories.
+type goStderr struct {
+	ctx context.Context
+
+	mu       sync.Mutex
+	partial  []byte
+	kept     strings.Builder
+	compiled bool
+}
+
+func (w *goStderr) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	started := false
+	w.partial = append(w.partial, p...)
+	for {
+		i := bytes.IndexByte(w.partial, '\n')
+		if i < 0 {
+			break
+		}
+		line := string(w.partial[:i])
+		w.partial = w.partial[i+1:]
+		if !isPackagePath(line) {
+			w.kept.WriteString(line + "\n")
+			continue
+		}
+		if !w.compiled {
+			w.compiled, started = true, true
+		}
+	}
+	w.mu.Unlock()
+	if started {
+		agent.ReportRecall(w.ctx, agent.RecallProgress{Stage: "compiling memories"})
+	}
+	return len(p), nil
+}
+
+// compiling reports whether go started compiling.
+func (w *goStderr) compiling() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.compiled
+}
+
+// String returns what was kept.
+func (w *goStderr) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.kept.String() + string(w.partial)
+}
+
+// isPackagePath reports whether line could be a package path, as -v
+// prints them, rather than a message of go or of the engine.
+func isPackagePath(line string) bool {
+	if line == "" {
+		return false
+	}
+	for _, r := range line {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '.', r == '/', r == '-', r == '_', r == '~', r == '+':
+		default:
+			return false
+		}
+	}
+	return true
 }

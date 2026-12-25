@@ -63,11 +63,12 @@ type Turn struct {
 	tools     map[string]*toolNode
 	toolOrder []string // insertion-order tracking
 	cfg       *ComponentConfig
-	mode      collapseMode // draw-time flag
-	root      bool         // true for top-level turns (shows expand hint)
-	width     int          // from Resize, for VirtualWriter bounds
-	height    int          // from Resize
-	drawCount int          // incremented on each collapsed draw for spinner
+	mode      collapseMode     // draw-time flag
+	root      bool             // true for top-level turns (shows expand hint)
+	width     int              // from Resize, for VirtualWriter bounds
+	height    int              // from Resize
+	drawCount int              // incremented on each collapsed draw for spinner
+	now       func() time.Time // the clock a memory recall in progress is drawn by
 
 	interrupter     term.Interrupter
 	animation       *component.Animation // non-nil when animating collapsed spinner
@@ -90,7 +91,8 @@ type toolNode struct {
 	dropped       bool            // true when the tool result was dropped from history
 	header        *toolCallHeader // non-nil after CompleteToolCall (for dropped-attr updates)
 	prompt        bool            // true for ask_user_question (different icon/no animation)
-	isMemory      bool            // true for memory recall entries (different icon/no animation)
+	isMemory      bool            // true for memory recall entries (different icon)
+	faded         bool            // true for a memory recall that found nothing
 	isResult      bool            // true for sub-agent result leaf nodes (different icon)
 	startTime     time.Time       // when the tool call was announced (for live elapsed display)
 	duration      time.Duration   // final execution duration (set on completion)
@@ -221,6 +223,9 @@ func (t *Turn) collapsedToolAtWidth(pos term.Coordinates, width int) *toolNode {
 	for _, id := range t.toolOrder {
 		tn := t.tools[id]
 		if y == 0 {
+			if tn.isMemory && !tn.done {
+				return nil
+			}
 			status, _ := t.collapsedStatus(tn, 0)
 			if !labelContains(status, tn.name, pos.X-collapsedIndent) {
 				return nil
@@ -254,6 +259,7 @@ func NewTurn(cfg *ComponentConfig, interrupter term.Interrupter) *Turn {
 		tools:       make(map[string]*toolNode),
 		cfg:         cfg,
 		interrupter: interrupter,
+		now:         time.Now,
 	}
 	t.list.Init()
 	return t
@@ -287,50 +293,116 @@ func (t *Turn) AddToolCall(id, name, args, summary string) {
 	}
 }
 
-// AddMemoryRecall adds a memory recall parent node with individual
-// memories nested as children, mirroring the sub-agent tool tree.
-// Memory entries are ephemeral — they appear in the UI but don't
-// survive conversation reload.
-func (t *Turn) AddMemoryRecall(memories []MemoryRecallEntry, duration time.Duration) {
-	if len(memories) == 0 {
+// UpdateMemoryRecall shows the memory recall in progress, which started
+// at start, at stage. It adds the recall when none is in progress, and
+// animates it until AddMemoryRecall ends it.
+func (t *Turn) UpdateMemoryRecall(stage string, start time.Time) {
+	tn := t.runningRecall()
+	if tn == nil {
+		tn = t.addRecall()
+		tn.name = recallingLabel
+		tn.startTime = start
+		entry := new(component.ResponsiveList)
+		entry.Init()
+		entry.PushBack(&recallingHeader{t: t, tn: tn})
+		tn.listNode.SetValue(entry)
+	}
+	tn.summary = stage
+	t.ensureAnimation()
+}
+
+// AddMemoryRecall ends the memory recall in progress as r says, or adds
+// one that ended so when none is in progress. Without one in progress, a
+// recall that found nothing and did not fail adds nothing. The memories
+// are nested under it, as the tools of a sub-agent are, and don't
+// survive the conversation's reload.
+func (t *Turn) AddMemoryRecall(r MemoryRecall) {
+	tn := t.runningRecall()
+	if tn == nil {
+		if len(r.Memories) == 0 && r.Err == "" {
+			return
+		}
+		tn = t.addRecall()
+	}
+	t.endRecall(tn, r)
+	if !t.animates() {
+		t.stopAnimation()
+	}
+}
+
+// addRecall adds an empty memory recall entry.
+func (t *Turn) addRecall() *toolNode {
+	id := "memory-recall"
+	for n := 2; t.tools[id] != nil; n++ {
+		id = fmt.Sprintf("memory-recall-%d", n)
+	}
+	entry := new(component.ResponsiveList)
+	entry.Init()
+	node := new(component.ListNode)
+	*node = t.list.PushBack(entry)
+	tn := &toolNode{listNode: node, isMemory: true}
+	t.tools[id] = tn
+	t.toolOrder = append(t.toolOrder, id)
+	return tn
+}
+
+// runningRecall returns the memory recall in progress, or nil.
+func (t *Turn) runningRecall() *toolNode {
+	for _, id := range t.toolOrder {
+		if tn := t.tools[id]; tn.isMemory && !tn.done {
+			return tn
+		}
+	}
+	return nil
+}
+
+// endRecall shows tn as the recall r describes.
+func (t *Turn) endRecall(tn *toolNode, r MemoryRecall) {
+	tn.done = true
+	tn.name = "memory recall"
+	tn.duration = r.Duration
+	tn.summary = r.Note
+	tn.isError = r.Err != ""
+	tn.faded = !tn.isError && len(r.Memories) == 0
+	prefix, prefixAttr, restAttr := memoryPrefix, t.memoryAttr(), t.cfg.MemoryIDStringConfig.Attributes
+	switch {
+	case tn.isError:
+		tn.summary = truncateFirstLine(r.Err)
+		tn.output = r.Err
+		prefix, prefixAttr = errorPrefix, t.errorAttr()
+	case tn.faded:
+		tn.summary = "nothing relevant"
+		if r.Note != "" {
+			tn.summary += recallSeparator + r.Note
+		}
+		prefixAttr, restAttr = t.droppedAttr(), t.droppedAttr()
+	}
+	hdr := &toolCallHeader{
+		prefix:     prefix,
+		prefixAttr: prefixAttr,
+		name:       tn.name,
+		restAttr:   restAttr,
+		hovered:    tn.hovered,
+	}
+	if tn.summary != "" {
+		hdr.rest = recallSeparator + tn.summary
+	}
+	tn.header = hdr
+	entry := new(component.ResponsiveList)
+	entry.Init()
+	entry.PushBack(hdr)
+	tn.listNode.SetValue(entry)
+	if len(r.Memories) == 0 {
 		return
 	}
 
-	const parentID = "memory-recall"
-
-	// Build parent expanded-mode entry.
-	parentEntry := new(component.ResponsiveList)
-	parentEntry.Init()
-	hdr := &toolCallHeader{
-		prefix:     memoryPrefix,
-		prefixAttr: t.memoryAttr(),
-		name:       "memory recall",
-		restAttr:   t.cfg.MemoryIDStringConfig.Attributes,
-	}
-	parentEntry.PushBack(hdr)
-
-	parentNode := new(component.ListNode)
-	*parentNode = t.list.PushBack(parentEntry)
-
-	parentTN := &toolNode{
-		listNode: parentNode,
-		name:     "memory recall",
-		done:     true,
-		isMemory: true,
-		duration: duration,
-		header:   hdr,
-	}
-	t.tools[parentID] = parentTN
-	t.toolOrder = append(t.toolOrder, parentID)
-
-	// Create child turn and insert child entries after the parent
-	// (expanded mode uses the flat list; collapsed mode recurses
-	// into childTurn).
-	parentTN.childTurn = NewTurn(t.cfg, nil)
-	insertAfter := parentNode
-	for _, mem := range memories {
+	// The expanded view lists the memories after the recall; the
+	// collapsed one draws them from childTurn.
+	tn.childTurn = NewTurn(t.cfg, nil)
+	insertAfter := tn.listNode
+	for _, mem := range r.Memories {
 		// Register in child turn (collapsed rendering).
-		parentTN.childTurn.addMemoryChild(mem.ID, mem.Content)
+		tn.childTurn.addMemoryChild(mem.ID, mem.Content)
 
 		// Insert in parent list (expanded rendering).
 		childEntry := new(component.ResponsiveList)
@@ -353,12 +425,12 @@ func (t *Turn) AddMemoryRecall(memories []MemoryRecallEntry, duration time.Durat
 		childNode := new(component.ListNode)
 		*childNode = t.list.InsertAfter(childEntry, *insertAfter)
 		insertAfter = childNode
-		parentTN.lastChildNode = childNode
+		tn.lastChildNode = childNode
 
 		// Link expanded-mode list node into child turn.
-		parentTN.childTurn.tools[mem.ID].listNode = childNode
-		parentTN.childTurn.tools[mem.ID].header = childHdr
-		parentTN.childTurn.tools[mem.ID].output = mem.Content
+		tn.childTurn.tools[mem.ID].listNode = childNode
+		tn.childTurn.tools[mem.ID].header = childHdr
+		tn.childTurn.tools[mem.ID].output = mem.Content
 	}
 }
 
@@ -451,7 +523,7 @@ func (t *Turn) CompleteToolCall(id, name, args, summary, output string, isError 
 	// Replace the running entry with the completed one.
 	tn.listNode.SetValue(entry)
 
-	if !t.hasRunningTools() {
+	if !t.animates() {
 		t.stopAnimation()
 	}
 }
@@ -664,7 +736,7 @@ func (t *Turn) HasTools() bool {
 // SetCollapseMode sets the collapse mode and recurses into all child Turns.
 func (t *Turn) SetCollapseMode(mode collapseMode) {
 	t.mode = mode
-	if mode.isCollapsed() {
+	if t.animates() {
 		t.ensureAnimation()
 	} else {
 		t.stopAnimation()
@@ -690,7 +762,11 @@ func (t *Turn) completeRunning() {
 		if tn.childTurn != nil {
 			tn.childTurn.completeRunning()
 		}
-		if !tn.done {
+		switch {
+		case tn.done:
+		case tn.isMemory:
+			t.endRecall(tn, MemoryRecall{Duration: t.now().Sub(tn.startTime), Err: "canceled"})
+		default:
 			t.CompleteToolCall(id, tn.name, tn.args, tn.summary, "canceled", true)
 		}
 	}
@@ -722,8 +798,15 @@ func (t *Turn) hasRunningTools() bool {
 	return false
 }
 
+// animates reports whether the turn draws anything that moves: the
+// spinners of running tools, which only the collapsed view draws, or a
+// memory recall in progress.
+func (t *Turn) animates() bool {
+	return (t.mode.isCollapsed() && t.hasRunningTools()) || t.runningRecall() != nil
+}
+
 func (t *Turn) ensureAnimation() {
-	if t.animation != nil || t.interrupter == nil || !t.mode.isCollapsed() || !t.hasRunningTools() {
+	if t.animation != nil || t.interrupter == nil || !t.animates() {
 		return
 	}
 	frames := make([]component.WithAttributes, len(spinnerFrames))
@@ -907,12 +990,20 @@ func (t *Turn) drawCollapsedAt(w term.Writer, width int) {
 		}
 
 		x := writeRuneLineAttr(w, 0, y, connector, width, tAttr)
+		if tn.isMemory && !tn.done {
+			t.drawRecalling(w, x, y, tn, width)
+			y++
+			continue
+		}
 		status, statusAttr := t.collapsedStatus(tn, frame)
 		x = writeRuneLineAttr(w, x, y, status, width, statusAttr)
 		labelAttr := nameAttr
-		if tn.isMemory {
+		switch {
+		case tn.faded:
+			labelAttr = t.droppedAttr()
+		case tn.isMemory:
 			labelAttr = t.memoryIDAttr()
-		} else if tn.isResult {
+		case tn.isResult:
 			labelAttr = argsAttr
 		}
 		if tn.hovered {
@@ -920,7 +1011,14 @@ func (t *Turn) drawCollapsedAt(w term.Writer, width int) {
 		}
 		x = writeRuneLineAttr(w, x, y, tn.name, width, labelAttr)
 		if tn.isMemory {
-			t.writeCollapsedDuration(w, x, y, tn, width)
+			x = t.writeCollapsedDuration(w, x, y, tn, width)
+			if tn.summary != "" {
+				summaryAttr := argsAttr
+				if tn.faded {
+					summaryAttr = t.droppedAttr()
+				}
+				writeRuneLineAttr(w, x, y, recallSeparator+tn.summary, width, summaryAttr)
+			}
 		} else if !tn.isResult {
 			x = t.writeCollapsedDuration(w, x, y, tn, width)
 
@@ -971,6 +1069,12 @@ func (t *Turn) drawCollapsedAt(w term.Writer, width int) {
 // node's name. Every spinner frame has the same width.
 func (t *Turn) collapsedStatus(tn *toolNode, frame int) (string, term.Attributes) {
 	if tn.isMemory {
+		switch {
+		case tn.isError:
+			return errorPrefix, t.errorAttr()
+		case tn.faded:
+			return memoryPrefix, t.droppedAttr()
+		}
 		return memoryPrefix, t.memoryAttr()
 	}
 	if !tn.done {
@@ -1037,7 +1141,7 @@ func (t *Turn) writeCollapsedDuration(w term.Writer, x, y int, tn *toolNode, max
 			return x
 		}
 		durStr = formatDuration(tn.duration, prec)
-		if tn.dropped {
+		if tn.dropped || tn.faded {
 			attr = t.droppedAttr()
 		} else if tn.isError {
 			attr = t.errorAttr()
@@ -1053,6 +1157,61 @@ func (t *Turn) writeCollapsedDuration(w term.Writer, x, y int, tn *toolNode, max
 	return writeRuneLineAttr(w, x, y, " "+durStr, maxWidth, attr)
 }
 
+// drawRecalling draws the memory recall in progress tn at (x, y): the
+// pulsing memory icon, the shimmering label, the time since it started
+// and what it is doing. It returns the x after them.
+func (t *Turn) drawRecalling(w term.Writer, x, y int, tn *toolNode, width int) int {
+	elapsed := max(t.now().Sub(tn.startTime), 0)
+	icon := t.memoryAttr()
+	if elapsed%recallPulse < recallPulse/2 {
+		icon.Attrs |= term.AttrBold
+	}
+	x = writeRuneLineAttr(w, x, y, memoryPrefix, width, icon)
+	x = t.writeShimmer(w, x, y, tn.name, elapsed, width)
+	// Whole seconds keep the stage from shifting at every frame.
+	x = writeRuneLineAttr(w, x, y, " "+formatDuration(elapsed, max(t.cfg.DurationPrecision, time.Second)),
+		width, term.Attributes{})
+	if tn.summary != "" {
+		x = writeRuneLineAttr(w, x, y, recallSeparator+tn.summary, width, t.toolArgsAttr())
+	}
+	return x
+}
+
+// writeShimmer writes label at (x, y), dim but for a band of light that
+// sweeps across it as elapsed grows, and returns the x after it.
+func (t *Turn) writeShimmer(w term.Writer, x, y int, label string, elapsed time.Duration, width int) int {
+	runes := []rune(label)
+	center := int(elapsed/shimmerStep)%(len(runes)+2*shimmerPad) - shimmerPad
+	base, glow, light := t.toolArgsAttr(), t.memoryAttr(), t.memoryIDAttr()
+	glow.Attrs |= term.AttrBold
+	light.Attrs |= term.AttrBold
+	for i, r := range runes {
+		attr := base
+		switch d := max(i-center, center-i); {
+		case d <= 1:
+			attr = light
+		case d == 2:
+			attr = glow
+		}
+		x = writeRuneLineAttr(w, x, y, string(r), width, attr)
+	}
+	return x
+}
+
+// recallingHeader draws a memory recall in progress in the expanded
+// view.
+type recallingHeader struct {
+	t     *Turn
+	tn    *toolNode
+	width int
+}
+
+func (h *recallingHeader) Height(int) int  { return 1 }
+func (h *recallingHeader) Resize(w, _ int) { h.width = w }
+func (h *recallingHeader) Draw(w term.Writer) {
+	h.t.drawRecalling(w, 0, 0, h.tn, h.width)
+}
+
 const (
 	runningPrefix   = "⚙ "
 	donePrefix      = "✓ "
@@ -1065,6 +1224,17 @@ const (
 	// collapsedIndent is the width of a tree connector, which is also how
 	// far each level of child tools is indented.
 	collapsedIndent = 3
+
+	recallingLabel  = "recalling memories"
+	recallSeparator = " · "
+	// shimmerStep is how long the light across a recall in progress takes
+	// to move one cell, and shimmerPad how many cells it travels past
+	// either end of the label, so that the sweeps are apart.
+	shimmerStep = 90 * time.Millisecond
+	shimmerPad  = 4
+	// recallPulse is how long the memory icon of a recall in progress
+	// takes to brighten and dim again.
+	recallPulse = time.Second
 )
 
 var (

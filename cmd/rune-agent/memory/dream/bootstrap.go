@@ -33,7 +33,14 @@ import (
 //go:embed template
 var templateFS embed.FS
 
-const templateVersion = 4
+const templateVersion = 5
+
+// moduleOwned are the template files that belong to the memory module once
+// written: dream edits them, so upgrades only write those that are missing.
+var moduleOwned = map[string]bool{
+	"categories.go": true,
+	"recall.go":     true,
+}
 
 // bootstrapAction describes the action taken by bootstrap.
 type bootstrapAction int
@@ -52,15 +59,18 @@ type bootstrapResult struct {
 
 // bootstrap initializes or upgrades the memory workspace at dataPath.
 // Returns the action taken so the caller can run post-bootstrap steps
-// (go mod tidy, fix agent for upgrades).
-func bootstrap(fsys workspaceapi.FileSystem, dataPath string) (bootstrapResult, error) {
+// (go mod tidy, fix agent for upgrades). beforeUpgrade, when set, runs
+// before an upgrade changes any file, and an error from it stops the
+// upgrade.
+func bootstrap(fsys workspaceapi.FileSystem, dataPath string,
+	beforeUpgrade func() error) (bootstrapResult, error) {
 	_, err := fsys.Stat(filepath.Join(dataPath, "go.mod"))
 	if errors.Is(err, os.ErrNotExist) {
 		// Fresh bootstrap.
 		if mkErr := fsys.MkdirAll(dataPath, 0o755); mkErr != nil {
 			return bootstrapResult{}, fmt.Errorf("mkdir %s: %w", dataPath, mkErr)
 		}
-		if wErr := writeTemplates(fsys, dataPath); wErr != nil {
+		if wErr := writeTemplates(fsys, dataPath, nil); wErr != nil {
 			return bootstrapResult{}, fmt.Errorf("bootstrap: %w", wErr)
 		}
 		if vErr := writeVersion(fsys, dataPath); vErr != nil {
@@ -78,8 +88,20 @@ func bootstrap(fsys workspaceapi.FileSystem, dataPath string) (bootstrapResult, 
 		return bootstrapResult{}, nil
 	}
 
-	// Upgrade: rewrite template files, preserving LLM-generated memory files.
-	if wErr := writeTemplates(fsys, dataPath); wErr != nil {
+	if beforeUpgrade != nil {
+		if err := beforeUpgrade(); err != nil {
+			return bootstrapResult{}, fmt.Errorf("before upgrade: %w", err)
+		}
+	}
+	if current < 5 {
+		if err := migrateV5(fsys, dataPath); err != nil {
+			return bootstrapResult{}, fmt.Errorf("migrate to v5: %w", err)
+		}
+	}
+
+	// Upgrade: rewrite Rune-owned template files, preserving memory files
+	// and the module-owned files dream edits.
+	if wErr := writeTemplates(fsys, dataPath, moduleOwned); wErr != nil {
 		return bootstrapResult{}, fmt.Errorf("upgrade: %w", wErr)
 	}
 	if vErr := writeVersion(fsys, dataPath); vErr != nil {
@@ -88,8 +110,9 @@ func bootstrap(fsys workspaceapi.FileSystem, dataPath string) (bootstrapResult, 
 	return bootstrapResult{Action: actionUpgraded, FromVersion: current}, nil
 }
 
-// writeTemplates writes all embedded template files to dataPath.
-func writeTemplates(fsys workspaceapi.FileSystem, dataPath string) error {
+// writeTemplates writes the embedded template files to dataPath, except
+// those in keep that already exist.
+func writeTemplates(fsys workspaceapi.FileSystem, dataPath string, keep map[string]bool) error {
 	return fs.WalkDir(templateFS, "template", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -107,6 +130,11 @@ func writeTemplates(fsys workspaceapi.FileSystem, dataPath string) error {
 		rel := strings.TrimPrefix(path, "template/")
 		rel = strings.TrimSuffix(rel, ".tmpl")
 		target := filepath.Join(dataPath, rel)
+		if keep[rel] {
+			if _, statErr := fsys.Stat(target); statErr == nil {
+				return nil
+			}
+		}
 
 		f, createErr := fsys.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if createErr != nil {

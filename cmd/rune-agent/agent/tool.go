@@ -425,8 +425,11 @@ const (
 	EventToolsStart // Tool execution phase beginning
 	// EventToolsDropped reports that tool results were dropped from history.
 	EventToolsDropped // Tool results were dropped from history
-	// EventMemoryRecall reports that memory recall completed for the conversation.
-	EventMemoryRecall // A memory was recalled for this conversation
+	// EventMemoryRecall reports how memory recall ended: the memories it
+	// found, how it found them in Text and, when it failed, why in Error.
+	// A recall that found nothing is reported only once
+	// EventMemoryRecallProgress showed it.
+	EventMemoryRecall
 	// EventRefusal reports that the model declined to continue (provider
 	// refusal stop reason). Terminal, distinct from EventDone/EventError so
 	// the TUI can render a refusal banner.
@@ -442,12 +445,16 @@ const (
 	// summarized it, masking tool outputs when it could not fit it either.
 	// Text describes the fallback.
 	EventCompactFallback
+	// EventMemoryRecallProgress reports what memory recall is doing, in
+	// Text, since MemoryStart. It is reported only once recall has run
+	// long enough to show, and is always followed by EventMemoryRecall.
+	EventMemoryRecallProgress
 )
 
 // Event is emitted by the agent loop to drive the TUI.
 type Event struct {
 	Type               EventType
-	Text               string                // For EventText: the text chunk; for EventCompactFallback: the description
+	Text               string                // For EventText: the text chunk; for EventCompactFallback: the description; for EventMemoryRecallProgress: what recall is doing; for EventMemoryRecall: how it found the memories
 	Reasoning          string                // For EventReasoning: reasoning chunk
 	FinishReason       llmapi.FinishReason   // For EventDone: why the turn ended
 	ToolCallID         string                // For EventToolCall/EventToolResult: unique call identifier
@@ -458,7 +465,7 @@ type Event struct {
 	IsError            bool                  // For EventToolResult: was it an error?
 	ToolStartTime      time.Time             // For EventToolCall: when the tool call was announced
 	ToolDuration       time.Duration         // For EventToolResult: how long the tool took
-	Error              error                 // For EventError
+	Error              error                 // For EventError and EventMemoryRecall
 	RateLimit          *llmapi.RateLimitInfo // For EventRateLimitWarning
 	Usage              llmapi.DialogueUsage  // For EventUsageUpdate: cumulative token usage
 	DroppedToolCallIDs []string              // For EventToolsDropped: tool call IDs removed from history
@@ -466,6 +473,7 @@ type Event struct {
 	Context            ContextSnapshot       // For EventUsageUpdate/EventDone: point-in-time context state
 	Memories           []Memory              // For EventMemoryRecall: recalled memories
 	MemoryDuration     time.Duration         // For EventMemoryRecall: how long recall took
+	MemoryStart        time.Time             // For EventMemoryRecallProgress: when recall started
 	PolicyVersion      int                   // For EventPolicyLoaded/EventPolicyFallback: the turn policy version
 	PolicyHook         string                // For EventPolicyFallback: the hook that failed
 	PolicyHooks        []string              // For EventPolicyLoaded: the hooks the policy defines

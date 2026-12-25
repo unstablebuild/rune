@@ -114,9 +114,11 @@ func TestGuardedRecaller_Recall(t *testing.T) {
 			inner: &fakeRecaller{memories: someMems},
 		},
 		{
-			name:  "absent skips inner",
-			cfg:   &memConfig{err: configedit.ErrNotFound},
-			inner: &fakeRecaller{memories: someMems},
+			name:       "absent recalls",
+			cfg:        &memConfig{err: configedit.ErrNotFound},
+			inner:      &fakeRecaller{memories: someMems},
+			want:       someMems,
+			wantCalled: true,
 		},
 		{
 			name:  "config read error skips inner",

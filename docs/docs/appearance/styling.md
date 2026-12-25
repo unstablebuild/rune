@@ -2555,8 +2555,9 @@ agent["input_box_frame_charset"] = {
 ### Status bar
 
 Every chat ends in a status bar that follows the turn through its phases:
-`SENDING`, `REASONING`, `RECEIVING`, `EXECUTING`, `COMPACTING`, `ASKING`,
-`ERROR` and, between turns, `IDLE`. This is the default bar in each of them:
+`SENDING`, `RECALLING`, `REASONING`, `RECEIVING`, `EXECUTING`, `COMPACTING`,
+`ASKING`, `ERROR` and, between turns, `IDLE`. This is the default bar in each
+of them:
 
 <Shot link name="agent-state-idle" alt="Rune Agent status bar at IDLE, showing gpt-6-sol, xhigh effort, 96% cache usage and 229k of 872k context tokens">`IDLE`: the conversation's model and context stay in view.</Shot>
 
@@ -2572,6 +2573,8 @@ Every chat ends in a status bar that follows the turn through its phases:
 
 `COMPACTING` shows while the conversation is compacted, by `/compact` or on
 its own during a turn, and `ERROR` while the provider rate-limits the turn.
+`RECALLING`, white on purple, shows while Rune Agent recalls memories for
+your message, when that takes long enough to notice.
 
 Its keys live under `status_bar`:
 

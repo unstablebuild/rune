@@ -91,11 +91,91 @@ the code, once you approve starting the program. See
 
 ## Memory
 
-We are building a cutting-edge memory system for Rune Agent that lets it
-carry durable learnings across conversations, such as architecture
-decisions, project conventions, and prior fixes, and surface them when
-they are relevant. It is in active development and will land in an
-upcoming Rune Agent release.
+Rune Agent remembers what it learns across conversations: your
+preferences, your project's conventions, the decisions behind your designs,
+and the bugs you fixed and how. It makes memories from your past
+conversations, adds the relevant ones to each message you send, and looks
+further back on its own when a task calls for it. Memories are files in a
+Go module on your machine, which you can read, edit and revert.
+
+### Making memories
+
+Run `agent dream` to have Rune Agent read the conversations it hasn't read
+yet and keep what is worth remembering as memories. It reads each exchange
+once, even when a conversation is forked, compacted or continued later, so
+running it again only costs what is new. Conversations that changed in the
+last ten minutes wait for the next run, and sub-agents' conversations are
+left out, since their results are in the conversation that started them.
+Before it writes a memory, Rune Agent looks for one that already covers the
+lesson and strengthens or corrects that one instead.
+
+Memories made before that may repeat each other, so the first `agent dream`
+that can search your memories also merges duplicates. It goes one category
+at a time, largest first, and commits each category on its own, so
+`git revert` in the `memory` folder undoes one category's merges. An
+interrupted pass picks up where it stopped on the next run. To preview what
+it would merge, run `agent dream --consolidate --dry-run`, which lists the
+groups of similar memories in each category without changing anything.
+
+### Recall
+
+When you send a message, Rune Agent adds the memories most relevant to it,
+up to ten, to what it reads. It finds them by the files you are working on,
+the errors you see and what your message says, and, when
+[local search](./local-models.md) is set up, by what the memories say. The
+chat shows which memories it recalled. To stop recalling memories, set
+`memory_recall_enabled: false` in the
+[agent configuration](./config.md#behavior).
+
+A recall that takes a moment shows at the top of the turn while it runs,
+with what it is doing:
+
+| Stage | What Rune Agent is doing |
+| --- | --- |
+| searching memories | Searching what your memories say. Memories still being indexed are searched as far as they are indexed. |
+| compiling memories | Building the memory module, which happens after memories change and can take a while once you have thousands. |
+| ranking memories | Picking the memories most relevant to your message. |
+
+Once it ends, the row says whether the search went by meaning or by words
+only, how many memories were still left to index, `nothing relevant` when no
+memory fits, or why recall failed, such as `timed out compiling memories`. The
+status bar reads `RECALLING` meanwhile.
+
+Rune Agent also learns how well recall works. It keeps a log of which
+memories it added to each message, for 30 days. When there are new
+entries, `agent dream` reads the newest 30 messages alongside the replies
+that followed them. It then makes recall bring up the memories you used
+more often, and the ones you ignored or steered away from less often.
+
+### Looking back
+
+Rune Agent can also look back on its own when a task calls for it:
+
+| Tool | What it searches |
+| --- | --- |
+| `remember` | Your memories, by meaning and words, optionally within one category such as user preferences or bug fixes. |
+| `remember_deeply` | Your past conversations, by meaning and words, when the memories don't hold the answer. |
+| `search_conversations` | Your past conversations, line by line with a regular expression, for exact names, errors, paths and code. |
+| `recall_conversation` | The conversation a memory came from. |
+
+The current conversation is left out of every search. The first time
+Rune Agent searches your conversations by meaning, Rune asks whether to
+index them; answer **Words only** to search them without a local model.
+Searching your memories never asks.
+
+### The memory module
+
+Rune Agent keeps memories as a small Go module in the `memory` folder of
+Rune's data directory, with one file per memory and a git history of every
+change. Rune owns `engine.go`, which decides which memories a conversation
+recalls, and updates it with each release. Your module owns
+`categories.go`, which sorts memories into categories such as bug fixes or
+design decisions, and `recall.go`, which fine-tunes recall. Rune Agent
+refines both as it learns, and upgrades never overwrite them.
+
+Before an upgrade changes the module, Rune Agent commits it as it is, and
+it commits the upgrade on its own, so `git log` in the `memory` folder
+shows what each upgrade changed and `git revert` undoes it.
 
 ### Conversation transcripts
 
@@ -135,6 +215,8 @@ everything it offers. The most useful subcommands:
 | `agent chats fork <id>` | Fork a conversation at a chosen message. |
 | `agent chats clear <id>` | Clear a conversation (its contents are archived). |
 | `agent transcripts [--rewrite]` | Prepare the transcripts of past conversations that are missing or out of date. |
+| `agent dream [--model <id>]` | Make memories from the conversations Rune Agent has not read yet. |
+| `agent dream --consolidate [--dry-run]` | Merge duplicate memories again, or with `--dry-run`, only list the ones it would merge. |
 | `agent skills ...` | Inspect and manage skills (see above). |
 | `agent tools` | List the tools the agent can use. |
 | `agent mcp ...` | Show MCP server status, and sign in to, trust or reconnect servers (see [MCP servers](./mcp.md#commands)). |

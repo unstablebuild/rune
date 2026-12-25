@@ -34,6 +34,7 @@ import (
 // Titles the chat's root status record carries through a turn.
 const (
 	statusTitleSending    = "Sending"
+	statusTitleRecalling  = "Recalling memories"
 	statusTitleReasoning  = "Reasoning"
 	statusTitleWriting    = "Writing"
 	statusTitleTools      = "Running tools"

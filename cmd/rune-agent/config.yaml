@@ -261,6 +261,15 @@ extensions:
               ch: "⡘⡌⠆⢃⢡⠰"
               attr:
                 fg: "default"
+          RECALLING:
+            attr:
+              fg: "white"
+              bg: "purple"
+              flags: bold
+            animation:
+              ch: "⠀⠁⠃⠇⡇⣇⣧⣷⣿⣶⣤⣀"
+              attr:
+                fg: "default"
           REASONING:
             attr:
               fg: "white"

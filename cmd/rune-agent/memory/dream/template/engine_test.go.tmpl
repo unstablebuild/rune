@@ -1,0 +1,470 @@
+package main
+
+// Rune owns this file and writes it again on every upgrade of the memory
+// module. Its fixtures register their own category so the tests hold
+// whatever categories the module has.
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+)
+
+type testCategoryMemory interface {
+	Memory
+	testCategory()
+}
+
+func init() { RegisterCategory("test-category", Is[testCategoryMemory]) }
+
+// withRegistry runs the test against only the given memories.
+func withRegistry(t *testing.T, memories ...Memory) {
+	t.Helper()
+	orig := registry
+	registry = memories
+	t.Cleanup(func() { registry = orig })
+}
+
+func ids(memories []Memory) string {
+	var out []string
+	for _, m := range memories {
+		out = append(out, m.ID())
+	}
+	return strings.Join(out, ",")
+}
+
+func TestRegister(t *testing.T) {
+	withRegistry(t)
+
+	Register(testMemory{})
+
+	if len(registry) != 1 {
+		t.Fatalf("expected 1 memory in registry, got %d", len(registry))
+	}
+	if registry[0].ID() != "test-memory" {
+		t.Fatalf("expected ID 'test-memory', got %q", registry[0].ID())
+	}
+}
+
+func TestCategories(t *testing.T) {
+	cats := categories(testMemory{})
+	if !contains(cats, "test-category") {
+		t.Fatalf("expected 'test-category' in %v", cats)
+	}
+	if contains(categories(testIDOnlyMemory{id: "x"}), "test-category") {
+		t.Fatal("a memory without the marker method has no test-category")
+	}
+}
+
+func TestCategoriesFollowRegistrationOrder(t *testing.T) {
+	orig := categoryTable
+	t.Cleanup(func() { categoryTable = orig })
+	categoryTable = nil
+
+	RegisterCategory("second", Is[testCategoryMemory])
+	RegisterCategory("first", Is[EpisodicMemory])
+
+	if got := strings.Join(categories(testEpisodicMemory{}), ","); got != "second,first" {
+		t.Fatalf("expected second,first, got %s", got)
+	}
+}
+
+func TestScore_FileTrigger(t *testing.T) {
+	s := score(testEpisodicMemory{}, RecallInput{Files: []string{"iterator.go"}})
+	if s == 0 {
+		t.Fatal("expected positive score for matching file trigger")
+	}
+}
+
+func TestScore_ErrorTrigger(t *testing.T) {
+	s := score(testEpisodicMemory{}, RecallInput{Errors: []string{"deadlock in goroutine"}})
+	if s == 0 {
+		t.Fatal("expected positive score for matching error trigger")
+	}
+}
+
+func TestScore_ActionTrigger(t *testing.T) {
+	s := score(testEpisodicMemory{}, RecallInput{Task: "refactoring iterators"})
+	if s == 0 {
+		t.Fatal("expected positive score for matching action trigger")
+	}
+}
+
+func TestScore_SurfaceBefore(t *testing.T) {
+	s := score(testEpisodicMemory{}, RecallInput{Task: "creating iterators"})
+	if s == 0 {
+		t.Fatal("expected positive score for matching surface-before")
+	}
+}
+
+func TestScore_FileWeighedHigherThanAction(t *testing.T) {
+	m := testEpisodicMemory{}
+	fileScore := score(m, RecallInput{Files: []string{"iterator.go"}})
+	actionScore := score(m, RecallInput{Task: "refactoring iterators"})
+	if fileScore <= actionScore {
+		t.Fatalf("file score (%f) should be higher than action score (%f)", fileScore, actionScore)
+	}
+}
+
+func TestScore_NoMatch(t *testing.T) {
+	s := score(testMemory{}, RecallInput{Files: []string{"completely_unrelated.xyz"}})
+	if s != 0 {
+		t.Fatalf("expected 0 score for no match, got %f", s)
+	}
+}
+
+func TestScore_Candidate(t *testing.T) {
+	m := testIDOnlyMemory{id: "alpha-beta"}
+	in := RecallInput{Candidates: map[string]float64{"alpha-beta": 0.5}}
+	if s := score(m, in); s != 2 {
+		t.Fatalf("expected a 0.5 candidate to score 4*0.5=2, got %f", s)
+	}
+	if s := score(testIDOnlyMemory{id: "gamma"}, in); s != 0 {
+		t.Fatalf("expected a memory that is not a candidate to score 0, got %f", s)
+	}
+}
+
+func TestScore_CandidatesReplaceIDWords(t *testing.T) {
+	m := testIDOnlyMemory{id: "alpha-beta"}
+	in := RecallInput{Task: "alpha beta", Candidates: map[string]float64{"other": 1}}
+	if s := score(m, in); s != 0 {
+		t.Fatalf("expected ID words to be ignored when candidates are given, got %f", s)
+	}
+}
+
+func TestScore_IDWordMatch_StopwordsIgnored(t *testing.T) {
+	// "rune", "agent", "memory" are all stopwords; should not score.
+	s := score(testIDOnlyMemory{id: "rune-agent-memory"}, RecallInput{Task: "rune agent memory module"})
+	if s != 0 {
+		t.Fatalf("expected stopword-only ID match to score 0, got %f", s)
+	}
+}
+
+func TestScore_IDWordMatch_CappedAtTwo(t *testing.T) {
+	s := score(testIDOnlyMemory{id: "alpha-beta-gamma-delta-epsilon"}, RecallInput{Task: "alpha beta gamma delta epsilon"})
+	if s != 2 {
+		t.Fatalf("expected ID-word score capped at 2, got %f", s)
+	}
+}
+
+func TestScore_TriggerBeatsIDWord(t *testing.T) {
+	idScore := score(testIDOnlyMemory{id: "alpha-beta-gamma-delta-epsilon"}, RecallInput{Task: "alpha beta gamma delta epsilon"})
+	trigScore := score(testEpisodicMemory{}, RecallInput{Files: []string{"iterator.go"}})
+	if trigScore <= idScore {
+		t.Fatalf("expected trigger score (%f) to beat ID-word score (%f)", trigScore, idScore)
+	}
+}
+
+func TestParseCandidates(t *testing.T) {
+	got, err := parseCandidates("a=0.5, b=2,c=0,d=-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got["a"] != 0.5 || got["b"] != 1 {
+		t.Fatalf("expected a=0.5 and b capped at 1, got %v", got)
+	}
+	for _, bad := range []string{"a", "=1", "a=x"} {
+		if _, err := parseCandidates(bad); err == nil {
+			t.Errorf("expected an error for %q", bad)
+		}
+	}
+}
+
+func TestRelevance_SemanticNeverDecays(t *testing.T) {
+	if r := relevance(testMemory{}); r != 1.0 {
+		t.Fatalf("expected 1.0 relevance for semantic memory, got %f", r)
+	}
+}
+
+func TestRelevance_RecentEpisodic(t *testing.T) {
+	if r := relevance(testEpisodicMemory{}); r < 0.9 {
+		t.Fatalf("expected high relevance for recent episodic memory, got %f", r)
+	}
+}
+
+func TestRelevance_CertainNeverDecays(t *testing.T) {
+	if r := relevance(testCertainMemory{}); r != 1.0 {
+		t.Fatalf("expected 1.0 relevance for Certain memory, got %f", r)
+	}
+}
+
+func TestRelevance_OldTentativeDecays(t *testing.T) {
+	if r := relevance(testOldTentativeMemory{}); r >= 0.5 {
+		t.Fatalf("expected low relevance for old tentative memory, got %f", r)
+	}
+}
+
+func TestRecall_SkipsSuperseded(t *testing.T) {
+	withRegistry(t, testEpisodicMemory{}, testSupersedingMemory{})
+
+	got := ids(recall(RecallInput{Files: []string{"iterator.go"}, Task: "superseding"}, 10))
+	if strings.Contains(got, "test-episodic") {
+		t.Fatalf("expected test-episodic to be superseded, got %s", got)
+	}
+}
+
+func TestRecall_ExpandsDependencies(t *testing.T) {
+	withRegistry(t, testMemory{}, testDependentMemory{})
+
+	if got := ids(recall(RecallInput{Task: "dependent"}, 1)); got != "test-dependent,test-memory" {
+		t.Fatalf("expected the dependency after the memory that needs it, got %s", got)
+	}
+}
+
+func TestRecall_RespectsBudget(t *testing.T) {
+	withRegistry(t, testIDOnlyMemory{id: "alpha"}, testIDOnlyMemory{id: "beta"}, testIDOnlyMemory{id: "alpha-beta"})
+
+	if got := ids(recall(RecallInput{Task: "alpha beta"}, 1)); got != "alpha-beta" {
+		t.Fatalf("expected only the best memory, got %s", got)
+	}
+}
+
+func TestRecall_RanksByAdjustedScore(t *testing.T) {
+	withRegistry(t, testEpisodicMemory{}, testIDOnlyMemory{id: "iterator"}, testIDOnlyMemory{id: "streaming-deadlock"})
+	in := RecallInput{Files: []string{"iterator.go"}, Errors: []string{"deadlock"}, Task: "streaming"}
+
+	got := recall(in, 10)
+	for i := 1; i < len(got); i++ {
+		prev, cur := adjust(got[i-1], in, score(got[i-1], in)), adjust(got[i], in, score(got[i], in))
+		if cur > prev {
+			t.Fatalf("expected %s (%f) after %s (%f)", got[i].ID(), cur, got[i-1].ID(), prev)
+		}
+	}
+	for _, m := range got {
+		if adjust(m, in, score(m, in)) <= 0 {
+			t.Fatalf("expected no memory with an adjusted score of 0 or less, got %s", m.ID())
+		}
+	}
+}
+
+func TestRecall_PinnedComeFirst(t *testing.T) {
+	withRegistry(t, testIDOnlyMemory{id: "alpha"}, testPinnedMemory{id: "pin"})
+
+	if got := ids(recall(RecallInput{Task: "alpha"}, 10)); got != "pin,alpha" {
+		t.Fatalf("expected the pinned memory first, got %s", got)
+	}
+}
+
+func TestRecall_PinnedCountTowardBudget(t *testing.T) {
+	withRegistry(t, testIDOnlyMemory{id: "alpha"}, testPinnedMemory{id: "pin"})
+
+	if got := ids(recall(RecallInput{Task: "alpha"}, 1)); got != "pin" {
+		t.Fatalf("expected the pinned memory to fill the budget, got %s", got)
+	}
+}
+
+func TestRecall_AtMostFivePinned(t *testing.T) {
+	var memories []Memory
+	for _, id := range []string{"p1", "p2", "p3", "p4", "p5", "p6"} {
+		memories = append(memories, testPinnedMemory{id: id})
+	}
+	withRegistry(t, memories...)
+
+	if got := ids(recall(RecallInput{}, 10)); got != "p1,p2,p3,p4,p5" {
+		t.Fatalf("expected the first five pinned memories, got %s", got)
+	}
+}
+
+func TestRecall_PinnedRespectScopeAndSupersession(t *testing.T) {
+	withRegistry(t,
+		testPinnedMemory{id: "elsewhere", workspaces: []string{"/repo/other"}},
+		testPinnedMemory{id: "test-episodic"},
+		testSupersedingMemory{},
+		testPinnedMemory{id: "here", workspaces: []string{"/repo/rune"}},
+	)
+
+	if got := ids(recall(RecallInput{Workspaces: []string{"/repo/rune"}}, 10)); got != "here" {
+		t.Fatalf("expected only the in-scope pinned memory, got %s", got)
+	}
+}
+
+func TestRecall_UnpinnedIsScored(t *testing.T) {
+	withRegistry(t, testPinnedMemory{id: "alpha", unpinned: true})
+
+	if got := ids(recall(RecallInput{}, 10)); got != "" {
+		t.Fatalf("expected a memory whose Pinned is false to need a score, got %s", got)
+	}
+}
+
+func TestSplitCSV(t *testing.T) {
+	tests := []struct {
+		input string
+		want  int
+	}{
+		{"", 0},
+		{"a,b,c", 3},
+		{" a , b ", 2},
+		{"a,,b", 2},
+	}
+	for _, tt := range tests {
+		got := splitCSV(tt.input)
+		if len(got) != tt.want {
+			t.Errorf("splitCSV(%q) = %d items, want %d", tt.input, len(got), tt.want)
+		}
+	}
+}
+
+func TestContainsFold(t *testing.T) {
+	if !containsFold("Handler.go", "handler") {
+		t.Fatal("expected case-insensitive match")
+	}
+	if containsFold("foo", "bar") {
+		t.Fatal("expected no match")
+	}
+}
+
+func TestFetchConversation_InterfaceCompliance(t *testing.T) {
+	var m testMemory
+	d, err := m.FetchConversation(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if d.ID != "" {
+		t.Fatalf("expected empty dialogue ID, got %q", d.ID)
+	}
+}
+
+func TestInScope(t *testing.T) {
+	tests := []struct {
+		name  string
+		scope Scope
+		in    RecallInput
+		want  bool
+	}{
+		{"unscoped", Scope{}, RecallInput{Workspaces: []string{"/some/workspace"}}, true},
+		{"matching workspace", Scope{Workspaces: []string{"/repo/rune"}}, RecallInput{Workspaces: []string{"/repo/rune"}}, true},
+		{"disjoint workspace", Scope{Workspaces: []string{"/repo/rune"}}, RecallInput{Workspaces: []string{"/repo/docs-rune"}}, false},
+		{"caller without workspace", Scope{Workspaces: []string{"/repo/rune"}}, RecallInput{}, true},
+		{"matching language", Scope{Languages: []string{"Go"}}, RecallInput{Files: []string{"/repo/rune/main.go"}}, true},
+		{"language alias", Scope{Languages: []string{"golang"}}, RecallInput{Files: []string{"main.go"}}, true},
+		{"other language", Scope{Languages: []string{"python"}}, RecallInput{Files: []string{"main.go"}}, false},
+		{"language without files", Scope{Languages: []string{"python"}}, RecallInput{}, true},
+		{"language of unknown files", Scope{Languages: []string{"python"}}, RecallInput{Files: []string{"Makefile"}}, true},
+		{"matching glob", Scope{PathGlobs: []string{"cmd/*/main.go"}}, RecallInput{Files: []string{"/repo/rune/cmd/rune/main.go"}, Workspaces: []string{"/repo/rune"}}, true},
+		{"relative file glob", Scope{PathGlobs: []string{"docs/*.md"}}, RecallInput{Files: []string{"docs/intro.md"}}, true},
+		{"other glob", Scope{PathGlobs: []string{"docs/*.md"}}, RecallInput{Files: []string{"/repo/rune/cmd/main.go"}, Workspaces: []string{"/repo/rune"}}, false},
+		{"glob without files", Scope{PathGlobs: []string{"docs/*.md"}}, RecallInput{}, true},
+		{"glob of files outside workspaces", Scope{PathGlobs: []string{"docs/*.md"}}, RecallInput{Files: []string{"/elsewhere/x.go"}, Workspaces: []string{"/repo/rune"}}, true},
+		{"repos unchecked", Scope{Repos: []string{"github.com/other/repo"}}, RecallInput{Workspaces: []string{"/repo/rune"}}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := inScope(testScopedMemory{scope: tt.scope}, tt.in); got != tt.want {
+				t.Fatalf("inScope = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// --- Test types ---
+
+type testMemory struct{}
+
+func (testMemory) ID() string                                          { return "test-memory" }
+func (testMemory) Content() string                                     { return "test memory content" }
+func (testMemory) testCategory()                                       {}
+func (testMemory) FetchConversation(context.Context) (Dialogue, error) { return Dialogue{}, nil }
+
+type testEpisodicMemory struct{}
+
+func (testEpisodicMemory) ID() string      { return "test-episodic" }
+func (testEpisodicMemory) Content() string { return "test episodic memory content" }
+func (testEpisodicMemory) testCategory()   {}
+func (testEpisodicMemory) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}
+func (testEpisodicMemory) OccurredAt() time.Time {
+	return time.Now().Add(-24 * time.Hour) // yesterday
+}
+func (testEpisodicMemory) TriggerOn() Trigger {
+	return Trigger{
+		Files:   []string{"iterator.go"},
+		Errors:  []string{"deadlock", "goroutine leak"},
+		Actions: []string{"refactoring iterators"},
+	}
+}
+func (testEpisodicMemory) SurfaceBefore() []string {
+	return []string{"creating iterators", "streaming"}
+}
+
+type testCertainMemory struct{}
+
+func (testCertainMemory) ID() string              { return "test-certain" }
+func (testCertainMemory) Content() string         { return "certain memory content" }
+func (testCertainMemory) OccurredAt() time.Time   { return time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC) }
+func (testCertainMemory) TriggerOn() Trigger      { return Trigger{} }
+func (testCertainMemory) SurfaceBefore() []string { return nil }
+func (testCertainMemory) Confidence() Confidence  { return Certain }
+func (testCertainMemory) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}
+
+type testOldTentativeMemory struct{}
+
+func (testOldTentativeMemory) ID() string      { return "test-old-tentative" }
+func (testOldTentativeMemory) Content() string { return "old tentative content" }
+func (testOldTentativeMemory) OccurredAt() time.Time {
+	return time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+}
+func (testOldTentativeMemory) TriggerOn() Trigger      { return Trigger{} }
+func (testOldTentativeMemory) SurfaceBefore() []string { return nil }
+func (testOldTentativeMemory) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}
+
+type testSupersedingMemory struct{}
+
+func (testSupersedingMemory) ID() string           { return "test-superseding" }
+func (testSupersedingMemory) Content() string      { return "superseding memory content" }
+func (testSupersedingMemory) Supersedes() []string { return []string{"test-episodic"} }
+func (testSupersedingMemory) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}
+
+type testDependentMemory struct{}
+
+func (testDependentMemory) ID() string          { return "test-dependent" }
+func (testDependentMemory) Content() string     { return "dependent memory content" }
+func (testDependentMemory) DependsOn() []string { return []string{"test-memory"} }
+func (testDependentMemory) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}
+
+type testScopedMemory struct {
+	scope Scope
+}
+
+func (testScopedMemory) ID() string      { return "test-scoped" }
+func (testScopedMemory) Content() string { return "scoped memory content" }
+func (testScopedMemory) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}
+func (m testScopedMemory) Scope() Scope { return m.scope }
+
+type testPinnedMemory struct {
+	id         string
+	workspaces []string
+	unpinned   bool
+}
+
+func (m testPinnedMemory) ID() string    { return m.id }
+func (testPinnedMemory) Content() string { return "pinned content" }
+func (testPinnedMemory) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}
+func (m testPinnedMemory) Pinned() bool { return !m.unpinned }
+func (m testPinnedMemory) Scope() Scope { return Scope{Workspaces: m.workspaces} }
+
+// testIDOnlyMemory is a semantic memory whose only signal is its ID.
+// It implements no triggers, so its score comes entirely from
+// ID-word matching.
+type testIDOnlyMemory struct {
+	id string
+}
+
+func (m testIDOnlyMemory) ID() string    { return m.id }
+func (testIDOnlyMemory) Content() string { return "id-only content" }
+func (testIDOnlyMemory) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}

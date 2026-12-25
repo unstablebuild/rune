@@ -30,6 +30,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
@@ -46,6 +47,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 	"unstable.build/rune/cmd/rune-agent/mcp"
+	"unstable.build/rune/cmd/rune-agent/memory"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
 	mdhandler "unstable.build/rune/internal/handler/markdown"
@@ -125,6 +127,18 @@ func WithMaxTokens(get func() int, set func(int)) Option {
 // back to the shell's default model.
 func WithDreamModel(model string) Option {
 	return func(s *shell) { s.dreamModel = model }
+}
+
+// WithSearcher gives the `dream` command's agents remember, which searches
+// the memory module through search.
+func WithSearcher(search searchapi.Searcher) Option {
+	return func(s *shell) { s.search = search }
+}
+
+// WithRecallLog gives the `dream` command the memories recall added to each
+// turn, from which it refines recall.
+func WithRecallLog(log *memory.RecallLog) Option {
+	return func(s *shell) { s.recallLog = log }
 }
 
 // CommandName is the parent REPL command exposed by the agent shell.
@@ -214,6 +228,8 @@ type shell struct {
 	parser              syntaxapi.Parser
 	notifications       browserapi.Notifications
 	memoryDataPath      string
+	search              searchapi.Searcher
+	recallLog           *memory.RecallLog
 	getEffort           func() llmapi.ReasoningEffort
 	setEffort           func(llmapi.ReasoningEffort)
 	getMaxTokens        func() int
@@ -259,7 +275,7 @@ var commandManual = textapi.CommandManual{
 			},
 		},
 		{Name: "config", Summary: "Show current LLM config parameters."},
-		{Name: "dream", Summary: "Run memory consolidation on unprocessed dialogues.", Synopsis: "[--model <model>] [--debug]"},
+		{Name: "dream", Summary: "Run memory consolidation on unprocessed dialogues.", Synopsis: "[--model <model>] [--consolidate [--dry-run]] [--debug]"},
 		{Name: "effort", Summary: "Show or set default reasoning effort.", Synopsis: "[none|minimal|low|medium|high|xhigh|max]"},
 		{Name: "exit", Summary: "Exit the shell."},
 		{Name: "help", Summary: "Show usage for agent commands.", Synopsis: "[<command>...]"},

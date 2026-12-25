@@ -17,115 +17,103 @@
 package agentools
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"syscall"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 )
 
-type mockExec struct {
-	startFn func(ctx context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error)
+// writeMemory writes the memory id, of type typ, in dir, declaring fetch as
+// the body of its FetchConversation and extra as more methods.
+func writeMemory(t *testing.T, dir, typ, id, fetch string, extra ...string) {
+	t.Helper()
+	src := fmt.Sprintf(`package main
+
+import "context"
+
+type %[1]s struct{}
+
+func (%[1]s) ID() string      { return %[2]q }
+func (%[1]s) Content() string { return "content of %[2]s" }
+func (%[1]s) FetchConversation(ctx context.Context) (Dialogue, error) {
+	%[3]s
+}
+%[4]s
+func init() { Register(%[1]s{}) }
+`, typ, id, fetch, strings.Join(extra, "\n"))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, strings.ReplaceAll(id, "-", "_")+".go"), []byte(src), 0o644))
 }
 
-func (m *mockExec) Start(ctx context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-	return m.startFn(ctx, cmd)
-}
-
-func (m *mockExec) Signal(workspaceapi.Pid, syscall.Signal) error { return nil }
-func (m *mockExec) Close() error                                  { return nil }
-
-func TestRecallConversation_ValidID(t *testing.T) {
-	const transcript = "### user\n\nhow do I fix this?\n\n### assistant\n\nHere's the fix."
-
-	exec := &mockExec{
-		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			_, _ = io.WriteString(cmd.Stdout, transcript+"\n")
-			cmd.Watcher.WatchProcess() <- nil
-			return 0, nil
-		},
+func TestRecallConversation(t *testing.T) {
+	t.Parallel()
+	memoryDir := t.TempDir()
+	writeMemory(t, memoryDir, "HandlerRefactor", "handler-refactor", `return FetchDialogue(ctx, "d1")`)
+	writeMemory(t, memoryDir, "LongTalk", "long-talk", `return FetchDialogue(ctx, "d-long")`)
+	writeMemory(t, memoryDir, "NoSource", "no-source", `return Dialogue{}, nil`)
+	writeMemory(t, memoryDir, "FromClaude", "from-claude", `return FetchClaudeDialogue(ctx, "proj/sess")`)
+	writeMemory(t, memoryDir, "Gone", "gone", `return FetchDialogue(ctx, "deleted")`)
+	updated := time.Date(2026, 11, 20, 9, 30, 0, 0, time.UTC)
+	var long []llmapi.Message
+	for i := range 40 {
+		long = append(long, llmapi.Message{Role: llmapi.RoleUser, Content: fmt.Sprintf("question %d %s", i, strings.Repeat("x", 1000))})
+	}
+	store := &stubConversationStore{dialogues: map[string]dialoguemanager.Dialogue{
+		"d1": {ID: "d1", WorkspaceURI: "file:///repo", UpdatedAt: updated, Messages: []llmapi.Message{
+			{Role: llmapi.RoleUser, Content: "how do I fix this?"},
+			{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{{ID: "c1", Function: llmapi.FunctionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}}}},
+			{Role: llmapi.RoleTool, ToolCallID: "c1", Content: "SECRET TOOL OUTPUT"},
+			{Role: llmapi.RoleAssistant, Content: "Here's the fix."},
+		}},
+		"d-long": {ID: "d-long", WorkspaceURI: "file:///repo", UpdatedAt: updated, Messages: long},
+	}}
+	tool := NewRecallConversation(localFS{}, store, memoryDir, "/data/transcripts")
+	run := func(t *testing.T, id string) string {
+		t.Helper()
+		result := tool.Execute(context.Background(), fmt.Sprintf(`{"memory_id":%q}`, id))
+		require.False(t, result.IsError, result.Content)
+		return result.Content
 	}
 
-	tool := NewRecallConversation(exec, "/data/memories")
-	result := tool.Execute(context.Background(), `{"memory_id":"handler-refactor"}`)
-	assert.False(t, result.IsError)
-	assert.Equal(t, transcript, result.Content)
+	t.Run("shows the source conversation without tool output", func(t *testing.T) {
+		got := run(t, "handler-refactor")
+
+		assert.True(t, strings.HasPrefix(got, "## d1 · file:///repo · updated 2026-11-20T09:30:00Z · /data/transcripts/"+
+			dialoguemanager.TranscriptName("d1")+"\n\nuser: how do I fix this?\n"), got)
+		assert.Contains(t, got, "assistant: Here's the fix.")
+		assert.NotContains(t, got, "SECRET TOOL OUTPUT")
+	})
+
+	t.Run("a long conversation is cut with a hint", func(t *testing.T) {
+		got := run(t, "long-talk")
+
+		assert.LessOrEqual(t, len([]rune(got)), recallLimit+300)
+		assert.Contains(t, got, "question 0 ")
+		assert.Regexp(t, `\n… 2\d more messages\. Use remember_deeply with conversation=d-long to find a part\.$`, got)
+	})
+
+	for _, tt := range []struct{ id, want string }{
+		{"unknown", "Memory unknown not found."},
+		{"no-source", "Memory no-source does not say which conversation it came from."},
+		{"from-claude", "Memory from-claude came from Claude Code conversation proj/sess, which recall_conversation cannot read."},
+		{"gone", "The conversation deleted that memory gone came from was deleted."},
+	} {
+		t.Run(tt.id, func(t *testing.T) {
+			assert.Equal(t, tt.want, run(t, tt.id))
+		})
+	}
 }
 
-func TestRecallConversation_NotFound(t *testing.T) {
-	exec := &mockExec{
-		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			_, _ = fmt.Fprintln(cmd.Stderr.(*bytes.Buffer), "memory not found: bad-id")
-			cmd.Watcher.WatchProcess() <- fmt.Errorf("exit status 1")
-			return 0, nil
-		},
-	}
-
-	tool := NewRecallConversation(exec, "/data/memories")
-	result := tool.Execute(context.Background(), `{"memory_id":"bad-id"}`)
-	assert.True(t, result.IsError)
-	assert.Contains(t, result.Content, "exit status 1")
-}
-
-func TestRecallConversation_EmptyMemoryID(t *testing.T) {
-	exec := &mockExec{
-		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			cmd.Watcher.WatchProcess() <- nil
-			return 0, nil
-		},
-	}
-
-	tool := NewRecallConversation(exec, "/data/memories")
-	result := tool.Execute(context.Background(), `{"memory_id":""}`)
+func TestRecallConversation_RequiresMemoryID(t *testing.T) {
+	t.Parallel()
+	result := NewRecallConversation(localFS{}, &stubConversationStore{}, t.TempDir(), "").Execute(context.Background(), `{}`)
 	assert.True(t, result.IsError)
 	assert.Contains(t, result.Content, "memory_id is required")
-}
-
-func TestRecallConversation_InvalidJSON(t *testing.T) {
-	exec := &mockExec{
-		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			cmd.Watcher.WatchProcess() <- nil
-			return 0, nil
-		},
-	}
-
-	tool := NewRecallConversation(exec, "/data/memories")
-	result := tool.Execute(context.Background(), `{bad json}`)
-	assert.True(t, result.IsError)
-	assert.Contains(t, result.Content, "invalid")
-}
-
-func TestRecallConversation_Summary(t *testing.T) {
-	exec := &mockExec{
-		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			cmd.Watcher.WatchProcess() <- nil
-			return 0, nil
-		},
-	}
-
-	tool := NewRecallConversation(exec, "/data/memories")
-	assert.Equal(t, "handler-refactor", tool.Summary(`{"memory_id":"handler-refactor"}`))
-	assert.Equal(t, "", tool.Summary(`{bad}`))
-}
-
-func TestRecallConversation_Definition(t *testing.T) {
-	exec := &mockExec{
-		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			cmd.Watcher.WatchProcess() <- nil
-			return 0, nil
-		},
-	}
-
-	tool := NewRecallConversation(exec, "/data/memories")
-	def := tool.Definition()
-	assert.Equal(t, "recall_conversation", def.Function.Name)
-}
-
-func (*mockExec) LookPath(context.Context, string, string) (string, error) {
-	return "", errors.ErrUnsupported
 }

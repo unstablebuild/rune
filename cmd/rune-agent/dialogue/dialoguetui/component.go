@@ -1771,14 +1771,23 @@ func (c *Component) promptAnchorNode() *component.ListNode {
 	return nil
 }
 
-// AddMemoryRecall adds a memory recall tree node with individual
-// memories nested as children. Memory entries are ephemeral — they
-// appear in the UI but don't survive conversation reload.
-func (c *Component) AddMemoryRecall(memories []MemoryRecallEntry, duration time.Duration) {
+// UpdateMemoryRecall shows the memory recall in progress, which started
+// at start, at stage, as Turn.UpdateMemoryRecall does.
+func (c *Component) UpdateMemoryRecall(stage string, start time.Time) {
 	maxOff, scrolled := c.scrollState()
 	defer c.restoreScroll(maxOff, scrolled)
 	c.ensureCurrentTurn()
-	c.currentTurn.AddMemoryRecall(memories, duration)
+	c.currentTurn.UpdateMemoryRecall(stage, start)
+	c.moveTrailingToBack()
+}
+
+// AddMemoryRecall ends the memory recall in progress, as
+// Turn.AddMemoryRecall does.
+func (c *Component) AddMemoryRecall(r MemoryRecall) {
+	maxOff, scrolled := c.scrollState()
+	defer c.restoreScroll(maxOff, scrolled)
+	c.ensureCurrentTurn()
+	c.currentTurn.AddMemoryRecall(r)
 	c.moveTrailingToBack()
 }
 
@@ -2406,7 +2415,15 @@ func (c *Component) ApplyEvent(ev MessageEvent) bool {
 	case MessageEventToolsDropped:
 		c.MarkToolsDropped(ev.DroppedToolCallIDs)
 	case MessageEventMemoryRecall:
-		c.AddMemoryRecall(ev.Memories, ev.MemoryDuration)
+		r := MemoryRecall{Memories: ev.Memories, Duration: ev.MemoryDuration}
+		if ev.IsError {
+			r.Err = ev.Text
+		} else {
+			r.Note = ev.Text
+		}
+		c.AddMemoryRecall(r)
+	case MessageEventMemoryRecallProgress:
+		c.UpdateMemoryRecall(ev.Text, ev.ToolStartTime)
 	case MessageEventTaskProgress:
 		c.UpdateTaskProgress(ev.TaskProgress)
 	case MessageEventAttachment:

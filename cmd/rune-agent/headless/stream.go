@@ -153,6 +153,8 @@ func eventTypeName(t agent.EventType) string {
 		return "tools_dropped"
 	case agent.EventMemoryRecall:
 		return "memory_recall"
+	case agent.EventMemoryRecallProgress:
+		return "memory_recall_progress"
 	case agent.EventRefusal:
 		return "refusal"
 	}

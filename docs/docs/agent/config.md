@@ -39,6 +39,7 @@ extensions:
 | `pinned_user_msg_max_lines` | integer | `2` | How many lines of your last message stay pinned over the top of the chat once it scrolls out of sight. Longer messages are cut short with an ellipsis, and clicking the pin scrolls back to the message. Set it to `0` to disable the pin. |
 | `editor_modal_start_insert` | boolean | `true` | When the modal (vi-style) composer opens, start in insert mode so the first keystroke types instead of requiring `i`. Set to `false` to open in normal mode. Only affects the modal composer. |
 | `audit_enabled` | boolean | `false` | Record a per-request LLM token audit log you can review with `chatlog` or `agent chats export --audit`. |
+| `memory_recall_enabled` | boolean | `true` | Add the memories relevant to each message you send, up to ten, to what Rune Agent reads. Memories are matched by the files you work on, the errors you see, and what your message says. Set it to `false` to stop recalling memories. See [Memory](./intro.md#memory). |
 | `force_builtin_tools` | boolean | `true` | Reject bare `grep`-style shell commands so the agent uses its built-in search tools instead. Set to `false` to let the agent run them. |
 | `policies` | list | `.rune/policies`, `~/.rune/policies` | Ordered list of directories holding [turn policies](#turn-policies), one `<name>.star` file each. The first directory holding a name wins. |
 | `policy.author` | string | `tool` | Who writes a chat's [turn policy](#turn-policies): `tool` (the agent, with its `policy` tool), `side` (the `policy` model, outside the conversation) or `off` (only you). |
@@ -487,7 +488,7 @@ how much of the window is already in use before you send anything.
 | `status_bar.enabled` | boolean | `true` | Whether the chat reserves its bottom row for the bar. |
 | `status_bar.layout` | string | see below | Template describing what the bar shows and where. |
 | `status_bar.background_attr` | attribute | `bg: gray, fg: silver` | The bar's base attributes, matching the editor's status bar. `bg` fills the whole row, including the gaps between elements. `fg` is the foreground inherited by every layout component that does not name one of its own, so a theme can restyle the row from a single key. |
-| `status_bar.status` | map | see below | How the `Spinner` and `Status` elements dress per turn state. The keys are the text `Status` draws: `IDLE`, `SENDING`, `REASONING`, `RECEIVING`, `EXECUTING`, `COMPACTING`, `ASKING`, and `ERROR`. Each takes an `attr` colouring both elements and an `animation` of `ch`, the spinner frames one character per frame, and `attr`, which overrides the status colours for the spinner alone so the icon can carry a colour of its own. Naming one status, or one of its keys, leaves the rest on their built-in values. `ASKING` is reported while the agent waits on an answer, and is the one status that outranks a running task's description. |
+| `status_bar.status` | map | see below | How the `Spinner` and `Status` elements dress per turn state. The keys are the text `Status` draws: `IDLE`, `SENDING`, `RECALLING`, `REASONING`, `RECEIVING`, `EXECUTING`, `COMPACTING`, `ASKING`, and `ERROR`. Each takes an `attr` colouring both elements and an `animation` of `ch`, the spinner frames one character per frame, and `attr`, which overrides the status colours for the spinner alone so the icon can carry a colour of its own. Naming one status, or one of its keys, leaves the rest on their built-in values. `ASKING` is reported while the agent waits on an answer, and is the one status that outranks a running task's description. |
 | `status_bar.gauge_empty_attr` | attribute | `fg: silver, bg: gray` | Styles the gauge's track. It sits flush with the bar, and its foreground doubles as the label color over the unfilled part. |
 | `status_bar.context_gauge_fill_attrs` | list of attribute | green, yellow, red on black | The stops the context gauge's fill ramps through, left edge to right. |
 | `status_bar.cache_gauge_fill_attrs` | list of attribute | red, yellow, green on black | The same for the cache gauge, listed backwards because a full cache is good news where a full context window is not. |
@@ -633,6 +634,15 @@ extensions:
               flags: bold
             animation:
               ch: "⡘⡌⠆⢃⢡⠰"
+              attr:
+                fg: default
+          RECALLING:
+            attr:
+              fg: white
+              bg: purple
+              flags: bold
+            animation:
+              ch: "⠀⠁⠃⠇⡇⣇⣧⣷⣿⣶⣤⣀"
               attr:
                 fg: default
           REASONING:

@@ -17,20 +17,27 @@
 package memory
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	sdkiterator "github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/llm/llmmemory"
 )
 
 // stubFileSystem implements workspaceapi.FileSystem for testing Available.
@@ -132,7 +139,7 @@ func TestRecall_WithOutput(t *testing.T) {
 func TestRecall_ProcessError(t *testing.T) {
 	exec := &mockExecutor{
 		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			_, _ = fmt.Fprintln(cmd.Stderr.(*bytes.Buffer), "compilation error")
+			_, _ = fmt.Fprintln(cmd.Stderr, "compilation error")
 			cmd.Watcher.WatchProcess() <- fmt.Errorf("exit status 1")
 			return 0, nil
 		},
@@ -143,6 +150,136 @@ func TestRecall_ProcessError(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exit status 1")
+	assert.Contains(t, err.Error(), "compilation error")
+}
+
+func TestRecallFailures(t *testing.T) {
+	tests := []struct {
+		name   string
+		stderr string
+		exit   error // nil leaves the process running past the deadline
+		want   string
+	}{
+		{
+			name:   "a compile error names the compile and leaves out the package -v names",
+			stderr: "memories\n# memories\n./a.go:1:1: syntax error\n",
+			exit:   errors.New("exit status 1"),
+			want:   "compiling memories failed: exit status 1\n# memories\n./a.go:1:1: syntax error\n",
+		},
+		{
+			name:   "an engine error names the engine",
+			stderr: "-candidates: bad weight\n",
+			exit:   errors.New("exit status 2"),
+			want:   "the memory engine failed: exit status 2\n-candidates: bad weight\n",
+		},
+		{name: "a timeout while compiling says so", stderr: "memories\n", want: "timed out compiling memories"},
+		{name: "a timeout while ranking says so", want: "timed out ranking memories"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exec := &mockExecutor{
+				startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+					_, _ = io.WriteString(cmd.Stderr, tt.stderr)
+					if tt.exit != nil {
+						cmd.Watcher.WatchProcess() <- tt.exit
+					}
+					return 0, nil
+				},
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+
+			_, err := Recall(ctx, exec, "/data/memories", RecallInput{Task: "anything"})
+			require.Error(t, err)
+			assert.Equal(t, tt.want, err.Error())
+		})
+	}
+}
+
+// recallReports records what a recall reports.
+type recallReports struct {
+	mu  sync.Mutex
+	got []agent.RecallProgress
+}
+
+func (r *recallReports) context() context.Context {
+	return agent.WithRecallReports(context.Background(), func(p agent.RecallProgress) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.got = append(r.got, p)
+	})
+}
+
+func TestRecallerReportsWhatItDoes(t *testing.T) {
+	var (
+		searching = agent.RecallProgress{Stage: "searching memories"}
+		ranking   = agent.RecallProgress{Stage: "ranking memories"}
+		compiling = agent.RecallProgress{Stage: "compiling memories"}
+	)
+	tests := []struct {
+		name   string
+		search *fakeMemorySearch
+		stderr string
+		want   []agent.RecallProgress
+	}{
+		{
+			name:   "a search by meaning",
+			search: &fakeMemorySearch{paths: []string{"alpha_one.go"}},
+			want:   []agent.RecallProgress{searching, {Note: "searched by meaning"}, ranking},
+		},
+		{
+			name:   "a search by words",
+			search: &fakeMemorySearch{paths: []string{"alpha_one.go"}, status: searchapi.SemanticStatus{WordsOnly: true}},
+			want:   []agent.RecallProgress{searching, {Note: "searched by words"}, ranking},
+		},
+		{
+			name: "a search of memories still being indexed",
+			search: &fakeMemorySearch{paths: []string{"alpha_one.go"}, status: searchapi.SemanticStatus{
+				Indexing: true, WordsOnly: true,
+				Message: "12 memories left to index · matched by words only: the search index has no vectors yet",
+			}},
+			want: []agent.RecallProgress{searching, {Note: "searched by words · 12 memories left to index"}, ranking},
+		},
+		{
+			name:   "a failed search says nothing of how it searched",
+			search: &fakeMemorySearch{err: searchapi.ErrNoIndex},
+			want:   []agent.RecallProgress{searching, ranking},
+		},
+		{
+			name:   "an engine that compiles",
+			search: &fakeMemorySearch{},
+			stderr: "memories\ngithub.com/unstablebuild/rune-go-sdk/api/llmapi\n",
+			want:   []agent.RecallProgress{searching, {Note: "searched by meaning"}, ranking, compiling},
+		},
+		{
+			name: "without a search",
+			want: []agent.RecallProgress{ranking},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exec := &mockExecutor{
+				startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+					assert.Equal(t, []string{"run", "-v", "."}, cmd.Args[:3])
+					_, _ = io.WriteString(cmd.Stderr, tt.stderr)
+					_, _ = io.WriteString(cmd.Stdout, "[alpha-one] (go-idiom) Alpha\n")
+					cmd.Watcher.WatchProcess() <- nil
+					return 0, nil
+				},
+			}
+			var search searchapi.Searcher
+			if tt.search != nil {
+				search = tt.search
+			}
+			reports := &recallReports{}
+
+			memories, err := NewRecaller(&dirFileSystem{}, exec, memoryDir(t), search, nil).
+				Recall(reports.context(), nil, "fix the deadlock", "")
+			require.NoError(t, err)
+			assert.Len(t, memories, 1)
+			assert.Equal(t, tt.want, reports.got)
+		})
+	}
 }
 
 func TestRecall_Timeout(t *testing.T) {
@@ -175,39 +312,6 @@ func TestRecall_DefaultBudget(t *testing.T) {
 	})
 }
 
-func TestFetchConversation(t *testing.T) {
-	const transcript = "### user\n\nfix the bug\n\n### assistant\n\nDone."
-
-	exec := &mockExecutor{
-		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			args := strings.Join(cmd.Args, " ")
-			assert.Contains(t, args, "-conversation mem-123")
-
-			_, _ = io.WriteString(cmd.Stdout, transcript+"\n")
-			cmd.Watcher.WatchProcess() <- nil
-			return 0, nil
-		},
-	}
-
-	out, err := FetchConversation(context.Background(), exec, "/data/memories", "mem-123")
-	require.NoError(t, err)
-	assert.Equal(t, transcript, out)
-}
-
-func TestFetchConversation_NotFound(t *testing.T) {
-	exec := &mockExecutor{
-		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
-			_, _ = fmt.Fprintln(cmd.Stderr.(*bytes.Buffer), "memory not found: bad-id")
-			cmd.Watcher.WatchProcess() <- fmt.Errorf("exit status 1")
-			return 0, nil
-		},
-	}
-
-	_, err := FetchConversation(context.Background(), exec, "/data/memories", "bad-id")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "exit status 1")
-}
-
 func TestRecaller_NotAvailable(t *testing.T) {
 	fs := &stubFileSystem{statErr: map[string]error{
 		"/data/memory/go.mod": os.ErrNotExist,
@@ -219,7 +323,7 @@ func TestRecaller_NotAvailable(t *testing.T) {
 		},
 	}
 
-	r := NewRecaller(fs, exec, "/data/memory")
+	r := NewRecaller(fs, exec, "/data/memory", nil, nil)
 	_, err := r.Recall(context.Background(), nil, "fix the bug", "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not available")
@@ -237,7 +341,7 @@ func TestRecaller_Available(t *testing.T) {
 		},
 	}
 
-	r := NewRecaller(fs, exec, "/data/memory")
+	r := NewRecaller(fs, exec, "/data/memory", nil, nil)
 	memories, err := r.Recall(context.Background(), nil, "fix the bug", "")
 	require.NoError(t, err)
 	require.Len(t, memories, 1)
@@ -299,4 +403,151 @@ func TestParseMemories(t *testing.T) {
 
 func (*mockExecutor) LookPath(context.Context, string, string) (string, error) {
 	return "", errors.ErrUnsupported
+}
+
+func TestRecallerCandidates(t *testing.T) {
+	tests := []struct {
+		name     string
+		search   *fakeMemorySearch
+		wantArgs string // the -candidates value, empty for none
+	}{
+		{
+			name:     "memories found by content are weighed by rank",
+			search:   &fakeMemorySearch{paths: []string{"alpha_one.go", "notes.md", "beta_two.go", "alpha_one.go"}},
+			wantArgs: "alpha-one=1,beta-two=0.5",
+		},
+		{
+			name:   "a failed search leaves no candidates",
+			search: &fakeMemorySearch{err: errors.New("no index")},
+		},
+		{
+			name:   "a search past its deadline leaves no candidates",
+			search: &fakeMemorySearch{err: context.DeadlineExceeded},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := memoryDir(t)
+			var args []string
+			exec := &mockExecutor{
+				startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+					args = cmd.Args
+					_, _ = io.WriteString(cmd.Stdout, "[alpha-one] (go-idiom) Alpha\n")
+					cmd.Watcher.WatchProcess() <- nil
+					return 0, nil
+				},
+			}
+
+			r := NewRecaller(&dirFileSystem{}, exec, dir, tt.search, nil)
+			memories, err := r.Recall(context.Background(), []string{"/repo/internal/iterator.go"}, "fix the deadlock", "/repo")
+			require.NoError(t, err)
+			assert.Len(t, memories, 1, "recall runs whatever the search did")
+
+			assert.Equal(t, searchapi.Directory{Path: dir, Format: llmmemory.SearchFormat, Title: "Rune Agent's memories"}, tt.search.dir)
+			assert.Equal(t, searchapi.SemanticRequest{Query: "fix the deadlock iterator.go", Meaning: true, Limit: 30}, tt.search.req)
+			assert.Zero(t, tt.search.deadline, "a search answers from what is indexed, so it has no deadline")
+			i := slices.Index(args, "-candidates")
+			if tt.wantArgs == "" {
+				assert.Equal(t, -1, i, "%v", args)
+				return
+			}
+			require.Greater(t, i, 0, "%v", args)
+			assert.Equal(t, tt.wantArgs, args[i+1])
+		})
+	}
+}
+
+func TestRecallerLogsInjectedMemories(t *testing.T) {
+	db := storagestub.NewInMemoryService()
+	log, err := NewRecallLog(db)
+	require.NoError(t, err)
+	exec := &mockExecutor{
+		startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+			if slices.Contains(cmd.Args, "nothing") {
+				cmd.Watcher.WatchProcess() <- nil
+				return 0, nil
+			}
+			_, _ = io.WriteString(cmd.Stdout, "[mem-2] (bug-fix) Two\n[mem-1] (go-idiom) One\n")
+			cmd.Watcher.WatchProcess() <- nil
+			return 0, nil
+		},
+	}
+	r := NewRecaller(&dirFileSystem{}, exec, memoryDir(t), nil, log)
+	ctx := agent.WithDialogueID(context.Background(), "d1")
+	before := time.Now()
+
+	_, err = r.Recall(ctx, nil, "fix the bug", "")
+	require.NoError(t, err)
+	_, err = r.Recall(ctx, nil, "nothing", "")
+	require.NoError(t, err)
+
+	entries, err := log.Since(context.Background(), time.Time{})
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a message that recalls nothing is not logged")
+	assert.Equal(t, "d1", entries[0].DialogueID)
+	assert.Equal(t, "fix the bug", entries[0].Task)
+	assert.Equal(t, []string{"mem-2", "mem-1"}, entries[0].Memories)
+	assert.False(t, entries[0].At.Before(before))
+}
+
+// fakeMemorySearch answers SearchDirectory with paths, or err.
+type fakeMemorySearch struct {
+	searchapi.Searcher
+	paths    []string
+	status   searchapi.SemanticStatus
+	err      error
+	dir      searchapi.Directory
+	req      searchapi.SemanticRequest
+	deadline time.Time
+}
+
+func (f *fakeMemorySearch) SearchDirectory(ctx context.Context, dir searchapi.Directory, req searchapi.SemanticRequest) (
+	sdkiterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error,
+) {
+	f.dir, f.req = dir, req
+	f.deadline, _ = ctx.Deadline()
+	if f.err != nil {
+		return nil, searchapi.SemanticStatus{}, f.err
+	}
+	var results []searchapi.SemanticResult
+	for _, p := range f.paths {
+		results = append(results, searchapi.SemanticResult{Path: p, Segment: "memory"})
+	}
+	return sdkiterator.FromSlice(results), f.status, nil
+}
+
+// dirFileSystem reads the real file system.
+type dirFileSystem struct{ stubFileSystem }
+
+func (*dirFileSystem) Stat(path string) (os.FileInfo, error) { return os.Stat(path) }
+func (*dirFileSystem) OpenFile(path string, flag int, mode os.FileMode) (workspaceapi.File, error) {
+	return os.OpenFile(path, flag, mode)
+}
+
+// memoryDir returns a memory module with the memories alpha-one and
+// beta-two.
+func memoryDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, src := range map[string]string{
+		"go.mod":       "module memories\n",
+		"alpha_one.go": memorySource("AlphaOne", "alpha-one"),
+		"beta_two.go":  memorySource("BetaTwo", "beta-two"),
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644))
+	}
+	return dir
+}
+
+func memorySource(typ, id string) string {
+	return fmt.Sprintf(`package main
+
+type %[1]s struct{}
+
+func (%[1]s) ID() string      { return %[2]q }
+func (%[1]s) Content() string { return "content of %[2]s" }
+func (%[1]s) goIdiom()        {}
+
+func init() { Register(%[1]s{}) }
+`, typ, id)
 }

@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,12 +34,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/cmd/rune-agent/agent/agentools"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/internal/ide/vctrl/testgit"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 func TestDream(t *testing.T) {
@@ -91,10 +95,7 @@ func TestDream(t *testing.T) {
 			}
 		}
 
-		// Verify state was saved.
-		var state DreamState
-		require.NoError(t, deps.Storage.Get(context.Background(), dreamStateID, &state))
-		assert.Equal(t, int64(1), state.Dreamed["d1"])
+		assert.Equal(t, int64(1), dreamRecord(t, deps, "d1").Version)
 	})
 
 	t.Run("already dreamed dialogue is skipped", func(t *testing.T) {
@@ -107,11 +108,10 @@ func TestDream(t *testing.T) {
 				}},
 			},
 		}
-		// Pre-populate dream state.
+		// Dreamed before exchanges were recorded.
 		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: templateVersion,
-			Dreamed:       map[string]int64{"d1": 1},
+		storage.data[dreamStateID] = &legacyDreamState{
+			Dreamed: map[string]int64{"d1": 1},
 		}
 
 		svc := &mockLLMService{}
@@ -139,9 +139,8 @@ func TestDream(t *testing.T) {
 		}
 		// Version 1 was dreamed, but dialogue is now at version 3.
 		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: templateVersion,
-			Dreamed:       map[string]int64{"d1": 1},
+		storage.data[dreamStateID] = &legacyDreamState{
+			Dreamed: map[string]int64{"d1": 1},
 		}
 
 		deps.LLM = &mockLLMService{responses: []mockLLMResponse{
@@ -155,10 +154,7 @@ func TestDream(t *testing.T) {
 		assert.NoError(t, it.Err())
 		assert.True(t, hasProgressType(progress, ProgressAnalyzing))
 
-		// State should now reflect version 3.
-		var state DreamState
-		require.NoError(t, deps.Storage.Get(context.Background(), dreamStateID, &state))
-		assert.Equal(t, int64(3), state.Dreamed["d1"])
+		assert.Equal(t, int64(3), dreamRecord(t, deps, "d1").Version)
 	})
 
 	t.Run("agent error skips dialogue continues", func(t *testing.T) {
@@ -196,11 +192,9 @@ func TestDream(t *testing.T) {
 			}
 		}
 
-		// Only d2 should be marked as dreamed.
-		var state DreamState
-		require.NoError(t, deps.Storage.Get(context.Background(), dreamStateID, &state))
-		assert.NotContains(t, state.Dreamed, "d1")
-		assert.Equal(t, int64(1), state.Dreamed["d2"])
+		// Only d2 should be recorded.
+		assert.Equal(t, dialogueRecord{}, dreamRecord(t, deps, "d1"))
+		assert.Equal(t, int64(1), dreamRecord(t, deps, "d2").Version)
 	})
 
 	t.Run("context cancellation stops processing", func(t *testing.T) {
@@ -283,216 +277,74 @@ func TestDream(t *testing.T) {
 		assert.ErrorIs(t, it.Err(), context.Canceled)
 	})
 
-	t.Run("schema upgrade triggers re-processing", func(t *testing.T) {
+	t.Run("an upgrade commits the module before changing it", func(t *testing.T) {
+		if !gitAvailable() {
+			t.Skip("git not available on PATH")
+		}
 		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".git"), 0o755))
+		for name, content := range map[string]string{
+			"go.mod":  "module memories\n",
+			"version": "4\n",
+			"main.go": "package main\n",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644))
+		}
 		deps := validDeps(t, dir)
-
-		d1 := dialoguemanager.Dialogue{
-			ID:      "d1",
-			Version: 1,
-			Messages: []llmapi.Message{
-				{Role: llmapi.RoleUser, Content: "old convo"},
-				{Role: llmapi.RoleAssistant, Content: "old response"},
-			},
-		}
-		deps.Store = &mockDialogueStore{
-			dialogues: []dialoguemanager.Dialogue{d1},
-		}
-
-		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: 1,
-			Dreamed:       map[string]int64{"d1": 1},
-		}
-
-		svc := &mockLLMService{responses: []mockLLMResponse{
-			stopLLMResponse("re-processed memories"),
-		}}
-		deps.LLM = svc
-
-		it, err := Dream(context.Background(), deps)
-		require.NoError(t, err)
-
-		_ = collectProgress(t, it)
-		assert.NoError(t, it.Err())
-		assert.Greater(t, svc.getCallCount(), 0)
-
-		var state DreamState
-		require.NoError(t, deps.Storage.Get(context.Background(), dreamStateID, &state))
-		assert.Equal(t, templateVersion, state.SchemaVersion)
-	})
-
-	t.Run("re-processing skips missing dialogues", func(t *testing.T) {
-		dir := t.TempDir()
-		deps := validDeps(t, dir)
-		deps.Store = &mockDialogueStore{} // Get returns ErrNotFound
-
-		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: 1,
-			Dreamed:       map[string]int64{"d1": 1},
-		}
-
-		svc := &mockLLMService{}
-		deps.LLM = svc
-
-		it, err := Dream(context.Background(), deps)
-		require.NoError(t, err)
-
-		_ = collectProgress(t, it)
-		assert.NoError(t, it.Err())
-		assert.Equal(t, 0, svc.getCallCount())
-
-		var state DreamState
-		require.NoError(t, deps.Storage.Get(context.Background(), dreamStateID, &state))
-		assert.Equal(t, templateVersion, state.SchemaVersion)
-	})
-
-	t.Run("no re-processing when schema current", func(t *testing.T) {
-		dir := t.TempDir()
-		deps := validDeps(t, dir)
-		deps.Store = &mockDialogueStore{}
-
-		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: templateVersion,
-			Dreamed:       map[string]int64{"d1": 1},
-		}
-
-		svc := &mockLLMService{}
-		deps.LLM = svc
-
-		it, err := Dream(context.Background(), deps)
-		require.NoError(t, err)
-
-		_ = collectProgress(t, it)
-		assert.NoError(t, it.Err())
-		assert.Equal(t, 0, svc.getCallCount())
-	})
-
-	t.Run("re-processing emits ProgressReprocessing", func(t *testing.T) {
-		dir := t.TempDir()
-		deps := validDeps(t, dir)
-
-		d1 := dialoguemanager.Dialogue{
-			ID:      "d1",
-			Version: 1,
-			Messages: []llmapi.Message{
-				{Role: llmapi.RoleUser, Content: "old convo"},
-			},
-		}
-		deps.Store = &mockDialogueStore{
-			dialogues: []dialoguemanager.Dialogue{d1},
-		}
-
-		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: 1,
-			Dreamed:       map[string]int64{"d1": 1},
-		}
-
-		deps.LLM = &mockLLMService{responses: []mockLLMResponse{
-			stopLLMResponse("re-processed"),
-		}}
-
-		it, err := Dream(context.Background(), deps)
-		require.NoError(t, err)
-
-		progress := collectProgress(t, it)
-		assert.NoError(t, it.Err())
-		assert.True(t, hasProgressType(progress, ProgressReprocessing))
-	})
-
-	t.Run("re-processing integration with real workspace", func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("skipping integration test in short mode")
-		}
-
-		dir := t.TempDir()
-		fsys := newOSFileSystem()
-
-		// Bootstrap real workspace and tidy deps.
-		_, err := bootstrap(fsys, dir)
-		require.NoError(t, err)
-		assertGoCommand(t, dir, "mod", "tidy")
-
-		// Write a real memory Go file.
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "mem_table_tests.go"), []byte(
-			"package main\n\n"+
-				"import \"context\"\n\n"+
-				"type tableTestPatterns struct{}\n\n"+
-				"func init() { Register(tableTestPatterns{}) }\n\n"+
-				"func (tableTestPatterns) ID() string      { return \"table-test-patterns\" }\n"+
-				"func (tableTestPatterns) Content() string { return \"Use table-driven tests.\" }\n"+
-				"func (tableTestPatterns) FetchConversation(_ context.Context) (Dialogue, error) {\n"+
-				"\treturn Dialogue{}, nil\n"+
-				"}\n"+
-				"func (tableTestPatterns) testingPattern() {}\n",
-		), 0o644))
-
-		// Verify workspace compiles with the memory file.
-		assertGoCommand(t, dir, "test", "./...")
-
-		// Set up deps: real FS + Exec, mock LLM + storage.
-		storage := &mockStorage{data: make(map[string]any)}
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: 1,
-			Dreamed:       map[string]int64{"d1": 1},
-		}
-
-		d1 := dialoguemanager.Dialogue{
-			ID:      "d1",
-			Version: 1,
-			Messages: []llmapi.Message{
-				{Role: llmapi.RoleUser, Content: "How should I write tests?"},
-				{Role: llmapi.RoleAssistant, Content: "Use table-driven tests."},
-			},
-		}
-		store := &mockDialogueStore{
-			dialogues: []dialoguemanager.Dialogue{d1},
-		}
-
-		svc := &mockLLMService{responses: []mockLLMResponse{
-			stopLLMResponse("I've reviewed the memories and they look good."),
-		}}
-
-		deps := Deps{
-			LLM:      svc,
-			Store:    store,
-			Storage:  storage,
-			FS:       fsys,
-			Exec:     osExec{},
-			LSP:      &stubDreamLSP{},
-			DataPath: dir,
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		defer cancel()
-
-		it, err := Dream(ctx, deps)
-		require.NoError(t, err)
-
-		var progress []Progress
-		for {
-			p, ok := it.Next(ctx)
-			if !ok {
-				break
+		var commits []string
+		deps.Exec = &mockExec{started: func(cmd workspaceapi.Cmd) {
+			if cmd.Path != "git" || !slices.Contains(cmd.Args, "commit") {
+				return
 			}
-			progress = append(progress, p)
-		}
+			_, err := os.Stat(filepath.Join(dir, "main.go"))
+			commits = append(commits, fmt.Sprintf("%s (main.go: %v)", cmd.Args[len(cmd.Args)-1], err == nil))
+		}}
+
+		it, err := Dream(context.Background(), deps)
+		require.NoError(t, err)
+		_ = collectProgress(t, it)
 		require.NoError(t, it.Err())
 
-		// Re-processing should have been triggered.
-		assert.True(t, hasProgressType(progress, ProgressReprocessing))
-		assert.Greater(t, svc.getCallCount(), 0)
+		require.GreaterOrEqual(t, len(commits), 2)
+		assert.Equal(t, []string{
+			"memory module before upgrade to v5 (main.go: true)",
+			"bootstrap/upgrade memory module (main.go: false)",
+		}, commits[:2])
+	})
 
-		// SchemaVersion should be updated.
-		var state DreamState
-		require.NoError(t, storage.Get(context.Background(), dreamStateID, &state))
-		assert.Equal(t, templateVersion, state.SchemaVersion)
+	t.Run("an upgrade dreams no conversation again", func(t *testing.T) {
+		dir := t.TempDir()
+		deps := validDeps(t, dir)
+		var dialogues []dialoguemanager.Dialogue
+		dreamed := map[string]int64{}
+		for _, id := range []string{"d1", "d2", "d3"} {
+			dialogues = append(dialogues, dialoguemanager.Dialogue{
+				ID: id, Version: 2, Messages: []llmapi.Message{
+					{Role: llmapi.RoleUser, Content: "old convo"},
+					{Role: llmapi.RoleAssistant, Content: "old response"},
+				},
+			})
+			dreamed[id] = 2
+		}
+		deps.Store = &mockDialogueStore{dialogues: dialogues}
+		storage := deps.Storage.(*mockStorage)
+		storage.data[dreamStateID] = &legacyDreamState{Dreamed: dreamed}
+		svc := &mockLLMService{}
+		deps.LLM = svc
 
-		// Workspace should still compile after re-processing.
-		assertGoCommand(t, dir, "test", "./...")
+		it, err := Dream(context.Background(), deps)
+		require.NoError(t, err)
+		progress := collectProgress(t, it)
+		require.NoError(t, it.Err())
+		assert.Zero(t, svc.getCallCount(), "dreamed conversations are not dreamed again")
+		assert.False(t, hasProgressType(progress, ProgressAnalyzing))
+
+		for id := range dreamed {
+			assert.Equal(t, int64(2), dreamRecord(t, deps, id).Version, id)
+		}
+		legacy, err := newDreamState(deps.Storage).loadLegacyDreamed(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, legacy, "recording drops the old state")
 	})
 
 	t.Run("bootstrap failure stops iterator", func(t *testing.T) {
@@ -534,52 +386,232 @@ func TestValidateDeps(t *testing.T) {
 	}
 }
 
-func TestFormatTranscript(t *testing.T) {
-	t.Run("formats user and assistant messages", func(t *testing.T) {
-		d := dialoguemanager.Dialogue{
-			Messages: []llmapi.Message{
-				{Role: llmapi.RoleUser, Content: "hello"},
-				{Role: llmapi.RoleAssistant, Content: "world"},
-			},
+// talk returns the messages of exchanges, one user question and one
+// assistant answer each.
+func talk(questions ...string) []llmapi.Message {
+	var msgs []llmapi.Message
+	for _, q := range questions {
+		msgs = append(msgs,
+			llmapi.Message{Role: llmapi.RoleUser, Content: q},
+			llmapi.Message{Role: llmapi.RoleAssistant, Content: "answer to " + strings.Fields(q)[0]})
+	}
+	return msgs
+}
+
+// extractMessages returns, for each extraction run, the exchanges it was
+// asked to analyze and the ones it got as context.
+func extractMessages(svc *mockLLMService) (fresh, context []string) {
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	for _, req := range svc.requests {
+		for _, m := range req.Messages {
+			if m.Role != llmapi.RoleUser || !strings.Contains(m.Content, "Source dialogue ID:") {
+				continue
+			}
+			before, after, _ := strings.Cut(m.Content, "Analyze these exchanges")
+			fresh = append(fresh, after)
+			context = append(context, before)
 		}
-		result := formatTranscript(d)
-		assert.Contains(t, result, "### user")
-		assert.Contains(t, result, "hello")
-		assert.Contains(t, result, "### assistant")
-		assert.Contains(t, result, "world")
+	}
+	return fresh, context
+}
+
+func dreamOnce(t *testing.T, deps Deps, svc *mockLLMService) []Progress {
+	t.Helper()
+	deps.LLM = svc
+	it, err := Dream(context.Background(), deps)
+	require.NoError(t, err)
+	progress := collectProgress(t, it)
+	require.NoError(t, it.Err())
+	return progress
+}
+
+func answers(n int) *mockLLMService {
+	svc := &mockLLMService{}
+	for range n {
+		svc.responses = append(svc.responses, stopLLMResponse("done"))
+	}
+	return svc
+}
+
+func TestDreamExchanges(t *testing.T) {
+	t.Run("a grown dialogue sends only its new exchanges", func(t *testing.T) {
+		deps := validDeps(t, t.TempDir())
+		store := &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{{ID: "d1", Version: 1, Messages: talk("alpha question")}}}
+		deps.Store = store
+		dreamOnce(t, deps, answers(1))
+
+		store.dialogues[0] = dialoguemanager.Dialogue{ID: "d1", Version: 2, Messages: talk("alpha question", "beta question")}
+		svc := answers(1)
+		dreamOnce(t, deps, svc)
+
+		fresh, context := extractMessages(svc)
+		require.Len(t, fresh, 1)
+		assert.True(t, strings.Contains(fresh[0], "beta question"), "beta question")
+		assert.False(t, strings.Contains(fresh[0], "alpha question"), "alpha question")
+		assert.True(t, strings.Contains(context[0], "Already processed, context only"), "Already processed, context only")
+		assert.True(t, strings.Contains(context[0], "alpha question"), "alpha question")
+		assert.Equal(t, int64(2), dreamRecord(t, deps, "d1").Version)
 	})
 
-	t.Run("skips system messages", func(t *testing.T) {
-		d := dialoguemanager.Dialogue{
-			Messages: []llmapi.Message{
-				{Role: llmapi.RoleSystem, Content: "secret"},
-				{Role: llmapi.RoleUser, Content: "hello"},
-			},
+	t.Run("a compacted dialogue sends only what was added since", func(t *testing.T) {
+		deps := validDeps(t, t.TempDir())
+		store := &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{{ID: "d1", Version: 1, Messages: talk("alpha question", "beta question")}}}
+		deps.Store = store
+		dreamOnce(t, deps, answers(1))
+
+		compacted := append(talk(
+			llmconversation.CompactSummaryPrefix+"we talked about alpha and beta",
+			llmconversation.PlanApprovedPrefix+"/plans/p.md",
+		), talk("delta question")...)
+		store.dialogues = []dialoguemanager.Dialogue{
+			{ID: "d1-archived", Version: 1, Messages: talk("alpha question", "beta question", "gamma question")},
+			{ID: "d1", Version: 2, Messages: compacted},
 		}
-		result := formatTranscript(d)
-		assert.NotContains(t, result, "secret")
-		assert.Contains(t, result, "hello")
+		svc := answers(2)
+		dreamOnce(t, deps, svc)
+
+		fresh, _ := extractMessages(svc)
+		require.Len(t, fresh, 2)
+		assert.True(t, strings.Contains(fresh[0], "gamma question"), "gamma question")
+		assert.False(t, strings.Contains(fresh[0], "beta question"), "beta question")
+		assert.True(t, strings.Contains(fresh[1], "delta question"), "delta question")
+		assert.False(t, strings.Contains(fresh[1], "we talked about"), "we talked about")
+		assert.False(t, strings.Contains(fresh[1], "/plans/p.md"), "/plans/p.md")
 	})
 
-	t.Run("empty dialogue produces empty string", func(t *testing.T) {
-		d := dialoguemanager.Dialogue{}
-		assert.Empty(t, formatTranscript(d))
+	t.Run("a fork sends only what follows the fork point", func(t *testing.T) {
+		deps := validDeps(t, t.TempDir())
+		store := &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{{ID: "d1", Version: 1, Messages: talk("alpha question", "beta question")}}}
+		deps.Store = store
+		dreamOnce(t, deps, answers(1))
+
+		store.dialogues = append(store.dialogues, dialoguemanager.Dialogue{
+			ID: "d2", Version: 1, Messages: talk("alpha question", "beta question", "epsilon question"),
+		})
+		svc := answers(1)
+		dreamOnce(t, deps, svc)
+
+		fresh, _ := extractMessages(svc)
+		require.Len(t, fresh, 1)
+		assert.True(t, strings.Contains(fresh[0], "epsilon question"), "epsilon question")
+		assert.False(t, strings.Contains(fresh[0], "alpha question"), "alpha question")
+	})
+
+	t.Run("sub-agent and active dialogues wait", func(t *testing.T) {
+		deps := validDeps(t, t.TempDir())
+		deps.Store = &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{
+			{ID: "sub", Version: 1, SubAgent: true, Messages: talk("sub question")},
+			{ID: "active", Version: 1, UpdatedAt: time.Now().Add(-time.Minute), Messages: talk("active question")},
+		}}
+		svc := answers(0)
+
+		dreamOnce(t, deps, svc)
+
+		assert.Zero(t, svc.getCallCount())
+		assert.Equal(t, dialogueRecord{}, dreamRecord(t, deps, "sub"))
+		assert.Equal(t, dialogueRecord{}, dreamRecord(t, deps, "active"))
+	})
+
+	t.Run("tool output never reaches the prompt", func(t *testing.T) {
+		deps := validDeps(t, t.TempDir())
+		deps.Store = &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{{ID: "d1", Version: 1, Messages: []llmapi.Message{
+			{Role: llmapi.RoleUser, Content: "read the file"},
+			{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{{ID: "c1", Function: llmapi.FunctionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}}}},
+			{Role: llmapi.RoleTool, ToolCallID: "c1", Content: "SECRET TOOL OUTPUT"},
+			{Role: llmapi.RoleAssistant, Content: "It declares main."},
+		}}}}
+		svc := answers(1)
+
+		dreamOnce(t, deps, svc)
+
+		fresh, _ := extractMessages(svc)
+		require.Len(t, fresh, 1)
+		assert.True(t, strings.Contains(fresh[0], "read_file"), "read_file")
+		assert.True(t, strings.Contains(fresh[0], "It declares main."), "It declares main.")
+		assert.False(t, strings.Contains(fresh[0], "SECRET TOOL OUTPUT"), "SECRET TOOL OUTPUT")
+	})
+
+	long := func(tag string) string { return tag + " " + strings.Repeat("x", 25000) }
+	chunked := dialoguemanager.Dialogue{ID: "d1", Version: 1, Messages: talk(long("first"), long("second"), long("third"))}
+
+	t.Run("a long dialogue is read in chunks", func(t *testing.T) {
+		deps := validDeps(t, t.TempDir())
+		deps.Store = &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{chunked}}
+		svc := answers(2)
+
+		dreamOnce(t, deps, svc)
+
+		fresh, context := extractMessages(svc)
+		require.Len(t, fresh, 2)
+		assert.True(t, strings.Contains(fresh[0], "first"), "first")
+		assert.True(t, strings.Contains(fresh[0], "second"), "second")
+		assert.False(t, strings.Contains(fresh[0], "third"), "third")
+		assert.True(t, strings.Contains(fresh[1], "third"), "third")
+		assert.False(t, strings.Contains(fresh[1], "second"), "second")
+		assert.True(t, strings.Contains(context[1], "second"), "second")
+		assert.Less(t, len([]rune(context[1])), 2*llmconversation.OutputLimit+500, "context exchanges are cut")
+	})
+
+	t.Run("a dream that fails partway resumes after the last verified chunk", func(t *testing.T) {
+		deps := validDeps(t, t.TempDir())
+		deps.Store = &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{chunked}}
+		dreamOnce(t, deps, &mockLLMService{responses: []mockLLMResponse{stopLLMResponse("done"), {err: errors.New("api error")}}})
+
+		rec := dreamRecord(t, deps, "d1")
+		assert.Zero(t, rec.Version, "the dialogue is not done")
+		assert.Len(t, rec.Exchanges, 2)
+
+		svc := answers(1)
+		dreamOnce(t, deps, svc)
+
+		fresh, _ := extractMessages(svc)
+		require.Len(t, fresh, 1)
+		assert.True(t, strings.Contains(fresh[0], "third"), "third")
+		assert.False(t, strings.Contains(fresh[0], "first"), "first")
+		assert.Equal(t, int64(1), dreamRecord(t, deps, "d1").Version)
+	})
+
+	t.Run("a dialogue with nothing new is recorded without an agent", func(t *testing.T) {
+		deps := validDeps(t, t.TempDir())
+		deps.Store = &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{
+			{ID: "d1", Version: 1, Messages: talk("alpha question")},
+			{ID: "d1-copy", Version: 4, Messages: talk("alpha question")},
+		}}
+		svc := answers(1)
+
+		dreamOnce(t, deps, svc)
+
+		assert.Equal(t, 1, svc.getCallCount())
+		assert.Equal(t, int64(4), dreamRecord(t, deps, "d1-copy").Version)
 	})
 }
 
+func TestDreamAgentsRemember(t *testing.T) {
+	tools := func(t *testing.T, search searchapi.Searcher) []string {
+		t.Helper()
+		deps := validDeps(t, t.TempDir())
+		deps.Search = search
+		deps.Store = &mockDialogueStore{dialogues: []dialoguemanager.Dialogue{{ID: "d1", Version: 1, Messages: talk("alpha question")}}}
+		svc := answers(1)
+		dreamOnce(t, deps, svc)
+		require.NotEmpty(t, svc.requests)
+		var names []string
+		for _, tool := range svc.requests[0].Tools {
+			names = append(names, tool.Function.Name)
+		}
+		return names
+	}
+
+	assert.Contains(t, tools(t, agentools.NoIndex()), "remember")
+	assert.NotContains(t, tools(t, nil), "remember")
+}
+
 func TestRunPhases(t *testing.T) {
-	t.Run("skips when already run", func(t *testing.T) {
+	t.Run("skips when not ready", func(t *testing.T) {
 		dir := t.TempDir()
 		deps := validDeps(t, dir)
 		deps.Store = &mockDialogueStore{}
-
-		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: templateVersion,
-			Dreamed:       map[string]int64{},
-			LastExtract:   5,
-			PhasesRun:     map[string]int64{"custom": 5},
-		}
 
 		origPhases := append([]Phase(nil), phases...)
 		defer func() { phases = origPhases }()
@@ -588,6 +620,9 @@ func TestRunPhases(t *testing.T) {
 		phases = append(phases, Phase{
 			Name:        "custom",
 			Description: "Custom test phase",
+			Ready: func(context.Context, Deps, DreamState) (bool, error) {
+				return false, nil
+			},
 			Run: func(_ context.Context, _ chan<- Progress, _ Deps,
 				_ *DreamState, _ *dreamStateStore) error {
 				called = true
@@ -600,10 +635,10 @@ func TestRunPhases(t *testing.T) {
 
 		_ = collectProgress(t, it)
 		assert.NoError(t, it.Err())
-		assert.False(t, called, "phase should be skipped when PhasesRun >= LastExtract")
+		assert.False(t, called, "phase should be skipped when it is not ready")
 	})
 
-	t.Run("runs after new extract", func(t *testing.T) {
+	t.Run("runs when ready", func(t *testing.T) {
 		dir := t.TempDir()
 		deps := validDeps(t, dir)
 		deps.Store = &mockDialogueStore{
@@ -624,8 +659,11 @@ func TestRunPhases(t *testing.T) {
 		phases = append(phases, Phase{
 			Name:        "custom",
 			Description: "Custom test phase",
+			Ready: func(context.Context, Deps, DreamState) (bool, error) {
+				return true, nil
+			},
 			Run: func(_ context.Context, _ chan<- Progress, _ Deps,
-				state *DreamState, stateStore *dreamStateStore) error {
+				_ *DreamState, _ *dreamStateStore) error {
 				called = true
 				return nil
 			},
@@ -636,26 +674,13 @@ func TestRunPhases(t *testing.T) {
 
 		_ = collectProgress(t, it)
 		assert.NoError(t, it.Err())
-		assert.True(t, called, "phase should run after extract processes a dialogue")
-
-		// Verify PhasesRun was updated.
-		var state DreamState
-		require.NoError(t, deps.Storage.Get(context.Background(), dreamStateID, &state))
-		assert.Equal(t, state.LastExtract, state.PhasesRun["custom"])
+		assert.True(t, called, "phase should run when it is ready")
 	})
 
 	t.Run("skips when user prompt empty", func(t *testing.T) {
 		dir := t.TempDir()
 		deps := validDeps(t, dir)
 		deps.Store = &mockDialogueStore{}
-
-		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: templateVersion,
-			Dreamed:       map[string]int64{},
-			LastExtract:   5,
-			PhasesRun:     map[string]int64{},
-		}
 
 		svc := &mockLLMService{}
 		deps.LLM = svc
@@ -665,7 +690,7 @@ func TestRunPhases(t *testing.T) {
 
 		phases = append(phases, NewAgentPhase(
 			"empty-prompt", "Phase with empty prompt", "system prompt",
-			func(_ context.Context, _ Deps) (string, error) {
+			func(context.Context, Deps, DreamState) (string, error) {
 				return "", nil
 			},
 		))
@@ -686,14 +711,6 @@ func TestRunPhases(t *testing.T) {
 		deps.MaxFixAttempts = 1
 		deps.Store = &mockDialogueStore{}
 
-		storage := deps.Storage.(*mockStorage)
-		storage.data[dreamStateID] = &DreamState{
-			SchemaVersion: templateVersion,
-			Dreamed:       map[string]int64{},
-			LastExtract:   5,
-			PhasesRun:     map[string]int64{},
-		}
-
 		svc := &mockLLMService{responses: []mockLLMResponse{
 			stopLLMResponse("initial analysis"),
 			stopLLMResponse("fixed the code"),
@@ -706,7 +723,7 @@ func TestRunPhases(t *testing.T) {
 		phases = append(phases, NewAgentPhase(
 			"verify-retry", "Phase that retries on verify failure",
 			"fix system prompt",
-			func(_ context.Context, _ Deps) (string, error) {
+			func(context.Context, Deps, DreamState) (string, error) {
 				return "run quality check", nil
 			},
 		))
@@ -778,7 +795,7 @@ func TestDreamPipelineGitIntegration(t *testing.T) {
 	fsys := newOSFileSystem()
 
 	// Bootstrap real workspace and tidy deps.
-	_, err := bootstrap(fsys, dir)
+	_, err := bootstrap(fsys, dir, nil)
 	require.NoError(t, err)
 	assertGoCommand(t, dir, "mod", "tidy")
 
@@ -840,11 +857,8 @@ func TestDreamPipelineGitIntegration(t *testing.T) {
 	require.GreaterOrEqual(t, len(commits), 1, "at least the bootstrap commit")
 	assert.Equal(t, "initialize memory module", commits[0])
 
-	// State should reflect the processed dialogue.
-	var state DreamState
-	require.NoError(t, deps.Storage.Get(ctx, dreamStateID, &state))
-	assert.Equal(t, int64(1), state.Dreamed["d1"])
-	assert.Equal(t, int64(1), state.LastExtract)
+	// The record should reflect the processed dialogue.
+	assert.Equal(t, int64(1), dreamRecord(t, deps, "d1").Version)
 }
 
 func TestEnsureGitRepoIgnoresHookGitEnv(t *testing.T) {
@@ -904,6 +918,26 @@ func TestEnsureGitRepoIgnoresUserCommitSigning(t *testing.T) {
 }
 
 // --- Test helpers ---
+
+// dreamRecord returns what dream recorded of dialogue id.
+func dreamRecord(t *testing.T, deps Deps, id string) dialogueRecord {
+	t.Helper()
+	exchanges, err := newExchangeStore(deps.Storage)
+	require.NoError(t, err)
+	records, err := exchanges.records(context.Background())
+	require.NoError(t, err)
+	return records[id]
+}
+
+// recordDialogues records the dialogues ids as dreamed at version 1.
+func recordDialogues(t *testing.T, deps Deps, ids ...string) {
+	t.Helper()
+	exchanges, err := newExchangeStore(deps.Storage)
+	require.NoError(t, err)
+	for _, id := range ids {
+		require.NoError(t, exchanges.save(context.Background(), dialogueRecord{ID: id, Version: 1}))
+	}
+}
 
 func validDeps(t *testing.T, dir string) Deps {
 	t.Helper()
@@ -1345,9 +1379,13 @@ type mockExec struct {
 	mu          sync.Mutex
 	failVerify  int // number of verify (go test) calls to fail
 	verifyCalls int
+	started     func(workspaceapi.Cmd)
 }
 
 func (m *mockExec) Start(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+	if m.started != nil {
+		m.started(cmd)
+	}
 	var procErr error
 	if cmd.Path == "go" && len(cmd.Args) > 0 && cmd.Args[0] == "test" {
 		m.mu.Lock()

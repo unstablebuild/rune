@@ -297,21 +297,14 @@ func TestQueryEngine(t *testing.T) {
 		}
 	})
 
-	t.Run("conversation flag with valid memory returns empty dialogue", func(t *testing.T) {
-		out := runEngine(t, binary, "--conversation", "semantic-table-tests")
-		if strings.TrimSpace(out) != "" {
-			t.Fatalf("expected empty output for zero Dialogue, got:\n%s", out)
+	t.Run("a candidate is recalled through its content alone", func(t *testing.T) {
+		const task = "how should I organise unit checks"
+		if out := runEngine(t, binary, "--task", task); strings.Contains(out, "semantic-table-tests") {
+			t.Fatalf("expected no ID word of semantic-table-tests in the task, got:\n%s", out)
 		}
-	})
-
-	t.Run("conversation flag with unknown memory exits with error", func(t *testing.T) {
-		cmd := exec.Command(binary, "--conversation", "nonexistent-memory")
-		out, err := cmd.CombinedOutput()
-		if err == nil {
-			t.Fatal("expected non-zero exit for unknown memory ID")
-		}
-		if !strings.Contains(string(out), "memory not found") {
-			t.Fatalf("expected 'memory not found' error, got:\n%s", out)
+		out := runEngine(t, binary, "--task", task, "--candidates", "semantic-table-tests=0.8")
+		if !strings.Contains(out, "[semantic-table-tests]") {
+			t.Fatalf("expected semantic-table-tests from its candidate weight, got:\n%s", out)
 		}
 	})
 
@@ -345,7 +338,7 @@ func buildEngine(t *testing.T) string {
 
 	// Copy template files.
 	templateDir := filepath.Join("..", "template")
-	for _, name := range []string{"go.mod.tmpl", "categories.go.tmpl", "main.go.tmpl", "conversation.go.tmpl"} {
+	for _, name := range []string{"go.mod.tmpl", "categories.go.tmpl", "engine.go.tmpl", "recall.go.tmpl", "conversation.go.tmpl"} {
 		data, err := os.ReadFile(filepath.Join(templateDir, name))
 		if err != nil {
 			t.Fatalf("read template %s: %v", name, err)
