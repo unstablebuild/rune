@@ -19,6 +19,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
@@ -44,8 +45,22 @@ type goplsDebugOptions struct {
 	Trace semanticapi.TraceValue
 }
 
+// goplsReservedKeys are Rune routing fields. Rune strips them from the
+// options before the request reaches gopls, so a user map must not clobber
+// them. A user who wants another gopls binary sets lsp_path instead of
+// command. env and alternate_commands launch the server process: Rune
+// applies env values itself and rejects non-string ones, and
+// alternate_commands may spawn extra servers, so neither is forwarded to
+// gopls folder options.
+var goplsReservedKeys = map[string]bool{
+	"langID":             true,
+	"command":            true,
+	"env":                true,
+	"alternate_commands": true,
+}
+
 func goplsInitializeParams(
-	rootURI string, dbg goplsDebugOptions, binPath string,
+	rootURI string, dbg goplsDebugOptions, binPath string, userSettings map[string]any,
 ) (semanticapi.InitializeParams, error) {
 	command := goplsCommand(dbg, binPath)
 	initOptions := map[string]any{
@@ -71,6 +86,45 @@ func goplsInitializeParams(
 			"parameterNames":         true,
 			"rangeVariableTypes":     true,
 		},
+	}
+
+	// User keys win over the defaults, except the reserved ones. A user
+	// map merges key by key into a default map, so one entry can flip
+	// without replacing the rest.
+	for k, v := range userSettings {
+		if goplsReservedKeys[k] {
+			continue
+		}
+		defaultMap, hasDefault := initOptions[k].(map[string]any)
+		if !hasDefault {
+			initOptions[k] = v
+			continue
+		}
+		userMap, isMap := v.(map[string]any)
+		if !isMap {
+			// A scalar where Rune's default is a map would replace the
+			// whole map with something gopls cannot read, silently
+			// dropping every default. Keep the defaults and say so.
+			slog.Warn("gopls setting ignored: expected a map",
+				"setting", k)
+			continue
+		}
+		merged := make(map[string]any, len(defaultMap)+len(userMap))
+		for dk, dv := range defaultMap {
+			merged[dk] = dv
+		}
+		for uk, uv := range userMap {
+			if _, ok := uv.(bool); !ok {
+				// gopls rejects a whole bool map when one value is not a
+				// bool, which would silently drop every hint or lens.
+				// Drop the invalid entry instead and say so.
+				slog.Warn("gopls setting ignored: expected a bool",
+					"setting", k, "entry", uk)
+				continue
+			}
+			merged[uk] = uv
+		}
+		initOptions[k] = merged
 	}
 
 	initOptionsData, err := json.Marshal(initOptions)
