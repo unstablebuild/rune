@@ -158,3 +158,42 @@ func TestReadTranscriptErrors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "brave-otter", h.Title, "untitled conversations are titled by ID")
 }
+
+func TestTranscriptExchange(t *testing.T) {
+	exchange := []Message{
+		{Role: "user", Text: "Why does the scrollbar flicker?"},
+		{Role: "assistant", Tools: []string{"→ read_file scroll.go"}},
+		{Role: "tool", Tool: "read_file", Output: "func scroll() {}"},
+		{Role: "assistant", Text: "It redraws twice."},
+	}
+	read := func(msgs []Message) ([]string, []TranscriptMessage) {
+		text := writeTranscript(t, transcriptHeader, msgs)
+		_, read, err := ReadTranscript(strings.NewReader(text))
+		require.NoError(t, err)
+		return strings.Split(strings.TrimSuffix(text, "\n"), "\n"), read
+	}
+
+	lines, msgs := read(exchange)
+	text, fp := TranscriptExchange(lines, msgs, msgs[0].First, msgs[3].Last)
+	assert.Equal(t, strings.Join([]string{
+		"## [1] user", "Why does the scrollbar flicker?", "",
+		"## [2] assistant", "→ read_file scroll.go", "",
+		"(read_file output, lines 15–16)", "",
+		"## [4] assistant", "It redraws twice.",
+	}, "\n"), text, "tool output is one line")
+	assert.NotZero(t, fp)
+
+	forked := append([]Message{{Role: "user", Text: "Earlier"}, {Role: "assistant", Text: "Sure."}}, exchange...)
+	lines, msgs = read(forked)
+	_, again := TranscriptExchange(lines, msgs, msgs[2].First, msgs[5].Last)
+	assert.Equal(t, fp, again, "the exchange has its fingerprint wherever it is")
+
+	_, none := TranscriptExchange(lines, msgs, 1, msgs[0].First-1)
+	assert.Zero(t, none, "the header is no exchange")
+
+	m, ok := MessageAt(msgs, msgs[3].First+1)
+	require.True(t, ok)
+	assert.Equal(t, 4, m.N)
+	_, ok = MessageAt(msgs, 1)
+	assert.False(t, ok, "the header is in no message")
+}

@@ -613,6 +613,7 @@ func (e *ex) markHome() {
 	for _, cmd := range []string{
 		"chateffort", "chatspeed", "chatmaxtokens", "chatskill", "chatmodel",
 		"chatclear", "chatcompact", "chatfork", "chatexport", "chatlog",
+		"searchconversations", "searchmemories",
 		semanticsearch.Name, regexsearch.Name,
 		defsearch.FuncName, defsearch.VarName, defsearch.TypeName,
 		fuzzysearch.FileName, fuzzysearch.TextName, fuzzysearch.ASTName,

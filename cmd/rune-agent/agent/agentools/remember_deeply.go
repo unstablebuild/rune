@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -42,16 +41,6 @@ const (
 	// exchangeLimit is the most runes of one exchange remember_deeply shows.
 	exchangeLimit = 4000
 )
-
-// conversationsDirectory is the transcripts directory as the searcher
-// indexes it.
-func conversationsDirectory(transcriptsDir string) searchapi.Directory {
-	return searchapi.Directory{
-		Path:   transcriptsDir,
-		Format: llmconversation.SearchFormat,
-		Title:  "your past conversations with Rune Agent",
-	}
-}
 
 type rememberDeeplyTool struct {
 	searcher       searchapi.Searcher
@@ -134,7 +123,7 @@ func (t *rememberDeeplyTool) Execute(ctx context.Context, arguments string) agen
 		req.Roots = roots
 	}
 
-	it, st, err := t.searcher.SearchDirectory(ctx, conversationsDirectory(t.transcriptsDir), req)
+	it, st, err := t.searcher.SearchDirectory(ctx, dialoguemanager.TranscriptsSearchDirectory(t.transcriptsDir), req)
 	switch {
 	case errors.Is(err, searchapi.ErrNoIndex):
 		return agent.ToolResult{Content: "Past conversations are not indexed by meaning: the user " +
@@ -192,7 +181,7 @@ func (t *rememberDeeplyTool) exchanges(
 		}
 		lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 		first, last := max(hit.Loc, 1), min(max(hit.LocEnd, hit.Loc), len(lines))
-		text, fp := renderExchange(lines, msgs, first, last)
+		text, fp := llmconversation.TranscriptExchange(lines, msgs, first, last)
 		if fp != 0 && seen[fp] {
 			continue
 		}
@@ -201,74 +190,6 @@ func (t *rememberDeeplyTool) exchanges(
 			conversationHeading(h, path), first, last, llmconversation.Cut(text, exchangeLimit)))
 	}
 	return blocks, it.Err()
-}
-
-// renderExchange writes transcript lines first..last, each tool section as
-// one line saying where its output is, and fingerprints the exchange by its
-// first user message and first assistant text, so that the same exchange
-// in a fork or an archived copy prints the same; 0 when it has neither.
-func renderExchange(lines []string, msgs []llmconversation.TranscriptMessage, first, last int) (string, uint64) {
-	var b strings.Builder
-	var user, assistant []string
-	for i := first; i <= last; {
-		m, ok := messageAt(msgs, i)
-		if !ok {
-			if len(msgs) > 0 && i > msgs[0].First {
-				b.WriteString(lines[i-1] + "\n")
-			}
-			i++
-			continue
-		}
-		if m.Role == string(llmapi.RoleTool) {
-			fmt.Fprintf(&b, "(%s output, lines %d–%d)\n", m.Tool, m.First, m.Last)
-			i = m.Last + 1
-			continue
-		}
-		end := min(m.Last, last)
-		section := lines[i-1 : end]
-		b.WriteString(strings.Join(section, "\n") + "\n")
-		body := section
-		if i == m.First {
-			body = section[1:]
-		}
-		switch {
-		case m.Role == string(llmapi.RoleUser) && user == nil:
-			user = body
-		case m.Role == string(llmapi.RoleAssistant) && assistant == nil && user != nil && hasText(body):
-			assistant = body
-		}
-		i = end + 1
-	}
-	text := strings.TrimRight(b.String(), "\n")
-	if user == nil && assistant == nil {
-		return text, 0
-	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(strings.Join(user, "\n")))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(strings.Join(assistant, "\n")))
-	return text, h.Sum64()
-}
-
-// hasText reports whether an assistant section says something besides its
-// tool calls, which a transcript writes as "→ tool …" lines.
-func hasText(body []string) bool {
-	for _, l := range body {
-		if strings.TrimSpace(l) != "" && !strings.HasPrefix(l, "→ ") {
-			return true
-		}
-	}
-	return false
-}
-
-// messageAt returns the message whose section holds transcript line n.
-func messageAt(msgs []llmconversation.TranscriptMessage, n int) (llmconversation.TranscriptMessage, bool) {
-	for _, m := range msgs {
-		if m.First <= n && n <= m.Last {
-			return m, true
-		}
-	}
-	return llmconversation.TranscriptMessage{}, false
 }
 
 // conversationHeading introduces a transcript in tool output.

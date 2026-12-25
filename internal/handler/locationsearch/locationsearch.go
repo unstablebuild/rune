@@ -81,6 +81,11 @@ type Config struct {
 	// Source, when set, lists the entries instead of a command.
 	Source func(ctx context.Context) (iterator.Iterator[string], error)
 
+	// Locate, when set, returns the `path[:line[:col]]` location of an
+	// entry, so that entries need not start with theirs; "" for an entry
+	// that has none. Unset, every entry starts with its location.
+	Locate func(entry string) string
+
 	// Annotate, when set, describes an entry beyond its location; see
 	// Annotation. It is called on every draw with the focused entry, or
 	// "" when no entry is focused, so it must be cheap. Setting it adds
@@ -230,7 +235,7 @@ func New(
 	getResource := func(fs workspaceapi.FileSystem, line string) (
 		workspaceapi.URI, term.Coordinates, bool,
 	) {
-		return parseLocationLine(fs, line)
+		return parseLocationLine(fs, h.location(line))
 	}
 
 	maxHistory := cfg.MaxHistory
@@ -325,6 +330,14 @@ func (h *Handler) Selection() (string, bool) { return h.inner.Selection() }
 func (h *Handler) Close() error {
 	h.stopScanSpinner()
 	return h.inner.Close()
+}
+
+// location is where entry points.
+func (h *Handler) location(entry string) string {
+	if h.cfg.Locate == nil {
+		return entry
+	}
+	return h.cfg.Locate(entry)
 }
 
 // Dimensions returns the preferred floating-window size.

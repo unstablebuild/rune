@@ -214,7 +214,7 @@ func (t *searchConversationsTool) Execute(ctx context.Context, arguments string)
 		req.Roots = roots
 	}
 
-	it, err := t.searcher.RegexpSearchDirectory(ctx, conversationsDirectory(t.transcriptsDir), req)
+	it, err := t.searcher.RegexpSearchDirectory(ctx, dialoguemanager.TranscriptsSearchDirectory(t.transcriptsDir), req)
 	if errors.Is(err, searchapi.ErrUnsupported) {
 		return agent.ToolResult{Content: fmt.Sprintf("search_conversations is unavailable here: %v", err)}
 	}
@@ -267,7 +267,7 @@ func (t *searchConversationsTool) conversationMatches(matches []searchapi.Regexp
 	b.WriteString(conversationHeading(h, path))
 	for _, m := range matches {
 		where := "header"
-		if msg, ok := messageAt(msgs, m.Line); ok {
+		if msg, ok := llmconversation.MessageAt(msgs, m.Line); ok {
 			where = fmt.Sprintf("%d %s", msg.N, msg.Role)
 			if msg.Tool != "" {
 				where += " " + msg.Tool

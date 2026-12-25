@@ -20,6 +20,8 @@ At a glance:
 | [Jump to a type in the current file](#jump-within-the-current-file) | `jumptoast` | <KeyBinding command="echo {prompt}jumptoast<space>locals.scm<space>local.definition.type<space>" /> |
 | [Search the workspace with a regular expression](#regular-expressions) | `searchregex <pattern>` | (define your own) |
 | [Search with natural language](#search-with-natural-language) | `searchsemantic <query>` | (define your own) |
+| [Search your past conversations with Rune Agent](../agent/intro.md#searching-memories-and-conversations) | `searchconversations <query>` | (define your own) |
+| [Search Rune Agent's memories](../agent/intro.md#searching-memories-and-conversations) | `searchmemories <query>` | (define your own) |
 | [Search an arbitrary symbol's definition](#search-indexed-symbols) | `lsp definition <symbol>` | <KeyBinding command="echo {prompt}lsp<space>definition<space>" /> |
 | [Search an arbitrary symbol's documentation](#search-indexed-symbols) | `lsp hover <symbol>` | <KeyBinding command="echo {prompt}lsp<space>hover<space>" /> |
 | [Search an arbitrary symbol's references](#search-indexed-symbols) | `lsp references <symbol>` | <KeyBinding command="echo {prompt}lsp<space>references<space>" /> |

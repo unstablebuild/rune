@@ -246,7 +246,7 @@ func TestSearchConversations(t *testing.T) {
 			assert.Equal(t, tt.want, result.Content)
 			require.Len(t, tt.search.regexReq, 1)
 			assert.Equal(t, tt.wantReq, tt.search.regexReq[0])
-			assert.Equal(t, conversationsDirectory(dir), tt.search.dirs[0])
+			assert.Equal(t, dialoguemanager.TranscriptsSearchDirectory(dir), tt.search.dirs[0])
 		})
 	}
 

@@ -21,10 +21,13 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 )
 
 // TranscriptVersion changes whenever WriteTranscript's output changes, so
@@ -157,6 +160,76 @@ func ReadTranscript(r io.Reader) (TranscriptHeader, []TranscriptMessage, error) 
 		msgs[len(msgs)-1].Last = lr.n
 	}
 	return h, msgs, nil
+}
+
+// TranscriptExchange returns lines first..last of a transcript whose messages are
+// msgs, with each tool section as one line saying where its output is,
+// and a fingerprint of the exchange's first user message and first
+// assistant text. The same exchange has the same fingerprint in every
+// transcript that holds it, such as a fork's or an archived copy's; it is
+// 0 when the lines hold neither.
+func TranscriptExchange(lines []string, msgs []TranscriptMessage, first, last int) (string, uint64) {
+	var b strings.Builder
+	var user, assistant []string
+	for i := first; i <= last; {
+		m, ok := MessageAt(msgs, i)
+		if !ok {
+			if len(msgs) > 0 && i > msgs[0].First {
+				b.WriteString(lines[i-1] + "\n")
+			}
+			i++
+			continue
+		}
+		if m.Role == string(llmapi.RoleTool) {
+			fmt.Fprintf(&b, "(%s output, lines %d–%d)\n", m.Tool, m.First, m.Last)
+			i = m.Last + 1
+			continue
+		}
+		end := min(m.Last, last)
+		section := lines[i-1 : end]
+		b.WriteString(strings.Join(section, "\n") + "\n")
+		body := section
+		if i == m.First {
+			body = section[1:]
+		}
+		switch {
+		case m.Role == string(llmapi.RoleUser) && user == nil:
+			user = body
+		case m.Role == string(llmapi.RoleAssistant) && assistant == nil && user != nil && hasText(body):
+			assistant = body
+		}
+		i = end + 1
+	}
+	text := strings.TrimRight(b.String(), "\n")
+	if user == nil && assistant == nil {
+		return text, 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.Join(user, "\n")))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.Join(assistant, "\n")))
+	return text, h.Sum64()
+}
+
+// hasText reports whether an assistant section says something besides its
+// tool calls, which a transcript writes as "→ tool …" lines.
+func hasText(body []string) bool {
+	for _, l := range body {
+		if strings.TrimSpace(l) != "" && !strings.HasPrefix(l, "→ ") {
+			return true
+		}
+	}
+	return false
+}
+
+// MessageAt returns the message whose section holds transcript line n.
+func MessageAt(msgs []TranscriptMessage, n int) (TranscriptMessage, bool) {
+	for _, m := range msgs {
+		if m.First <= n && n <= m.Last {
+			return m, true
+		}
+	}
+	return TranscriptMessage{}, false
 }
 
 // ReadTranscriptHeader reads only a transcript's header.

@@ -23,6 +23,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
+	"unstable.build/rune/cmd/rune-agent/agentsearch"
 	"unstable.build/rune/cmd/rune-agent/agentshell"
 	"unstable.build/rune/internal/debug"
 )
@@ -196,7 +197,7 @@ func (e *workspaceExtension) ExtendWorkspace(
 		h.watchReload(h.ctx, reload, w.Config)
 	})
 
-	for _, cmd := range commands {
+	for _, cmd := range append(commands, agentsearch.Manuals()...) {
 		err := w.RegisterCommand(cmd, h)
 		if err != nil {
 			return fmt.Errorf("register command %q: %w", cmd.Name, err)

@@ -30,13 +30,13 @@ import (
 	"unstable.build/rune/internal/debug"
 )
 
-// loadPreview parses line as a `path[:line[:col]]` location, opens
-// the file via the workspace filesystem, and stores the cell matrix
-// for drawing. When a parser is configured the syntax-highlighting
+// loadPreview parses the location of line as `path[:line[:col]]`,
+// opens the file via the workspace filesystem, and stores the cell
+// matrix for drawing. When a parser is configured the syntax-highlighting
 // is computed off the rendering goroutine and applied via schedule.
 func (h *Handler) loadPreview(line string) {
 	h.prevLine = line
-	parsed := parseLocationLineDetailed(h.fs, line)
+	parsed := parseLocationLineDetailed(h.fs, h.location(line))
 	if !parsed.ok {
 		h.previewCells = nil
 		h.highlightTargetLine = false

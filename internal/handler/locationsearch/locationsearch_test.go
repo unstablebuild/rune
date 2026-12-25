@@ -436,6 +436,40 @@ func TestHandlerSource(t *testing.T) {
 	assert.Error(t, err, "a command and a Source are exclusive")
 }
 
+func TestHandlerLocate(t *testing.T) {
+	fc := fileContent{"/a.go": "alpha\nbeta"}
+	cfg := DefaultConfig()
+	cfg.PreviewContextLines = 2
+	cfg.Source = func(context.Context) (iterator.Iterator[string], error) {
+		return iterator.FromSlice([]string{"Second line", "Nowhere"}), nil
+	}
+	cfg.Locate = func(entry string) string {
+		if entry == "Second line" {
+			return "a.go:2:1"
+		}
+		return ""
+	}
+	h := newTestHandler(t, "", fc, nil, cfg)
+	t.Cleanup(func() { _ = h.Close() })
+	waitForScan(t, h)
+
+	expected := strings.TrimPrefix(`
+ alpha                  
+ beta                   
+ ────────────────────── 
+ ▐                  2/2 
+ Second line            
+ Nowhere                `, "\n")
+	handlertest.RunHandlerSequence(t, h, 24, 6, []handlertest.SequenceTestCase{
+		{InputSequence: "", Expected: expected},
+	})
+	assert.Equal(t, 1, h.targetLine, "the preview targets the located line")
+	assert.True(t, h.highlightTargetLine)
+
+	h.loadPreview("Nowhere")
+	assert.Nil(t, h.previewCells, "an entry without a location has no preview")
+}
+
 // attrWriter records the attributes of the cells drawn on it.
 type attrWriter struct {
 	*term.StringWriter

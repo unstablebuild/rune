@@ -1707,6 +1707,7 @@ func TestHomeFallbackPromptDoesNotInstall(t *testing.T) {
 		"agent", "?",
 		"chateffort", "chatspeed", "chatmaxtokens", "chatskill", "chatmodel",
 		"chatclear", "chatcompact", "chatfork", "chatexport", "chatlog",
+		"searchconversations", "searchmemories",
 		"searchfile", "searchtext", "searchast", "searchsemantic", "searchregex",
 	}
 	for _, command := range commands {

@@ -118,7 +118,7 @@ func TestRememberDeeply(t *testing.T) {
 			assert.Equal(t, tt.want, result.Content)
 			require.Len(t, tt.search.semReqs, 1)
 			assert.Equal(t, tt.wantReq, tt.search.semReqs[0])
-			assert.Equal(t, conversationsDirectory(dir), tt.search.dirs[0])
+			assert.Equal(t, dialoguemanager.TranscriptsSearchDirectory(dir), tt.search.dirs[0])
 		})
 	}
 

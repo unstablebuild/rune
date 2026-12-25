@@ -44,6 +44,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/audit"
 	"unstable.build/rune/cmd/rune-agent/agent/geminitools"
 	"unstable.build/rune/cmd/rune-agent/agent/taskstore"
+	"unstable.build/rune/cmd/rune-agent/agentsearch"
 	"unstable.build/rune/cmd/rune-agent/configedit"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
@@ -77,6 +78,7 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/handler/finder"
 	"unstable.build/rune/internal/llm/turnpolicy"
 	"unstable.build/rune/internal/text"
 )
@@ -409,6 +411,14 @@ func newCommandEventHandler(
 	// hook return value is ignored.
 	ret.n = newNotificationsWithHooks(
 		w.Notifications(ctx), ret.hookRunner, ret.cwd)
+	ret.search = agentsearch.New(agentsearch.Config{
+		Searcher: searcher, TranscriptsDir: transcriptsDir, MemoryDir: memoryPath,
+		Clients: finder.Clients{
+			ResourceOpener: ret.o, WindowManager: ret.wm, Interrupter: ret.p,
+			Notifications: ret.n, Editor: ed, FileSystem: fs,
+		},
+		Parser: parser,
+	})
 	ret.resources = make(map[string]string)
 
 	ret.dialogueStore = dialogueStore
@@ -763,6 +773,8 @@ type aiEditorHandler struct {
 	// sessionTranscriptsDir holds the Markdown transcripts of the stored
 	// conversations, which the memory and conversation tools search.
 	sessionTranscriptsDir string
+	// search answers searchconversations and searchmemories.
+	search *agentsearch.Handler
 	// searcher finds memories by their content for recall, and
 	// recallLog records the memories recall injects; nil when the
 	// partition could not be opened.
@@ -1264,6 +1276,8 @@ func (h *aiEditorHandler) HandleCommand(
 		return h.handleChatAttach(cmd)
 	case commandClose:
 		return h.handleChatClose(cmd)
+	case agentsearch.ConversationsName, agentsearch.MemoriesName:
+		return h.search.HandleCommand(ctx, cmd)
 	}
 
 	return nil
@@ -1512,6 +1526,8 @@ func (h *aiEditorHandler) Complete(ctx context.Context, name string, args []stri
 	filtered, _ = withoutFlag(filtered, newViewFlag)
 
 	switch name {
+	case agentsearch.ConversationsName, agentsearch.MemoriesName:
+		return iterator.FromSlice(agentsearch.Complete(args)), nil
 	case commandChat:
 		switch len(filtered) {
 		case 0, 1:

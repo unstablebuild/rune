@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
@@ -275,6 +276,16 @@ func encodedDialogueID(id string) string {
 // the session files or tool outputs.
 func TranscriptsDir(messagesDir string) string {
 	return filepath.Join(filepath.Dir(messagesDir), "transcripts")
+}
+
+// TranscriptsSearchDirectory is the transcripts directory dir as searches
+// read it.
+func TranscriptsSearchDirectory(dir string) searchapi.Directory {
+	return searchapi.Directory{
+		Path:   dir,
+		Format: llmconversation.SearchFormat,
+		Title:  "your past conversations with Rune Agent",
+	}
 }
 
 // TranscriptName is the file name of a dialogue's transcript.

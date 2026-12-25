@@ -186,6 +186,30 @@ Rune Agent searches your conversations by meaning, Rune asks whether to
 index them; answer **Words only** to search them without a local model.
 Searching your memories never asks.
 
+### Searching memories and conversations
+
+You can search the same memories and conversations yourself from the
+command prompt:
+
+| Command | What it finds |
+| --- | --- |
+| `searchmemories <query>` | Rune Agent's memories, by what they say. |
+| `searchconversations <query>` | Your past conversations, by what was said in them. |
+
+Both search by meaning and by words, and list the results in a floating
+picker whose preview shows each one in its file. Picking one opens the
+memory's file, or the conversation's transcript at the matching exchange.
+Each conversation is listed by its title, and an exchange that a fork or an
+archived copy repeats is listed once.
+
+To search line by line with a regular expression instead, add `-e`, as in
+`searchconversations -e 'ErrNoIndex|FailedPrecondition'`. `-i` ignores case
+and `-F` searches for the text as written; both imply `-e`. `-n` sets how many
+results to list, and `--meaning=false` searches by words alone.
+
+The first search of your conversations by meaning asks whether to index them,
+as Rune Agent's own searches do.
+
 ### The memory module
 
 Rune Agent keeps memories as a small Go module in the `memory` folder of
