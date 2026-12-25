@@ -54,10 +54,13 @@ type searcher struct {
 	st    *store
 	cat   *catalog
 	cache map[uint32]segmentDoc
+	// definitions is set for formats whose results point at where a name is
+	// defined.
+	definitions bool
 }
 
-func newSearcher(st *store, cat *catalog) *searcher {
-	return &searcher{st: st, cat: cat, cache: map[uint32]segmentDoc{}}
+func newSearcher(st *store, cat *catalog, f Format) *searcher {
+	return &searcher{st: st, cat: cat, cache: map[uint32]segmentDoc{}, definitions: findsDefinitions(f)}
 }
 
 // meaningMatch is a file's best vector for the query.
@@ -189,7 +192,7 @@ func (s *searcher) search(
 		// only: a name used all over a big repo is in hundreds of
 		// stretches.
 		var lookFor []string
-		if len(hits) < definitionRanks {
+		if len(hits) < definitionRanks && s.definitions {
 			lookFor = ident
 		}
 		wordsHere := hasWords && keyword.seg == seg || ident != nil
@@ -223,7 +226,7 @@ func (s *searcher) search(
 			snip = d.Excerpt
 		}
 		hit := searchapi.SemanticResult{
-			Path: f.Path, Kind: kindCode, Score: r.score, Segment: d.Kind, Loc: d.Loc, LocEnd: d.LocEnd,
+			Path: f.Path, Kind: f.Kind, Score: r.score, Segment: d.Kind, Loc: d.Loc, LocEnd: d.LocEnd,
 			Focus: focus, Excerpt: snip, Modified: f.ModTime / 1e9, Size: f.Size, Text: d.line(focus),
 		}
 		if hasMeaning {

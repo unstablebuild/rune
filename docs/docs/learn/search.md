@@ -309,6 +309,62 @@ again the next time the workspace opens; to keep it off, turn off its
 `search.regex_enabled`, `search.symbols_enabled` or
 `search.semantic_enabled` setting.
 
+### Index a directory outside the workspace
+
+`search directory` builds a search index of a folder you don't open as a
+workspace, such as a folder of notes or of reference code. You can search it
+by meaning, by words, or both, and it doesn't depend on
+`search.semantic_enabled`:
+
+```
+search directory index ~/notes            # index by meaning and by words
+search directory index --words ~/notes    # index by words only
+search directory list                     # every directory, its state and size
+search directory status ~/notes           # what the index holds
+search directory reindex ~/notes          # rebuild it from scratch
+search directory remove ~/notes           # delete it
+```
+
+- **Progress:** `index` and `reindex` show their progress in the console. If
+  the `llama-server` package or the embedding model is missing, `index`
+  installs and downloads it first. Ctrl-C stops the build, and the documents
+  indexed so far stay searchable.
+- **Words only:** `--words` skips the install, the download and the
+  embedding. To add meaning search later, run `index` again without it.
+- **Formats:** `--format` sets how the folder is read. `code`, the default,
+  reads it as a workspace's code and docs. `rune-conversations` and
+  `rune-memories` read the agent's conversation transcripts and memory files.
+  The other actions take the format from the index.
+- **Keeping up:** the index rereads the folder every five minutes, and when a
+  search finds it more than a minute old. A changed file is reindexed once it
+  has been left alone for five minutes, so a file that is still being written
+  is read once; memory files are reindexed at once. Only the passages that
+  changed are embedded again.
+- **Notifications:** directory indexes don't post notifications. `list` and
+  `status` show their state.
+
+The agent and extensions can search folders outside the workspace too. The
+first time one searches a folder that isn't indexed, Rune asks before indexing
+it and says how many documents it holds and what meaning search still needs:
+
+| Answer | What happens |
+| --- | --- |
+| **By meaning** (`y`) | Runs `search directory index` in the console, and the search waits for it. |
+| **Words only** (`w`) | Runs it with `--words`. |
+| **Not now** (`n`, Esc) | The search finds nothing. Rune asks again after a restart. |
+| **Never** (`v`) | Rune never asks again. `search directory index` or `remove` undoes it. |
+
+An index whose build was stopped, or that was built with another embedding
+model, gets a prompt to finish or rebuild it. After **Not now**, searches use
+what is already indexed. The agent's memory files are small, so they are indexed
+without asking: by words at once, and by meaning once the embedding model is
+downloaded. A search of them never waits for the indexing: it answers from what
+is indexed so far and says how many memories are left.
+
+Searching such a folder by regular expression needs no prompt. Rune keeps a
+trigram index of it, as it does for a workspace, and checks the folder for
+changed files before a search when it last looked more than ten seconds ago.
+
 ## Search Indexed Symbols
 
 For [Tier 1 languages](../languages/supported.md#tier-1-languages)

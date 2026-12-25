@@ -36,7 +36,6 @@ import (
 	"github.com/spf13/pflag"
 	blueiterator "github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
-	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
@@ -49,8 +48,10 @@ import (
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/finder"
 	"unstable.build/rune/internal/handler/locationsearch"
-	"unstable.build/rune/internal/llm/llamacpp"
+	"unstable.build/rune/internal/ide/semanticsetup"
+	"unstable.build/rune/internal/llm/llamaserver"
 	"unstable.build/rune/internal/llm/llmsearch"
+	"unstable.build/rune/internal/text"
 )
 
 // Name is the name of the command.
@@ -80,23 +81,6 @@ var (
 		"this workspace has no search index: search.semantic_enabled is off, or the index failed to open")
 )
 
-// Server is the llama-server that meaning search runs the embedding
-// model on.
-type Server interface {
-	// Installed reports whether it is installed, and whether the version
-	// installed is too old to run the embedding model, without offering
-	// to install it.
-	Installed(ctx context.Context) (installed, outdated bool, err error)
-	// Install installs its latest version, showing the user its progress.
-	Install(ctx context.Context) error
-}
-
-// Downloader downloads local models; *llamacpp.Registry is one.
-type Downloader interface {
-	Download(ctx context.Context, ref llamacpp.Reference, progress llamacpp.ProgressFunc) (
-		*llamacpp.DownloadResult, error)
-}
-
 // PromptOpener asks the user to pick an option; text.Component is one.
 type PromptOpener interface {
 	Prompt(message string, options []string, bindings []term.KeyComb,
@@ -108,10 +92,10 @@ type Config struct {
 	// Root is the workspace searched.
 	Root     workspaceapi.URI
 	Searcher searchapi.Searcher
-	// Search holds the index of Root and knows the embedding model.
+	// Search holds the index of Root.
 	Search *llmsearch.Service
-	Models Downloader
-	Server Server
+	// Setup sets up what meaning search runs on.
+	Setup semanticsetup.Setup
 	// Clients are the picker's. Its notifications report the setup, too.
 	Clients          finder.Clients
 	Parser           syntaxapi.Parser
@@ -149,10 +133,10 @@ func (h *Handler) HandleCommand(_ context.Context, cmd textapi.Command) error {
 		return errors.New(Name + " is still being set up")
 	}
 	go debug.CapturePanicReport(func() {
-		need, err := h.needs(context.Background())
+		need, err := h.cfg.Setup.Needs(context.Background())
 		h.cfg.ScheduleNextTick(func() {
 			switch {
-			case err == nil && need.any():
+			case err == nil && need.Any():
 				h.offerSetup(need)
 				return
 			case err == nil:
@@ -218,25 +202,6 @@ func parseArgs(args []string, root workspaceapi.URI) (searchapi.SemanticRequest,
 	}, nil
 }
 
-// needs is what meaning search is missing.
-type needs struct {
-	server, upgrade, model bool
-}
-
-func (n needs) any() bool { return n.server || n.upgrade || n.model }
-
-func (h *Handler) needs(ctx context.Context) (needs, error) {
-	installed, outdated, err := h.cfg.Server.Installed(ctx)
-	if err != nil {
-		return needs{}, fmt.Errorf("llama-server: %w", err)
-	}
-	_, err = h.cfg.Search.EmbeddingModel(ctx)
-	if err != nil && !errors.Is(err, llmapi.ErrModelNotFound) {
-		return needs{}, err
-	}
-	return needs{server: !installed, upgrade: outdated, model: err != nil}, nil
-}
-
 const (
 	yesOpt = "    Yes    "
 	noOpt  = "    No    "
@@ -244,9 +209,8 @@ const (
 
 // offerSetup asks the user whether to set up what meaning search needs,
 // and does if they agree. It runs on the event loop.
-func (h *Handler) offerSetup(need needs) {
-	model := h.cfg.Search.ConfiguredModel().Name
-	h.cfg.Prompt.Prompt(setupMessage(need, model), []string{yesOpt, noOpt},
+func (h *Handler) offerSetup(need semanticsetup.Needs) {
+	h.cfg.Prompt.Prompt(setupMessage(h.cfg.Setup.Steps(need)), []string{yesOpt, noOpt},
 		[]term.KeyComb{{Ch: 'y'}, {Ch: 'n'}},
 		handler.FuncPromptHandler(func(_ int, option string) {
 			if option != yesOpt || !h.settingUp.CompareAndSwap(false, true) {
@@ -254,58 +218,27 @@ func (h *Handler) offerSetup(need needs) {
 			}
 			go debug.CapturePanicReport(func() {
 				defer h.settingUp.Store(false)
-				h.setUp(context.Background(), need, model)
+				h.setUp(context.Background(), need)
 			})
 		}, func() error { return nil }))
 }
 
-func setupMessage(need needs, model string) string {
-	var steps []string
-	switch {
-	case need.server:
-		steps = append(steps, "installing the **llama-server** package")
-	case need.upgrade:
-		steps = append(steps, "upgrading the **llama-server** package")
-	}
-	if need.model {
-		name, from := modelSource(model)
-		steps = append(steps, fmt.Sprintf("downloading the **%s** model from %s", name, from))
-	}
+func setupMessage(steps []string) string {
 	return fmt.Sprintf("This command requires %s. Do you want to do that?", strings.Join(steps, " and "))
 }
 
-// modelSource splits a model reference into what the user knows it by
-// and where it comes from.
-func modelSource(model string) (name, from string) {
-	ref, err := llamacpp.ParseReference(model)
-	if err != nil {
-		return model, "its registry"
+// setUp installs what need says is missing, each step in its own
+// notification, then has the index adopt the model and tells the user the
+// command is ready.
+func (h *Handler) setUp(ctx context.Context, need semanticsetup.Needs) {
+	install := text.NewNotifyProgressWriter(h.cfg.Clients.Notifications, h.cfg.Clients.Interrupter,
+		"install "+llamaserver.PackageID, h.cfg.ScheduleNextTick)
+	if err := h.cfg.Setup.Install(ctx, need, install); err != nil {
+		h.cfg.ScheduleNextTick(func() { h.notifyError(err) })
+		return
 	}
-	from = ref.Host
-	if from == llamacpp.DefaultRegistryHost {
-		from = "Hugging Face"
-	}
-	ref.Host = ""
-	return ref.String(), from
-}
-
-// setUp installs what need says is missing, then has the index adopt
-// the model and tells the user the command is ready.
-func (h *Handler) setUp(ctx context.Context, need needs, model string) {
-	if need.server || need.upgrade {
-		if err := h.cfg.Server.Install(ctx); err != nil {
-			h.cfg.ScheduleNextTick(func() { h.notifyError(fmt.Errorf("install llama-server: %w", err)) })
-			return
-		}
-		if _, outdated, err := h.cfg.Server.Installed(ctx); err == nil && outdated {
-			h.cfg.ScheduleNextTick(func() {
-				h.notifyError(errors.New("the latest llama-server package is too old to run the embedding model"))
-			})
-			return
-		}
-	}
-	if need.model {
-		if err := h.download(ctx, model); err != nil {
+	if need.Model {
+		if err := h.download(ctx); err != nil {
 			h.cfg.ScheduleNextTick(func() { h.notifyError(err) })
 			return
 		}
@@ -319,22 +252,17 @@ func (h *Handler) setUp(ctx context.Context, need needs, model string) {
 	})
 }
 
-func (h *Handler) download(ctx context.Context, model string) error {
-	name, _ := modelSource(model)
-	ref, err := llamacpp.ParseReference(model)
-	if err != nil {
-		return fmt.Errorf("download %s: %w", name, err)
-	}
+func (h *Handler) download(ctx context.Context) error {
+	name, _ := semanticsetup.ModelSource(h.cfg.Search.ConfiguredModel().Name)
 	p := &progress{
 		notify:   h.cfg.Clients.Notifications,
 		schedule: h.cfg.ScheduleNextTick,
 		title:    "Downloading " + name,
 	}
 	p.start()
-	_, err = h.cfg.Models.Download(ctx, ref, p.update)
-	if err != nil {
+	if err := h.cfg.Setup.Download(ctx, p); err != nil {
 		p.finish("Could not download " + name)
-		return fmt.Errorf("download %s: %w", name, err)
+		return err
 	}
 	p.finish("Downloaded " + name)
 	return nil
@@ -447,8 +375,8 @@ func (p *progress) start() {
 	})
 }
 
-// update implements llamacpp.ProgressFunc.
-func (p *progress) update(done, total int64) {
+// Progress implements repl.ProgressWriter.
+func (p *progress) Progress(done, total int64, _ string) {
 	if total <= 0 || done >= total {
 		return
 	}

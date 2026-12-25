@@ -209,6 +209,49 @@ func openTestIndexWith(t *testing.T, reg *llamacpp.Registry, embed EmbedderFacto
 	return ti
 }
 
+// openFormatIndex opens an index of the files in dir read as format, with
+// the test model downloaded when downloaded is set, and waits for its scan.
+func openFormatIndex(t *testing.T, dir string, format Format, downloaded bool) *testIndex {
+	t.Helper()
+	return openDirIndex(t, dir, newRegistry(t, downloaded), NewFakeEmbedderFactory(), IndexConfig{Format: format})
+}
+
+// openDirIndex opens an index of the files in dir with cfg's Format,
+// Manual, Silent and WordsOnly, embedding with embed, and waits for its
+// scan.
+func openDirIndex(t *testing.T, dir string, reg *llamacpp.Registry, embed EmbedderFactory, cfg IndexConfig) *testIndex {
+	t.Helper()
+	root, err := workspaceapi.CurrentUserHostURI(dir)
+	require.NoError(t, err)
+	scheme, err := workspace.NewFileScheme(context.Background(), config.NopConfig(), root)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = scheme.Close() })
+	ti := &testIndex{
+		dir: dir, root: root, fs: scheme, db: storagestub.NewInMemoryService(),
+		notify: &recordingNotifications{}, svc: newService(t, reg, embed), reg: reg,
+	}
+	ti.reopen(t, cfg)
+	return ti
+}
+
+// reopen closes the index and opens it again with cfg's Format, Manual,
+// Silent and WordsOnly, and waits for its scan.
+func (ti *testIndex) reopen(t *testing.T, cfg IndexConfig) {
+	t.Helper()
+	if ti.idx != nil {
+		require.NoError(t, ti.idx.Close())
+	}
+	cfg.Root, cfg.FS, cfg.DB, cfg.Notify, cfg.Schedule = ti.root, ti.fs, ti.db, ti.notify, syncTick
+	if cfg.Format == nil {
+		cfg.Options = DefaultOptions()
+	}
+	idx, err := ti.svc.OpenIndex(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = idx.Close() })
+	ti.idx = idx
+	ti.wait(t)
+}
+
 // newTestIndex returns a test index yet to open.
 func newTestIndex(t *testing.T, reg *llamacpp.Registry, embed EmbedderFactory) *testIndex {
 	t.Helper()

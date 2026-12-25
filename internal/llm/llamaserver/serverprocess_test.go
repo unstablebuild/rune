@@ -112,6 +112,42 @@ func TestService_Acquire_FailureFinishesTheStartingNotification(t *testing.T) {
 	}
 }
 
+func TestService_Acquire_WithoutNotifications(t *testing.T) {
+	tests := []struct {
+		name    string
+		exec    *fakeExecutor
+		wantErr string
+	}{
+		{name: "ready", exec: &fakeExecutor{emitLines: []string{"load_tensors: loading model tensors 50%"}}},
+		{name: "start fails", exec: &fakeExecutor{failStart: errors.New("no such file")}, wantErr: "no such file"},
+		{
+			name:    "exits before ready",
+			exec:    &fakeExecutor{exitBeforeReady: true, emitLines: []string{"error loading model: bad"}},
+			wantErr: "error loading model: bad",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, notis := newTestService(t, tt.exec, Config{StartupTimeout: time.Minute})
+			_, rel, err := svc.acquire(WithoutNotifications(context.Background()), testModel("m"))
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr, "the failure reaches the caller")
+			} else {
+				require.NoError(t, err)
+				rel()
+				_, rel, err = svc.acquire(context.Background(), testModel("m"))
+				require.NoError(t, err, "a later call reuses the server")
+				rel()
+			}
+			// Give the load output and the failure a chance to (wrongly) notify.
+			time.Sleep(100 * time.Millisecond)
+			assert.Empty(t, notis.levels())
+			assert.Empty(t, notis.progressRecords())
+		})
+	}
+}
+
 func TestSummarizeLoadFailure(t *testing.T) {
 	tests := []struct {
 		name string

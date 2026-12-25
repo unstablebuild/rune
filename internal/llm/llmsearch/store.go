@@ -17,6 +17,7 @@
 package llmsearch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -117,6 +118,9 @@ type segmentDoc struct {
 	// Original is the stretch as written when normalizing changed it.
 	Original string
 	HasVec   bool
+	// Hash is the FNV-64a of the document prompt the vector was made from,
+	// so that an unchanged passage keeps its vector; 0 in older indexes.
+	Hash int64
 }
 
 // text is the segment's text as written.
@@ -346,10 +350,23 @@ func (s *store) segment(ctx context.Context, id uint32) (_ segmentDoc, found boo
 	return d, true, nil
 }
 
+// vector reads one segment's vector; found is false when it is not stored.
+func (s *store) vector(ctx context.Context, id uint32) (_ []byte, found bool, _ error) {
+	var d vectorDoc
+	err := s.vectors.Get(ctx, docID(id), &d)
+	if errors.Is(err, storageapi.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return d.Vec, true, nil
+}
+
 func (s *store) putFiles(ctx context.Context, docs []fileDoc) error {
 	ops := make([]storageapi.BatchOp, len(docs))
 	for i, d := range docs {
-		d.Kind, d.Version = kindCode, schemaVersion
+		d.Kind, d.Version = cmp.Or(d.Kind, kindCode), schemaVersion
 		ops[i] = storageapi.BatchOp{Type: storageapi.BatchSet, ID: docID(d.ID), Doc: d}
 	}
 	return s.apply(ctx, s.files, ops)

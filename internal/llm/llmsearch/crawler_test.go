@@ -50,7 +50,7 @@ func candidatePaths(cands []candidate) []string {
 
 func TestCrawlWorkspace(t *testing.T) {
 	_, _, fsys := newWorkspace(t)
-	cands, report, err := crawl(context.Background(), fsys, []string{"."}, DefaultOptions())
+	cands, report, err := crawl(context.Background(), fsys, []string{"."}, DefaultOptions(), CodeFormat(DefaultOptions()))
 	require.NoError(t, err)
 	assert.Equal(t, fixtureCode, candidatePaths(cands))
 	assert.Equal(t, map[string]int{
@@ -110,7 +110,7 @@ func TestCrawlRoots(t *testing.T) {
 			if tt.opts != nil {
 				tt.opts(&opts)
 			}
-			cands, _, err := crawl(context.Background(), fsys, tt.roots, opts)
+			cands, _, err := crawl(context.Background(), fsys, tt.roots, opts, CodeFormat(opts))
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, nilIfEmpty(candidatePaths(cands)))
 		})
@@ -128,7 +128,7 @@ func TestCrawlSkipsSubmodules(t *testing.T) {
 	dir, _, fsys := newWorkspace(t)
 	writeFile(t, dir, "third/.git", "gitdir: ../.git/modules/third\n")
 	writeFile(t, dir, "third/main.go", "package main\n")
-	cands, report, err := crawl(context.Background(), fsys, []string{"."}, DefaultOptions())
+	cands, report, err := crawl(context.Background(), fsys, []string{"."}, DefaultOptions(), CodeFormat(DefaultOptions()))
 	require.NoError(t, err)
 	assert.NotContains(t, candidatePaths(cands), "third/main.go")
 	assert.Equal(t, 1, report.skippedFolders[skipSubmodule])
@@ -138,6 +138,6 @@ func TestCrawlCanceled(t *testing.T) {
 	_, _, fsys := newWorkspace(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := crawl(ctx, fsys, []string{"."}, DefaultOptions())
+	_, _, err := crawl(ctx, fsys, []string{"."}, DefaultOptions(), CodeFormat(DefaultOptions()))
 	assert.ErrorIs(t, err, context.Canceled)
 }

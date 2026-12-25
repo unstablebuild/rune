@@ -61,7 +61,7 @@ func (ti *testIndexer) search(t *testing.T, embed Embedder, c searchCase) []sear
 	text := stripCodePrefix(c.query)
 	var query []float32
 	if c.meaning {
-		vecs, err := embed.EmbedTexts(ctx, []string{queryPrompt(text)})
+		vecs, err := embed.EmbedTexts(ctx, []string{queryPrompt("code retrieval", text)})
 		require.NoError(t, err)
 		query = vecs[0]
 		require.NoError(t, ti.x.cat.loadVectors(ctx, ti.x.st))
@@ -77,7 +77,7 @@ func (ti *testIndexer) search(t *testing.T, embed Embedder, c searchCase) []sear
 			return false
 		}
 	}
-	hits, err := newSearcher(ti.x.st, ti.x.cat).search(ctx, text, query, allowed, defaultLimit, c.prefixLast)
+	hits, err := newSearcher(ti.x.st, ti.x.cat, ti.x.format).search(ctx, text, query, allowed, defaultLimit, c.prefixLast)
 	require.NoError(t, err)
 	return hits
 }
@@ -121,7 +121,7 @@ func TestSearchByMeaningAlone(t *testing.T) {
 	ti := indexedFixture(t)
 	query := "how far apart are two places on the globe"
 	embed := paraphraseEmbedder{means: map[string]string{
-		queryPrompt(query): "haversine great circle distance kilometres earth radius latitude longitude",
+		queryPrompt("code retrieval", query): "haversine great circle distance kilometres earth radius latitude longitude",
 	}}
 
 	hits := ti.search(t, embed, searchCase{query: query, meaning: true})
@@ -181,6 +181,25 @@ func TestSearchLooksUpWhereANameIsDefined(t *testing.T) {
 			assert.Equal(t, fixtureLine(t, ti.dir, "retry/policy.go", use.Focus), use.Text, "as written, indented")
 		})
 	}
+}
+
+// plainFormat reads code but does not look up where names are defined.
+type plainFormat struct{ Format }
+
+func TestSearchWithoutDefinitionsOpensAtTheMatchedWords(t *testing.T) {
+	ti := indexedFixture(t)
+	hits, err := newSearcher(ti.x.st, ti.x.cat, plainFormat{ti.x.format}).
+		search(context.Background(), "parseRetryBackoff", nil, nil, defaultLimit, false)
+	require.NoError(t, err)
+	for _, h := range hits {
+		if h.Path == "retry/backoff.go" {
+			assert.NotEqual(t, lineOf(t, ti.dir, "retry/backoff.go", "func parseRetryBackoff"), h.Focus,
+				"not the definition")
+			assert.Contains(t, fixtureLine(t, ti.dir, "retry/backoff.go", h.Focus), "parseRetryBackoff")
+			return
+		}
+	}
+	t.Fatalf("retry/backoff.go not in %v", paths(hits))
 }
 
 func TestSearchPrefixLast(t *testing.T) {

@@ -102,6 +102,7 @@ import (
 	"unstable.build/rune/internal/ide/keymeta"
 	"unstable.build/rune/internal/ide/regexsearch"
 	"unstable.build/rune/internal/ide/semanticsearch"
+	"unstable.build/rune/internal/ide/semanticsetup"
 	"unstable.build/rune/internal/ide/syntax/multitree"
 	"unstable.build/rune/internal/ide/syntax/symboldb"
 	"unstable.build/rune/internal/ide/syntax/treesitter"
@@ -173,6 +174,14 @@ type workspaceManagerHandler struct {
 	notifications      *notisManager
 	storage            storageapi.Service
 	ideStorage         storageapi.Service
+	// directories are the search indexes of directories outside the
+	// workspaces, and dirGate answers every workspace's searches of them;
+	// both are nil when they could not open.
+	directories *llmsearch.Directories
+	dirGate     *directoryGate
+	// regexDirs are the trigram indexes of the directories searched by
+	// regexp.
+	regexDirs *regexDirectories
 	// asyncStorage is ideStorage writing behind the caller, for what the
 	// event loop stores and only reads back through it.
 	asyncStorage storageapi.Service
@@ -914,6 +923,25 @@ func (h *workspaceManagerHandler) init(
 	searchSvc := llmsearch.New(searchCfg,
 		llmsearch.NewLlamaEmbedderFactory(embedBackend), registry, embedBackend)
 	h.llmRouter = llmrouter.New(llmCfg, registry, h.storage, localBackend, searchSvc)
+	// The router closes the directories with the search service.
+	h.directories, err = searchSvc.OpenDirectories(llmsearch.DirectoriesConfig{
+		Storage: h.ideStorage,
+		FS:      openDirectoryFS,
+		Formats: []llmsearch.Format{
+			llmsearch.CodeFormat(searchCfg.Options), llmsearch.ConversationFormat(), llmsearch.MemoriesFormat(),
+		},
+		Notify:   h.notifications.current(),
+		Schedule: h.scheduleNextTick,
+		Rescan:   directoryRescan,
+		Quiet:    directoryQuiet,
+		Delay:    laterIndexDelay,
+	})
+	if err != nil {
+		log.Errorf("open the search indexes of directories: %v", err)
+	} else {
+		h.dirGate = h.newDirectoryGate(llmCfg.Local.Service.ServerBinPath)
+	}
+	h.regexDirs = newRegexDirectories(h.codesearchDir(), h.scheduleNextTick, openDirectoryFS)
 	h.events.setFocus(h.homeURI)
 
 	// don't install a fs watcher for the home workspace,
@@ -2777,6 +2805,56 @@ func (h *workspaceManagerHandler) codesearchDir() string {
 	return filepath.Join(h.sixDir, "codesearch")
 }
 
+const (
+	// directoryRescan is how often directory indexes look for changes no
+	// editor event reports, such as conversations the agent writes.
+	directoryRescan = 5 * time.Minute
+	// directoryQuiet is how long a directory document is left as indexed
+	// after a change, so that a conversation in progress is read once it
+	// settles.
+	directoryQuiet = 5 * time.Minute
+)
+
+// newDirectoryGate returns the gate of h.directories, setting meaning
+// search up with the llama-server at serverBinPath when it is set.
+func (h *workspaceManagerHandler) newDirectoryGate(serverBinPath string) *directoryGate {
+	return &directoryGate{
+		dirs:     h.directories,
+		setup:    func() semanticsetup.Setup { return h.semanticSetup(serverBinPath) },
+		resolve:  h.llmRouter.ResolveSearchModel,
+		schedule: h.scheduleNextTick,
+		prompt: func(msg string, opts []string, keys []term.KeyComb, ph handlerapi.PromptHandler) {
+			h.focusEx().comp.Prompt(msg, opts, keys, ph)
+		},
+		console: func(line string) error { return h.focusEx().consolenewtab(context.Background(), line) },
+		notify:  h.notifications.current(),
+	}
+}
+
+// openDirectoryFS opens a local filesystem rooted at dir, for a directory
+// index.
+func openDirectoryFS(dir string) (workspaceapi.FileSystem, error) {
+	uri, err := workspaceapi.CurrentUserHostURI(dir)
+	if err != nil {
+		return nil, err
+	}
+	return workspace.NewFileScheme(context.Background(), config.NopConfig(), uri)
+}
+
+// semanticSetup sets up meaning search, with the llama-server at
+// serverBinPath when it is set. llama-server runs locally whatever the
+// workspace host: see the locator the router was built with.
+func (h *workspaceManagerHandler) semanticSetup(serverBinPath string) semanticsetup.Setup {
+	return semanticsetup.Setup{
+		Server: llamaServerPackage{
+			pkgs: h.pkgmanager.pkgManager,
+			path: serverBinPath,
+		},
+		Models: h.llmRouter.LocalRegistry(),
+		Search: h.llmRouter.SearchService(),
+	}
+}
+
 // openRegexIndex opens the trigram index searchregex searches the
 // workspace uri with, and feeds it the workspace's editor events; it
 // reads or builds the index after delay. With search.regex_enabled off
@@ -3332,7 +3410,8 @@ func (h *workspaceManagerHandler) buildExtensions(
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("resolve workspace root: %w", err)
 	}
-	searcher := newWorkspaceSearcher(uri, rootURI.Path(), regexp, h.llmRouter)
+	searcher := newWorkspaceSearcher(uri, rootURI.Path(), regexp, h.llmRouter,
+		directorySearch{gate: h.dirGate, regex: h.regexDirs})
 	callbacks := idelsp.NewCallbackHandler(notifications, apibrowser, ex.Browser(),
 		apieditor, cwd, rootURI.String(), lspCallbackCfg)
 	lspConfig := idelsp.Config{
@@ -3475,10 +3554,12 @@ func (h *workspaceManagerHandler) buildExtensions(
 		log.Errorf("register llm repl command: %v", err)
 	}
 	if err := ex.editorObserver.RegisterREPLCommand(searchconsole.Manual(), searchconsole.New(searchconsole.Config{
-		Search:  h.llmRouter.SearchService(),
-		Root:    uri,
-		Regex:   indexes.Regex,
-		Symbols: indexes.Symbols,
+		Search:      h.llmRouter.SearchService(),
+		Root:        uri,
+		Regex:       indexes.Regex,
+		Symbols:     indexes.Symbols,
+		Directories: h.directories,
+		Setup:       h.semanticSetup(cfg.llmConfig().Local.Service.ServerBinPath),
 	})); err != nil {
 		log.Errorf("register search repl command: %v", err)
 	}
@@ -3489,13 +3570,7 @@ func (h *workspaceManagerHandler) buildExtensions(
 			Root:     uri,
 			Searcher: searcher,
 			Search:   h.llmRouter.SearchService(),
-			Models:   h.llmRouter.LocalRegistry(),
-			// llama-server runs locally whatever the workspace host:
-			// see the locator the router was built with.
-			Server: llamaServerPackage{
-				pkgs: h.pkgmanager.pkgManager,
-				path: cfg.llmConfig().Local.Service.ServerBinPath,
-			},
+			Setup:    h.semanticSetup(cfg.llmConfig().Local.Service.ServerBinPath),
 			Clients: finder.Clients{
 				ResourceOpener: apibrowser,
 				WindowManager:  apibrowser,
@@ -4620,6 +4695,11 @@ func (h *workspaceManagerHandler) Close() (ret error) {
 	}
 	if h.llmRouter != nil {
 		if err := h.llmRouter.Close(); err != nil {
+			ret = multierror.Append(ret, err)
+		}
+	}
+	if h.regexDirs != nil {
+		if err := h.regexDirs.Close(); err != nil {
 			ret = multierror.Append(ret, err)
 		}
 	}

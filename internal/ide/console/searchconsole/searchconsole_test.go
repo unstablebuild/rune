@@ -18,10 +18,14 @@ package searchconsole
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
@@ -38,9 +43,11 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/codesearch"
 	"unstable.build/rune/internal/ide/idepkg/idepkgtest"
+	"unstable.build/rune/internal/ide/semanticsetup"
 	"unstable.build/rune/internal/ide/syntax/symboldb"
 	"unstable.build/rune/internal/llm"
 	"unstable.build/rune/internal/llm/llamacpp"
+	"unstable.build/rune/internal/llm/llamacpp/ociregistry"
 	"unstable.build/rune/internal/llm/llmrouter"
 	"unstable.build/rune/internal/llm/llmsearch"
 	"unstable.build/rune/internal/workspace"
@@ -423,6 +430,243 @@ func TestComplete(t *testing.T) {
 	}
 	for _, tt := range tests {
 		it, err := h.Complete(context.Background(), CommandName, tt.args)
+		require.NoError(t, err)
+		got, err := iterator.ToSlice(context.Background(), it)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, tt.want, got, "%v", tt.args)
+	}
+}
+
+type stubServer struct {
+	err            error
+	installedCalls int
+}
+
+func (s *stubServer) Installed(ctx context.Context) (installed, outdated bool, _ error) {
+	s.installedCalls++
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	return s.err == nil, false, s.err
+}
+
+func (s *stubServer) Install(context.Context, repl.ProgressWriter) error { return nil }
+
+// stubDownloader downloads a model by writing it into the registry as a
+// download would.
+type stubDownloader struct{ reg *llamacpp.Registry }
+
+func (d stubDownloader) Download(_ context.Context, ref llamacpp.Reference, progress llamacpp.ProgressFunc) (
+	*llamacpp.DownloadResult, error,
+) {
+	body := []byte("gguf " + ref.String())
+	sum := sha256.Sum256(body)
+	blobs := filepath.Join(d.reg.Root(), "blobs")
+	if err := os.MkdirAll(blobs, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(blobs, "sha256-"+hex.EncodeToString(sum[:])), body, 0o644); err != nil {
+		return nil, err
+	}
+	manifest, err := json.Marshal(ociregistry.Manifest{
+		SchemaVersion: 2,
+		MediaType:     ociregistry.MediaTypeDockerManifestV2,
+		Layers: []ociregistry.Descriptor{{
+			MediaType: ociregistry.MediaTypeOllamaModel,
+			Digest:    "sha256:" + hex.EncodeToString(sum[:]), Size: int64(len(body)),
+		}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(d.reg.Root(), "manifests", ref.Host, filepath.FromSlash(ref.Repository))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, ref.Tag), manifest, 0o644); err != nil {
+		return nil, err
+	}
+	progress(int64(len(body)), int64(len(body)))
+	return &llamacpp.DownloadResult{Reference: ref}, nil
+}
+
+// directoryHarness is a console with the directory group.
+type directoryHarness struct {
+	h      *Handler
+	dirs   *llmsearch.Directories
+	server *stubServer
+}
+
+func newDirectoryHarness(t *testing.T) *directoryHarness {
+	t.Helper()
+	router := newRouterForTest(t)
+	search := router.SearchService()
+	dirs, err := search.OpenDirectories(llmsearch.DirectoriesConfig{
+		Storage: storagestub.NewInMemoryService(),
+		FS: func(dir string) (workspaceapi.FileSystem, error) {
+			root, err := workspaceapi.CurrentUserHostURI(dir)
+			if err != nil {
+				return nil, err
+			}
+			return workspace.NewFileScheme(context.Background(), config.NopConfig(), root)
+		},
+		Formats: []llmsearch.Format{
+			llmsearch.CodeFormat(llmsearch.DefaultOptions()), llmsearch.ConversationFormat(), llmsearch.MemoriesFormat(),
+		},
+		Notify:   idepkgtest.NewNotifications(t),
+		Schedule: func(f func()) bool { f(); return true },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dirs.Close() })
+	server := &stubServer{}
+	h := New(Config{
+		Search: search, Root: workspaceapi.RandomURI("file"), Directories: dirs,
+		Setup: semanticsetup.Setup{Server: server, Models: stubDownloader{reg: router.LocalRegistry()}, Search: search},
+	})
+	return &directoryHarness{h: h, dirs: dirs, server: server}
+}
+
+// notes writes two Go files to a new directory called name.
+func notes(t *testing.T, name string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), name)
+	for file, content := range map[string]string{
+		"billing.go": "package notes\n\n// InvoiceTotal sums the invoice lines and the sales tax.\nfunc InvoiceTotal() {}\n",
+		"route.go":   "package notes\n\n// ShortestRoute walks the map between two cities.\nfunc ShortestRoute() {}\n",
+	} {
+		p := filepath.Join(dir, file)
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+	}
+	return dir
+}
+
+func TestDirectory(t *testing.T) {
+	dh := newDirectoryHarness(t)
+	dir := notes(t, "my notes")
+	assert.Equal(t, "No directory is indexed. Run search directory index <path> to index one.",
+		strings.TrimSpace(run(t, dh.h, "directory", "list")))
+
+	pw := &recordingProgressWriter{}
+	args := append([]string{"directory", "index"}, strings.Fields(dir)...)
+	out, err := dispatch(dh.h, pw, args...)
+	require.NoError(t, err)
+	assert.Contains(t, out, "Built the index of "+dir+", read as code.")
+	assert.Contains(t, out, "Files: 2 indexed, 0 skipped, 0 failed")
+	assert.NotContains(t, out, "Vectors: none")
+	require.NotEmpty(t, pw.samples)
+	assert.Contains(t, pw.samples[0], "bytes", "the model downloads first")
+	assert.Equal(t, llmsearch.DirectoryState{Open: true}, dh.dirs.State(searchapi.Directory{Path: dir}),
+		"the request ended")
+
+	out = run(t, dh.h, "directory", "list")
+	assert.Contains(t, out, "my notes")
+	assert.Contains(t, out, "code")
+	assert.Contains(t, out, "indexed")
+	assert.Contains(t, out, "meaning")
+
+	out = run(t, dh.h, append([]string{"directory", "status"}, strings.Fields(dir)...)...)
+	assert.Contains(t, out, "Index of "+dir)
+	assert.Contains(t, out, "Files: 2 indexed, 0 pending, 0 skipped, 0 failed")
+
+	out = run(t, dh.h, append([]string{"directory", "reindex"}, strings.Fields(dir)...)...)
+	assert.Contains(t, out, "Rebuilt the index of "+dir)
+
+	out = run(t, dh.h, append([]string{"directory", "remove"}, strings.Fields(dir)...)...)
+	assert.Contains(t, out, "Removed the index of "+dir)
+	_, err = dispatch(dh.h, nil, append([]string{"directory", "status"}, strings.Fields(dir)...)...)
+	assert.ErrorContains(t, err, "has no index: run `search directory index")
+}
+
+func TestDirectoryIndexByWords(t *testing.T) {
+	dh := newDirectoryHarness(t)
+	dir := notes(t, "notes")
+	out := run(t, dh.h, "directory", "index", "--words", dir)
+	assert.Contains(t, out, "Vectors: none, searched by words only")
+	assert.Zero(t, dh.server.installedCalls, "nothing is set up for words")
+	assert.Contains(t, run(t, dh.h, "directory", "list"), "words")
+}
+
+func TestDirectoryIndexFailures(t *testing.T) {
+	tests := []struct {
+		name      string
+		serverErr error
+		cancel    bool
+		wantErr   string
+		wantState llmsearch.DirectoryState
+	}{
+		{
+			name: "failed setup", serverErr: errors.New("no packages"),
+			wantErr: "llama-server: no packages",
+		},
+		{
+			name: "interrupted", cancel: true,
+			wantErr: "context canceled", wantState: llmsearch.DirectoryState{Postponed: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dh := newDirectoryHarness(t)
+			dh.server.err = tt.serverErr
+			dir := notes(t, "notes")
+			ctx, cancel := context.WithCancel(context.Background())
+			if tt.cancel {
+				cancel()
+			}
+			defer cancel()
+			_, err := dh.h.HandleCommand(ctx, repl.Command{Name: CommandName, Args: []string{"directory", "index", dir}}, nil)
+			assert.ErrorContains(t, err, tt.wantErr)
+			assert.Equal(t, tt.wantState, dh.dirs.State(searchapi.Directory{Path: dir}), "the request ended")
+		})
+	}
+}
+
+func TestDirectoryUsageErrors(t *testing.T) {
+	dh := newDirectoryHarness(t)
+	dir := notes(t, "notes")
+	file := filepath.Join(dir, "route.go")
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"directory", "rebuild"}, "usage: search directory (list|index|status|reindex|remove)"},
+		{[]string{"directory", "list", dir}, "usage: search directory list"},
+		{[]string{"directory", "index"}, "search directory index: missing <path>"},
+		{[]string{"directory", "index", "notes"}, "notes is not an absolute path"},
+		{[]string{"directory", "index", file}, "is not a directory"},
+		{[]string{"directory", "index", filepath.Join(dir, "gone")}, "no such file or directory"},
+		{[]string{"directory", "index", "--fast", dir}, "unknown flag --fast"},
+		{[]string{"directory", "index", "--format"}, "--format needs a format"},
+		{[]string{"directory", "index", "--format", "pdf", dir}, `unknown format "pdf": want code, rune-conversations, rune-memories`},
+		{[]string{"directory", "status", "--words", dir}, "unknown flag --words"},
+		{[]string{"directory", "status", dir}, "has no index: run `search directory index"},
+	} {
+		_, err := dispatch(dh.h, nil, tt.args...)
+		assert.ErrorContains(t, err, tt.want, "%v", tt.args)
+	}
+	_, err := dispatch(dh.h, nil, "where")
+	assert.ErrorContains(t, err, `unknown index "where": want semantic, symbols, regex or directory`)
+}
+
+func TestDirectoryHelpAndComplete(t *testing.T) {
+	dh := newDirectoryHarness(t)
+	out := run(t, dh.h)
+	assert.Contains(t, out, "| directory (list|index|status|reindex|remove)")
+	assert.Contains(t, out, "search directory index --words ~/notes")
+	assert.Contains(t, run(t, dh.h, "directory"), "Usage: search directory")
+
+	for _, tt := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{""}, []string{"semantic", "symbols", "regex", "directory"}},
+		{[]string{"directory", ""}, []string{"list", "index", "status", "reindex", "remove"}},
+		{[]string{"directory", "index", "-"}, []string{"--format", "--words"}},
+		{[]string{"directory", "status", "--"}, []string{"--format"}},
+		{[]string{"directory", "index", "--format", "rune"}, []string{"rune-conversations", "rune-memories"}},
+		{[]string{"directory", "list", "-"}, nil},
+	} {
+		it, err := dh.h.Complete(context.Background(), CommandName, tt.args)
 		require.NoError(t, err)
 		got, err := iterator.ToSlice(context.Background(), it)
 		require.NoError(t, err)

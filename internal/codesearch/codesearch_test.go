@@ -1297,7 +1297,7 @@ func TestCanceledBuildKeepsPublishedIndex(t *testing.T) {
 				require.NoError(t, err)
 				cancel()
 			}
-			_, err = idx.finish(tmp, paths, err)
+			_, err = idx.finish(tmp, paths, time.Now(), err)
 			require.ErrorIs(t, err, context.Canceled)
 			assert.Same(t, base, idx.base)
 			assert.True(t, idx.ready)
@@ -1457,4 +1457,46 @@ func TestCleanupWorkspaceHook(t *testing.T) {
 			assert.ElementsMatch(t, want, got, "the indexes of other workspaces are kept")
 		})
 	}
+}
+
+func TestRescanFindsChangesNoEventReported(t *testing.T) {
+	dir, root, fsys := newWorkspace(t, map[string]string{"a.go": "alpha\n", "b.go": "beta\n"})
+	idx := openIndex(t, Config{Root: root, FS: fsys, File: filepath.Join(t.TempDir(), "index")})
+	gamma := searchapi.RegexpRequest{Pattern: "gamma"}
+	writeFile(t, dir, "a.go", "gamma\n", time.Now())
+	writeFile(t, dir, "c.go", "gamma too\n", time.Now())
+	require.NoError(t, os.Remove(filepath.Join(dir, "b.go")))
+	assert.Empty(t, search(t, idx, gamma), "no event told the index")
+
+	require.NoError(t, idx.Rescan(context.Background()))
+	assert.Equal(t, []string{"a.go:1:gamma", "c.go:1:gamma too"}, search(t, idx, gamma))
+	assert.Empty(t, search(t, idx, searchapi.RegexpRequest{Pattern: "beta"}))
+	assert.Equal(t, 2, idx.Status().Changed, "the gone file is forgotten")
+
+	require.NoError(t, idx.Rescan(context.Background()))
+	assert.Equal(t, 2, idx.Status().Changed, "a rescan finds nothing new")
+}
+
+func TestRescanBeforeSearch(t *testing.T) {
+	dir, root, fsys := newWorkspace(t, map[string]string{"a.go": "alpha\n"})
+	idx := openIndex(t, Config{
+		Root: root, FS: fsys, File: filepath.Join(t.TempDir(), "index"), RescanBeforeSearch: time.Nanosecond,
+	})
+	writeFile(t, dir, "b.go", "gamma\n", time.Now())
+	assert.Equal(t, []string{"b.go:1:gamma"}, search(t, idx, searchapi.RegexpRequest{Pattern: "gamma"}),
+		"the search rescans first")
+}
+
+func TestSilentIndexNeedsNoNotifications(t *testing.T) {
+	_, root, fsys := newWorkspace(t, map[string]string{"a.go": "alpha\n"})
+	idx := Open(Config{
+		Root: root, FS: fsys, File: filepath.Join(t.TempDir(), "index"), Silent: true,
+		Schedule: func(func()) bool { panic("a silent index schedules nothing") },
+	})
+	t.Cleanup(func() { _ = idx.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, idx.Wait(ctx))
+	assert.True(t, idx.Status().Ready)
+	assert.Equal(t, []string{"a.go:1:alpha"}, search(t, idx, searchapi.RegexpRequest{Pattern: "alpha"}))
 }

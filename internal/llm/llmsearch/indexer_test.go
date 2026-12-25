@@ -23,25 +23,32 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"unstable.build/rune/internal/llm/llamaserver"
+	"unstable.build/rune/internal/llm/llmconversation"
+	"unstable.build/rune/internal/workspace"
 )
 
-// countingEmbedder counts the texts it embeds, failing with err (from the
-// call after failAfter, when it is set) when it is not nil.
+// countingEmbedder counts the texts it embeds and the calls whose
+// embedding server would notify, failing with err (from the call after
+// failAfter, when it is set) when it is not nil.
 type countingEmbedder struct {
 	Embedder
 	info      *EmbedderInfo
 	mu        sync.Mutex
 	texts     int
 	calls     int
+	notifying int
 	failAfter int
 	err       error
 }
@@ -61,6 +68,9 @@ func (e *countingEmbedder) EmbedTexts(ctx context.Context, texts []string) ([][]
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
+	if llamaserver.Notifies(ctx) {
+		e.notifying++
+	}
 	if e.err != nil && e.calls > e.failAfter {
 		return nil, e.err
 	}
@@ -72,6 +82,14 @@ func (e *countingEmbedder) count() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.texts
+}
+
+// notifications returns how many calls were made, and how many of them
+// would have their embedding server notify.
+func (e *countingEmbedder) notifications() (calls, notifying int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls, e.notifying
 }
 
 // testIndexer is an indexer over a copy of the fixture.
@@ -96,7 +114,7 @@ func (ti *testIndexer) reload(t *testing.T) {
 	ctx := context.Background()
 	st, err := openStore(ctx, ti.db)
 	require.NoError(t, err)
-	ti.x = &indexer{st: st, fs: ti.fs, title: "sample", opts: DefaultOptions(), cat: newCatalog()}
+	ti.x = &indexer{st: st, fs: ti.fs, title: "sample", opts: DefaultOptions(), format: CodeFormat(DefaultOptions()), cat: newCatalog()}
 	require.NoError(t, ti.x.load(ctx))
 }
 
@@ -185,6 +203,113 @@ func TestIndexerFirstScan(t *testing.T) {
 	assert.Equal(t, "fake@0000000 fake fp32 | code1 lines1800", m.Fingerprint)
 	assert.Equal(t, "fake@0000000 fake fp32", m.VectorSource)
 	assert.Equal(t, embed.count(), ti.x.cat.vectorCount())
+}
+
+// newConversationIndexer is an indexer of transcripts in a temporary
+// directory, which exchanges are passages of.
+func newConversationIndexer(t *testing.T) *testIndexer {
+	t.Helper()
+	dir := t.TempDir()
+	root, err := workspaceapi.CurrentUserHostURI(dir)
+	require.NoError(t, err)
+	fsys, err := workspace.NewFileScheme(context.Background(), config.NopConfig(), root)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fsys.Close() })
+	ti := &testIndexer{dir: dir, fs: fsys, db: storagestub.NewInMemoryService()}
+	ti.reload(t)
+	ti.x.format = ConversationFormat()
+	return ti
+}
+
+func exchange(ask, answer string) []llmconversation.Message {
+	return []llmconversation.Message{{Role: "user", Text: ask}, {Role: "assistant", Text: answer}}
+}
+
+func (ti *testIndexer) writeTranscript(t *testing.T, name string, msgs ...[]llmconversation.Message) {
+	t.Helper()
+	var b strings.Builder
+	require.NoError(t, llmconversation.WriteTranscript(&b, llmconversation.TranscriptHeader{ID: name}, slices.Concat(msgs...)))
+	writeFile(t, ti.dir, name, b.String())
+}
+
+func TestIndexerReusesVectorsOfUnchangedPassages(t *testing.T) {
+	ti := newConversationIndexer(t)
+	scroll := exchange("Fix the scrollbar flicker", "Double buffering fixed it.")
+	tests := exchange("Now add a test", "Added TestScroll.")
+	docs := exchange("Document the fix", "Wrote a paragraph in the guide.")
+	ti.writeTranscript(t, "a.md", scroll, tests)
+	embed := newCountingEmbedder()
+	ti.index(t, embed)
+	require.Equal(t, 2, embed.count())
+	before := ti.file(t, "a.md")
+
+	ti.writeTranscript(t, "a.md", scroll, tests, docs)
+	ti.index(t, embed)
+	assert.Equal(t, 3, embed.count(), "appending embeds only the new exchange")
+	assert.Equal(t, 3, ti.x.cat.vectorCount())
+
+	ti.writeTranscript(t, "a.md", scroll, exchange("Now add a benchmark", "Added BenchmarkScroll."), docs)
+	ti.index(t, embed)
+	assert.Equal(t, 4, embed.count(), "an edit in the middle embeds only what changed")
+	assert.Equal(t, 3, ti.x.cat.vectorCount())
+
+	after := ti.file(t, "a.md")
+	stored := ti.stored(t, ti.x.st.segments)
+	for _, id := range before.Segments[1:] {
+		assert.NotContains(t, stored, id, "the old passages are deleted once read again")
+		assert.NotContains(t, ti.stored(t, ti.x.st.vectors), id)
+	}
+	assert.Len(t, stored, len(after.Segments))
+	assert.Empty(t, ti.x.stale)
+}
+
+func TestIndexerSweepsStaleSegmentsAfterACrash(t *testing.T) {
+	ti := newConversationIndexer(t)
+	ti.writeTranscript(t, "a.md", exchange("Fix the scrollbar flicker", "Double buffering fixed it."))
+	ti.index(t, newCountingEmbedder())
+	old := ti.file(t, "a.md")
+
+	ti.writeTranscript(t, "a.md", exchange("Fix the scrollbar flicker", "Double buffering fixed it."),
+		exchange("Now add a test", "Added TestScroll."))
+	_, err := ti.x.sync(context.Background(), []string{"."})
+	require.NoError(t, err)
+	assert.Subset(t, ti.stored(t, ti.x.st.segments), old.Segments, "the store keeps stale segments")
+
+	ti.reload(t)
+	ti.x.format = ConversationFormat()
+	stored := ti.stored(t, ti.x.st.segments)
+	assert.Contains(t, stored, old.Segments[0], "the name row stays")
+	for _, id := range old.Segments[1:] {
+		assert.NotContains(t, stored, id, "load deletes what the requeued file no longer owns")
+	}
+}
+
+func TestIndexerQuietPeriod(t *testing.T) {
+	ti := newConversationIndexer(t)
+	ti.writeTranscript(t, "a.md", exchange("Fix the scrollbar flicker", "Double buffering fixed it."))
+	ti.index(t, newCountingEmbedder())
+	ctx := context.Background()
+
+	changed := time.Now().Add(-time.Second).Truncate(time.Second)
+	ti.writeTranscript(t, "a.md", exchange("Fix the scrollbar flicker", "Double buffering fixed it."),
+		exchange("Now add a test", "Added TestScroll."))
+	require.NoError(t, os.Chtimes(filepath.Join(ti.dir, "a.md"), changed, changed))
+	ti.writeTranscript(t, "b.md", exchange("New conversation", "Hello."))
+	ti.x.quiet = time.Minute
+	ti.x.now = func() time.Time { return changed.Add(time.Second) }
+	sum, err := ti.x.sync(ctx, []string{"."})
+	require.NoError(t, err)
+	assert.Equal(t, 1, sum.deferred)
+	assert.Equal(t, 1, sum.added, "new files are read at once")
+	assert.Zero(t, sum.changed)
+	assert.Equal(t, stateDone, ti.file(t, "a.md").State)
+
+	ti.x.now = func() time.Time { return changed.Add(2 * time.Minute) }
+	sum, err = ti.x.sync(ctx, []string{"."})
+	require.NoError(t, err)
+	assert.Equal(t, 1, sum.changed)
+	assert.Zero(t, sum.deferred)
+	assert.Equal(t, statePending, ti.file(t, "a.md").State)
 }
 
 func TestIndexerSecondSyncFindsNothing(t *testing.T) {

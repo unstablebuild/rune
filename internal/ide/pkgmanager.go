@@ -32,6 +32,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler"
+	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	sdkiterator "github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"golang.org/x/mod/semver"
@@ -246,6 +247,14 @@ func (m *pkgManager) installLatest(
 ) (sdkiterator.Iterator[string], error) {
 	pw := text.NewNotifyProgressWriter(m.n, m.interrupter,
 		fmt.Sprintf("install %s@%s", pkgID, version), m.scheduleNextTick)
+	return m.installWith(ctx, pkgID, version, pw)
+}
+
+// installWith installs version of pkgID, reporting progress to pw, and
+// returns its library directories.
+func (m *pkgManager) installWith(
+	ctx context.Context, pkgID string, version release.Version, pw repl.ProgressWriter,
+) (sdkiterator.Iterator[string], error) {
 	// A concurrent caller may have completed the install since LibDir
 	// reported the package missing.
 	err := m.pm.InstallPackageVersion(ctx, pkgID, version, pw)
@@ -255,15 +264,15 @@ func (m *pkgManager) installLatest(
 	return m.pm.LibDir(ctx, pkgID)
 }
 
-// Install installs the latest version of pkgID, reporting progress in a
-// notification. The user asking for it undoes an earlier refusal to
-// install it when a tool needed it.
-func (m *pkgManager) Install(ctx context.Context, pkgID string) error {
+// Install installs the latest version of pkgID, reporting progress to pw.
+// The user asking for it undoes an earlier refusal to install it when a
+// tool needed it.
+func (m *pkgManager) Install(ctx context.Context, pkgID string, pw repl.ProgressWriter) error {
 	version, err := m.getLatestVersion(ctx, pkgID)
 	if err != nil {
 		return fmt.Errorf("latest version of %s: %w", pkgID, err)
 	}
-	it, err := m.installLatest(ctx, pkgID, version)
+	it, err := m.installWith(ctx, pkgID, version, pw)
 	if err != nil {
 		return err
 	}
@@ -272,7 +281,7 @@ func (m *pkgManager) Install(ctx context.Context, pkgID string) error {
 }
 
 // llamaServerPackage is the llama-server that local models run on, as
-// semanticsearch.Server.
+// semanticsetup.Server.
 type llamaServerPackage struct {
 	pkgs *pkgManager
 	// path is the llama-server the user configured, if they did: it
@@ -292,8 +301,8 @@ func (p llamaServerPackage) Installed(ctx context.Context) (installed, outdated 
 	return true, semver.IsValid(v) && semver.Compare(v, llamaserver.MinPackageVersion) < 0, nil
 }
 
-func (p llamaServerPackage) Install(ctx context.Context) error {
-	return p.pkgs.Install(ctx, llamaserver.PackageID)
+func (p llamaServerPackage) Install(ctx context.Context, pw repl.ProgressWriter) error {
+	return p.pkgs.Install(ctx, llamaserver.PackageID, pw)
 }
 
 func (m *pkgManager) getLatestVersion(

@@ -195,8 +195,10 @@ func TestLlamaServerPackage(t *testing.T) {
 	assertInstalled(true, true, "a version before the cutoff cannot run the search model")
 
 	m.pkgmanager.declined.Store(id, struct{}{})
-	require.NoError(t, server.Install(ctx))
+	pw := &countingProgress{}
+	require.NoError(t, server.Install(ctx, pw))
 	assertInstalled(true, false, "installing upgrades to the latest version")
+	assert.Positive(t, pw.count.Load(), "the install reports to the caller's progress writer")
 	_, declined := m.pkgmanager.declined.Load(id)
 	assert.False(t, declined, "installing on request forgets the refusal")
 
@@ -206,8 +208,13 @@ func TestLlamaServerPackage(t *testing.T) {
 	assert.True(t, installed, "a configured server needs no installing")
 	assert.False(t, outdated, "a configured server is the user's to keep up to date")
 
-	assert.ErrorContains(t, m.pkgmanager.Install(ctx, "nope"), "latest version of nope")
+	assert.ErrorContains(t, m.pkgmanager.Install(ctx, "nope", repl.NopProgressWriter()), "latest version of nope")
 }
+
+// countingProgress counts the progress reports it gets.
+type countingProgress struct{ count atomic.Int64 }
+
+func (p *countingProgress) Progress(int64, int64, string) { p.count.Add(1) }
 
 // countingReleases counts the release server's package lookups. The first
 // waits for release, so concurrent lookups pile up behind it.

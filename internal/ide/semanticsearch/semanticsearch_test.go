@@ -42,12 +42,14 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/handler"
+	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/handler/finder"
 	"unstable.build/rune/internal/handler/locationsearch"
+	"unstable.build/rune/internal/ide/semanticsetup"
 	"unstable.build/rune/internal/llm/llamacpp"
 	"unstable.build/rune/internal/llm/llamacpp/ociregistry"
 	"unstable.build/rune/internal/llm/llmsearch"
@@ -109,40 +111,6 @@ func TestParseArgs(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
-func TestSetupMessage(t *testing.T) {
-	tests := []struct {
-		name  string
-		need  needs
-		model string
-		want  string
-	}{
-		{
-			name: "both", need: needs{server: true, model: true}, model: testModel,
-			want: "This command requires installing the **llama-server** package and downloading the " +
-				"**ggml-org/embeddinggemma-2-GGUF:Q8_0** model from Hugging Face. Do you want to do that?",
-		},
-		{
-			name: "server", need: needs{server: true}, model: testModel,
-			want: "This command requires installing the **llama-server** package. Do you want to do that?",
-		},
-		{
-			name: "upgrade and model", need: needs{upgrade: true, model: true}, model: testModel,
-			want: "This command requires upgrading the **llama-server** package and downloading the " +
-				"**ggml-org/embeddinggemma-2-GGUF:Q8_0** model from Hugging Face. Do you want to do that?",
-		},
-		{
-			name: "model from elsewhere", need: needs{model: true}, model: "registry.example.com/x/y:Q4",
-			want: "This command requires downloading the **x/y:Q4** model from registry.example.com. " +
-				"Do you want to do that?",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, setupMessage(tt.need, tt.model))
 		})
 	}
 }
@@ -427,7 +395,8 @@ func newHarnessWith(t *testing.T, serverInstalled, modelDownloaded bool, embed l
 		prompt: &stubPrompt{}, wm: &stubWindowManager{}, notify: notify,
 	}
 	h.handler = New(Config{
-		Root: root, Searcher: h.searcher, Search: search, Models: models, Server: h.server,
+		Root: root, Searcher: h.searcher, Search: search,
+		Setup: semanticsetup.Setup{Server: h.server, Models: models, Search: search},
 		Clients: finder.Clients{
 			ResourceOpener: stubResourceOpener{}, WindowManager: h.wm, Interrupter: term.NopInterrupter(),
 			Notifications: notify, FileSystem: fsys,
@@ -497,7 +466,7 @@ func (s *stubServer) Installed(context.Context) (installed, outdated bool, _ err
 	return s.installed, s.outdated, nil
 }
 
-func (s *stubServer) Install(context.Context) error {
+func (s *stubServer) Install(context.Context, repl.ProgressWriter) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.installed, s.outdated = true, s.stillOld

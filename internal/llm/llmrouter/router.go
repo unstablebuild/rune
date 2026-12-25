@@ -286,6 +286,19 @@ func (r *Router) SemanticSearch(
 	if r.isClosed() {
 		return nil, searchapi.SemanticStatus{}, ErrRouterClosed
 	}
+	req, err := r.ResolveSearchModel(ctx, req)
+	if err != nil {
+		return nil, searchapi.SemanticStatus{}, err
+	}
+	return r.search.Search(ctx, root, req)
+}
+
+// ResolveSearchModel returns req with its model resolved as SemanticSearch
+// resolves it: a model without a Provider is an alias, the zero model is
+// SearchAlias, and an unset SearchAlias is the configured embedding model.
+func (r *Router) ResolveSearchModel(
+	ctx context.Context, req searchapi.SemanticRequest,
+) (searchapi.SemanticRequest, error) {
 	if req.Model == (llmapi.ModelEntry{}) {
 		req.Model.Name = SearchAlias
 	}
@@ -294,11 +307,11 @@ func (r *Router) SemanticSearch(
 	case errors.Is(err, llmapi.ErrModelNotFound) && req.Model.Name == SearchAlias:
 		req.Model = r.search.ConfiguredModel()
 	case err != nil:
-		return nil, searchapi.SemanticStatus{}, err
+		return req, err
 	case ok:
 		req.Model = resolved
 	}
-	return r.search.Search(ctx, root, req)
+	return req, nil
 }
 
 // Models implements llmapi.Service by concatenating every known

@@ -392,6 +392,9 @@ notification reminds you of the command. Once it is, Rune encodes the
 workspace in the background and meaning search turns on by itself. The
 embedding model runs in its own server, so searching never unloads the
 chat model you are using, and it stops after a couple of idle minutes.
+Indexing the workspace in the background notifies you as it starts that
+server. A search that starts it, such as one Rune Agent makes, posts no
+notification: if the model can't load, the search results say why.
 
 **What is indexed**: source files, a repository's docs and settings
 (Markdown, YAML, TOML and the like) and Jupyter notebooks, cell by cell.
@@ -409,6 +412,11 @@ search semantic status    # files by state, vectors, and what was left out
 search semantic reindex   # rebuild the index from scratch
 search semantic remove    # delete the index of this workspace
 ```
+
+To search a folder outside the workspace the same way, index it with
+[`search directory index`](../learn/search.md#index-a-directory-outside-the-workspace).
+Directory indexes, including the ones of Rune Agent's memories and past
+conversations, use the same embedding model, so they need no other download.
 
 Scripts and tools can run the same search from a Rune terminal with
 [`runectl search semantic`](../develop/runectl.md):

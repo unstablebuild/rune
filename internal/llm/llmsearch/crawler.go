@@ -129,12 +129,12 @@ func (f *crawlFilter) walked(rel string) bool {
 	return true
 }
 
-// crawl lists the code files under roots (workspace-relative files or
+// crawl lists format's documents under roots (workspace-relative files or
 // folders, "." for the whole workspace), sorted by path, and what it left
 // out. A root that does not exist has no files. A non-nil error means a
 // walk did not finish: files it did not list may still exist.
 func crawl(
-	ctx context.Context, fsys workspaceapi.FileSystem, roots []string, opts Options,
+	ctx context.Context, fsys workspaceapi.FileSystem, roots []string, opts Options, format Format,
 ) ([]candidate, crawlReport, error) {
 	filter := newCrawlFilter(fsys, opts)
 	report := crawlReport{skipped: map[string]int{}}
@@ -154,7 +154,11 @@ func crawl(
 			return
 		}
 		open := func() (io.ReadCloser, error) { return fsys.OpenFile(rel, os.O_RDONLY, 0) }
-		if reason := classifyCode(path.Base(rel), info.Size(), open, opts); reason != "" {
+		reason := format.Skip(path.Base(rel), open)
+		if reason == "" && info.Size() > format.Limit(path.Base(rel)) {
+			reason = skipTooBig
+		}
+		if reason != "" {
 			report.skipped[reason]++
 			return
 		}

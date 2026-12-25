@@ -171,7 +171,8 @@ func (s *serverProcess) signalReadyLocked() {
 }
 
 // waitReady starts the server on first call and blocks until it reports
-// healthy, the startup timeout elapses, or ctx is cancelled.
+// healthy, the startup timeout elapses, or ctx is cancelled. The first call
+// decides whether the server notifies, as Notifies(ctx) says.
 func (s *serverProcess) waitReady(ctx context.Context) error {
 	s.mu.Lock()
 	if s.ready {
@@ -186,7 +187,7 @@ func (s *serverProcess) waitReady(ctx context.Context) error {
 	if !s.started {
 		s.started = true
 		s.mu.Unlock()
-		s.start()
+		s.start(Notifies(ctx))
 	} else {
 		s.mu.Unlock()
 	}
@@ -206,7 +207,8 @@ func (s *serverProcess) waitReady(ctx context.Context) error {
 
 // start allocates a port, launches the process, and spawns the readiness /
 // progress goroutine. It never blocks the caller past the exec launch.
-func (s *serverProcess) start() {
+// Without notify, the server's loading, readiness and failure post nothing.
+func (s *serverProcess) start(notify bool) {
 	host := s.svc.cfg.Host
 	port, err := allocatePort(host)
 	if err != nil {
@@ -224,10 +226,12 @@ func (s *serverProcess) start() {
 	watcher := make(chan error, 1)
 	cmd := s.svc.buildCmd(s.binPath, s.model, port, watcher, stderr)
 
-	s.mu.Lock()
-	s.progressID = s.svc.notify(browserapi.LevelInfo,
-		"Starting local model %s…", s.model.name)
-	s.mu.Unlock()
+	if notify {
+		s.mu.Lock()
+		s.progressID = s.svc.notify(browserapi.LevelInfo,
+			"Starting local model %s…", s.model.name)
+		s.mu.Unlock()
+	}
 
 	// Start draining stderr before launching so the child's early load
 	// output never blocks on a pipe with no reader.

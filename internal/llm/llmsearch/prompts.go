@@ -25,8 +25,9 @@ import (
 // every search here is one, so it is only stripped.
 const codePrefix = "code:"
 
-// queryPrompt is EmbeddingGemma's prompt for finding code by what it does.
-func queryPrompt(text string) string { return "task: code retrieval | query: " + text }
+// queryPrompt is EmbeddingGemma's prompt for a query of task, such as
+// finding code by what it does ("code retrieval").
+func queryPrompt(task, text string) string { return "task: " + task + " | query: " + text }
 
 // documentPrompt is EmbeddingGemma's prompt for a document: a stretch of
 // code, titled with its path.

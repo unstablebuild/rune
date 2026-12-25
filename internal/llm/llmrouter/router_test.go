@@ -921,6 +921,28 @@ func TestRouterSemanticSearch_Errors(t *testing.T) {
 	assert.ErrorIs(t, err, ErrRouterClosed)
 }
 
+func TestRouterResolveSearchModel(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRouter(t)
+	t.Cleanup(func() { _ = r.Close() })
+	explicit := llmapi.ModelEntry{Name: openai.GPT5Dot5, Provider: ProviderOpenAI}
+
+	got, err := r.ResolveSearchModel(ctx, searchapi.SemanticRequest{Query: "invoice"})
+	require.NoError(t, err)
+	assert.Equal(t, searchapi.SemanticRequest{Query: "invoice", Model: r.SearchService().ConfiguredModel()}, got,
+		"an unset search alias is the configured model")
+
+	got, err = r.ResolveSearchModel(ctx, searchapi.SemanticRequest{Model: explicit})
+	require.NoError(t, err)
+	assert.Equal(t, explicit, got.Model)
+
+	require.NoError(t, r.SetAlias(ctx, SearchAlias, "openai/"+openai.GPT5Dot5))
+	got, err = r.ResolveSearchModel(ctx, searchapi.SemanticRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, ProviderOpenAI, got.Model.Provider)
+	assert.Equal(t, openai.GPT5Dot5, got.Model.Name)
+}
+
 func TestRouterResolveLocal_RejectsAfterClose(t *testing.T) {
 	r, _ := newTestRouterWithLocal(t)
 	require.NoError(t, r.Close())

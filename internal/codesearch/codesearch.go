@@ -119,6 +119,12 @@ type Config struct {
 	// through Schedule, which runs a closure on the editor event loop.
 	Notify   browserapi.Notifications
 	Schedule func(func()) bool
+	// Silent posts no notification, and needs no Notify.
+	Silent bool
+	// RescanBeforeSearch has a search Rescan first when the last scan is
+	// older than this, for a folder no editor events report changes of. 0
+	// never does.
+	RescanBeforeSearch time.Duration
 	// Delay is how long the index waits when opened before it reads or
 	// builds the index, so that workspaces opened together need not do
 	// so together. Searches meanwhile read every file and have the index
@@ -171,6 +177,9 @@ type Index struct {
 	since map[string]struct{}
 	// pending are the paths of the events the worker has yet to look at.
 	pending map[string]struct{}
+	// scannedAt is when the last look at every file began: files modified
+	// since have changed.
+	scannedAt time.Time
 	// loaded is set once the index was read or built for the first time.
 	loaded bool
 	// ready is set while base can be searched.
@@ -195,9 +204,9 @@ type Index struct {
 var _ io.Closer = (*Index)(nil)
 
 // Open opens the index of cfg.Root, in the background. It panics when cfg
-// has no Notify or Schedule.
+// has no Schedule, or no Notify and is not Silent.
 func Open(cfg Config) *Index {
-	if cfg.Notify == nil || cfg.Schedule == nil {
+	if (cfg.Notify == nil && !cfg.Silent) || cfg.Schedule == nil {
 		panic("codesearch: Open needs notifications and a scheduler")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -297,6 +306,7 @@ func (i *Index) reconcile() bool {
 		log.Warnf("codesearch: read the index of %s: %v", i.cfg.Root, err)
 		return false
 	}
+	scanned := time.Now()
 	files, err := i.filter().Walk(i.ctx, i.cfg.FS, []string{"."})
 	if i.ctx.Err() != nil {
 		_ = base.Close()
@@ -323,6 +333,7 @@ func (i *Index) reconcile() bool {
 	i.mu.Lock()
 	i.base, i.names, i.ready = base, names, true
 	i.unindexed = unindexed
+	i.scannedAt = scanned
 	for _, rel := range dirty {
 		i.dirty[rel] = struct{}{}
 	}
@@ -395,9 +406,12 @@ func (i *Index) build() {
 	i.wakeLocked()
 	i.mu.Unlock()
 
-	prog := &buildProgress{notify: i.cfg.Notify, schedule: i.cfg.Schedule}
+	var prog *buildProgress
+	if !i.cfg.Silent {
+		prog = &buildProgress{notify: i.cfg.Notify, schedule: i.cfg.Schedule}
+	}
 	tmp, paths, err := i.write(started, prog)
-	files, err := i.finish(tmp, paths, err)
+	files, err := i.finish(tmp, paths, started, err)
 	switch {
 	case err == nil:
 		prog.done(files)
@@ -414,9 +428,10 @@ func (i *Index) isRemoved() bool {
 	return i.removed
 }
 
-// finish has searches go through the index write built in tmp, and
-// returns how many files it lists, or why it cannot.
-func (i *Index) finish(tmp string, files []string, err error) (int, error) {
+// finish has searches go through the index write built in tmp of the
+// files as they were at started, and returns how many files it lists, or
+// why it cannot.
+func (i *Index) finish(tmp string, files []string, started time.Time, err error) (int, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	defer i.wakeLocked()
@@ -446,6 +461,7 @@ func (i *Index) finish(tmp string, files []string, err error) (int, error) {
 		return 0, err
 	}
 	i.dirty = since
+	i.scannedAt = started
 	known := make(map[string]struct{}, len(i.names))
 	for _, name := range i.names {
 		known[name] = struct{}{}
@@ -557,7 +573,8 @@ func (i *Index) write(started time.Time, prog *buildProgress) (tmp string, files
 
 // buildProgress reports a build of the index in one notification. Its
 // methods are called by the build; the notification is posted and
-// updated on the editor event loop, where only id is used.
+// updated on the editor event loop, where only id is used. A nil
+// buildProgress reports nothing.
 type buildProgress struct {
 	notify   browserapi.Notifications
 	schedule func(func()) bool
@@ -566,6 +583,9 @@ type buildProgress struct {
 }
 
 func (p *buildProgress) start() {
+	if p == nil {
+		return
+	}
 	p.schedule(func() {
 		id, err := p.notify.Notify(browserapi.LevelInfo, "Indexing the workspace for regexp search")
 		if err == nil {
@@ -577,6 +597,9 @@ func (p *buildProgress) start() {
 // file reports that the build reads rel, the file at index done of total,
 // when rel is in another folder than the file before it.
 func (p *buildProgress) file(done, total int, rel string) {
+	if p == nil {
+		return
+	}
 	dir := path.Dir(rel)
 	if dir == p.dir {
 		return
@@ -592,6 +615,9 @@ func (p *buildProgress) file(done, total int, rel string) {
 
 // done finishes the notification of a build whose index lists files.
 func (p *buildProgress) done(files int) {
+	if p == nil {
+		return
+	}
 	p.schedule(func() {
 		if p.id == "" {
 			return
@@ -609,6 +635,9 @@ func (p *buildProgress) done(files int) {
 // stop finishes the notification of a build that failed, since a
 // progress notification otherwise stays open until it is complete.
 func (p *buildProgress) stop(err error) {
+	if p == nil {
+		return
+	}
 	p.schedule(func() {
 		if p.id != "" {
 			_ = p.notify.UpdateNotificationProgress(p.id,
@@ -688,6 +717,11 @@ func (i *Index) RegexpSearch(
 		return nil, err
 	}
 	i.hurry()
+	if age := i.cfg.RescanBeforeSearch; age > 0 && i.scanAge() > age {
+		if err := i.Rescan(ctx); err != nil {
+			return nil, err
+		}
+	}
 	var indexed, direct []string
 	for _, root := range searchfilter.CleanRoots(req.Roots) {
 		if i.filter().LeavesOut(root) {
@@ -831,6 +865,91 @@ func (i *Index) check(ctx context.Context, unchecked, roots []string) []string {
 		}
 	}
 	return out
+}
+
+// scanAge is how long ago the last look at every file began; zero before
+// the index was read or built, when searches read every file.
+func (i *Index) scanAge() time.Duration {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !i.ready {
+		return 0
+	}
+	return time.Since(i.scannedAt)
+}
+
+// Rescan looks at every file for the changes no event reported: the files
+// modified since the last look, and the new ones, are read by searches
+// from then on; the gone ones are forgotten. Once too many changed, the
+// index is built again in the background. It does nothing until the
+// index was read or built, and fails only when ctx ends.
+func (i *Index) Rescan(ctx context.Context) error {
+	i.mu.Lock()
+	if !i.ready || i.closed || i.removed {
+		i.mu.Unlock()
+		return nil
+	}
+	since := i.scannedAt
+	i.mu.Unlock()
+	scanned := time.Now()
+	files, err := i.walk(ctx, []string{"."})
+	if err != nil {
+		return err
+	}
+	var changed []string
+	for _, rel := range files {
+		if st, err := i.cfg.FS.Stat(rel); err != nil || !st.ModTime().Before(since) {
+			changed = append(changed, rel)
+		}
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !i.ready || i.closed || i.removed {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(files))
+	for _, rel := range files {
+		seen[rel] = struct{}{}
+	}
+	known := make(map[string]struct{}, len(i.names))
+	for _, name := range i.names {
+		known[name] = struct{}{}
+	}
+	for _, rel := range files {
+		if _, ok := known[rel]; !ok {
+			if _, ok := i.unindexed[rel]; !ok {
+				changed = append(changed, rel)
+			}
+		}
+	}
+	for rel := range i.unindexed {
+		if _, ok := seen[rel]; !ok {
+			delete(i.unindexed, rel)
+		}
+	}
+	for rel := range i.dirty {
+		if _, ok := seen[rel]; !ok {
+			if _, pending := i.pending[rel]; !pending {
+				delete(i.dirty, rel)
+			}
+		}
+	}
+	for _, rel := range changed {
+		i.dirty[rel] = struct{}{}
+		if i.since != nil {
+			i.since[rel] = struct{}{}
+		}
+	}
+	i.scannedAt = scanned
+	if len(i.dirty) > rebuildAfter && !i.building {
+		i.rebuild, i.busy = true, true
+		select {
+		case i.wake <- struct{}{}:
+		default:
+		}
+	}
+	i.wakeLocked()
+	return nil
 }
 
 // Reindex has the index built again from scratch, in the background. It

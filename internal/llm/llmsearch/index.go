@@ -30,6 +30,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/unstablebuild/blue/bluectx"
 	bluebolt "github.com/unstablebuild/blue/document/bolt"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
@@ -37,7 +38,9 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/llm/llamaserver"
 )
 
 const (
@@ -49,6 +52,12 @@ const (
 	// looks at them: a rename arrives as the old path going and the new
 	// one appearing, and only seen together are they a move.
 	settleDelay = 100 * time.Millisecond
+	// manualBackgroundLimit is the most documents a background pass of a
+	// manual index embeds; more wait for Build.
+	manualBackgroundLimit = 32
+	// wordsOnlyChosen is why an index searched by words only by choice
+	// does not rank by meaning.
+	wordsOnlyChosen = "searched by words only"
 )
 
 // Encoder states, as Status reports them.
@@ -83,10 +92,30 @@ type IndexConfig struct {
 	Notify   browserapi.Notifications
 	Schedule func(func()) bool
 	Options  Options
+	// Format reads the documents; nil is CodeFormat(Options).
+	Format Format
+	// Quiet is how long after a change a file the index already holds is
+	// left as it was indexed, so that a file written over and over, such as
+	// a conversation in progress, is read once it settles. New files are
+	// read at once. 0 reads every change at once.
+	Quiet time.Duration
 	// Delay is how long the index waits when opened before it reads DB
 	// and scans the workspace, so that workspaces opened together need
 	// not do either together. A search or Reindex has it read DB at once.
 	Delay time.Duration
+	// Manual leaves the expensive work to Build: passes in the background
+	// (opening, rescans, events and searches) never reset the index or
+	// adopt an embedding model it was not built with, and embed only when
+	// at most manualBackgroundLimit documents are pending. Status.Waiting
+	// says when they left work for Build.
+	Manual bool
+	// Silent posts no notification: the index reports through Status and
+	// search statuses only.
+	Silent bool
+	// WordsOnly indexes and searches by words alone: nothing is embedded,
+	// and a missing embedding model is no stall. An index opened without it
+	// later gains vectors as an index whose model was just downloaded does.
+	WordsOnly bool
 }
 
 // Status describes an Index.
@@ -108,6 +137,12 @@ type Status struct {
 	VectorSource string
 	// Stalled is why pending files are not being indexed, if they are not.
 	Stalled string
+	// Waiting is why a Manual index leaves pending documents, or a model or
+	// format change, for Build.
+	Waiting string
+	// Rebuild is set when Waiting is a model or format change: Build then
+	// rebuilds the index.
+	Rebuild bool
 	// Encoder is the state of the query encoder: empty before the first
 	// meaning search.
 	Encoder string
@@ -130,25 +165,29 @@ func (s Status) Unavailable() string {
 }
 
 // semantic is the status of a search answered while the index was s,
-// ranked by words alone for the reason wordsOnly when it is not empty.
-func (s Status) semantic(wordsOnly string) searchapi.SemanticStatus {
+// ranked by words alone for the reason wordsOnly when it is not empty,
+// counting documents in f's words.
+func (s Status) semantic(wordsOnly string, f Format) searchapi.SemanticStatus {
 	var out searchapi.SemanticStatus
 	var notes []string
 	pending := s.Files[statePending]
 	switch {
 	case s.Stalled != "":
 		notes = append(notes, "indexing stalled: "+s.Stalled)
+	case s.Waiting != "":
+		notes = append(notes, "waiting for a build: "+s.Waiting)
 	case pending > 0:
-		files := "files"
-		if pending == 1 {
-			files = "file"
-		}
-		notes = append(notes, fmt.Sprintf("%d %s left to index", pending, files))
+		notes = append(notes, noun(f, pending)+" left to index")
 	case !s.Scanned:
 		notes = append(notes, "still indexing")
 	}
 	out.Indexing = len(notes) > 0
-	if wordsOnly != "" {
+	switch wordsOnly {
+	case "":
+	case wordsOnlyChosen:
+		out.WordsOnly = true
+		notes = append(notes, wordsOnly)
+	default:
 		out.WordsOnly = true
 		notes = append(notes, "matched by words only: "+wordsOnly)
 	}
@@ -184,11 +223,16 @@ type Index struct {
 	scanned     bool
 	closed      bool
 	stalled     string
+	waiting     string
+	rebuild     bool
 	encoder     string
 	report      crawlReport
-	queries     map[string][]float32
-	queryOrder  []string
-	idle        *time.Timer
+	lastScan    time.Time
+	// builds are the Build calls waiting for the worker, oldest first.
+	builds     []*buildRequest
+	queries    map[string][]float32
+	queryOrder []string
+	idle       *time.Timer
 	// updated is closed (and replaced) on every state change so that Wait
 	// can block without polling.
 	updated chan struct{}
@@ -203,6 +247,9 @@ type Index struct {
 var _ io.Closer = (*Index)(nil)
 
 func newIndex(svc *Service, cfg IndexConfig) *Index {
+	if cfg.Format == nil {
+		cfg.Format = CodeFormat(cfg.Options)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Index{
 		svc:     svc,
@@ -220,10 +267,21 @@ func newIndex(svc *Service, cfg IndexConfig) *Index {
 	}
 }
 
-// job is one pass of the indexer: the whole workspace, or some paths.
+// job is one pass of the indexer: the whole workspace, or some paths. A
+// build is a full pass a Build call waits for.
 type job struct {
 	full, reset bool
 	paths       []string
+	build       *buildRequest
+}
+
+// buildRequest is a Build call: its pass runs under ctx, reports to pw,
+// and sends its outcome to done.
+type buildRequest struct {
+	ctx   context.Context
+	pw    repl.ProgressWriter
+	reset bool
+	done  chan error
 }
 
 func (i *Index) run() {
@@ -240,14 +298,17 @@ func (i *Index) run() {
 		i.setScanned()
 		return
 	}
-	i.pass(job{full: true})
+	_ = i.pass(job{full: true})
 	i.setScanned()
 	for {
 		if i.ctx.Err() != nil {
 			return
 		}
 		if j, ok := i.next(); ok {
-			i.pass(j)
+			err := i.pass(j)
+			if j.build != nil {
+				j.build.done <- err
+			}
 			continue
 		}
 		select {
@@ -288,39 +349,57 @@ func (i *Index) open() error {
 		return err
 	}
 	i.st = st
-	i.ix = &indexer{st: st, fs: i.cfg.FS, title: path.Base(i.cfg.Root.Path()), opts: i.cfg.Options, cat: i.cat}
+	i.ix = &indexer{
+		st: st, fs: i.cfg.FS, title: path.Base(i.cfg.Root.Path()), opts: i.cfg.Options, format: i.cfg.Format,
+		cat: i.cat, quiet: i.cfg.Quiet,
+	}
 	return i.ix.load(i.ctx)
 }
 
 // pass brings the index in step with j's paths, or the whole workspace,
 // then indexes what they queued (everything pending, for the whole
-// workspace).
-func (i *Index) pass(j job) {
+// workspace). It returns why a build failed; a background pass only logs.
+func (i *Index) pass(j job) error {
 	ctx := i.ctx
+	if j.build != nil {
+		bctx, cancel := bluectx.First(i.ctx, j.build.ctx)
+		defer cancel()
+		ctx = bctx
+	}
 	if j.reset {
 		if err := i.ix.resetAll(ctx); err != nil {
 			i.logError("reset", err)
-			return
+			return err
 		}
 	}
-	embed := i.svc.indexEmbedder(ctx)
-	stalled := ""
-	if embed == nil && i.st.meta().VectorSource != "" {
+	var embed Embedder
+	if !i.cfg.WordsOnly {
+		embed = i.svc.indexEmbedder(ctx)
+	}
+	if i.cfg.Silent {
+		ctx = llamaserver.WithoutNotifications(ctx)
+	}
+	background := i.cfg.Manual && j.build == nil
+	stalled, waiting, rebuild := "", "", false
+	switch m := i.st.meta(); {
+	case embed == nil && !i.cfg.WordsOnly && m.VectorSource != "":
 		// Vectors from the model are not made without it: what is
 		// pending waits for it to be downloaded again.
 		stalled = "the embedding model is not downloaded: " + i.svc.downloadHint()
-	} else {
+	case background && m.Fingerprint != "" && m.Fingerprint != i.ix.fingerprint(embed):
+		waiting, rebuild = i.ix.rebuildReason(embed), true
+	default:
 		prev := i.st.meta().VectorSource
 		reset, err := i.ix.adopt(ctx, embed)
 		if err != nil {
 			i.logError("adopt the embedding model", err)
-			return
+			return err
 		}
 		if reset {
 			j.full = true
 			// An index without vectors gaining its first model is
 			// what the user asked for, not a change to warn about.
-			if prev != "" && prev != i.st.meta().VectorSource {
+			if prev != "" && prev != i.st.meta().VectorSource && !i.cfg.Silent {
 				i.schedule(func() {
 					_, _ = i.cfg.Notify.Notify(browserapi.LevelInfo,
 						"The embedding model changed: rebuilding the search index")
@@ -340,39 +419,62 @@ func (i *Index) pass(j job) {
 	sum, err := i.ix.sync(sctx, roots)
 	if err != nil {
 		i.logError("sync", err)
-		return
+		return err
 	}
 	if j.full {
 		i.mu.Lock()
 		i.report = sum.report
+		i.lastScan = time.Now()
 		i.mu.Unlock()
 		if err := i.st.updateMeta(ctx, func(m *metaDoc) { m.Complete = m.Complete || sum.complete }); err != nil {
 			i.logError("write meta", err)
-			return
+			return err
 		}
 	}
-	if stalled != "" || (!j.full && len(sum.queued) == 0) {
-		return
+	if stalled != "" {
+		i.setWaiting("", false)
+		if j.build != nil {
+			return errors.New(stalled)
+		}
+		return nil
+	}
+	if waiting == "" && background && embed != nil {
+		// The backlog is the whole index's, whatever j's paths.
+		if n := len(i.ix.pending(nil)); n > manualBackgroundLimit {
+			waiting = noun(i.cfg.Format, n) + " are too many to index in the background"
+		}
+	}
+	i.setWaiting(waiting, rebuild)
+	if waiting != "" || (!j.full && len(sum.queued) == 0) {
+		return nil
 	}
 	var only []uint32
 	if !j.full {
 		only = sum.queued
 	}
 	var prog *runProgress
-	if j.full {
+	onEvent := prog.event
+	switch {
+	case j.build != nil:
+		pw := j.build.pw
+		_, many := i.cfg.Format.Noun()
+		onEvent = func(ev runEvent) { pw.Progress(int64(ev.done), int64(ev.total), many) }
+	case j.full && !i.cfg.Silent:
 		prog = &runProgress{notify: i.cfg.Notify, schedule: i.schedule}
+		onEvent = prog.event
 	}
-	err = i.ix.run(ctx, embed, only, prog.event)
+	err = i.ix.run(ctx, embed, only, onEvent)
 	if ee, ok := errors.AsType[*embedderError](err); ok {
 		i.logError("stall indexing", ee)
 		i.setStalled(ee.Error())
 		prog.stop(ee.Error())
-		return
+		return ee
 	}
 	if err != nil && ctx.Err() == nil {
 		i.logError("index", err)
 		prog.stop(err.Error())
 	}
+	return err
 }
 
 func (i *Index) logError(what string, err error) {
@@ -452,6 +554,14 @@ func (p *runProgress) stop(why string) {
 func (i *Index) next() (job, bool) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if len(i.builds) > 0 {
+		b := i.builds[0]
+		i.builds = i.builds[1:]
+		j := job{full: true, reset: i.reset || b.reset, build: b}
+		i.full, i.reset, i.busy = false, false, true
+		clear(i.dirty)
+		return j, true
+	}
 	if i.full {
 		j := job{full: true, reset: i.reset}
 		i.full, i.reset, i.busy = false, false, true
@@ -499,6 +609,12 @@ func (i *Index) setStalled(why string) {
 	i.stalled = why
 }
 
+func (i *Index) setWaiting(why string, rebuild bool) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.waiting, i.rebuild = why, rebuild
+}
+
 // Rescan reads the whole workspace again in the background, keeping what
 // is still up to date. It is how the index adopts an embedding model
 // downloaded since it last looked.
@@ -527,11 +643,11 @@ func (i *Index) Handle(_ context.Context, ev textapi.Event) bool {
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || path.IsAbs(rel) {
 		return false
 	}
-	// A file written in place is only worth a look if it is code; a path
-	// created, removed or renamed may be a folder of code.
+	// A file written in place is only worth a look if it is a document; a
+	// path created, removed or renamed may be a folder of them.
 	if ev.Type == textapi.EventTypeFlush || ev.Type == textapi.EventTypeChange {
 		noOpen := func() (io.ReadCloser, error) { return nil, errors.ErrUnsupported }
-		if classifyCode(path.Base(rel), 0, noOpen, i.cfg.Options) != "" {
+		if i.cfg.Format.Skip(path.Base(rel), noOpen) != "" {
 			return false
 		}
 	}
@@ -554,7 +670,7 @@ func (i *Index) Wait(ctx context.Context) error {
 			i.mu.Unlock()
 			return errClosed
 		}
-		if i.scanned && !i.busy && !i.full && len(i.dirty) == 0 {
+		if i.scanned && !i.busy && !i.full && len(i.dirty) == 0 && len(i.builds) == 0 {
 			i.mu.Unlock()
 			return i.loadErr
 		}
@@ -584,6 +700,43 @@ func (i *Index) Reindex() error {
 	return nil
 }
 
+// Build reads the whole directory and indexes everything pending, adopting
+// the embedding model when the index was built with another, and reports
+// each document indexed to pw. It is how a Manual index catches up.
+// Cancelling ctx stops it; what was indexed until then is kept and
+// answers searches.
+func (i *Index) Build(ctx context.Context, pw repl.ProgressWriter) error {
+	return i.build(ctx, pw, false)
+}
+
+// build is Build, after emptying the index when reset is set.
+func (i *Index) build(ctx context.Context, pw repl.ProgressWriter, reset bool) error {
+	b := &buildRequest{ctx: ctx, pw: pw, reset: reset, done: make(chan error, 1)}
+	i.mu.Lock()
+	if i.closed {
+		i.mu.Unlock()
+		return errClosed
+	}
+	i.hurry()
+	i.builds = append(i.builds, b)
+	i.nudgeLocked()
+	i.mu.Unlock()
+	select {
+	case err := <-b.done:
+		return err
+	case <-i.done:
+		return errClosed
+	}
+}
+
+// LastScan is when the last scan of the whole directory finished: zero
+// before the first.
+func (i *Index) LastScan() time.Time {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.lastScan
+}
+
 // Status describes the index now.
 func (i *Index) Status() Status {
 	select {
@@ -606,6 +759,7 @@ func (i *Index) Status() Status {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	st.Scanned, st.Stalled, st.Encoder = i.scanned, i.stalled, i.encoder
+	st.Waiting, st.Rebuild = i.waiting, i.rebuild
 	st.Skipped, st.SkippedFolders = maps.Clone(i.report.skipped), maps.Clone(i.report.skippedFolders)
 	return st
 }
@@ -665,7 +819,11 @@ func (i *Index) search(
 	text := stripCodePrefix(req.Query)
 	var query []float32
 	var wordsOnly string
-	if req.Meaning && strings.TrimSpace(text) != "" {
+	switch {
+	case !req.Meaning || strings.TrimSpace(text) == "":
+	case i.cfg.WordsOnly:
+		wordsOnly = wordsOnlyChosen
+	default:
 		query, wordsOnly = i.queryVector(ctx, req.Model, text)
 	}
 	if query != nil {
@@ -686,7 +844,7 @@ func (i *Index) search(
 	if limit <= 0 {
 		limit = defaultLimit
 	}
-	hits, err := newSearcher(i.st, i.cat).search(ctx, text, query, allowed, limit, req.PrefixLast)
+	hits, err := newSearcher(i.st, i.cat, i.cfg.Format).search(ctx, text, query, allowed, limit, req.PrefixLast)
 	if err != nil {
 		return nil, searchapi.SemanticStatus{}, err
 	}
@@ -694,7 +852,7 @@ func (i *Index) search(
 		_, err := i.cfg.FS.Stat(h.Path)
 		return err != nil
 	})
-	return hits, i.Status().semantic(wordsOnly), nil
+	return hits, i.Status().semantic(wordsOnly, i.cfg.Format), nil
 }
 
 // cleanRoots makes the request's roots workspace-relative prefixes; the
@@ -753,7 +911,10 @@ func (i *Index) queryVector(ctx context.Context, model llmapi.ModelEntry, text s
 	if ok {
 		return cached, ""
 	}
-	vecs, err := embed.EmbedTexts(ctx, []string{queryPrompt(text)})
+	// The search's status says why the query could not be encoded, so the
+	// embedding server it starts posts nothing.
+	vecs, err := embed.EmbedTexts(llamaserver.WithoutNotifications(ctx),
+		[]string{queryPrompt(i.cfg.Format.QueryTask(), text)})
 	if err != nil || len(vecs) != 1 || len(vecs[0]) != dims {
 		if err == nil {
 			err = errors.New("no vector for the query")
@@ -785,6 +946,9 @@ func (i *Index) setEncoder(state string) {
 }
 
 func (i *Index) notifyOnce(msg string) {
+	if i.cfg.Silent {
+		return
+	}
 	i.schedule(func() { _, _ = i.cfg.Notify.NotifyOnce(browserapi.LevelInfo, "%s", msg) })
 }
 

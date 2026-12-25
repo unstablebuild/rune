@@ -19,8 +19,10 @@ package llmsearch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +37,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"unstable.build/rune/internal/llm/llamacpp"
 	"unstable.build/rune/internal/workspace"
 )
@@ -383,7 +386,7 @@ func TestStatusSemantic(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, tt.st.semantic(tt.wordsOnly))
+			assert.Equal(t, tt.want, tt.st.semantic(tt.wordsOnly, CodeFormat(DefaultOptions())))
 		})
 	}
 }
@@ -697,4 +700,221 @@ func TestIndexRemove(t *testing.T) {
 				"opened again, the index is built from scratch")
 		})
 	}
+}
+
+// recordingProgress records the progress reports of a build, and calls
+// onProgress with each.
+type recordingProgress struct {
+	mu         sync.Mutex
+	reports    []string
+	onProgress func(done int64)
+}
+
+func (p *recordingProgress) Progress(done, total int64, units string) {
+	p.mu.Lock()
+	p.reports = append(p.reports, fmt.Sprintf("%d/%d %s", done, total, units))
+	p.mu.Unlock()
+	if p.onProgress != nil {
+		p.onProgress(done)
+	}
+}
+
+func (p *recordingProgress) snapshot() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.reports)
+}
+
+// manyFiles writes n Go files to a new directory, file i mentioning the
+// word quokka<i>.
+func manyFiles(t *testing.T, n int) string {
+	t.Helper()
+	dir := t.TempDir()
+	for i := range n {
+		writeFile(t, dir, fmt.Sprintf("f%02d.go", i), fmt.Sprintf("package p\n\n// Quokka%02d hops.\nfunc F%02d() {}\n", i, i))
+	}
+	return dir
+}
+
+func TestIndexManualLeavesBigBacklogsToBuild(t *testing.T) {
+	embed := newCountingEmbedder()
+	n := manualBackgroundLimit + 8
+	ti := openDirIndex(t, manyFiles(t, n), newRegistry(t, true), embedWith(embed), IndexConfig{Manual: true})
+	st := ti.idx.Status()
+	assert.Equal(t, map[string]int{statePending: n}, st.Files)
+	assert.Zero(t, embed.count(), "the background embeds nothing")
+	assert.Equal(t, "40 files are too many to index in the background", st.Waiting)
+	assert.False(t, st.Rebuild)
+	_, sst := ti.searchStatus(t, localModel(testModel), searchapi.SemanticRequest{Query: "quokka03"})
+	assert.Equal(t, "waiting for a build: "+st.Waiting, sst.Message)
+	assert.False(t, ti.idx.LastScan().IsZero())
+	notified, _ := ti.notify.snapshot()
+	assert.Empty(t, notified, "a build in the background posts no progress")
+
+	pw := &recordingProgress{}
+	require.NoError(t, ti.idx.Build(context.Background(), pw))
+	st = ti.idx.Status()
+	assert.Equal(t, map[string]int{stateDone: n}, st.Files)
+	assert.Empty(t, st.Waiting)
+	assert.Positive(t, st.Vectors)
+	reports := pw.snapshot()
+	require.Len(t, reports, n+1)
+	assert.Equal(t, "0/40 files", reports[0])
+	assert.Equal(t, "40/40 files", reports[n])
+
+	before := embed.count()
+	writeFile(t, ti.dir, "g.go", "package p\n\n// Wombat burrows.\n")
+	ti.idx.Rescan()
+	ti.wait(t)
+	assert.Equal(t, before+1, embed.count(), "a few documents are embedded in the background")
+	assert.Equal(t, []string{"g.go"}, paths(ti.search(t, localModel(testModel), searchapi.SemanticRequest{Query: "wombat"})))
+}
+
+func TestIndexBuildCancelledKeepsWhatItIndexed(t *testing.T) {
+	n := flushFiles + 8
+	ti := openDirIndex(t, manyFiles(t, n), newRegistry(t, true), NewFakeEmbedderFactory(), IndexConfig{Manual: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pw := &recordingProgress{onProgress: func(done int64) {
+		if done > 0 {
+			cancel()
+		}
+	}}
+	require.ErrorIs(t, ti.idx.Build(ctx, pw), context.Canceled)
+	st := ti.idx.Status()
+	assert.Positive(t, st.Files[stateDone])
+	assert.Positive(t, st.Files[statePending])
+	assert.Equal(t, n, st.Files[stateDone]+st.Files[statePending])
+	hits := ti.search(t, localModel(testModel), searchapi.SemanticRequest{Query: "hops", Meaning: true, Limit: 100})
+	assert.Len(t, hits, st.Files[stateDone], "the partial index answers")
+}
+
+func TestIndexManualKeepsItsModelInTheBackground(t *testing.T) {
+	embed := newCountingEmbedder()
+	ti := openDirIndex(t, manyFiles(t, 3), newRegistry(t, true), embedWith(embed), IndexConfig{Manual: true})
+	require.Equal(t, "fake@0000000 fake fp32", ti.idx.Status().VectorSource, "a new index adopts the model")
+
+	embed.info = &EmbedderInfo{Model: "other", Revision: "1234567", Runtime: "fake", Dtype: "fp32", Dim: dims}
+	before := embed.count()
+	writeFile(t, ti.dir, "g.go", "package p\n\n// Wombat burrows.\n")
+	ti.idx.Rescan()
+	ti.wait(t)
+	st := ti.idx.Status()
+	assert.Equal(t, "fake@0000000 fake fp32", st.VectorSource)
+	assert.Equal(t, "the index was built with fake@0000000 fake fp32, not other@1234567 fake fp32", st.Waiting)
+	assert.True(t, st.Rebuild)
+	assert.Equal(t, before, embed.count(), "nothing is embedded with another model")
+	assert.Equal(t, 1, st.Files[statePending])
+
+	require.NoError(t, ti.idx.Build(context.Background(), repl.NopProgressWriter()))
+	st = ti.idx.Status()
+	assert.Equal(t, "other@1234567 fake fp32", st.VectorSource)
+	assert.Empty(t, st.Waiting)
+	assert.Equal(t, map[string]int{stateDone: 4}, st.Files)
+}
+
+func TestIndexSilent(t *testing.T) {
+	tests := []struct {
+		name       string
+		downloaded bool
+		embed      func() *countingEmbedder
+		then       func(t *testing.T, ti *testIndex, embed *countingEmbedder)
+	}{
+		{
+			name: "model missing",
+			then: func(t *testing.T, ti *testIndex, _ *countingEmbedder) {
+				_, st := ti.searchStatus(t, localModel(testModel), searchapi.SemanticRequest{Query: "hops", Meaning: true})
+				assert.True(t, st.WordsOnly)
+			},
+		},
+		{
+			name:       "server failing",
+			downloaded: true,
+			embed: func() *countingEmbedder {
+				e := newCountingEmbedder()
+				e.err = errors.New("llama-server exited")
+				return e
+			},
+			then: func(t *testing.T, ti *testIndex, _ *countingEmbedder) {
+				assert.Contains(t, ti.idx.Status().Stalled, "llama-server exited")
+			},
+		},
+		{
+			name:       "model changed",
+			downloaded: true,
+			then: func(t *testing.T, ti *testIndex, embed *countingEmbedder) {
+				embed.info = &EmbedderInfo{Model: "other", Revision: "1234567", Runtime: "fake", Dtype: "fp32", Dim: dims}
+				ti.idx.Rescan()
+				ti.wait(t)
+				assert.Equal(t, "other@1234567 fake fp32", ti.idx.Status().VectorSource)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			embed := newCountingEmbedder()
+			if tt.embed != nil {
+				embed = tt.embed()
+			}
+			ti := openDirIndex(t, manyFiles(t, 3), newRegistry(t, tt.downloaded), embedWith(embed), IndexConfig{Silent: true})
+			tt.then(t, ti, embed)
+			ti.wait(t)
+			notified, updates := ti.notify.snapshot()
+			assert.Empty(t, notified)
+			assert.Empty(t, updates)
+		})
+	}
+}
+
+func TestIndexEmbeddingServerNotifications(t *testing.T) {
+	tests := []struct {
+		name   string
+		silent bool
+	}{
+		{name: "notifying index"},
+		{name: "silent index", silent: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			embed := newCountingEmbedder()
+			ti := openDirIndex(t, manyFiles(t, 3), newRegistry(t, true), embedWith(embed), IndexConfig{Silent: tt.silent})
+			calls, notifying := embed.notifications()
+			require.Positive(t, calls)
+			if tt.silent {
+				assert.Zero(t, notifying, "a silent index's embedding server posts nothing")
+			} else {
+				assert.Equal(t, calls, notifying, "indexing in the background notifies")
+			}
+
+			hits := ti.search(t, localModel(testModel), searchapi.SemanticRequest{Query: "quokka01", Meaning: true})
+			require.True(t, meaningOf(hits))
+			afterCalls, afterNotifying := embed.notifications()
+			assert.Equal(t, calls+1, afterCalls, "the query is embedded")
+			assert.Equal(t, notifying, afterNotifying,
+				"a query's embedding server posts nothing: the search's status says why it failed")
+		})
+	}
+}
+
+func TestIndexWordsOnly(t *testing.T) {
+	embed := newCountingEmbedder()
+	ti := openDirIndex(t, manyFiles(t, 3), newRegistry(t, true), embedWith(embed), IndexConfig{WordsOnly: true})
+	st := ti.idx.Status()
+	assert.Equal(t, map[string]int{stateDone: 3}, st.Files)
+	assert.Zero(t, st.Vectors)
+	assert.Empty(t, st.Stalled)
+	assert.Zero(t, embed.count())
+	hits, sst := ti.searchStatus(t, localModel(testModel), searchapi.SemanticRequest{Query: "quokka01", Meaning: true})
+	assert.Equal(t, []string{"f01.go"}, paths(hits))
+	assert.Equal(t, searchapi.SemanticStatus{WordsOnly: true, Message: "searched by words only"}, sst)
+	assert.Zero(t, embed.count(), "the query is not embedded")
+
+	ti.reopen(t, IndexConfig{})
+	st = ti.idx.Status()
+	assert.Equal(t, map[string]int{stateDone: 3}, st.Files)
+	assert.Positive(t, st.Vectors)
+	notified, _ := ti.notify.snapshot()
+	assert.NotContains(t, notified, "The embedding model changed: rebuilding the search index")
+	hits = ti.search(t, localModel(testModel), searchapi.SemanticRequest{Query: "quokka01", Meaning: true})
+	assert.True(t, meaningOf(hits))
 }

@@ -31,6 +31,8 @@
 //     (fts5_aux.c).
 //   - searchtext.go: SearchText.swift and Searcher's terms and patterns.
 //   - code.go: CodeExtractor.swift.
+//   - format.go: what the documents of an index are and how they are cut;
+//     code is one Format.
 //   - rules.go, crawler.go: Rules.swift, Crawler.swift.
 //   - prompts.go: Model.swift's prompts.
 //   - vectors.go: Vectors.swift and Searcher.meaning.
@@ -39,6 +41,8 @@
 //   - searcher.go: Searcher.swift.
 //   - embedder.go: Embedder and WorkerInfo, over llama-server.
 //   - index.go, service.go: SearchService.swift.
+//   - directories.go: the indexes of directories outside any workspace,
+//     such as the agent's conversations and memories.
 package llmsearch
 
 import (
@@ -46,6 +50,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -93,6 +99,7 @@ type Service struct {
 
 	mu      sync.Mutex
 	indexes map[string]*Index
+	dirs    map[*Directories]struct{}
 	closed  bool
 }
 
@@ -103,7 +110,10 @@ func New(cfg Config, embed EmbedderFactory, registry *llamacpp.Registry, closer 
 	if embed == nil || registry == nil || closer == nil {
 		panic("llmsearch: New needs an embedder factory, a model registry and a closer")
 	}
-	return &Service{cfg: cfg, embed: embed, registry: registry, closer: closer, indexes: map[string]*Index{}}
+	return &Service{
+		cfg: cfg, embed: embed, registry: registry, closer: closer,
+		indexes: map[string]*Index{}, dirs: map[*Directories]struct{}{},
+	}
 }
 
 // OpenIndex opens the index of cfg.Root and starts keeping it in step with
@@ -115,7 +125,8 @@ func (s *Service) OpenIndex(cfg IndexConfig) (*Index, error) {
 	if cfg.FS == nil || cfg.DB == nil || cfg.Notify == nil || cfg.Schedule == nil {
 		return nil, errors.New("llmsearch: an index needs a filesystem, a database, notifications and a scheduler")
 	}
-	if cfg.Options.CodeStretch <= 0 || cfg.Options.MaxCodeBytes <= 0 || cfg.Options.MaxNotebookBytes <= 0 {
+	if cfg.Format == nil &&
+		(cfg.Options.CodeStretch <= 0 || cfg.Options.MaxCodeBytes <= 0 || cfg.Options.MaxNotebookBytes <= 0) {
 		return nil, fmt.Errorf("llmsearch: invalid options %+v", cfg.Options)
 	}
 	s.mu.Lock()
@@ -147,6 +158,23 @@ func (s *Service) unregister(idx *Index) {
 	if s.indexes[idx.cfg.Root.String()] == idx {
 		delete(s.indexes, idx.cfg.Root.String())
 	}
+}
+
+// addDirectories has Close close d; it fails once the service is closed.
+func (s *Service) addDirectories(d *Directories) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.dirs[d] = struct{}{}
+	return true
+}
+
+func (s *Service) removeDirectories(d *Directories) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dirs, d)
 }
 
 // Search answers req from root's index, by meaning with req.Model's
@@ -205,7 +233,8 @@ func (s *Service) downloadHint() string {
 	return "run `models local download " + strings.TrimPrefix(s.cfg.Model, llamacpp.DefaultRegistryHost+"/") + "`"
 }
 
-// Close closes every open index, then the closer given to New.
+// Close closes every open index and Directories, then the closer given to
+// New.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -217,10 +246,14 @@ func (s *Service) Close() error {
 	for _, idx := range s.indexes {
 		indexes = append(indexes, idx)
 	}
+	dirs := slices.Collect(maps.Keys(s.dirs))
 	s.mu.Unlock()
 	var errs []error
 	for _, idx := range indexes {
 		errs = append(errs, idx.Close())
+	}
+	for _, d := range dirs {
+		errs = append(errs, d.Close())
 	}
 	return errors.Join(append(errs, s.closer.Close())...)
 }

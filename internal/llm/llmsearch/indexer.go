@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"io/fs"
 	"os"
@@ -88,9 +89,18 @@ type indexer struct {
 	fs workspaceapi.FileSystem
 	// title is the workspace folder's name, the start of every file's
 	// title for the model.
-	title string
-	opts  Options
-	cat   *catalog
+	title  string
+	opts   Options
+	format Format
+	cat    *catalog
+	// quiet is how long after a change a known file is left as indexed;
+	// now is the clock it is measured with, time.Now when nil.
+	quiet time.Duration
+	now   func() time.Time
+	// stale are the segments of each requeued file that the catalog has
+	// dropped but the store keeps until the file is read again, so that
+	// passages that did not change keep their vectors.
+	stale map[uint32][]uint32
 }
 
 // load fills the catalog from the store, deleting the segments no file
@@ -139,11 +149,7 @@ func (x *indexer) load(ctx context.Context) error {
 // adopt makes embed's vectors (none when nil) the index's: an index made
 // with anything else is reset first. It reports whether it was.
 func (x *indexer) adopt(ctx context.Context, embed Embedder) (reset bool, _ error) {
-	source := ""
-	if embed != nil {
-		source = embed.Info().VectorSource()
-	}
-	fingerprint := source + " | " + x.opts.fingerprint()
+	source, fingerprint := vectorSource(embed), x.fingerprint(embed)
 	m := x.st.meta()
 	if m.Fingerprint == fingerprint {
 		return false, nil
@@ -159,6 +165,34 @@ func (x *indexer) adopt(ctx context.Context, embed Embedder) (reset bool, _ erro
 	})
 }
 
+func vectorSource(embed Embedder) string {
+	if embed == nil {
+		return ""
+	}
+	return embed.Info().VectorSource()
+}
+
+// fingerprint is what an index built with embed (no vectors when nil) is
+// marked with.
+func (x *indexer) fingerprint(embed Embedder) string {
+	return vectorSource(embed) + " | " + x.format.Fingerprint()
+}
+
+// rebuildReason says why adopting embed would rebuild the index.
+func (x *indexer) rebuildReason(embed Embedder) string {
+	m := x.st.meta()
+	source := vectorSource(embed)
+	switch {
+	case m.VectorSource == source:
+		return "the index was built by an older version"
+	case source == "":
+		return "the index has vectors and is to be searched by words only"
+	case m.VectorSource == "":
+		return "the index has no vectors yet"
+	}
+	return fmt.Sprintf("the index was built with %s, not %s", m.VectorSource, source)
+}
+
 // resetAll queues every file again: every segment but the name rows goes,
 // with every vector, and the fingerprint is forgotten last, so that an
 // interrupted reset is done again.
@@ -166,6 +200,10 @@ func (x *indexer) resetAll(ctx context.Context) error {
 	x.cat.mu.Lock()
 	defer x.cat.mu.Unlock()
 	var drop, vectors []uint32
+	for _, ids := range x.stale {
+		drop, vectors = append(drop, ids...), append(vectors, ids...)
+	}
+	x.stale = nil
 	var files []fileDoc
 	dropped := map[uint32][]uint32{}
 	for _, f := range x.cat.files {
@@ -198,6 +236,8 @@ func (x *indexer) resetAll(ctx context.Context) error {
 // syncSummary is what sync found.
 type syncSummary struct {
 	added, changed, unchanged, moved, removed int
+	// deferred counts changed files left as indexed for the quiet period.
+	deferred int
 	// queued are the files added or changed, to index first.
 	queued []uint32
 	report crawlReport
@@ -222,7 +262,7 @@ type syncOps struct {
 // re-pathed, and the ones gone removed. The store is written once it has
 // looked at every file, so a burst of changes costs one round of writes.
 func (x *indexer) sync(ctx context.Context, roots []string) (syncSummary, error) {
-	cands, report, walkErr := crawl(ctx, x.fs, roots, x.opts)
+	cands, report, walkErr := crawl(ctx, x.fs, roots, x.opts, x.format)
 	if err := ctx.Err(); err != nil {
 		return syncSummary{}, err
 	}
@@ -262,10 +302,18 @@ func (x *indexer) sync(ctx context.Context, roots []string) (syncSummary, error)
 	ops := syncOps{dropped: map[uint32][]uint32{}}
 	movedFrom := map[string]bool{}
 	var inserts []candidate
+	now := time.Now
+	if x.now != nil {
+		now = x.now
+	}
 	for _, c := range cands {
 		if f, ok := byPath[c.path]; ok {
 			if f.Size == c.size && f.ModTime == c.modTime {
 				sum.unchanged++
+				continue
+			}
+			if x.quiet > 0 && now().Sub(time.Unix(0, c.modTime)) < x.quiet {
+				sum.deferred++
 				continue
 			}
 			x.requeue(&ops, f, c)
@@ -326,22 +374,25 @@ func (x *indexer) insert(ctx context.Context, ops *syncOps, cands []candidate) (
 	for i, c := range cands {
 		ops.segPut = append(ops.segPut, nameRow(segIDs[i], fileIDs[i], c.path))
 		ops.filePut = append(ops.filePut, fileDoc{
-			ID: fileIDs[i], Path: c.path, Kind: kindCode, Size: c.size, ModTime: c.modTime,
+			ID: fileIDs[i], Path: c.path, Kind: x.format.Name(), Size: c.size, ModTime: c.modTime,
 			Inode: int64(c.inode), Device: int64(c.device), State: statePending, Segments: []uint32{segIDs[i]},
 		})
 	}
 	return fileIDs, nil
 }
 
-// requeue stages the drop of what was read from a file that changed, and
-// the file as pending again.
+// requeue stages the drop of what was read from a file that changed from
+// the catalog, and the file as pending again. The store keeps the dropped
+// segments until the file is read again.
 func (x *indexer) requeue(ops *syncOps, f fileDoc, c candidate) {
 	x.cat.mu.Lock()
-	names, others, vectors := x.cat.splitLocked(&f)
+	names, others, _ := x.cat.splitLocked(&f)
 	x.cat.mu.Unlock()
-	ops.vecDel = append(ops.vecDel, vectors...)
-	ops.segDel = append(ops.segDel, others...)
 	ops.dropped[f.ID] = others
+	if x.stale == nil {
+		x.stale = map[uint32][]uint32{}
+	}
+	x.stale[f.ID] = append(x.stale[f.ID], others...)
 	f.Size, f.ModTime, f.Inode, f.Device = c.size, c.modTime, int64(c.inode), int64(c.device)
 	f.State, f.Detail, f.Lines, f.Cells, f.Segments = statePending, "", 0, 0, names
 	ops.filePut = append(ops.filePut, f)
@@ -368,6 +419,9 @@ func (x *indexer) remove(ops *syncOps, ids []uint32) {
 		names, others, vectors := x.cat.splitLocked(x.cat.files[id])
 		ops.segDel = append(append(ops.segDel, names...), others...)
 		ops.vecDel = append(ops.vecDel, vectors...)
+		ops.segDel = append(ops.segDel, x.stale[id]...)
+		ops.vecDel = append(ops.vecDel, x.stale[id]...)
+		delete(x.stale, id)
 	}
 	ops.fileDel = append(ops.fileDel, ids...)
 }
@@ -439,7 +493,7 @@ type runEvent struct {
 // prepared is a pending file read and cut, ready to embed.
 type prepared struct {
 	file fileDoc
-	code codeFile
+	doc  Document
 	err  error
 }
 
@@ -505,9 +559,10 @@ func (x *indexer) run(ctx context.Context, embed Embedder, only []uint32, onEven
 	for p := range jobs {
 		s, err := x.settle(ctx, embed, p)
 		if err != nil {
-			// What was embedded before the embedder failed is kept.
-			if _, ok := errors.AsType[*embedderError](err); ok {
-				if ferr := x.flush(ctx, &w, onEvent); ferr != nil {
+			// What was embedded before the embedder failed or the run was
+			// cancelled is kept.
+			if _, ok := errors.AsType[*embedderError](err); ok || ctx.Err() != nil {
+				if ferr := x.flush(context.WithoutCancel(ctx), &w, onEvent); ferr != nil {
 					return ferr
 				}
 			}
@@ -523,17 +578,17 @@ func (x *indexer) run(ctx context.Context, embed Embedder, only []uint32, onEven
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		if ferr := x.flush(context.WithoutCancel(ctx), &w, onEvent); ferr != nil {
+			return ferr
+		}
 		return err
 	}
 	return x.flush(ctx, &w, onEvent)
 }
 
-// prepare reads a file and cuts it into stretches.
+// prepare reads a file and cuts it into passages.
 func (x *indexer) prepare(f fileDoc) prepared {
-	limit := x.opts.MaxCodeBytes
-	if extension(f.Path) == "ipynb" {
-		limit = x.opts.MaxNotebookBytes
-	}
+	limit := x.format.Limit(path.Base(f.Path))
 	file, err := x.fs.OpenFile(f.Path, os.O_RDONLY, 0)
 	if err != nil {
 		return prepared{file: f, err: err}
@@ -546,36 +601,51 @@ func (x *indexer) prepare(f fileDoc) prepared {
 	if int64(len(data)) > limit {
 		return prepared{file: f, err: leftOut(skipTooBig)}
 	}
-	code, err := readCode(data, f.Path, x.title+"/"+f.Path, x.opts)
-	return prepared{file: f, code: code, err: err}
+	doc, err := x.format.Read(f.Path, data, x.title+"/"+f.Path)
+	return prepared{file: f, doc: doc, err: err}
 }
 
-// settle embeds a prepared file's worded stretches and builds what is
+// settle embeds a prepared file's worded passages and builds what is
 // stored for it; a file that cannot be read settles as failed or skipped.
 func (x *indexer) settle(ctx context.Context, embed Embedder, p prepared) (settled, error) {
 	if p.err != nil {
 		state := stateFailed
-		if _, ok := errors.AsType[leftOut](p.err); ok {
+		if errors.Is(p.err, ErrNotDocument) {
 			state = stateSkipped
 		}
 		return finish(p.file, state, p.err.Error()), nil
 	}
-	pieces := p.code.pieces
+	pieces := p.doc.Passages
 	if len(pieces) == 0 {
-		return finish(p.file, stateSkipped, "no code"), nil
+		return finish(p.file, stateSkipped, "no "+x.format.Name()), nil
 	}
 	// Stretches that are mostly numbers and symbols (a table of
-	// constants) get keyword search only.
-	vecs := make([][]float32, len(pieces))
+	// constants) get keyword search only. A passage the file had before,
+	// under the same title, keeps its vector.
+	vecs := make([][]byte, len(pieces))
+	hashes := make([]int64, len(pieces))
+	for i, pc := range pieces {
+		hashes[i] = passageHash(p.doc.Title, pc.Text)
+	}
 	worded := 0
 	if embed != nil {
+		reuse, err := x.staleVectors(ctx, p.file.ID)
+		if err != nil {
+			return settled{}, err
+		}
 		var which []int
 		var prompts []string
 		for i, pc := range pieces {
-			if HasWords(pc.text) {
-				which = append(which, i)
-				prompts = append(prompts, documentPrompt(p.code.title, pc.text))
+			if !HasWords(pc.Text) {
+				continue
 			}
+			worded++
+			if v, ok := reuse[hashes[i]]; ok {
+				vecs[i] = v
+				continue
+			}
+			which = append(which, i)
+			prompts = append(prompts, documentPrompt(p.doc.Title, pc.Text))
 		}
 		if len(prompts) > 0 {
 			out, err := embed.EmbedTexts(ctx, prompts)
@@ -586,38 +656,41 @@ func (x *indexer) settle(ctx context.Context, embed Embedder, p prepared) (settl
 				return settled{}, &embedderError{err}
 			}
 			for j, i := range which {
-				vecs[i] = out[j]
+				vecs[i] = halfBytes(out[j])
 			}
 		}
-		worded = len(which)
 	}
 	ids, err := x.st.allocSegmentIDs(ctx, len(pieces))
 	if err != nil {
 		return settled{}, err
 	}
-	kind := segmentLines
-	if p.code.cells > 0 {
-		kind = segmentCells
-	}
 	s := settled{file: p.file, segs: make([]segmentDoc, len(pieces))}
 	for i, pc := range pieces {
-		body := Normalize(pc.text)
-		s.segs[i] = segmentDoc{
-			ID: ids[i], File: p.file.ID, Kind: kind, Loc: pc.first, LocEnd: pc.last,
-			Excerpt: summary(pc.text), Body: body,
+		body := Normalize(pc.Text)
+		excerpt := pc.Excerpt
+		if excerpt == "" {
+			excerpt = summary(pc.Text)
 		}
-		if body != pc.text {
-			s.segs[i].Original = pc.text
+		s.segs[i] = segmentDoc{
+			ID: ids[i], File: p.file.ID, Kind: p.doc.Unit, Loc: pc.First, LocEnd: pc.Last,
+			Excerpt: excerpt, Body: body, Hash: hashes[i],
+		}
+		if body != pc.Text {
+			s.segs[i].Original = pc.Text
 		}
 		if vecs[i] != nil {
 			s.segs[i].HasVec = true
-			s.vectors = append(s.vectors, vectorDoc{ID: ids[i], Vec: halfBytes(vecs[i])})
+			s.vectors = append(s.vectors, vectorDoc{ID: ids[i], Vec: vecs[i]})
 		}
 	}
-	s.file.State, s.file.Detail, s.file.Lines, s.file.Cells = stateDone, "", p.code.lines, p.code.cells
-	note := fmt.Sprintf("%d stretches, %d lines", len(pieces), p.code.lines)
-	if p.code.cells > 0 {
-		note = fmt.Sprintf("%d stretches, %d cells", len(pieces), p.code.cells)
+	s.file.State, s.file.Detail, s.file.Lines, s.file.Cells = stateDone, "", p.doc.Lines, 0
+	note := fmt.Sprintf("%d stretches", len(pieces))
+	switch p.doc.Unit {
+	case segmentLines:
+		note += fmt.Sprintf(", %d lines", p.doc.Count)
+	case segmentCells:
+		s.file.Cells = p.doc.Count
+		note += fmt.Sprintf(", %d cells", p.doc.Count)
 	}
 	if embed != nil && worded < len(pieces) {
 		note += fmt.Sprintf(", %d for keywords only", len(pieces)-worded)
@@ -630,6 +703,37 @@ func (x *indexer) settle(ctx context.Context, embed Embedder, p prepared) (settl
 func finish(f fileDoc, state, detail string) settled {
 	f.State, f.Detail = state, detail
 	return settled{file: f, event: runEvent{state: state, note: detail}}
+}
+
+// passageHash identifies what a passage's vector is made of.
+func passageHash(title, text string) int64 {
+	h := fnv.New64a()
+	_, _ = io.WriteString(h, documentPrompt(title, text))
+	return int64(h.Sum64())
+}
+
+// staleVectors returns the vectors of the stale segments of file, by the
+// hash of what they were made of. A segment or vector the store no longer
+// holds is embedded again.
+func (x *indexer) staleVectors(ctx context.Context, file uint32) (map[int64][]byte, error) {
+	out := map[int64][]byte{}
+	for _, id := range x.stale[file] {
+		d, found, err := x.st.segment(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !found || !d.HasVec || d.Hash == 0 {
+			continue
+		}
+		vec, found, err := x.st.vector(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if found && len(vec) == 2*dims {
+			out[d.Hash] = vec
+		}
+	}
+	return out, nil
 }
 
 // flush stores the window's files — the vectors, then the segments, then
@@ -678,6 +782,23 @@ func (x *indexer) store(ctx context.Context, items []settled) error {
 	}
 	if err := x.st.putFiles(ctx, files); err != nil {
 		return err
+	}
+	// The stale segments go once the files no longer point at them; a
+	// crash before leaves orphans, which load deletes.
+	var stale []uint32
+	for _, s := range items {
+		stale = append(stale, x.stale[s.file.ID]...)
+	}
+	if len(stale) > 0 {
+		if err := x.st.deleteVectors(ctx, stale); err != nil {
+			return err
+		}
+		if err := x.st.deleteSegments(ctx, stale); err != nil {
+			return err
+		}
+		for _, s := range items {
+			delete(x.stale, s.file.ID)
+		}
 	}
 	for _, s := range items {
 		for _, d := range s.segs {

@@ -39,7 +39,7 @@ func TestStripCodePrefix(t *testing.T) {
 }
 
 func TestPrompts(t *testing.T) {
-	assert.Equal(t, "task: code retrieval | query: retry", queryPrompt("retry"))
+	assert.Equal(t, "task: code retrieval | query: retry", queryPrompt("code retrieval", "retry"))
 	assert.Equal(t, "title: rune/a.go | text: x", documentPrompt("rune/a.go", "x"))
 	assert.Equal(t, "title: none | text: x", documentPrompt("", "x"))
 }

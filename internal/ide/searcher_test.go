@@ -36,6 +36,7 @@ import (
 	"unstable.build/rune/internal/ide/idepkg/idepkgtest"
 	"unstable.build/rune/internal/llm"
 	"unstable.build/rune/internal/llm/llamacpp"
+	"unstable.build/rune/internal/llm/llmconversation"
 	"unstable.build/rune/internal/llm/llmrouter"
 	"unstable.build/rune/internal/llm/llmsearch"
 	"unstable.build/rune/internal/workspace"
@@ -154,7 +155,7 @@ func TestNewWorkspaceSearcherPanicsWithoutDependencies(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Panics(t, func() { newWorkspaceSearcher(root, tt.dir, tt.regexp, tt.router) })
+			assert.Panics(t, func() { newWorkspaceSearcher(root, tt.dir, tt.regexp, tt.router, nil) })
 		})
 	}
 }
@@ -203,7 +204,7 @@ func TestWorkspaceSearcherRegexpSearch(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			regexp := &recordingRegexpSearch{results: results, err: tt.err}
-			s := newWorkspaceSearcher(workspaceapi.RandomURI("file"), dir, regexp, router)
+			s := newWorkspaceSearcher(workspaceapi.RandomURI("file"), dir, regexp, router, nil)
 			req := req
 			req.Roots = tt.roots
 
@@ -261,7 +262,7 @@ func TestWorkspaceSearcherSemanticSearch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := newWorkspaceSearcher(tt.root, dir, noRegexpSearch{}, router)
+			s := newWorkspaceSearcher(tt.root, dir, noRegexpSearch{}, router, nil)
 			it, st, err := s.SemanticSearch(context.Background(),
 				searchapi.SemanticRequest{Query: "sales tax", Roots: tt.roots, Meaning: tt.meaning})
 			if tt.wantErr != "" {
@@ -288,4 +289,50 @@ func TestWorkspaceSearcherSemanticSearch(t *testing.T) {
 func TestNoRegexpSearch(t *testing.T) {
 	_, err := noRegexpSearch{}.RegexpSearch(context.Background(), searchapi.RegexpRequest{Pattern: "x"})
 	assert.ErrorIs(t, err, searchapi.ErrUnsupported)
+}
+
+// fakeDirectorySearcher records the directory it searched.
+type fakeDirectorySearcher struct{ got, gotRegexp searchapi.Directory }
+
+func (f *fakeDirectorySearcher) SearchDirectory(
+	_ context.Context, dir searchapi.Directory, _ searchapi.SemanticRequest,
+) (sdkiterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error) {
+	f.got = dir
+	return sdkiterator.FromSlice([]searchapi.SemanticResult{{Path: "a.md"}}), searchapi.SemanticStatus{}, nil
+}
+
+func (f *fakeDirectorySearcher) RegexpSearchDirectory(
+	_ context.Context, dir searchapi.Directory, _ searchapi.RegexpRequest,
+) (sdkiterator.Iterator[searchapi.RegexpResult], error) {
+	f.gotRegexp = dir
+	return sdkiterator.FromSlice([]searchapi.RegexpResult{{Path: "a.md", Line: 1}}), nil
+}
+
+func TestWorkspaceSearcherSearchDirectory(t *testing.T) {
+	router, root, dir := newSearchRouter(t)
+	dirs := &fakeDirectorySearcher{}
+	want := searchapi.Directory{Path: "/home/me/notes", Format: llmconversation.SearchFormat}
+	it, _, err := newWorkspaceSearcher(root, dir, noRegexpSearch{}, router, dirs).
+		SearchDirectory(context.Background(), want, searchapi.SemanticRequest{Query: "x"})
+	require.NoError(t, err)
+	hits, err := sdkiterator.ToSlice(context.Background(), it)
+	require.NoError(t, err)
+	assert.Equal(t, []searchapi.SemanticResult{{Path: "a.md"}}, hits)
+	assert.Equal(t, want, dirs.got, "the workspace hands directory searches to the directories")
+
+	rit, err := newWorkspaceSearcher(root, dir, noRegexpSearch{}, router, dirs).
+		RegexpSearchDirectory(context.Background(), want, searchapi.RegexpRequest{Pattern: "x"})
+	require.NoError(t, err)
+	matches, err := sdkiterator.ToSlice(context.Background(), rit)
+	require.NoError(t, err)
+	assert.Equal(t, []searchapi.RegexpResult{{Path: "a.md", Line: 1}}, matches)
+	assert.Equal(t, want, dirs.gotRegexp)
+
+	s := newWorkspaceSearcher(root, dir, noRegexpSearch{}, router, nil)
+	_, _, err = s.SearchDirectory(context.Background(), want, searchapi.SemanticRequest{Query: "x"})
+	assert.ErrorIs(t, err, searchapi.ErrUnsupported)
+	_, err = s.RegexpSearchDirectory(context.Background(), want, searchapi.RegexpRequest{Pattern: "x"})
+	assert.ErrorIs(t, err, searchapi.ErrUnsupported)
+	_, _, err = directorySearch{}.SearchDirectory(context.Background(), want, searchapi.SemanticRequest{Query: "x"})
+	assert.ErrorIs(t, err, searchapi.ErrUnsupported, "directories that could not open search nothing by meaning")
 }

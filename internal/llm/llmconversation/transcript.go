@@ -31,6 +31,11 @@ import (
 // that the backfill rewrites transcripts written the old way.
 const TranscriptVersion = 1
 
+// SearchFormat is the searchapi.Directory Format of a directory of
+// transcripts. Its results locate exchanges by line: Segment is "lines", and
+// Loc and LocEnd are the exchange's first and last lines in the transcript.
+const SearchFormat = "rune-conversations"
+
 // titleLimit is the most runes of a transcript's title.
 const titleLimit = 120
 

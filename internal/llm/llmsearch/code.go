@@ -45,6 +45,9 @@ type leftOut string
 
 func (e leftOut) Error() string { return string(e) }
 
+// Is makes a file left out a file that is not a document.
+func (e leftOut) Is(target error) bool { return target == ErrNotDocument }
+
 // codeFile is a code file cut for indexing.
 type codeFile struct {
 	pieces []piece

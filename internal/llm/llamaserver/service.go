@@ -534,6 +534,23 @@ func (s *Service) notify(
 	return id
 }
 
+type withoutNotificationsKey struct{}
+
+// WithoutNotifications returns a context under which a server that a call
+// starts posts no notifications: its loading, readiness and failure reach
+// the caller only, as the call's result. A server an earlier call started
+// notifies as that call chose.
+func WithoutNotifications(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutNotificationsKey{}, true)
+}
+
+// Notifies reports whether a server that a call under ctx starts posts
+// notifications.
+func Notifies(ctx context.Context) bool {
+	quiet, _ := ctx.Value(withoutNotificationsKey{}).(bool)
+	return !quiet
+}
+
 // updateProgress forwards a progress update; total is clamped to a positive
 // value so the sink's total!=0 contract is never violated.
 func (s *Service) updateProgress(id, msg string, progress, total int64) {

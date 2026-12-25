@@ -48,9 +48,41 @@ func (noRegexpSearch) RegexpSearch(context.Context, searchapi.RegexpRequest) (
 	return nil, fmt.Errorf("this workspace has no search index: %w", searchapi.ErrUnsupported)
 }
 
+// directorySearcher searches directories outside the workspaces;
+// directorySearch is one.
+type directorySearcher interface {
+	SearchDirectory(ctx context.Context, dir searchapi.Directory, req searchapi.SemanticRequest) (
+		iterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error)
+	RegexpSearchDirectory(ctx context.Context, dir searchapi.Directory, req searchapi.RegexpRequest) (
+		iterator.Iterator[searchapi.RegexpResult], error)
+}
+
+// directorySearch searches directories by meaning through gate, nil when
+// their indexes could not open, and by regexp through regex.
+type directorySearch struct {
+	gate  *directoryGate
+	regex *regexDirectories
+}
+
+func (d directorySearch) SearchDirectory(
+	ctx context.Context, dir searchapi.Directory, req searchapi.SemanticRequest,
+) (iterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error) {
+	if d.gate == nil {
+		return nil, searchapi.SemanticStatus{}, fmt.Errorf("directory search: %w", searchapi.ErrUnsupported)
+	}
+	return d.gate.SearchDirectory(ctx, dir, req)
+}
+
+func (d directorySearch) RegexpSearchDirectory(
+	ctx context.Context, dir searchapi.Directory, req searchapi.RegexpRequest,
+) (iterator.Iterator[searchapi.RegexpResult], error) {
+	return d.regex.RegexpSearchDirectory(ctx, dir, req)
+}
+
 // workspaceSearcher implements searchapi.Searcher for one workspace:
 // regexp searches through its trigram index, semantic ones through the
-// router's index of it.
+// router's index of it, and searches of directories outside it through
+// the directories shared by every workspace.
 type workspaceSearcher struct {
 	// root is the workspace, as its indexes know it.
 	root workspaceapi.URI
@@ -59,19 +91,22 @@ type workspaceSearcher struct {
 	dir    string
 	regexp regexpSearcher
 	router *llmrouter.Router
+	// dirs is nil when directories cannot be searched.
+	dirs directorySearcher
 }
 
 var _ searchapi.Searcher = (*workspaceSearcher)(nil)
 
 // newWorkspaceSearcher returns the searcher of the workspace root, whose
-// folder on its host is dir. Every argument is required.
+// folder on its host is dir. Every argument but dirs is required: without
+// it, directory searches are unsupported.
 func newWorkspaceSearcher(
-	root workspaceapi.URI, dir string, regexp regexpSearcher, router *llmrouter.Router,
+	root workspaceapi.URI, dir string, regexp regexpSearcher, router *llmrouter.Router, dirs directorySearcher,
 ) *workspaceSearcher {
 	if dir == "" || regexp == nil || router == nil {
 		panic("newWorkspaceSearcher: dir, regexp and router are required")
 	}
-	return &workspaceSearcher{root: root, dir: dir, regexp: regexp, router: router}
+	return &workspaceSearcher{root: root, dir: dir, regexp: regexp, router: router, dirs: dirs}
 }
 
 // RegexpSearch implements searchapi.Searcher.
@@ -106,16 +141,22 @@ func (s *workspaceSearcher) SemanticSearch(
 
 // SearchDirectory implements searchapi.Searcher.
 func (s *workspaceSearcher) SearchDirectory(
-	context.Context, searchapi.Directory, searchapi.SemanticRequest,
+	ctx context.Context, dir searchapi.Directory, req searchapi.SemanticRequest,
 ) (iterator.Iterator[searchapi.SemanticResult], searchapi.SemanticStatus, error) {
-	return nil, searchapi.SemanticStatus{}, fmt.Errorf("directory search: %w", searchapi.ErrUnsupported)
+	if s.dirs == nil {
+		return nil, searchapi.SemanticStatus{}, fmt.Errorf("directory search: %w", searchapi.ErrUnsupported)
+	}
+	return s.dirs.SearchDirectory(ctx, dir, req)
 }
 
 // RegexpSearchDirectory implements searchapi.Searcher.
 func (s *workspaceSearcher) RegexpSearchDirectory(
-	context.Context, searchapi.Directory, searchapi.RegexpRequest,
+	ctx context.Context, dir searchapi.Directory, req searchapi.RegexpRequest,
 ) (iterator.Iterator[searchapi.RegexpResult], error) {
-	return nil, fmt.Errorf("directory search: %w", searchapi.ErrUnsupported)
+	if s.dirs == nil {
+		return nil, fmt.Errorf("directory search: %w", searchapi.ErrUnsupported)
+	}
+	return s.dirs.RegexpSearchDirectory(ctx, dir, req)
 }
 
 // relRoots returns roots relative to the workspace, slash-separated. A
