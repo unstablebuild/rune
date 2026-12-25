@@ -1,0 +1,372 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== bold
+  a <b>b</b> <strong>c</strong> d
+---
+|a b c d                                 |
+|                                        |
+0:2 bold "b"
+0:4 bold "c"
+
+=== italic
+  <i>a</i> <em>b</em> <cite>c</cite> <dfn>d</dfn>
+---
+|a b c d                                 |
+|                                        |
+0:0 italic "a"
+0:2 italic "b"
+0:4 italic "c"
+0:6 italic "d"
+
+=== struck
+  <s>a</s> <del>b</del> <strike>c</strike>
+---
+|a b c                                   |
+|                                        |
+0:0 strike "a"
+0:2 strike "b"
+0:4 strike "c"
+
+=== code
+  <code>a</code> <kbd>b</kbd> <samp>c</samp> <tt>d</tt>
+---
+|a b c d                                 |
+|                                        |
+0:0 code "a"
+0:2 code "b"
+0:4 code "c"
+0:6 code "d"
+
+=== elements without a style
+  <u>a</u> <ins>b</ins> <mark>c</mark> <small>d</small> <big>e</big> <span>f</span> <font color=red>g</font> <abbr title=x>h</abbr>
+---
+|a b c d e f g h                         |
+|                                        |
+
+=== nested styles
+  <b>a <i>b <code>c</code></i></b> d
+---
+|a b c d                                 |
+|                                        |
+0:0 bold "a"
+0:2 italic "b"
+0:4 code "c"
+
+=== html in markdown emphasis
+  **a <i>b</i> c** d
+---
+|a b c d                                 |
+|                                        |
+0:0 bold "a"
+0:2 italic "b"
+0:4 bold "c"
+
+=== markdown emphasis in html
+  <b>a *b* `c`</b> d
+---
+|a b c d                                 |
+|                                        |
+0:0 bold "a"
+0:2 italic "b"
+0:4 code "c"
+
+=== html crossing markdown emphasis
+  *a <b>b* c</b> d
+---
+|a b c d                                 |
+|                                        |
+0:0 italic "a"
+0:2 italic "b"
+0:4 bold "c"
+
+=== markdown in a line that starts with a tag
+  <b>Note:</b> read *this*
+---
+|Note: read this                         |
+|                                        |
+0:0 bold "Note:"
+0:11 italic "this"
+
+=== superscript numbers
+  10<sup>-9</sup>, x<sup>2</sup>, 2<sup>n+1</sup>
+---
+|10⁻⁹, x², 2ⁿ⁺¹                          |
+|                                        |
+
+=== superscript without characters for it
+  1<sup>st</sup>
+---
+|1st                                     |
+|                                        |
+
+=== superscript link
+  a<sup><a href="#fn1">1</a></sup>
+---
+|a¹                                      |
+|                                        |
+0:1 link "¹" -> #fn1
+
+=== subscript
+  H<sub>2</sub>O
+---
+|H2O                                     |
+|                                        |
+
+=== quotation
+  he said <q>go <b>now</b></q>.
+---
+|he said “go now”.                       |
+|                                        |
+0:12 bold "now"
+
+=== ruby
+  "<ruby>\u6f22<rp>(</rp><rt>kan</rt><rp>)</rp></ruby>"
+---
+|漢 (kan)                                 |
+|                                        |
+
+=== direction override is ignored
+  <bdo dir="rtl">abc</bdo>
+---
+|abc                                     |
+|                                        |
+
+=== br
+  a<br>b<br/>c<BR />d
+---
+|a                                       |
+|b                                       |
+|c                                       |
+|d                                       |
+|                                        |
+
+=== br leaves no blank at the end of the line
+  a <br> b
+---
+|a                                       |
+|b                                       |
+|                                        |
+
+=== two br leave a blank row
+  a<br><br>b
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== br around text adds no rows
+  <br>a<br>
+  
+  b
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== br alone draws nothing
+  a
+  
+  <br>
+  
+  b
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== wbr
+  super<wbr>long
+---
+|superlong                               |
+|                                        |
+
+=== comment in a line
+  a <!-- b --> c
+---
+|a c                                     |
+|                                        |
+
+=== comment block
+  a
+  
+  <!-- b
+  
+  c -->
+  
+  d
+---
+|a                                       |
+|                                        |
+|d                                       |
+|                                        |
+
+=== text after a comment block
+  <!-- a --> b
+---
+|b                                       |
+|                                        |
+
+=== blank space collapses
+  <p>a
+  
+  </p>
+  
+  <p>  b  	 <b>  c </b>
+     d  </p>
+---
+|a                                       |
+|                                        |
+|b c d                                   |
+|                                        |
+2:2 bold "c"
+
+=== text wraps
+  <p>one <b>two three</b> four</p>
+---
+|one two  |
+|three    |
+|four     |
+|         |
+0:4 bold "two"
+1:0 bold "three"
+
+=== wide text
+  "<b>\u4e2d\u6587</b><i>\u5b57</i>"
+---
+|中 文 字 |
+|      |
+0:0 bold "中"
+0:2 bold "文"
+0:4 italic "字"
+
+=== in a heading
+  # a <i>b</i><br>c
+---
+|                                        |
+| # a b                                  |
+|   c                                    |
+|                                        |
+1:1 h1 "# a b"
+2:3 h1 "c"
+
+=== in a table cell
+  | a | b |
+  |---|---|
+  | <b>x</b><br>y | <kbd>z</kbd> |
+---
+|┌─────────┬────────┐|
+|│a        │b       │|
+|├─────────┼────────┤|
+|│x        │z       │|
+|│y        │        │|
+|└─────────┴────────┘|
+|                    |
+1:1 bold "a"
+1:11 bold "b"
+3:1 bold "x"
+3:11 code "z"
+
+=== blocks in a table cell take lines
+  | a | b |
+  |---|---|
+  | x<ul><li>1</li><li>2<p>3</p></li></ul>y | <ol start=9><li><p>i</p></li><li>j</li></ol> |
+---
+|┌─────────┬────────┐|
+|│a        │b       │|
+|├─────────┼────────┤|
+|│x        │9. i    │|
+|│• 1      │10. j   │|
+|│• 2      │        │|
+|│3        │        │|
+|│y        │        │|
+|└─────────┴────────┘|
+|                    |
+1:1 bold "a"
+1:11 bold "b"
+
+=== pre in a table cell
+  | a |
+  |---|
+  | run<pre>ls -a<br>pwd</pre>now |
+---
+|┌──────────┐|
+|│a         │|
+|├──────────┤|
+|│run       │|
+|│ls -a     │|
+|│pwd       │|
+|│now       │|
+|└──────────┘|
+|            |
+1:1 bold "a"
+4:1 code "ls -a"
+5:1 code "pwd"
+
+=== in a link
+  [a <b>b</b><br>c](https://x.y)
+---
+|a b                                     |
+|c                                       |
+|                                        |
+0:0 link "a" -> https://x.y
+0:2 link "b" -> https://x.y
+1:0 link "c" -> https://x.y
+
+=== in list items
+  - <b>a</b>
+  - b<br>c
+  1. <kbd>d</kbd>
+---
+|• a                                     |
+|• b                                     |
+|  c                                     |
+|                                        |
+|1. d                                    |
+|                                        |
+0:2 bold "a"
+4:3 code "d"
+
+=== in quotes
+  > <b>a</b><br>b
+---
+|│ a                                     |
+|│ b                                     |
+|                                        |
+0:0 quote "│"
+1:0 quote "│"
+1:2 quote "b"
+
+=== references
+  &lt;b&gt; &amp;amp; &copy; &#65;&#x42; &nbsp;c &bogus; &
+---
+|<b> &amp; © AB c &bogus; &              |
+|                                        |
+
+=== references in html
+  <p>&lt;b&gt; &amp;amp; &copy; &#65;&#x42; &bogus; &</p>
+---
+|<b> &amp; © AB &bogus; &                |
+|                                        |
+
+=== references in code are literal
+  `&lt;`
+---
+|&lt;                                    |
+|                                        |
+0:0 code "&lt;"
+
+=== references in html code are not
+  <code>&lt;a&gt;</code>
+---
+|<a>                                     |
+|                                        |
+0:0 code "<a>"
+
+=== escaped references and tags
+  \&lt; \<b>a\</b>
+---
+|&lt; <b>a</b>                           |
+|                                        |

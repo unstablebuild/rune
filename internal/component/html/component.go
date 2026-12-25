@@ -33,7 +33,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/component/markdown"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 // State represents the current state of the HTML component.
@@ -89,7 +88,7 @@ func New(interrupter term.Interrupter, u *url.URL, opts ...Option) *Component {
 	c.cancel = cancel
 
 	frames, sequence := component.ProgressAnimationFrames()
-	c.anim = component.NewAnimation(animframe.Interrupter(interrupter), frames, sequence, 0)
+	c.anim = component.NewAnimation(interrupter, frames, sequence, 0)
 	placeholder := component.StaticFloating(c.anim, 2, 1)
 
 	var pendingResolved atomic.Bool

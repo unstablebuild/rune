@@ -443,6 +443,7 @@ func DefaultComponentConfig() ComponentConfig {
 func DefaultMarkdownConfig() *markdown.Config {
 	cfg := markdown.DefaultConfig()
 	cfg.HeaderPrefix = false
+	cfg.LiteralTags = true
 	cfg.CodeBlockPadding = markdown.Padding{Top: 1, Right: 2, Bottom: 1, Left: 2}
 	return &cfg
 }

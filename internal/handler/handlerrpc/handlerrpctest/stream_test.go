@@ -166,9 +166,7 @@ AAAAAAAAAAAAAAAAAAAA
                      `,
 			},
 		}
-		wg.Add(1)
 		comptest.TestComponent(t, client, w, tests)
-		wg.Wait()
 	})
 
 	// The wire format is negotiated per draw request: a host that

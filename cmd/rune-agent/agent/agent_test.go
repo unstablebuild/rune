@@ -4813,6 +4813,92 @@ func TestAgentRunPersistsModelTextWithoutAttachments(t *testing.T) {
 	assert.Equal(t, "model text", persisted.MultiContent[0].Text)
 }
 
+func TestAgentRunWithSender(t *testing.T) {
+	tests := []struct {
+		name      string
+		opts      []RunOption
+		wantName  string
+		wantParts []llmapi.ContentPart
+	}{
+		{
+			name:     "from another agent",
+			opts:     []RunOption{WithSender("agent:quiet-owl"), WithDisplayMessage("hi")},
+			wantName: "agent:quiet-owl",
+			wantParts: []llmapi.ContentPart{{
+				Type: llmapi.ContentPartTypeText, Text: "<agent-message>hi</agent-message>",
+			}},
+		},
+		{
+			name:     "same display and model text",
+			opts:     []RunOption{WithSender("agent:quiet-owl")},
+			wantName: "agent:quiet-owl",
+			wantParts: []llmapi.ContentPart{{
+				Type: llmapi.ContentPartTypeText, Text: "<agent-message>hi</agent-message>",
+			}},
+		},
+		{
+			name: "from the user",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &mockService{responses: []mockResponse{stopResponse("ok")}}
+			store := newMockStore()
+			ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(),
+				Config{SystemPrompt: "test"})
+
+			collectEvents(t, ag.Run(context.Background(), "d",
+				"<agent-message>hi</agent-message>", tt.opts...))
+
+			d, ok := store.getDialogue("d")
+			require.True(t, ok)
+			persisted := d.Messages[len(d.Messages)-2]
+			assert.Equal(t, llmapi.RoleUser, persisted.Role)
+			assert.Equal(t, tt.wantName, persisted.Name)
+			assert.Equal(t, tt.wantParts, persisted.MultiContent)
+		})
+	}
+}
+
+func TestAgentRunToolEndsTurn(t *testing.T) {
+	tests := []struct {
+		name      string
+		endTurn   bool
+		wantCalls int
+	}{
+		{name: "ends the turn", endTurn: true, wantCalls: 1},
+		{name: "continues the turn", endTurn: false, wantCalls: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &mockService{responses: []mockResponse{
+				toolCallResponse("end_conversation", `{}`, "call_1"),
+				stopResponse("more"),
+			}}
+			store := newMockStore()
+			tool := &mockTool{name: "end_conversation",
+				result: ToolResult{Content: "ended", EndTurn: tt.endTurn}}
+			ag := NewAgent(svc, NewRegistry(tool), noSkills(), store, NoMemory(),
+				Config{SystemPrompt: "test"})
+
+			events := collectEvents(t, ag.Run(context.Background(), "d", "start"))
+
+			assert.Equal(t, tt.wantCalls, svc.getCallCount())
+			require.NotEmpty(t, events)
+			last := events[len(events)-1]
+			assert.Equal(t, EventDone, last.Type)
+			assert.Equal(t, llmapi.FinishReasonStop, last.FinishReason)
+			d, ok := store.getDialogue("d")
+			require.True(t, ok)
+			if tt.endTurn {
+				require.Len(t, d.Messages, 4)
+				assert.Equal(t, llmapi.RoleTool, d.Messages[3].Role)
+				assert.Equal(t, "ended", d.Messages[3].Content)
+			}
+		})
+	}
+}
+
 func TestToolContextCarriesModelEntry(t *testing.T) {
 	var gotModel llmapi.ModelEntry
 	tool := &mockTool{

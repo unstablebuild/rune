@@ -72,6 +72,14 @@ type Config struct {
 	// synchronous call in DefaultConfig.
 	ScheduleNextTick func(func()) bool
 
+	// LiteralTags, when true, draws the HTML tags that are not rendered as
+	// the text they were written as: in a chat, <esc> or <path> is a key
+	// or a placeholder rather than markup. When false those tags are
+	// hidden, and only the text between them is drawn. See the package
+	// documentation for the tags that are rendered. Tag names are lower
+	// case or all capitals, so the <T> of Box<T> is text.
+	LiteralTags bool
+
 	// Link styles
 	Link    term.Attributes
 	LinkURL term.Attributes

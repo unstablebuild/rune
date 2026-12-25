@@ -275,6 +275,95 @@ Choose **Always** in the prompt, and pick a scope that matches the pattern,
 such as `mycli a *`. From then on, the sub-agent runs matching commands
 without asking. See [Command approvals](../develop/extensions.md#command-approvals).
 
+## Working with another chat
+
+The agent of one chat can consult the agent of another chat, of any
+workspace, to settle a question or finish a task together. Type `@` at a
+word boundary in the composer to list the chats: running ones first, then
+this workspace's, then the rest. Accept one to insert it as `@rolling-fox`.
+That tells the agent the chat's ID and that it can call `talk_to_agent`:
+
+```
+Talk to the agent @rolling-fox and together agree on a name for the new command
+```
+
+Neither chat's own agent takes part, and the other chat does not start.
+Each side of the conversation is a copy of a chat's agent, with that
+chat's instructions and conversation so far:
+
+- **Your chat's copy** is made when `talk_to_agent` runs, with your chat's
+  model and all its tools except `talk_to_agent`. It sends each message
+  and waits for the reply. It pushes back where it disagrees, does any
+  work the conversation calls for, and ends it with `end_conversation`.
+  Its summary of what was decided and done becomes the result of
+  `talk_to_agent`.
+- **The other chat's copy** only advises. It is made from the other
+  chat's stored conversation, with that chat's model, or the default one
+  if that model is no longer available. It answers from what its
+  conversation knows, and its only tools search past conversations,
+  memories and the web: it cannot read files, run commands, change
+  anything or start agents. That is why a chat of another workspace, even
+  a remote one, can be consulted. It is not given this workspace's
+  `AGENTS.md`. Its reply to each message is the final message of its
+  turn. Any prompt it raises shows in your chat.
+
+The copies are dialogues of their own, named as `/fork` names copies:
+`rolling-fox-fork`, then `rolling-fox-fork-2`, and `quiet-owl-fork` for
+your chat's copy. Each copy records the dialogue it was copied from and
+the one on the other side of its conversation. The history of neither
+chat changes: the chat that started the conversation keeps only the
+summary, and the other chat nothing. Only messages cross between the
+copies: neither sees the other's tool calls. `chat` and `@` completion
+list copies of chats after the chats themselves. Open one with
+`chat <id>` to read the exchange, or to go on with it.
+
+**Talking to the same chat again** continues the copy made for your chat,
+which remembers the earlier conversations, instead of copying the chat
+again. That copy does not see what the chat did after it was made. Naming
+a copy, as in `@rolling-fox-fork`, continues it when it was made for your
+chat. Otherwise the copy itself is copied.
+
+**In your chat**, a `talk_to_agent` row shows the conversation,
+"Conversation with rolling-fox". Under it, one row per turn alternates
+between the two chats, with that turn's tool calls nested under it and
+its message as its output. The last row is the summary, which names the
+dialogues of both copies. When the other chat is open in this workspace,
+its tab shows the same rows under "Conversation with quiet-owl". These
+rows show only while the conversation runs and the chat stays open.
+Reopening the chat that started it shows the summary as the result of
+`talk_to_agent`.
+
+The conversation ends after ten replies from the other chat's copy if
+your chat's copy has not ended it by then.
+
+Any chat, copy or sub-agent's dialogue can be consulted, but not archived
+dialogues or the chats of [ACP agents](../learn/acp.md).
+
+**Interrupting.** Interrupting the chat that started the conversation, or
+closing it, stops both copies and ends the conversation with an error.
+The other chat runs no part of it, so neither interrupting nor closing it
+affects the conversation.
+
+### Sub-agents working together
+
+Sub-agents can consult each other too. A sub-agent's `list_peers` tool
+returns the ID of the agent that started it, and its peers: the other
+sub-agents that agent started whose runs overlap its own. For each peer it
+gives the peer's ID, the description its parent gave it, whether it is
+running or finished, and its full prompt. So a sub-agent can see who else
+works on the task, and on what part.
+
+The sub-agent then calls `talk_to_agent` with a peer's ID, as a chat's
+agent does with a chat's. It can also give its parent's ID, to consult a
+copy of the conversation that started it. An ID that names no dialogue
+returns an error that points the sub-agent to `list_peers`.
+
+A sub-agent with tool rules, such as a skill with `allowed-tools`, gets
+`list_peers` and `talk_to_agent` only if its rules allow them. The copies
+a conversation makes never get `talk_to_agent`, so they never start
+conversations of their own. Copies of sub-agents' dialogues are not
+listed, as sub-agents' dialogues are not.
+
 ## Claude Code compatibility
 
 Rune accepts some Claude Code entries as they are, such as

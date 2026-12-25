@@ -1,0 +1,237 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== markdown is literal in a block of html
+  <div>
+  **a**
+  - b
+  </div>
+---
+|**a** - b                               |
+|                                        |
+
+=== markdown after a blank line
+  <div>
+  
+  **a**
+  - b
+  
+  </div>
+---
+|a                                       |
+|                                        |
+|• b                                     |
+|                                        |
+0:0 bold "a"
+
+=== html interrupts a paragraph
+  a
+  <div>b</div>
+  
+  c
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c                                       |
+|                                        |
+
+=== an element left open
+  <div><b>a
+  
+  **b**
+  
+  c
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c                                       |
+|                                        |
+0:0 bold "a"
+2:0 bold "b"
+
+=== a closing tag in a paragraph
+  <blockquote>
+  
+  a</blockquote>
+  
+  b
+---
+|│ a                                     |
+|                                        |
+|b                                       |
+|                                        |
+0:0 quote "│"
+0:2 quote "a"
+
+=== a table closed in a paragraph
+  <table><tr><td>a</td><td>
+  
+  *b* </td></tr></table>
+  
+  c
+---
+|┌─────┬────┐|
+|│a    │b   │|
+|└─────┴────┘|
+|            |
+|c           |
+|            |
+1:7 italic "b"
+
+=== in list items
+  - a
+    <details><summary>b</summary>
+  
+    c
+  
+    </details>
+  - d
+---
+|• a                                     |
+|                                        |
+|  b                                     |
+|                                        |
+|  c                                     |
+|                                        |
+|• d                                     |
+|                                        |
+2:2 bold "b"
+
+=== elements end with their list item
+  - <b>a
+  - b
+  
+  <i>c
+---
+|• a                                     |
+|• b                                     |
+|                                        |
+|c                                       |
+|                                        |
+0:2 bold "a"
+3:0 italic "c"
+
+=== in quotes
+  > <ul><li>a</li></ul>
+  >
+  > b
+  
+  c
+---
+|│ • a                                   |
+|│ b                                     |
+|                                        |
+|c                                       |
+|                                        |
+0:0 quote "│"
+0:2 quote "•"
+0:4 quote "a"
+1:0 quote "│"
+1:2 quote "b"
+
+=== in an indented block it is code
+      <b>a</b>
+---
+|<b>a</b>    |
+|            |
+0:0 code "<b>a</b>"
+
+=== in fences and code spans it is code
+  ```html
+  <b>a</b>
+  ```
+  
+  `<b>`
+---
+|<b>a</b>    |
+|            |
+|<b>         |
+|            |
+0:0 code "<b>a</b>"
+2:0 code "<b>"
+
+=== a readme
+  <h1 align="center">
+    <br>
+    <a href="https://acme.example"><img src="logo.png" alt="Acme" width="200"></a>
+    <br>
+    Acme
+  </h1>
+  
+  <h4 align="center">A tool for <a href="https://x.y" target="_blank">things</a>.</h4>
+  
+  <p align="center">
+  "  <a href=\"#install\">Install</a> \u2022"
+    <a href="#license">License</a>
+  </p>
+  
+  ## Install
+  
+  Press <kbd>Ctrl</kbd>+<kbd>C</kbd>, then:
+  
+  <details>
+  <summary><strong>macOS</strong></summary>
+  
+  ```sh
+  brew install acme
+  ```
+  
+  </details>
+  
+  | Key | Does |
+  | --- | --- |
+  | <kbd>q</kbd> | quit<br>or close |
+  
+  ## License
+  
+  MIT &copy; <a href="https://acme.example">Acme</a>
+---
+|Acme                                                        |
+|Acme                                                        |
+|                                                            |
+|                                                            |
+|#### A tool for things.                                     |
+|                                                            |
+|Install • License                                           |
+|                                                            |
+|                                                            |
+|## Install                                                  |
+|                                                            |
+|Press Ctrl+C, then:                                         |
+|                                                            |
+|macOS                                                       |
+|                                                            |
+|brew install acme                                           |
+|                                                            |
+|┌─────────────────────────────┬────────────────────────────┐|
+|│Key                          │Does                        │|
+|├─────────────────────────────┼────────────────────────────┤|
+|│q                            │quit                        │|
+|│                             │or close                    │|
+|└─────────────────────────────┴────────────────────────────┘|
+|                                                            |
+|                                                            |
+|## License                                                  |
+|                                                            |
+|MIT © Acme                                                  |
+|                                                            |
+0:0 link "Acme" -> logo.png
+1:0 bold "Acme"
+4:0 h4 "#### A tool for"
+4:16 h4 "things" -> https://x.y
+4:22 h4 "."
+6:0 link "Install" -> #install
+6:10 link "License" -> #license
+9:0 h2 "## Install"
+11:6 code "Ctrl"
+11:11 code "C"
+13:0 bold "macOS"
+15:0 code "brew install acme"
+18:1 bold "Key"
+18:31 bold "Does"
+20:1 code "q"
+25:0 h2 "## License"
+27:6 link "Acme" -> https://acme.example

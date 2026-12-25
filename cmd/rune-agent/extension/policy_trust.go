@@ -31,6 +31,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/cmd/rune-agent/agent"
 )
 
 const policyTrustPartition = "policy-trust"
@@ -157,7 +158,7 @@ func policyTrustMessage(f policyFile) string {
 		"compacted, what survives compaction, how tool outputs are shortened, the reasoning "+
 		"effort and whether the agent may stop. Only trust policies you recognize. Rune asks "+
 		"again if the file changes.",
-		codeSpan(f.path), fence, strings.TrimRight(f.source, "\n"), fence)
+		agent.CodeSpan(f.path), fence, strings.TrimRight(f.source, "\n"), fence)
 }
 
 // policyTrustID identifies the policy file at path of the workspace at

@@ -213,7 +213,8 @@ Everything that belongs to the process or to the GUI window is built once at
 startup and needs a restart:
 
 - the `gui.*` settings other than the [appearance keys](#appearance-keys) and
-  `gui.env`: fonts, ligatures, opacity, blur, scroll multiplier, key mapping
+  `gui.env`: fonts, ligatures, opacity, blur, scroll multiplier, `max_fps`, key
+  mapping
 - `log_path` and `log_level`
 - `models.*` (the LLM router), `notifications.auto_close`, `telemetry.*`
 - `animations.*` other than the [appearance keys](#appearance-keys),

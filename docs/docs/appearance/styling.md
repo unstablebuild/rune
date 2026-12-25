@@ -2509,9 +2509,9 @@ These keys also style the chats of [ACP agents](../learn/acp.md).
 | `input_box_frame_attr` | The composer's frame. |
 | `input_box_frame_charset` | The characters of the composer's frame, as for [windows](#window-frames). |
 | `input_background_color` | The composer's background color. |
-| `completion_element_attr`, `completion_matched_text_attr`, `completion_focus_element_attr` | The list of `#` completions, as the command prompt's keys do. |
-| `completion_radar_color` | The sweep over the composer while `#` completions load. |
-| `inline_attachment_attr` | A file or symbol inserted into your message from `#` completion. |
+| `completion_element_attr`, `completion_matched_text_attr`, `completion_focus_element_attr` | The list of `#` and `@` completions, as the command prompt's keys do. |
+| `completion_radar_color` | The sweep over the composer while `#` and `@` completions load. |
+| `inline_attachment_attr` | A file, symbol or chat inserted into your message from `#` and `@` completion. |
 
 The reasoning, the tool calls and the markdown of the agent's answers have
 no keys of their own: they follow the theme.

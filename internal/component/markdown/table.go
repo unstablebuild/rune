@@ -30,12 +30,27 @@ const (
 	alignRight
 )
 
+// padding returns the blank columns before a line in a cell width wide.
+func (a tableAlignment) padding(line textRun, width int) int {
+	free := width - min(line.Width(), width)
+	switch a {
+	case alignCenter:
+		return free / 2
+	case alignRight:
+		return free
+	}
+	return 0
+}
+
 type tableBlock struct {
 	header     []textRun
 	rows       [][]textRun
 	alignments []tableAlignment
-	cfg        *Config
-	w          int // width from last Resize call
+	// headless is set when header is a row like the others, which the
+	// tables of HTML may have.
+	headless bool
+	cfg      *Config
+	w        int // width from last Resize call
 
 	// Cached wrapping state (computed in Resize).
 	colWidths     []int
@@ -59,6 +74,14 @@ func newTableBlock(
 		alignments: alignments,
 		cfg:        cfg,
 	}
+}
+
+// separatorRows returns the rows the line under the header takes.
+func (t *tableBlock) separatorRows() int {
+	if t.headless {
+		return 0
+	}
+	return 1
 }
 
 func (t *tableBlock) Height(width int) int {
@@ -92,7 +115,7 @@ func (t *tableBlock) Height(width int) int {
 	}
 
 	// top border + header + separator + data rows + bottom border + spacing
-	return 1 + headerHeight + 1 + totalRowHeight + 1 + 1
+	return 1 + headerHeight + t.separatorRows() + totalRowHeight + 1 + 1
 }
 
 func (t *tableBlock) Resize(width, _ int) {
@@ -149,7 +172,7 @@ func (t *tableBlock) cachedHeight() int {
 		total += rh
 	}
 	// top border + header + separator + data rows + bottom border + spacing
-	return 1 + t.headerHeight + 1 + total + 1 + 1
+	return 1 + t.headerHeight + t.separatorRows() + total + 1 + 1
 }
 
 func (t *tableBlock) Draw(w term.Writer) {
@@ -171,8 +194,10 @@ func (t *tableBlock) Draw(w term.Writer) {
 
 	y := 0
 	y = t.renderHorizontalBorder(w, y, cs.TopLeft, cs.HorizontalTop, cs.TopJoin, cs.TopRight)
-	y = t.renderRow(w, y, t.wrappedHeader, t.headerHeight, cs, true)
-	y = t.renderHorizontalBorder(w, y, cs.Left, cs.HeaderSeparator, cs.CrossJoin, cs.Right)
+	y = t.renderRow(w, y, t.wrappedHeader, t.headerHeight, cs, !t.headless)
+	if !t.headless {
+		y = t.renderHorizontalBorder(w, y, cs.Left, cs.HeaderSeparator, cs.CrossJoin, cs.Right)
+	}
 	for r := range t.rows {
 		y = t.renderRow(w, y, t.wrappedRows[r], t.rowHeights[r], cs, false)
 	}
@@ -187,17 +212,20 @@ func (t *tableBlock) Dimensions() (width, height int) {
 	numCols := len(t.header)
 	colWidths := make([]int, numCols)
 
+	headerHeight, rowsHeight := 1, 0
 	for i, h := range t.header {
-		if h.Width() > colWidths[i] {
-			colWidths[i] = h.Width()
-		}
+		colWidths[i] = max(colWidths[i], h.Width())
+		headerHeight = max(headerHeight, h.Height())
 	}
 	for _, row := range t.rows {
+		rowHeight := 1
 		for i, cell := range row {
-			if i < numCols && cell.Width() > colWidths[i] {
-				colWidths[i] = cell.Width()
+			if i < numCols {
+				colWidths[i] = max(colWidths[i], cell.Width())
+				rowHeight = max(rowHeight, cell.Height())
 			}
 		}
+		rowsHeight += rowHeight
 	}
 
 	totalWidth := 1 // left border
@@ -206,7 +234,7 @@ func (t *tableBlock) Dimensions() (width, height int) {
 	}
 
 	// top + header + separator + rows + bottom + spacing
-	totalHeight := 1 + 1 + 1 + len(t.rows) + 1 + 1
+	totalHeight := 1 + headerHeight + t.separatorRows() + rowsHeight + 1 + 1
 
 	return totalWidth, totalHeight
 }
@@ -228,13 +256,13 @@ func (t *tableBlock) SpanAt(x, y int) (text, url string, ok bool) {
 	}
 
 	// Separator.
-	if y == sepY {
+	if y == sepY && !t.headless {
 		return
 	}
 
 	// Data rows. Bottom border and spacing fall through
 	// without matching any row, returning empty.
-	dataY := y - (sepY + 1)
+	dataY := y - (sepY + t.separatorRows())
 	cumY := 0
 	for r, rh := range t.rowHeights {
 		if dataY < cumY+rh {
@@ -252,7 +280,8 @@ func (t *tableBlock) spanAtInWrappedRow(
 	for i, colWidth := range t.colWidths {
 		if x >= colX && x < colX+colWidth {
 			if i < len(wrappedCells) && lineInRow < len(wrappedCells[i]) {
-				return spanAtInLine(wrappedCells[i][lineInRow], x-colX)
+				line := wrappedCells[i][lineInRow]
+				return spanAtInLine(line, x-colX-t.getAlignment(i).padding(line, colWidth))
 			}
 			return
 		}
@@ -272,7 +301,8 @@ func (t *tableBlock) CharAt(x, y int) (rune, bool) {
 	for _, rh := range t.rowHeights {
 		totalDataHeight += rh
 	}
-	bottomY := sepY + 1 + totalDataHeight
+	dataTop := sepY + t.separatorRows()
+	bottomY := dataTop + totalDataHeight
 
 	// Top border.
 	if y == 0 {
@@ -282,7 +312,7 @@ func (t *tableBlock) CharAt(x, y int) (rune, bool) {
 	}
 
 	// Separator.
-	if y == sepY {
+	if y == sepY && !t.headless {
 		return t.charAtHorizontalBorder(
 			x, cs.Left, cs.HeaderSeparator, cs.CrossJoin, cs.Right,
 		)
@@ -302,8 +332,8 @@ func (t *tableBlock) CharAt(x, y int) (rune, bool) {
 	if y >= 1 && y < sepY {
 		wrappedCells = t.wrappedHeader
 		lineInRow = y - 1
-	} else if y > sepY && y < bottomY {
-		dataY := y - (sepY + 1)
+	} else if y >= dataTop && y < bottomY {
+		dataY := y - dataTop
 		cumY := 0
 		for r, rh := range t.rowHeights {
 			if dataY < cumY+rh {
@@ -325,7 +355,8 @@ func (t *tableBlock) CharAt(x, y int) (rune, bool) {
 	for i, colWidth := range t.colWidths {
 		if x >= colX && x < colX+colWidth {
 			if i < len(wrappedCells) && lineInRow < len(wrappedCells[i]) {
-				ch, ok := charAtInLine(wrappedCells[i][lineInRow], x-colX)
+				line := wrappedCells[i][lineInRow]
+				ch, ok := charAtInLine(line, x-colX-t.getAlignment(i).padding(line, colWidth))
 				if ok {
 					return ch, true
 				}
@@ -438,18 +469,8 @@ func (t *tableBlock) renderCell(
 	w term.Writer, x, y, width int, content textRun,
 	align tableAlignment, isHeader bool,
 ) {
-	contentWidth := min(content.Width(), width)
-
-	var padding int
-	switch align {
-	case alignCenter:
-		padding = (width - contentWidth) / 2
-	case alignRight:
-		padding = width - contentWidth
-	}
-
 	headerAttr := t.cfg.Bold
-	cellX := x + padding
+	cellX := x + align.padding(content, width)
 	for _, sp := range content {
 		attr := headerAttr
 		if !isHeader {

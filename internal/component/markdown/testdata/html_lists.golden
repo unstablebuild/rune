@@ -1,0 +1,150 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== bullets
+  <ul>
+    <li>a</li>
+    <li>b</li>
+  </ul>
+---
+|• a                                     |
+|• b                                     |
+|                                        |
+
+=== numbers
+  <ol><li>a<li>b</ol>
+---
+|1. a                                    |
+|2. b                                    |
+|                                        |
+
+=== numbers from a start
+  <ol start="9"><li>a<li>b</ol>
+---
+|9.  a                                   |
+|10. b                                   |
+|                                        |
+
+=== start of zero
+  <ol start="0"><li>a<li>b</ol>
+---
+|0. a                                    |
+|1. b                                    |
+|                                        |
+
+=== starts that are not numbers
+  <ol start="-3"><li>a</ol><ol start="x"><li>b</ol><ol start=""><li>c</ol>
+---
+|1. a                                    |
+|                                        |
+|1. b                                    |
+|                                        |
+|1. c                                    |
+|                                        |
+
+=== nested
+  <ul><li>a<ol><li>b</li><li>c</li></ol></li><li>d</li></ul>
+---
+|• a                                     |
+|  1. b                                  |
+|  2. c                                  |
+|• d                                     |
+|                                        |
+
+=== a list between items
+  <ul><li>a</li><ul><li>b</li></ul><li>c</li></ul>
+---
+|• a                                     |
+|  • b                                   |
+|• c                                     |
+|                                        |
+
+=== text between items
+  <ul>x<li>a</li>y<b>z</b><li>b</li></ul>
+---
+|• x                                     |
+|• a                                     |
+|  yz                                    |
+|• b                                     |
+|                                        |
+2:3 bold "z"
+
+=== paragraphs make a list loose
+  <ul><li><p>a</p></li><li>b</li></ul>
+---
+|• a                                     |
+|                                        |
+|• b                                     |
+|                                        |
+
+=== blocks in items
+  <ul><li>a<pre>b</pre></li><li><h3>c</h3>d</li><li><blockquote>e</blockquote></li></ul>
+---
+|• a         |
+|  b         |
+|• ### c     |
+|  d         |
+|• │ e       |
+|            |
+1:2 code "b"
+2:2 h3 "### c"
+4:2 quote "│"
+4:4 quote "e"
+
+=== empty items
+  <ul><li></li><li>a</li><li></ul>
+---
+|•                                       |
+|• a                                     |
+|•                                       |
+|                                        |
+
+=== items without a list
+  <div><li>a</li><li>b</li></div>c
+---
+|• a                                     |
+|• b                                     |
+|                                        |
+|c                                       |
+|                                        |
+
+=== a list in a line of text
+  has:<ul><li>a</li><li>b</li></ul>and more
+---
+|has:                                    |
+|                                        |
+|• a                                     |
+|• b                                     |
+|                                        |
+|and more                                |
+|                                        |
+
+=== markdown in an item
+  <ul>
+  <li>
+  
+  **a**
+  
+  ```
+  b
+  ```
+  
+  </li>
+  <li>c</li>
+  </ul>
+---
+|• a         |
+|            |
+|  b         |
+|            |
+|• c         |
+|            |
+0:2 bold "a"
+2:2 code "b"
+
+=== items wrap
+  <ol><li>one two three</li></ol>
+---
+|1. one   |
+|   two   |
+|   three |
+|         |

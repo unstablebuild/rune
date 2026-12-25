@@ -289,8 +289,6 @@ func TestDialogueLayout(t *testing.T) {
 			}},
 		},
 		{
-			// NOTE: NUL and BEL consume no cell, so the first row renders
-			// one column short of the viewport width.
 			name:   "control runes in the conversation",
 			width:  24,
 			height: 10,
@@ -298,7 +296,7 @@ func TestDialogueLayout(t *testing.T) {
 				{Type: MessageEventText, Text: "a\tb\x00c\x07d"},
 			},
 			steps: []handlertest.SequenceTestCase{{
-				Expected: "a b cd                 \n" +
+				Expected: "a b c d                 \n" +
 					"                        \n" +
 					"                        \n" +
 					"                        \n" +
@@ -476,6 +474,578 @@ func TestDialogueLayoutIdleDrawDoesNotResize(t *testing.T) {
 	counter.rows = 4
 	comp.Draw(w)
 	assert.Greater(t, counter.resizes, settled)
+}
+
+func TestDialogueHTML(t *testing.T) {
+	for _, tc := range []layoutCase{
+		{
+			name:   "styles and line breaks",
+			width:  24,
+			height: 10,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<p>Press <kbd>q</kbd> to <b>quit</b><br>or <i>wait</i>.</p>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "Press q to quit         \n" +
+					"or wait.                \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "headings and paragraphs",
+			width:  24,
+			height: 12,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<h2>Set up</h2><p>Install it.</p><p>Run it.</p>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "                        \n" +
+					"Set up                  \n" +
+					"                        \n" +
+					"Install it.             \n" +
+					"                        \n" +
+					"Run it.                 \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "nested lists",
+			width:  24,
+			height: 12,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: `<ol start="9"><li>build<ul><li>fast<li>small</ul><li>ship</ol>`},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "9.  build               \n" +
+					"    • fast              \n" +
+					"    • small             \n" +
+					"10. ship                \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "a table with a header and spans",
+			width:  24,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<table><tr><th align=center>Key<th align=right>Does<tr><td>q<td align=center>quit<tr><td colspan=2>more</table>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "┌───────────┬──────────┐\n" +
+					"│    Key    │      Does│\n" +
+					"├───────────┼──────────┤\n" +
+					"│     q     │      quit│\n" +
+					"│   more    │          │\n" +
+					"└───────────┴──────────┘\n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "a table wider than the chat",
+			width:  24,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<table><tr><th>Command<th>What it does<tr><td>make test<td>runs every test</table>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "┌───────────┬──────────┐\n" +
+					"│Command    │What it   │\n" +
+					"│           │does      │\n" +
+					"├───────────┼──────────┤\n" +
+					"│make test  │runs every│\n" +
+					"│           │test      │\n" +
+					"└───────────┴──────────┘\n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "markdown in elements",
+			width:  24,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<details>\n<summary>Log</summary>\n\n- ran *tests*\n- **ok**\n\n</details>\n\nDone."},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "Log                     \n" +
+					"                        \n" +
+					"• ran tests             \n" +
+					"• ok                    \n" +
+					"                        \n" +
+					"Done.                   \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "code keeps its lines",
+			width:  24,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<pre><code class=\"language-go\">a := 1\n\nb &lt;- a\n</code></pre>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "                        \n" +
+					"  a := 1                \n" +
+					"                        \n" +
+					"  b <- a                \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "quotes",
+			width:  24,
+			height: 12,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<blockquote>Do <b>not</b> ship.<p>Ever.</p></blockquote>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "│ Do not ship.          \n" +
+					"│ Ever.                 \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "an image that is not loaded",
+			width:  24,
+			height: 10,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: `<p align="center"><img src="logo.png" alt="Logo"></p>`},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "Logo                    \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "names in angle brackets are text",
+			width:  24,
+			height: 10,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "Use <esc> or cd <path>, then <b>go</b>."},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "Use <esc> or cd <path>, \n" +
+					"then go.                \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "a script is shown as code",
+			width:  24,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: `<p>a</p><script>x("<b>")</script><p>b</p>`},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "a                       \n" +
+					"                        \n" +
+					"                        \n" +
+					"  <script>x(\"<b>\")</sc  \n" +
+					"  ript>                 \n" +
+					"                        \n" +
+					"                        \n" +
+					"b                       \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "markup that is only text",
+			width:  24,
+			height: 12,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "&lt;b&gt;a&lt;/b&gt; `<b>`\n\n<p>&lt;br&gt; &amp;amp;</p>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "<b>a</b> <b>            \n" +
+					"                        \n" +
+					"<br> &amp;              \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "a narrow chat",
+			width:  9,
+			height: 20,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<h1>Title</h1><ul><li>first item</ul><table><tr><td>ab<td>cd</table>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "         \n" +
+					" Title   \n" +
+					"         \n" +
+					"• first  \n" +
+					"  item   \n" +
+					"         \n" +
+					"┌───┬───┐\n" +
+					"│ab │cd │\n" +
+					"└───┴───┘\n" +
+					"         \n" +
+					"         \n" +
+					"         \n" +
+					"         \n" +
+					"         \n" +
+					"         \n" +
+					"         \n" +
+					"         \n" +
+					"┌─────┐  \n" +
+					"│▐    │  \n" +
+					"└─────┘  ",
+			}},
+		},
+		{
+			name:   "a wide chat",
+			width:  48,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<h1>Title</h1><ul><li>first item</ul><table><tr><td>ab<td>cd</table>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "                                                \n" +
+					" Title                                          \n" +
+					"                                                \n" +
+					"• first item                                    \n" +
+					"                                                \n" +
+					"┌───────────────────────┬──────────────────────┐\n" +
+					"│ab                     │cd                    │\n" +
+					"└───────────────────────┴──────────────────────┘\n" +
+					"                                                \n" +
+					"                                                \n" +
+					"                                                \n" +
+					"    ┌──────────────────────────────────────┐    \n" +
+					"    │▐                                     │    \n" +
+					"    └──────────────────────────────────────┘    ",
+			}},
+		},
+		{
+			name:   "an answer cut in the middle of a tag",
+			width:  24,
+			height: 10,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: `one <b>two</b> <a href="x`},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "one two <a href=\"x      \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "chunks that split tags, references and characters",
+			width:  24,
+			height: 10,
+			events: []MessageEvent{
+				{Type: MessageEventText, Text: "<p>a <st"},
+				{Type: MessageEventText, Text: "rong>b</str"},
+				{Type: MessageEventText, Text: "ong> &a"},
+				{Type: MessageEventText, Text: "mp; \xe2\x82"},
+				{Type: MessageEventText, Text: "\xac</p>"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "a b & €                 \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "reasoning then an answer",
+			width:  24,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventReasoning, Text: "<b>Check</b> it<br>twice"},
+				{Type: MessageEventText, Text: "<b>Yes</b>."},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "Check it                \n" +
+					"twice                   \n" +
+					"                        \n" +
+					"ctrl-o to collapse      \n" +
+					"Yes.                    \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "what the user sends is as they wrote it",
+			width:  24,
+			height: 10,
+			events: []MessageEvent{
+				{Type: MessageEventUserMessage, Text: "<b>x</b> &lt; <br>y"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "<b>x</b> &lt; <br>y     \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "errors and warnings are as they came",
+			width:  24,
+			height: 12,
+			events: []MessageEvent{
+				{Type: MessageEventError, Text: "<b>x</b> &lt; <br>y"},
+				{Type: MessageEventWarning, Text: "<b>x</b> &lt; <br>y"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "! <b>x</b> &lt; <br>y   \n" +
+					"<b>x</b> &lt; <br>y     \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │▐                 │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+		{
+			name:   "tool calls and their output are as they came",
+			width:  32,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventToolCall, ToolCallID: "1", ToolName: "grep", ToolSummary: "<b>x</b>"},
+				{Type: MessageEventToolResult, ToolCallID: "1", ToolName: "grep", ToolSummary: "<b>x</b>", ToolOutput: "<b>x</b> &lt; <br>y"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "✓ grep <b>x</b>                 \n" +
+					"<b>x</b> &lt; <br>y             \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"  ┌────────────────────────┐    \n" +
+					"  │▐                       │    \n" +
+					"  └────────────────────────┘    ",
+			}},
+		},
+		{
+			name:   "a sub-agent's calls and result are as they came",
+			width:  32,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventToolCall, ToolCallID: "1", ToolName: "agent"},
+				{Type: MessageEventToolCall, ParentToolCallID: "1", ToolCallID: "2", ToolName: "grep", ToolSummary: "<i>x</i>"},
+				{Type: MessageEventToolResult, ParentToolCallID: "1", ToolCallID: "2", ToolName: "grep", ToolSummary: "<i>x</i>"},
+				{Type: MessageEventChildResult, ParentToolCallID: "1", ToolOutput: "<b>x</b> &lt;"},
+				{Type: MessageEventToolResult, ToolCallID: "1", ToolName: "agent", ToolOutput: "<b>x</b> &lt;"},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "✓ agent                         \n" +
+					"<b>x</b> &lt;                   \n" +
+					"✓ grep <i>x</i>                 \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"  ┌────────────────────────┐    \n" +
+					"  │▐                       │    \n" +
+					"  └────────────────────────┘    ",
+			}},
+		},
+		{
+			name:   "memories are as they were saved",
+			width:  32,
+			height: 14,
+			events: []MessageEvent{
+				{Type: MessageEventMemoryRecall, Memories: []MemoryRecallEntry{{ID: "a", Content: "<b>x</b> &lt; <br>y"}}},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "󰍛  memory recall                \n" +
+					"󰍛  a                            \n" +
+					"<b>x</b> &lt; <br>y             \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"                                \n" +
+					"  ┌────────────────────────┐    \n" +
+					"  │▐                       │    \n" +
+					"  └────────────────────────┘    ",
+			}},
+		},
+		{
+			name:   "a prompt has elements in its body only",
+			width:  44,
+			height: 18,
+			events: []MessageEvent{
+				{
+					Type:          MessageEventPrompt,
+					PromptTitle:   "Run <b>it</b>?",
+					PromptBody:    "Runs <code>make</code>:<ul><li>a<li>b</ul>",
+					PromptOptions: []PromptEventOption{{Label: "<b>Yes</b>", Description: "<i>Once</i>"}, {Label: "No"}},
+					PromptResult:  make(chan []string, 1),
+				},
+			},
+			steps: []handlertest.SequenceTestCase{{
+				Expected: "Runs make:                                  \n" +
+					"                                            \n" +
+					"• a                                         \n" +
+					"• b                                         \n" +
+					"                                            \n" +
+					"Run <b>it</b>?                              \n" +
+					"                                            \n" +
+					"> <b>Yes</b>                                \n" +
+					"      <i>Once</i>                           \n" +
+					"  No                                        \n" +
+					"                                            \n" +
+					"     <up/down> <c-j/k> move · <enter> submit\n" +
+					"                                <esc> cancel\n" +
+					"                                            \n" +
+					"                                            \n" +
+					"   ┌──────────────────────────────────┐     \n" +
+					"   │                                  │     \n" +
+					"   └──────────────────────────────────┘     ",
+			}},
+		},
+		{
+			name:   "what is typed is as it was typed",
+			width:  24,
+			height: 10,
+			steps: []handlertest.SequenceTestCase{{
+				InputSequence: `\<b\>x\</b\>&lt;`,
+				Expected: "                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"                        \n" +
+					"  ┌──────────────────┐  \n" +
+					"  │<b>x</b>&lt;▐     │  \n" +
+					"  └──────────────────┘  ",
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLayoutCase(t, tc)
+		})
+	}
 }
 
 // layoutCase is a single dialogue layout scenario: a viewport size, the

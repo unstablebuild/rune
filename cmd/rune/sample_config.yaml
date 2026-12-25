@@ -20,6 +20,8 @@
 #  #font_size: 13
 #  # Lines scrolled per unit of mouse-wheel movement (higher is faster).
 #  #scroll_multiplier: 3
+#  # Draws of the window a second at most; 120 suits a 120 Hz display.
+#  #max_fps: 60
 #  # macOS Option key that types layout characters instead of Alt shortcuts:
 #  # left, right or none.
 #  #alt_modifier: right

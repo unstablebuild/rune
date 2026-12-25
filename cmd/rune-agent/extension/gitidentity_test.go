@@ -316,6 +316,7 @@ func TestCompleteWithDialoguesIterator(t *testing.T) {
 	// Dialogues are pre-sorted by UpdatedAt descending (as store.List returns).
 	store := &fakeListStore{dialogues: []dialoguemanager.DialogueHeader{
 		{ID: "other-chat", WorkspaceURI: "ssh://host/other/project", UpdatedAt: now},
+		{ID: "local-new-fork", WorkspaceURI: "file:///my/workspace", ForkOf: "local-new", UpdatedAt: now},
 		{ID: "sibling-chat", WorkspaceURI: "file:///my/worktree-b", UpdatedAt: now.Add(-10 * time.Minute)},
 		{ID: "sub-agent-explore-fuzzy-dog", WorkspaceURI: "file:///my/workspace", SubAgent: true, UpdatedAt: now.Add(-30 * time.Minute)},
 		{ID: "local-new", WorkspaceURI: "file:///my/workspace", UpdatedAt: now.Add(-1 * time.Hour)},
@@ -344,9 +345,10 @@ func TestCompleteWithDialoguesIterator(t *testing.T) {
 		assert.Equal(t, []string{
 			"local-new",
 			"local-old",
+			"local-new-fork",
 			"worktree-b:sibling-chat",
 			"<legacy>:legacy",
-		}, ids)
+		}, ids, "copies come after the chats of their tier")
 	})
 
 	t.Run("with --all includes other workspaces", func(t *testing.T) {
@@ -358,6 +360,7 @@ func TestCompleteWithDialoguesIterator(t *testing.T) {
 		assert.Equal(t, []string{
 			"local-new",
 			"local-old",
+			"local-new-fork",
 			"worktree-b:sibling-chat",
 			"<legacy>:legacy",
 			"ssh://host/other/project:other-chat",

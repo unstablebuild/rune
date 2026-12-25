@@ -42,7 +42,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
-	"github.com/unstablebuild/rune-go-sdk/tui"
 	"github.com/unstablebuild/tcell/v3"
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
@@ -51,7 +50,6 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/debug"
-	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/gui/shaderdevice"
 )
 
@@ -80,20 +78,6 @@ func TestUpdate(t *testing.T) {
 			"the first frame picks up interrupts published before it")
 		require.Len(t, events, 1)
 		assert.Equal(t, term.EventKey, events[0].Type)
-	})
-
-	t.Run("passes iteration in Draw context to root handler", func(t *testing.T) {
-		var called int
-		mock := mockHandler{assertDraw: func(w term.Writer) {
-			actualIteration, ok := tui.IterationFromContext(w.Context())
-			require.True(t, ok)
-			assert.Equal(t, int64(0), actualIteration)
-			called++
-		}}
-		gui, _ := newTestGUI(t, &mock)
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 1, called)
 	})
 
 	t.Run("Update DOES call Draw if ebiten calls Layout with DIFFERENT height/width", func(t *testing.T) {
@@ -129,14 +113,9 @@ func TestUpdate(t *testing.T) {
 	})
 
 	t.Run("delegates events to handler", func(t *testing.T) {
-		var expectedIterationID int64
 		var called int
 		mock := mockHandler{
-			assertDraw: func(w term.Writer) {
-				actualIteration, ok := tui.IterationFromContext(w.Context())
-				require.True(t, ok)
-				assert.Equal(t, expectedIterationID, actualIteration)
-			},
+			assertDraw: func(term.Writer) {},
 			assertEvent: func(ev term.Event) (exit, handled bool) {
 				called++
 				assert.Equal(t, term.EventKey, ev.Type)
@@ -150,7 +129,6 @@ func TestUpdate(t *testing.T) {
 		require.NoError(t, gui.Update())
 		require.Equal(t, 1, called)
 
-		expectedIterationID++
 		input.events = action(press(ebiten.KeyEnter, ebiten.KeyModSuper))
 		require.NoError(t, gui.Update())
 		require.Equal(t, 2, called)
@@ -158,157 +136,6 @@ func TestUpdate(t *testing.T) {
 		input.events = nil
 		require.NoError(t, gui.Update())
 		require.Equal(t, 2, called)
-	})
-
-	t.Run("delegates events to handler", func(t *testing.T) {
-		var expectedIterationID int64
-		var called int
-		mock := mockHandler{
-			assertDraw: func(w term.Writer) {
-				actualIteration, ok := tui.IterationFromContext(w.Context())
-				require.True(t, ok)
-				assert.Equal(t, expectedIterationID, actualIteration)
-			},
-			assertEvent: func(ev term.Event) (exit, handled bool) {
-				called++
-				assert.Equal(t, term.EventKey, ev.Type)
-				assert.Equal(t, term.KeyEnter, ev.Key)
-				return
-			},
-		}
-		gui, input := newTestGUI(t, &mock)
-
-		input.events = action(press(ebiten.KeyEnter))
-		require.NoError(t, gui.Update())
-		require.Equal(t, 1, called)
-
-		expectedIterationID++
-		input.events = action(press(ebiten.KeyEnter, ebiten.KeyModSuper))
-		require.NoError(t, gui.Update())
-		require.Equal(t, 2, called)
-
-		input.events = nil
-		require.NoError(t, gui.Update())
-		require.Equal(t, 2, called)
-	})
-
-	t.Run("process interrupts by calling Draw, with reset context", func(t *testing.T) {
-		var called int
-		mock := mockHandler{assertDraw: func(w term.Writer) {
-			if called != 0 {
-				_, ok := tui.IterationFromContext(w.Context())
-				require.False(t, ok)
-
-				_, ok = term.PayloadFromContext(w.Context())
-				require.False(t, ok)
-			}
-			called++
-		}}
-		gui, _ := newTestGUI(t, &mock)
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 1, called)
-
-		// simulate publish
-		gui.pendingEvents = append(gui.pendingEvents, term.Event{Type: term.EventInterrupt})
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 2, called)
-	})
-
-	t.Run("if interrupt contains .Raw payload, this is passed along in next call to Draw", func(t *testing.T) {
-		var called int
-		mock := mockHandler{assertDraw: func(w term.Writer) {
-			if called != 0 {
-				payload, ok := term.PayloadFromContext(w.Context())
-				require.True(t, ok)
-				assert.Equal(t, "X1234", string(payload))
-			}
-
-			called++
-		}}
-		gui, _ := newTestGUI(t, &mock)
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 1, called)
-
-		// simulate publish
-		gui.pendingEvents = append(gui.pendingEvents, term.Event{
-			Type: term.EventInterrupt,
-			Raw:  []byte("X1234"),
-		})
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 2, called)
-	})
-
-	t.Run("if interrupt contains iteration ID, this is passed along in next call to Draw", func(t *testing.T) {
-		var called int
-		var actualDrawContext context.Context
-		mock := mockHandler{assertDraw: func(w term.Writer) {
-			if called != 0 {
-				actualIterationID, ok := tui.IterationFromContext(w.Context())
-				require.True(t, ok)
-				assert.Equal(t, int64(0), actualIterationID)
-			}
-
-			actualDrawContext = w.Context()
-			called++
-		}}
-		gui, _ := newTestGUI(t, &mock)
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 1, called)
-
-		payload, ok := term.PayloadFromContext(actualDrawContext)
-		require.True(t, ok)
-
-		// simulate publish
-		gui.pendingEvents = append(gui.pendingEvents, term.Event{
-			Type: term.EventInterrupt,
-			Raw:  payload,
-		})
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 2, called)
-	})
-
-	t.Run("if interrupt without iteration ID, mixed with regular event, calls Draw twice one with, one without iterationID", func(t *testing.T) {
-		var called int
-		mock := mockHandler{assertDraw: func(w term.Writer) {
-			switch called {
-			case 0:
-				actualIterationID, ok := tui.IterationFromContext(w.Context())
-				require.True(t, ok)
-				assert.Equal(t, int64(0), actualIterationID)
-			case 1:
-				_, ok := tui.IterationFromContext(w.Context())
-				require.False(t, ok)
-			case 2:
-				actualIterationID, ok := tui.IterationFromContext(w.Context())
-				require.True(t, ok)
-				assert.Equal(t, int64(1), actualIterationID)
-			}
-			called++
-		}, assertEvent: func(ev term.Event) (bool, bool) {
-			return false, true
-		}}
-		gui, _ := newTestGUI(t, &mock)
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 1, called)
-
-		gui.pendingEvents = append(gui.pendingEvents, term.Event{
-			Type: term.EventInterrupt,
-		})
-		gui.pendingEvents = append(gui.pendingEvents, term.Event{
-			Type: term.EventKey,
-			Ch:   'a',
-			Raw:  []byte{'a'},
-		})
-
-		require.NoError(t, gui.Update())
-		require.Equal(t, 3, called)
 	})
 
 	t.Run("if interrupt contains user function this is called before next call to Draw", func(t *testing.T) {
@@ -385,97 +212,259 @@ func TestUpdate(t *testing.T) {
 	})
 }
 
-func TestGUIDrawsAnAnimationFrameOnce(t *testing.T) {
-	animation := animframe.NewContext(context.Background())
-	payload, _ := term.PayloadFromContext(animation)
-	frame := term.Event{Type: term.EventInterrupt, Raw: payload, Context: animation}
-	const client = "AsyncClient:0x1"
+func TestUpdateDrawsOnceForAllThatIsPending(t *testing.T) {
+	var handled int
+	interrupt := term.Event{Type: term.EventInterrupt}
+	payload := term.Event{Type: term.EventInterrupt, Raw: []byte("payload")}
+	key := term.Event{Type: term.EventKey, Ch: 'a', Raw: []byte("a")}
+	fn := term.Event{Type: term.EventInterrupt, UserFunc: func() { handled++ }}
 	tests := []struct {
-		name   string
-		events []term.Event
-		// wantAnimation, wantPayload and wantTick tell the context of the
-		// one draw.
-		wantAnimation bool
-		wantPayload   string
-		wantTick      bool
+		name        string
+		events      []term.Event
+		wantHandled int
 	}{
-		{
-			name:          "alone, however many asked for it",
-			events:        []term.Event{frame, frame, frame},
-			wantAnimation: true, wantPayload: string(payload),
-		},
-		{
-			name:   "by the draw of a plain interrupt",
-			events: []term.Event{frame, {Type: term.EventInterrupt}},
-		},
-		{
-			name:        "by the draw of the frame of an async client",
-			events:      []term.Event{{Type: term.EventInterrupt, Raw: []byte(client)}, frame},
-			wantPayload: client,
-		},
-		{
-			name:        "by the draw that follows an event",
-			events:      []term.Event{frame, {Type: term.EventKey, Ch: 'a', Raw: []byte("a")}},
-			wantPayload: "1", wantTick: true,
-		},
+		{"interrupts", []term.Event{interrupt, interrupt, interrupt}, 0},
+		{"interrupts with a payload", []term.Event{payload, payload}, 0},
+		{"keys", []term.Event{key, key}, 2},
+		{"functions", []term.Event{fn, fn}, 2},
+		{"an interrupt before a key", []term.Event{interrupt, key}, 1},
+		{"an interrupt after a key", []term.Event{key, interrupt}, 1},
+		{"a function between interrupts", []term.Event{interrupt, fn, payload}, 1},
+		{"all of them", []term.Event{key, payload, fn, interrupt, key, fn, interrupt}, 4},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var draws []context.Context
+			var draws, shown int
+			handled = 0
 			mock := mockHandler{
-				assertDraw:  func(w term.Writer) { draws = append(draws, w.Context()) },
-				assertEvent: func(term.Event) (bool, bool) { return false, true },
+				assertDraw: func(term.Writer) {
+					draws++
+					shown = handled
+				},
+				assertEvent: func(term.Event) (bool, bool) {
+					handled++
+					return false, true
+				},
 			}
 			gui, _ := newTestGUI(t, &mock)
 			require.NoError(t, gui.Update())
-			draws = nil
+			require.Equal(t, 1, draws)
 
 			for _, ev := range tt.events {
 				require.True(t, gui.PublishEvent(ev))
 			}
 			require.NoError(t, gui.Update())
-			require.Len(t, draws, 1)
-			assert.Equal(t, tt.wantAnimation, animframe.FromContext(draws[0]))
-			got, _ := term.PayloadFromContext(draws[0])
-			assert.Equal(t, tt.wantPayload, string(got))
-			_, tick := tui.IterationFromContext(draws[0])
-			assert.Equal(t, tt.wantTick, tick)
+			assert.Equal(t, 2, draws)
+			assert.Equal(t, tt.wantHandled, shown, "the draw must show every event")
 
 			require.NoError(t, gui.Update())
-			assert.Len(t, draws, 1, "a tick with none pending draws nothing")
+			assert.Equal(t, 2, draws, "nothing is left to draw")
 		})
 	}
 }
 
-func TestGUICountsItsDraws(t *testing.T) {
-	animation, _ := term.PayloadFromContext(animframe.NewContext(context.Background()))
-	events := []term.Event{
-		{Type: term.EventInterrupt},
-		{Type: term.EventInterrupt, Raw: animation},
-		{Type: term.EventInterrupt, Raw: []byte("AsyncClient:0x1")},
-		{Type: term.EventKey, Ch: 'a', Raw: []byte("a")},
-		{Type: term.EventInterrupt, Raw: animation},
+func TestGUISpacesItsFrames(t *testing.T) {
+	interrupt := term.Event{Type: term.EventInterrupt}
+	key := term.Event{Type: term.EventKey, Ch: 'a', Raw: []byte("a")}
+	type fixture struct {
+		*GUI
+		clock          *fakeFrameClock
+		screen         *ebiten.Image
+		draws, handled int
 	}
-	var draws []uint64
-	mock := mockHandler{
-		assertDraw: func(w term.Writer) {
-			n, ok := animframe.DrawFromContext(w.Context())
-			require.True(t, ok, "a draw that is not counted")
-			draws = append(draws, n)
-		},
-		assertEvent: func(term.Event) (bool, bool) { return false, true },
+	// start returns a GUI that has just drawn its first frame.
+	start := func(t *testing.T) *fixture {
+		t.Helper()
+		f := new(fixture)
+		f.GUI, _ = newTestGUI(t, &mockHandler{
+			assertDraw:  func(term.Writer) { f.draws++ },
+			assertEvent: func(term.Event) (bool, bool) { f.handled++; return false, true },
+		})
+		t.Cleanup(func() { require.NoError(t, f.Close()) })
+		f.clock = installFakeFrameClock(f.frames)
+		f.screen = ebiten.NewImage(defaultWidth, defaultHeight)
+		require.NoError(t, f.Update())
+		f.GUI.Draw(f.screen)
+		require.Equal(t, 1, f.draws)
+		require.False(t, f.NeedsRender(), "the tick that drew must render, though its slot is taken")
+		return f
 	}
-	gui, _ := newTestGUI(t, &mock)
-	require.NoError(t, gui.Update())
-	require.Len(t, draws, 1)
+	tick := func(t *testing.T, f *fixture) {
+		t.Helper()
+		require.NoError(t, f.Update())
+		f.GUI.Draw(f.screen)
+	}
 
-	for _, ev := range events {
-		require.True(t, gui.PublishEvent(ev))
-		require.NoError(t, gui.Update())
-	}
-	require.Len(t, draws, 1+len(events))
-	for i := 1; i < len(draws); i++ {
-		assert.Equal(t, draws[i-1]+1, draws[i], "draw %d", i)
+	t.Run("60 a second by default", func(t *testing.T) {
+		assert.Equal(t, time.Second/60, start(t).frames.interval)
+	})
+
+	t.Run("keys and functions run at once and are drawn together", func(t *testing.T) {
+		f := start(t)
+		var ran int
+		f.PublishEvent(key)
+		f.PublishEvent(term.Event{Type: term.EventInterrupt, UserFunc: func() { ran++ }})
+		assert.Equal(t, 2, f.clock.wakes, "neither may wait for the next frame")
+		f.PublishEvent(interrupt)
+		assert.Equal(t, 2, f.clock.wakes)
+		tick(t, f)
+		assert.Equal(t, 1, f.handled)
+		assert.Equal(t, 1, ran)
+		assert.Equal(t, 1, f.draws)
+
+		f.clock.advance(f.frames.interval)
+		assert.Equal(t, 3, f.clock.wakes)
+		tick(t, f)
+		assert.Equal(t, 2, f.draws)
+
+		armed := f.clock.armed
+		f.clock.advance(f.frames.interval)
+		tick(t, f)
+		assert.Equal(t, 2, f.draws, "nothing is left to draw")
+		assert.Equal(t, armed, f.clock.armed, "nor to wake for")
+		assert.Equal(t, 3, f.clock.wakes)
+	})
+
+	t.Run("a key alone wakes the loop again for its draw", func(t *testing.T) {
+		f := start(t)
+		f.PublishEvent(key)
+		tick(t, f)
+		require.Equal(t, 1, f.draws)
+		f.clock.advance(f.frames.interval)
+		assert.Equal(t, 2, f.clock.wakes)
+		tick(t, f)
+		assert.Equal(t, 2, f.draws)
+	})
+
+	t.Run("an interrupt is drawn however often input wakes the loop before", func(t *testing.T) {
+		f := start(t)
+		f.PublishEvent(interrupt)
+		for range 5 {
+			f.clock.advance(f.frames.interval / 10)
+			tick(t, f)
+		}
+		assert.Equal(t, 1, f.draws)
+		f.clock.advance(f.frames.interval)
+		assert.Equal(t, 1, f.clock.wakes)
+		tick(t, f)
+		assert.Equal(t, 2, f.draws)
+	})
+
+	t.Run("a wake that comes before the slot is made up for", func(t *testing.T) {
+		f := start(t)
+		f.PublishEvent(interrupt)
+		f.clock.advance(f.frames.interval / 2)
+		f.Layout(defaultWidth*2, defaultHeight)
+		tick(t, f)
+		require.Equal(t, 2, f.draws)
+
+		f.PublishEvent(interrupt)
+		f.clock.advance(f.frames.interval / 2)
+		require.Equal(t, 1, f.clock.wakes, "the timer was armed for the slot before the resize")
+		tick(t, f)
+		assert.Equal(t, 2, f.draws)
+		f.clock.advance(f.frames.interval / 2)
+		assert.Equal(t, 2, f.clock.wakes)
+		tick(t, f)
+		assert.Equal(t, 3, f.draws)
+	})
+
+	t.Run("the first draw after a quiet spell waits for nothing", func(t *testing.T) {
+		f := start(t)
+		f.clock.advance(time.Minute)
+		f.PublishEvent(interrupt)
+		assert.Equal(t, 1, f.clock.wakes)
+		tick(t, f)
+		assert.Equal(t, 2, f.draws)
+	})
+
+	// Ebiten shows a blank image after a resize until the next render.
+	t.Run("a resize is drawn at once", func(t *testing.T) {
+		f := start(t)
+		f.Layout(defaultWidth*2, defaultHeight)
+		tick(t, f)
+		assert.Equal(t, 2, f.draws)
+		assert.False(t, f.NeedsRender())
+	})
+
+	t.Run("a render without a draw", func(t *testing.T) {
+		f := start(t)
+		f.needsRender = true
+		tick(t, f)
+		assert.True(t, f.NeedsRender())
+		f.clock.advance(f.frames.interval)
+		assert.Equal(t, 1, f.clock.wakes)
+		tick(t, f)
+		assert.False(t, f.NeedsRender())
+		assert.Equal(t, 1, f.draws)
+
+		f.PublishEvent(interrupt)
+		tick(t, f)
+		assert.Equal(t, 1, f.draws, "it takes the slot as a draw does")
+	})
+
+	t.Run("a cursor effect", func(t *testing.T) {
+		f := start(t)
+		shader, jump, err := compileCursorEffect(CursorTrailShader)
+		require.NoError(t, err)
+		f.cursorEffect.shader, f.cursorEffect.jump = shader, jump
+		f.cursorEffect.onScreen = true
+		tick(t, f)
+		assert.True(t, f.cursorEffect.needsFrame())
+		f.clock.advance(f.frames.interval)
+		assert.Equal(t, 1, f.clock.wakes)
+		tick(t, f)
+		assert.False(t, f.cursorEffect.needsFrame())
+	})
+
+	t.Run("an animated shader", func(t *testing.T) {
+		var frames int
+		now := time.Unix(100, 0)
+		anim := gshader.Animation{
+			Shader: gshader.Remap(kageshader.Plasma(kageshader.DefaultPlasmaParams()), func(frame, _ int) int {
+				frames++
+				return frame
+			}),
+			Start: now, FPS: 1000, Total: 1000, Loop: true,
+		}
+		id := term.NewImageID()
+		g, _ := newTestGUI(t, &mockHandler{assertDraw: func(w term.Writer) {
+			device, _ := gshader.DeviceFromContext(w.Context())
+			fr, err := device.(gshader.Animator).Animate(id, image.Pt(2, 2), anim, now)
+			require.NoError(t, err)
+			w.DrawImage(term.Image{Src: fr.Src, ID: fr.ID, Version: fr.Version, Width: 2, Height: 2})
+		}})
+		t.Cleanup(func() { require.NoError(t, g.Close()) })
+		g.shaderClock = func() time.Time { return now }
+		clock := installFakeFrameClock(g.frames)
+		screen := ebiten.NewImage(defaultWidth, defaultHeight)
+		f := &fixture{GUI: g, clock: clock, screen: screen}
+		tick(t, f)
+		g.shaderTimer.Stop()
+		require.Equal(t, 1, frames)
+
+		now = now.Add(5 * time.Millisecond)
+		g.wakeForShaders()
+		tick(t, f)
+		assert.Equal(t, 1, frames, "a frame nothing would show must not be shaded")
+		clock.advance(g.frames.interval)
+		assert.Equal(t, 1, clock.wakes)
+		tick(t, f)
+		g.shaderTimer.Stop()
+		assert.Equal(t, 2, frames)
+		assert.False(t, g.NeedsRender())
+	})
+}
+
+func TestWithMaxFPS(t *testing.T) {
+	g, err := New(&mockHandler{}, WithMaxFPS(120))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, g.Close()) })
+	assert.Equal(t, time.Second/120, g.frames.interval)
+
+	for _, fps := range []int{0, -1} {
+		_, err := New(&mockHandler{}, WithMaxFPS(fps))
+		assert.Error(t, err)
 	}
 }
 
@@ -1500,9 +1489,16 @@ func TestCloseRequest(t *testing.T) {
 	})
 }
 
+// newTestGUI returns a GUI that is due a frame whenever it asks, however
+// close together the test has it draw.
 func newTestGUI(t testing.TB, mock *mockHandler) (*GUI, *mockInputManager) {
 	gui, err := New(mock)
 	require.NoError(t, err)
+	var now time.Time
+	gui.frames.now = func() time.Time {
+		now = now.Add(time.Second)
+		return now
+	}
 
 	ret := &mockInputManager{}
 	gui.input.input = ret
@@ -2117,7 +2113,7 @@ func TestUpdateShowsThePointerShapeOfTheLastMouseEvent(t *testing.T) {
 	g, input := newTestGUI(t, &mock)
 	var shapes []ebiten.CursorShapeType
 	g.pointer.setShape = func(s ebiten.CursorShapeType) { shapes = append(shapes, s) }
-	g.drawHandler(g.ctx)
+	g.drawHandler()
 	mouse := func(x int) {
 		t.Helper()
 		g.pendingEvents = append(g.pendingEvents, term.Event{

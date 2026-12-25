@@ -33,6 +33,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/audit"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
@@ -536,6 +537,59 @@ func TestFormatMCPServers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			got := formatMCPServers(tt.servers, now)
+			for _, w := range tt.want {
+				assert.Contains(t, got, w)
+			}
+		})
+	}
+}
+
+func TestFormatAgentMessages(t *testing.T) {
+	t.Parallel()
+
+	msgs := []llmapi.Message{
+		{Role: llmapi.RoleUser, Content: "Rename it"},
+		{Role: llmapi.RoleUser, Content: "How about owl?", Name: agent.PeerSender("quiet-owl")},
+	}
+	auditLog := func(msgs []llmapi.Message) string {
+		var b strings.Builder
+		for _, m := range msgs {
+			formatAuditMessage(&b, m)
+		}
+		return b.String()
+	}
+	fork := func(msgs []llmapi.Message) string {
+		var labels []string
+		for _, c := range forkCandidates(msgs) {
+			labels = append(labels, c.label)
+		}
+		return strings.Join(labels, "\n")
+	}
+	tests := []struct {
+		name   string
+		format func([]llmapi.Message) string
+		want   []string
+	}{
+		{
+			name:   "history",
+			format: func(msgs []llmapi.Message) string { return formatHistoryMarkdown(msgs, false) },
+			want:   []string{"# User\n\nRename it", "# Agent quiet-owl\n\nHow about owl?"},
+		},
+		{
+			name:   "audit",
+			format: auditLog,
+			want:   []string{"**user:** Rename it\n", "**agent quiet-owl:** How about owl?\n"},
+		},
+		{
+			name:   "fork picker",
+			format: fork,
+			want:   []string{"\uf007 Rename it", "\U000F06A9 How about owl?"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := tt.format(msgs)
 			for _, w := range tt.want {
 				assert.Contains(t, got, w)
 			}

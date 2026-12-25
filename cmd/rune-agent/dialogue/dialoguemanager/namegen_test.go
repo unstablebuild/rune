@@ -69,3 +69,33 @@ func TestGenerateUniqueID(t *testing.T) {
 		}
 	})
 }
+
+func TestNextForkID(t *testing.T) {
+	tests := []struct {
+		name     string
+		existing []string
+		id       string
+		want     string
+	}{
+		{name: "first copy", id: "rolling-fox", want: "rolling-fox-fork"},
+		{name: "next copy", existing: []string{"rolling-fox-fork"}, id: "rolling-fox", want: "rolling-fox-fork-2"},
+		{
+			name:     "after a gap",
+			existing: []string{"rolling-fox-fork", "rolling-fox-fork-2"},
+			id:       "rolling-fox",
+			want:     "rolling-fox-fork-3",
+		},
+		{name: "a copy of a copy", existing: []string{"rolling-fox-fork"}, id: "rolling-fox-fork", want: "rolling-fox-fork-2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			for _, id := range tt.existing {
+				require.NoError(t, store.Create(t.Context(), Dialogue{ID: id}))
+			}
+			got, err := NextForkID(t.Context(), store, tt.id)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

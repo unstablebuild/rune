@@ -32,21 +32,29 @@ import (
 // Paragraphs made only of images become image blocks when
 // imagesSupported, showing the pictures imgs opens.
 func parse(content string, cfg *Config, imgs images, imagesSupported bool) ([]block, error) {
+	blockParsers := parser.DefaultBlockParsers()
+	for i, p := range blockParsers {
+		if p.Value == parser.NewHTMLBlockParser() {
+			blockParsers[i].Value = htmlBlockParser{parser.NewHTMLBlockParser()}
+		}
+	}
 	md := goldmark.New(
+		goldmark.WithParser(parser.NewParser(
+			parser.WithBlockParsers(blockParsers...),
+			parser.WithInlineParsers(parser.DefaultInlineParsers()...),
+			parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
+		)),
 		goldmark.WithExtensions(extension.GFM),
 		goldmark.WithParserOptions(parser.WithInlineParsers(
 			util.Prioritized(imageAttributesParser{}, 100))),
 	)
-	source := []byte(content)
+	source := []byte(drawable(content))
 	doc := md.Parser().Parse(text.NewReader(source))
 
 	walker := &blockWalker{
 		source: source, cfg: cfg, images: imgs, imagesSupported: imagesSupported,
 	}
-	if err := ast.Walk(doc, walker.walk); err != nil {
-		return nil, err
-	}
-	return walker.blocks, nil
+	return walker.parseBlocks(doc), nil
 }
 
 // imageAttributesParser parses an attribute block written right after an
@@ -86,85 +94,107 @@ type blockWalker struct {
 	cfg             *Config
 	images          images
 	imagesSupported bool
-	blocks          []block
 }
 
-func (w *blockWalker) walk(n ast.Node, entering bool) (ast.WalkStatus, error) {
-	if !entering {
-		return ast.WalkContinue, nil
-	}
-
-	switch node := n.(type) {
-	case *ast.Document:
-		return ast.WalkContinue, nil
-
-	case *ast.Heading:
-		w.blocks = append(w.blocks, newHeaderBlock(
-			node.Level,
-			w.parseInlineContent(node),
-			w.cfg,
-		))
-		return ast.WalkSkipChildren, nil
-
-	case *ast.Paragraph:
-		if w.imagesSupported {
-			if items, ok := w.imageItems(node); ok {
-				w.blocks = append(w.blocks, newImageBlock(items, w.cfg))
-				return ast.WalkSkipChildren, nil
+// parseBlocks returns the blocks directly inside parent in document
+// order.
+func (w *blockWalker) parseBlocks(parent ast.Node) []block {
+	tree := newHTMLTree(w.cfg.LiteralTags)
+	for child := parent.FirstChild(); child != nil; child = child.NextSibling() {
+		switch node := child.(type) {
+		case *ast.HTMLBlock:
+			raw := w.extractCodeContent(node)
+			if node.HasClosure() {
+				raw += string(node.ClosureLine.Value(w.source))
+			}
+			tree.addHTML(raw)
+			continue
+		case *ast.Paragraph, *ast.TextBlock:
+			var run textRun
+			w.walkInline(node, styleNone, &run)
+			if run.hasTags() {
+				tree.addParagraph(run)
+				continue
 			}
 		}
-		w.blocks = append(w.blocks, newParagraphBlock(
-			w.parseInlineContent(node),
-			w.cfg,
-		))
-		return ast.WalkSkipChildren, nil
+		tree.add(&htmlNode{kind: htmlMarkdown, markdown: child})
+	}
+	if parent.Kind() != ast.KindDocument {
+		return w.layout(tree.root.children, htmlContext{})
+	}
+	f := htmlFlow{w: w, topLevel: true}
+	f.add(tree.root.children, htmlContext{})
+	f.endLine()
+	return f.blocks
+}
+
+// quoted returns a walker for the blocks inside a quote.
+func (w *blockWalker) quoted() *blockWalker {
+	inner := *w
+	inner.cfg = quotedConfig(w.cfg)
+	return &inner
+}
+
+// parseBlock returns the block of a markdown node, or nil for the kinds
+// that are not drawn.
+func (w *blockWalker) parseBlock(n ast.Node, topLevel bool) block {
+	switch node := n.(type) {
+	case *ast.Heading:
+		return newHeaderBlock(node.Level, w.parseInlineContent(node), w.cfg)
+
+	case *ast.Paragraph:
+		// The component only loads the images of top-level blocks, so
+		// elsewhere an image is a link to it.
+		if w.imagesSupported && topLevel {
+			if items, ok := w.imageItems(node); ok {
+				return newImageBlock(w.openImages(items), w.cfg)
+			}
+		}
+		return newParagraphBlock(w.parseInlineContent(node), w.cfg)
+
+	case *ast.TextBlock:
+		return newParagraphBlock(w.parseInlineContent(node), w.cfg)
 
 	case *ast.FencedCodeBlock:
 		var lang string
 		if node.Info != nil {
 			lang = string(node.Info.Segment.Value(w.source))
 		}
-		w.blocks = append(w.blocks, newCodeBlock(
-			lang,
-			w.extractCodeContent(node),
-			w.cfg,
-		))
-		return ast.WalkSkipChildren, nil
+		return newCodeBlock(lang, w.extractCodeContent(node), w.cfg)
 
 	case *ast.CodeBlock:
-		w.blocks = append(w.blocks, newCodeBlock(
-			"",
-			w.extractCodeContent(node),
-			w.cfg,
-		))
-		return ast.WalkSkipChildren, nil
+		return newCodeBlock("", w.extractCodeContent(node), w.cfg)
 
 	case *ast.List:
-		w.blocks = append(w.blocks, w.parseList(node))
-		return ast.WalkSkipChildren, nil
+		return w.parseList(node)
 
 	case *ast.Blockquote:
-		w.blocks = append(w.blocks, w.parseBlockquote(node))
-		return ast.WalkSkipChildren, nil
+		return newBlockquoteBlock(w.quoted().parseBlocks(node), w.cfg)
 
 	case *ast.ThematicBreak:
-		w.blocks = append(w.blocks, newHorizontalRuleBlock(w.cfg))
-		return ast.WalkSkipChildren, nil
+		return newHorizontalRuleBlock(w.cfg)
 
 	case *extast.Table:
-		w.blocks = append(w.blocks, w.parseTable(node))
-		return ast.WalkSkipChildren, nil
+		return w.parseTable(node)
 	}
-
-	return ast.WalkContinue, nil
+	return nil
 }
 
 func (w *blockWalker) parseInlineContent(n ast.Node) textRun {
 	var run textRun
 	w.walkInline(n, styleNone, &run)
-	return run
+	if !run.hasTags() {
+		return run
+	}
+	tree := newHTMLTree(w.cfg.LiteralTags)
+	tree.addParagraph(run)
+	var b lineBuilder
+	w.flatten(&b, tree.root.children, htmlContext{})
+	return b.finish()
 }
 
+// walkInline adds the content of n to run. HTML tags are added as they
+// are; parseInlineContent and parseBlocks resolve them.
 func (w *blockWalker) walkInline(n ast.Node, style inlineStyle, run *textRun) {
 	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
 		w.walkInlineSingle(child, style, run)
@@ -222,14 +252,18 @@ func (w *blockWalker) imageItems(p *ast.Paragraph) ([]imageItem, bool) {
 	if len(items) == 0 {
 		return nil, false
 	}
-	// Images are only resolved once the paragraph is known to be an
-	// image block: an image block owns and closes them.
+	return items, true
+}
+
+// openImages opens the pictures of items, which it returns. Call it only
+// for the items of an image block, which owns and closes them.
+func (w *blockWalker) openImages(items []imageItem) []imageItem {
 	for i := range items {
 		if pic, ok := w.images.open(items[i].dest); ok {
 			items[i].img = pic
 		}
 	}
-	return items, true
+	return items
 }
 
 func (w *blockWalker) extractCodeContent(n ast.Node) string {
@@ -254,62 +288,29 @@ func (w *blockWalker) extractCodeSpanText(n *ast.CodeSpan) string {
 
 func (w *blockWalker) parseList(n *ast.List) *listBlock {
 	var items []listItem
-
 	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
-		if item, ok := child.(*ast.ListItem); ok {
-			li := listItem{}
-			if cb, ok := item.FirstChild().(*ast.TextBlock); ok {
-				if taskCheckBox, isTask := cb.FirstChild().(*extast.TaskCheckBox); isTask {
-					li.isTask = true
-					li.checked = taskCheckBox.IsChecked
-					li.content = w.parseInlineContentSkipFirst(cb)
-				} else {
-					li.content = w.parseInlineContent(cb)
-				}
-			} else if p, ok := item.FirstChild().(*ast.Paragraph); ok {
-				if taskCheckBox, isTask := p.FirstChild().(*extast.TaskCheckBox); isTask {
-					li.isTask = true
-					li.checked = taskCheckBox.IsChecked
-					li.content = w.parseInlineContentSkipFirst(p)
-				} else {
-					li.content = w.parseInlineContent(p)
-				}
+		item := listItem{blocks: w.parseBlocks(child)}
+		if text := child.FirstChild(); text != nil {
+			if checkbox, ok := text.FirstChild().(*extast.TaskCheckBox); ok {
+				item.isTask = true
+				item.checked = checkbox.IsChecked
 			}
-			for nested := item.FirstChild(); nested != nil; nested = nested.NextSibling() {
-				if nestedList, ok := nested.(*ast.List); ok {
-					li.nested = w.parseList(nestedList)
-					break
-				}
-			}
-			items = append(items, li)
 		}
+		items = append(items, item)
 	}
 	list := newListBlock(n.IsOrdered(), n.Start, items, w.cfg)
 	list.loose = !n.IsTight
 	return list
 }
 
-func (w *blockWalker) parseInlineContentSkipFirst(n ast.Node) textRun {
-	var run textRun
-	first := true
-	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
-		if first {
-			first = false
-			continue
-		}
-		w.walkInlineSingle(child, styleNone, &run)
-	}
-	return run
-}
-
 func (w *blockWalker) walkInlineSingle(child ast.Node, style inlineStyle, run *textRun) {
 	switch node := child.(type) {
 	case *ast.Text:
 		value := node.Segment.Value(w.source)
-		if !node.IsRaw() {
-			value = util.UnescapePunctuations(value)
-		}
 		text := string(value)
+		if !node.IsRaw() {
+			text = resolveText(value)
+		}
 		if node.SoftLineBreak() || node.HardLineBreak() {
 			text += " "
 		}
@@ -317,6 +318,11 @@ func (w *blockWalker) walkInlineSingle(child ast.Node, style inlineStyle, run *t
 
 	case *ast.String:
 		*run = append(*run, span{text: string(node.Value), style: style})
+
+	case *ast.RawHTML:
+		*run = append(*run, span{
+			text: string(node.Segments.Value(w.source)), style: style, tag: true,
+		})
 
 	case *ast.Emphasis:
 		newStyle := style
@@ -367,20 +373,6 @@ func (w *blockWalker) walkInlineSingle(child ast.Node, style inlineStyle, run *t
 	default:
 		w.walkInline(child, style, run)
 	}
-}
-
-func (w *blockWalker) parseBlockquote(n *ast.Blockquote) *blockquoteBlock {
-	var content []textRun
-	var nested *blockquoteBlock
-	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
-		switch node := child.(type) {
-		case *ast.Paragraph:
-			content = append(content, w.parseInlineContent(node))
-		case *ast.Blockquote:
-			nested = w.parseBlockquote(node)
-		}
-	}
-	return newBlockquoteBlock(content, nested, w.cfg)
 }
 
 func (w *blockWalker) parseTable(n *extast.Table) *tableBlock {

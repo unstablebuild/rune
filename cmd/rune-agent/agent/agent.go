@@ -345,6 +345,7 @@ type runOptions struct {
 	displayMessage    string
 	displaySet        bool
 	additionalContext string
+	sender            string
 }
 
 // ToolCallResult represents a pre-computed tool call result that is
@@ -429,6 +430,30 @@ func WithAdditionalContext(context string) RunOption {
 	return func(o *runOptions) {
 		o.additionalContext = context
 	}
+}
+
+// WithSender stores name as the Name of the turn's user message, marking
+// it as written by someone other than the user, such as "agent:<dialogue
+// id>" for another chat's agent. The model text is kept in MultiContent.
+func WithSender(name string) RunOption {
+	return func(o *runOptions) {
+		o.sender = name
+	}
+}
+
+const peerSenderPrefix = "agent:"
+
+// PeerSender returns the sender name of a message written by the agent of
+// the chat dialogueID.
+func PeerSender(dialogueID string) string {
+	return peerSenderPrefix + dialogueID
+}
+
+// PeerFromSender returns the chat whose agent wrote a message with the
+// sender name name, and false when the agent of no chat wrote it.
+func PeerFromSender(name string) (string, bool) {
+	id, ok := strings.CutPrefix(name, peerSenderPrefix)
+	return id, ok && id != ""
 }
 
 func prependMessageText(msg llmapi.Message, prefix string) llmapi.Message {
@@ -1357,6 +1382,7 @@ func (a *Agent) run(
 			// slice, so reusing it would overwrite images from earlier batches.
 			var imageContentParts []llmapi.ContentPart
 			var diagCandidates []executedToolCall
+			endTurn := false
 			for tr := range results {
 				result := tr.result
 				outAction, outTokens := turnpolicy.OutputKeep, 0
@@ -1500,6 +1526,9 @@ func (a *Agent) run(
 				if !result.IsError && tr.info.call.Function.Name == "read_file" {
 					reads.record(result.ReadObservation)
 				}
+				if result.EndTurn {
+					endTurn = true
+				}
 				toolMsgs[tr.index] = llmapi.Message{
 					Role:       llmapi.RoleTool,
 					Content:    nonEmptyToolResult(result.Content),
@@ -1543,6 +1572,23 @@ func (a *Agent) run(
 				}
 				messages = append(messages, imgMsg)
 				newMessages = append(newMessages, imgMsg)
+			}
+
+			if endTurn {
+				usage.TotalDuration = time.Since(runStart)
+				persistPending()
+				emit(ctx, ch, Event{
+					Type:         EventDone,
+					FinishReason: llmapi.FinishReasonStop,
+					Context: ContextSnapshot{
+						TokensSent:     completionUsage.TokensSent,
+						TokensReceived: completionUsage.TokensReceived,
+						Window:         contextWindow,
+						AutoCompactAt:  int(float64(contextWindow) * autoCompactRatio),
+					},
+				})
+				log.Debug("agent loop done: a tool ended the turn")
+				return
 			}
 
 			persistPending()
@@ -1958,7 +2004,8 @@ func newUserMessage(message string, opts runOptions) llmapi.Message {
 		display = opts.displayMessage
 	}
 	msg := llmapi.Message{Role: llmapi.RoleUser, Content: display}
-	if display != message || len(opts.attachments) > 0 {
+	msg.Name = opts.sender
+	if display != message || len(opts.attachments) > 0 || opts.sender != "" {
 		// Providers that support content parts read MultiContent and
 		// ignore Content, so the text has to be repeated as a part.
 		msg.MultiContent = append(

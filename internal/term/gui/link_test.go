@@ -1292,7 +1292,7 @@ func linkTestGUI(t *testing.T, rows ...string) (*GUI, *mockInputManager, *[]Link
 	require.NoError(t, WithLinkObserver(func(l Link) {
 		opened = append(opened, l)
 	})(g))
-	g.drawHandler(g.ctx)
+	g.drawHandler()
 	return g, input, &opened
 }
 
@@ -1688,7 +1688,7 @@ func TestGUIMetaHoverSetsLinkCursor(t *testing.T) {
 	g, input := newTestGUI(t, &mock)
 	var shapes []ebiten.CursorShapeType
 	g.pointer.setShape = func(s ebiten.CursorShapeType) { shapes = append(shapes, s) }
-	g.drawHandler(g.ctx)
+	g.drawHandler()
 
 	// The headless cursor rests at cell 0,0, inside the link.
 	metaDown(input)
@@ -1718,7 +1718,7 @@ func TestGUIMetaClickOpensLinkAndIsNotForwarded(t *testing.T) {
 	require.NoError(t, WithLinkObserver(func(l Link) {
 		opened = append(opened, l)
 	})(g))
-	g.drawHandler(g.ctx)
+	g.drawHandler()
 
 	metaDown(input)
 	require.NoError(t, g.Update())
@@ -1750,7 +1750,7 @@ func TestGUIMetaClickOpensABarePathAndIsNotForwarded(t *testing.T) {
 	require.NoError(t, WithLinkObserver(func(l Link) {
 		opened = append(opened, l)
 	})(g))
-	g.drawHandler(g.ctx)
+	g.drawHandler()
 
 	metaDown(input)
 	require.NoError(t, g.Update())
@@ -1787,7 +1787,7 @@ func TestGUIClickWithoutMetaIsForwarded(t *testing.T) {
 	require.NoError(t, WithLinkObserver(func(l Link) {
 		opened = append(opened, l)
 	})(g))
-	g.drawHandler(g.ctx)
+	g.drawHandler()
 
 	g.pendingEvents = append(g.pendingEvents,
 		term.Event{Type: term.EventMouse, Key: term.MouseLeft, MouseX: 6})

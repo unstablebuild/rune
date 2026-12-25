@@ -55,9 +55,10 @@ const (
 type attachmentPartKind string
 
 const (
-	attachmentKindFile   attachmentPartKind = "file"
-	attachmentKindSymbol attachmentPartKind = "symbol"
-	attachmentKindImage  attachmentPartKind = "image"
+	attachmentKindFile         attachmentPartKind = "file"
+	attachmentKindSymbol       attachmentPartKind = "symbol"
+	attachmentKindImage        attachmentPartKind = "image"
+	attachmentKindConversation attachmentPartKind = "conversation"
 )
 
 const (
@@ -71,18 +72,24 @@ const (
 // body.
 const attachmentPartV1Prefix = "Rune attachment v1: "
 
+// conversationAttachmentFormat is the body of an '@' chat attachment, with
+// the chat's ID as its argument.
+const conversationAttachmentFormat = "Rune Agent chat %[1]s. " +
+	"To consult its agent, call talk_to_agent with conversation %[1]q."
+
 // attachmentPartMeta is the JSON header of a canonical v1 attachment
 // content part. It is the durable record of what was attached to a turn,
 // so replay reconstructs the chip grid from it instead of a parallel copy
 // that could drift from what the model actually received.
 type attachmentPartMeta struct {
-	ID     string             `json:"id"`
-	Kind   attachmentPartKind `json:"kind"`
-	Name   string             `json:"name"`
-	Path   string             `json:"path,omitempty"`
-	Symbol string             `json:"symbol,omitempty"`
-	Status string             `json:"status"`
-	Error  string             `json:"error,omitempty"`
+	ID           string             `json:"id"`
+	Kind         attachmentPartKind `json:"kind"`
+	Name         string             `json:"name"`
+	Path         string             `json:"path,omitempty"`
+	Symbol       string             `json:"symbol,omitempty"`
+	Conversation string             `json:"conversation,omitempty"`
+	Status       string             `json:"status"`
+	Error        string             `json:"error,omitempty"`
 }
 
 // encodeAttachmentPart renders meta and body as a canonical v1 content
@@ -121,12 +128,15 @@ func parseAttachmentPartV1(text string) (attachmentPartMeta, string, bool) {
 // part was rendered from. Status is not consulted: even a failed
 // attachment still gets a chip, matching the legacy prefix behavior.
 func attachmentFromV1(meta attachmentPartMeta, body string) dialoguetui.Attachment {
-	if meta.Kind == attachmentKindSymbol {
+	switch meta.Kind {
+	case attachmentKindSymbol:
 		name := meta.Symbol
 		if name == "" {
 			name = meta.Name
 		}
 		return dialoguetui.NewResolvedSymbolAttachment(name, body)
+	case attachmentKindConversation:
+		return dialoguetui.NewConversationAttachment(meta.Conversation)
 	}
 	path := meta.Path
 	if path == "" {
@@ -177,6 +187,14 @@ func (h *aiEditorHandler) attachmentContentParts(
 				content = h.symbolContext(ctx, a.Symbol)
 			}
 			parts = append(parts, textPart(encodeAttachmentPart(meta, content)))
+			continue
+		}
+		if a.Kind == dialoguetui.AttachmentConversation {
+			meta.Kind = attachmentKindConversation
+			meta.Conversation = a.Conversation
+			meta.Status = attachmentStatusOK
+			parts = append(parts, textPart(encodeAttachmentPart(meta,
+				fmt.Sprintf(conversationAttachmentFormat, a.Conversation))))
 			continue
 		}
 		meta.Path = a.Path
@@ -238,13 +256,16 @@ func (p attachmentPreviewer) OpenAttachment(a dialoguetui.Attachment) {
 
 func (h *aiEditorHandler) openAttachmentPreview(a dialoguetui.Attachment) {
 	var err error
-	if a.Kind == dialoguetui.AttachmentSymbol {
+	switch a.Kind {
+	case dialoguetui.AttachmentConversation:
+		return
+	case dialoguetui.AttachmentSymbol:
 		content := a.Content
 		if content == "" {
 			content = h.symbolContext(h.ctx, a.Symbol)
 		}
 		_, err = h.openMarkdownPreview(content, nil)
-	} else {
+	default:
 		err = h.openFileAttachment(a.Path)
 	}
 	if err != nil {

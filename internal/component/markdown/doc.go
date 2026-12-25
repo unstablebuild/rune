@@ -35,6 +35,22 @@
 // maintain_aspect_ratio is false. Sizes are whole numbers from 1 to
 // 1000, and a box wider than the component shrinks to it.
 //
+// # HTML
+//
+// The HTML elements that GitHub keeps in markdown are drawn like the
+// markdown they stand for, whether they are in a block of HTML or in a
+// line of text: headings, paragraphs, lists, quotes, tables, code, images,
+// links, details and the elements that style text. As in any markdown, the
+// text inside a block of HTML is not markdown until a blank line. Contents
+// are always open, whatever details and the attributes hidden and style
+// say, so all the text of a document can be read.
+//
+// HTML is safe to draw from any source. Scripts, forms and frames are
+// unknown tags; see Config.LiteralTags. Links only lead to web and mail
+// addresses, paths and fragments, and images follow the rules of
+// ImagesConfig. No text, from HTML or not, puts control characters or
+// bidirectional overrides on the screen.
+//
 // # Basic Usage
 //
 //	md := markdown.New("# Hello World\n\nThis is a **bold** statement.")

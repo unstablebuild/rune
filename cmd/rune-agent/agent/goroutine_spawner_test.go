@@ -31,6 +31,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 )
 
 // nopFileSystem and osFileSystem are defined in agent_test.go (same package).
@@ -380,7 +381,8 @@ func TestGoroutineSpawner_RunWithTools(t *testing.T) {
 			assert.Equal(t, "done reading", consumeReply(t, handle))
 			assert.Equal(t, int32(1), readTool.execCount.Load())
 			assert.Equal(t, int32(0), bashTool.execCount.Load())
-			assert.Equal(t, tc.want, seen, "the child's tools spawn grandchildren with its policy")
+			assert.Equal(t, tc.want, seen,
+				"the child's tools spawn grandchildren with its policy")
 			for _, tool := range svc.requests[0].Tools {
 				assert.NotEqual(t, "bash", tool.Function.Name)
 			}
@@ -964,6 +966,331 @@ func TestGoroutineSpawnerRunPreservesDisplayModelAndAttachments(t *testing.T) {
 	assert.Equal(t, "transient\n\ninspect <attachment-1>",
 		request.MultiContent[0].Text)
 	assert.Equal(t, parts[0], request.MultiContent[1])
+}
+
+func TestGoroutineSpawnerRunContinuesDialogue(t *testing.T) {
+	cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", Model: "m", AllowAny: true}})
+	svc := &mockService{responses: []mockResponse{stopResponse("first"), stopResponse("second")}}
+	store := newMockStore()
+	spawner := NewGoroutineSpawner(
+		store,
+		func(string) (llmapi.Service, llmapi.ModelEntry, error) {
+			return svc, llmapi.ModelEntry{Name: "test"}, nil
+		},
+		cfg, skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+		NoMemory(), "", "session", "agent", workspaceapi.URI{}, noopPrompter{},
+	)
+	spawner.GenerateDialogueID = func(context.Context, string) string { return "sub-agent-fork" }
+
+	first, err := spawner.Run(context.Background(), RunRequest{
+		AgentID:         "agent",
+		Message:         "start",
+		SystemPrompt:    "you are A",
+		InitialMessages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "earlier"}},
+		Cleanup:         "keep",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "first", consumeReply(t, first))
+
+	spawner.GenerateDialogueID = func(context.Context, string) string { return "sub-agent-other" }
+	second, err := spawner.Run(context.Background(), RunRequest{
+		AgentID:         "agent",
+		Message:         "<agent-message>reply</agent-message>",
+		DisplayMessage:  "reply",
+		DialogueID:      first.DialogueID,
+		Sender:          "agent:rolling-fox",
+		InitialMessages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "ignored"}},
+		Cleanup:         "keep",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "sub-agent-fork", second.DialogueID)
+	assert.Equal(t, "second", consumeReply(t, second))
+
+	_, ok := store.getDialogue("sub-agent-other")
+	assert.False(t, ok)
+	d, ok := store.getDialogue("sub-agent-fork")
+	require.True(t, ok)
+	var roles []llmapi.Role
+	var contents []string
+	for _, m := range d.Messages {
+		roles = append(roles, m.Role)
+		contents = append(contents, m.Content)
+	}
+	assert.Equal(t, []llmapi.Role{
+		llmapi.RoleSystem, llmapi.RoleUser, llmapi.RoleUser, llmapi.RoleAssistant,
+		llmapi.RoleUser, llmapi.RoleAssistant,
+	}, roles)
+	assert.Equal(t, []string{"you are A", "earlier", "start", "first", "reply", "second"}, contents)
+	assert.Equal(t, "agent:rolling-fox", d.Messages[4].Name)
+
+	req := svc.requests[1].Messages
+	assert.Equal(t, "first", req[len(req)-2].Content, "the second turn sees the first")
+}
+
+func TestGoroutineSpawnerRunTools(t *testing.T) {
+	noTalk, err := toolpolicy.Parse(nil, []string{TalkToAgentToolName})
+	require.NoError(t, err)
+	readOnly, err := toolpolicy.Parse([]string{"read_file"}, nil)
+	require.NoError(t, err)
+	tests := []struct {
+		name       string
+		childTools []Tool
+		extra      []Tool
+		tools      toolpolicy.Policy
+		want       []string
+	}{
+		{
+			name: "a sub-agent gets talk_to_agent",
+			want: []string{"read_file", TalkToAgentToolName},
+		},
+		{
+			name:  "a copy denied talk_to_agent does not",
+			tools: noTalk,
+			want:  []string{"read_file"},
+		},
+		{
+			name:  "extra tools are added",
+			extra: []Tool{&mockTool{name: "end_conversation"}},
+			tools: noTalk,
+			want:  []string{"end_conversation", "read_file"},
+		},
+		{
+			name:       "child tools are added",
+			childTools: []Tool{&mockTool{name: "list_peers"}},
+			want:       []string{"list_peers", "read_file", TalkToAgentToolName},
+		},
+		{
+			name:       "child tools follow the sub-agent's policy",
+			childTools: []Tool{&mockTool{name: "list_peers"}},
+			tools:      readOnly,
+			want:       []string{"read_file"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", Model: "m", AllowAny: true}})
+			svc := &mockService{responses: []mockResponse{stopResponse("ok")}}
+			spawner := NewGoroutineSpawner(
+				newMockStore(),
+				func(string) (llmapi.Service, llmapi.ModelEntry, error) {
+					return svc, llmapi.ModelEntry{Name: "test"}, nil
+				},
+				cfg, skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+				NoMemory(), "", "session", "agent", workspaceapi.URI{}, noopPrompter{},
+			)
+			registry := NewRegistry(&mockTool{name: "read_file"}, &mockTool{name: TalkToAgentToolName})
+			spawner.SetRegistry(registry)
+			spawner.SetChildTools(tt.childTools...)
+
+			handle, err := spawner.Run(context.Background(), RunRequest{
+				AgentID: "agent", Message: "go", ExtraTools: tt.extra, Tools: tt.tools,
+			})
+			require.NoError(t, err)
+			consumeReply(t, handle)
+
+			var got []string
+			for _, tool := range svc.requests[0].Tools {
+				got = append(got, tool.Function.Name)
+			}
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, []string{"read_file", TalkToAgentToolName}, toolNames(registry, ""),
+				"the spawner's registry, which the chat runs with, is left as it is")
+		})
+	}
+}
+
+func TestGoroutineSpawnerRunForks(t *testing.T) {
+	plan := &dialoguemanager.ApprovedPlan{Path: "/plans/p.md", Body: "the plan"}
+	turnState := dialoguemanager.TurnState{Pins: []string{"call-9"}}
+	tests := []struct {
+		name     string
+		original dialoguemanager.Dialogue
+		// unstored leaves the original out of the store, as a live
+		// agent's dialogue is before its first tool calls end.
+		unstored bool
+		existing []string
+		omit     bool
+		wantID   string
+		// want is the stored copy's metadata, the original's by default.
+		want *dialoguemanager.Dialogue
+	}{
+		{
+			name: "a copy of a chat",
+			original: dialoguemanager.Dialogue{
+				ID: "rolling-fox", AgentID: "default", WorkspaceURI: "file:///other",
+				ApprovedPlan: plan, TurnState: turnState,
+			},
+			wantID: "rolling-fox-fork",
+		},
+		{
+			name:     "another copy of a chat",
+			original: dialoguemanager.Dialogue{ID: "rolling-fox", AgentID: "default", WorkspaceURI: "file:///other"},
+			existing: []string{"rolling-fox-fork"},
+			wantID:   "rolling-fox-fork-2",
+		},
+		{
+			name: "a copy of a sub-agent",
+			original: dialoguemanager.Dialogue{
+				ID: "sub-agent-explore-x", AgentID: "explore", WorkspaceURI: "file:///work", SubAgent: true,
+			},
+			wantID: "sub-agent-explore-x-fork",
+		},
+		{
+			name:     "without project instructions",
+			original: dialoguemanager.Dialogue{ID: "rolling-fox", WorkspaceURI: "file:///other"},
+			omit:     true,
+			wantID:   "rolling-fox-fork",
+		},
+		{
+			name:     "a chat not stored yet",
+			original: dialoguemanager.Dialogue{ID: "session"},
+			unstored: true,
+			wantID:   "session-fork",
+			want:     &dialoguemanager.Dialogue{AgentID: "agent", WorkspaceURI: dirURI("/work").String()},
+		},
+		{
+			name:     "a sub-agent not stored yet",
+			original: dialoguemanager.Dialogue{ID: "sub-agent-agent-y"},
+			unstored: true,
+			wantID:   "sub-agent-agent-y-fork",
+			want: &dialoguemanager.Dialogue{
+				AgentID: "agent", WorkspaceURI: dirURI("/work").String(), SubAgent: true,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", Model: "m", AllowAny: true}})
+			svc := &mockService{responses: []mockResponse{stopResponse("ok")}}
+			store := newMockStore()
+			if !tt.unstored {
+				require.NoError(t, store.Create(t.Context(), tt.original))
+			}
+			for _, id := range tt.existing {
+				require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{ID: id}))
+			}
+			spawner := NewGoroutineSpawner(
+				store,
+				func(string) (llmapi.Service, llmapi.ModelEntry, error) {
+					return svc, llmapi.ModelEntry{Name: "test"}, nil
+				},
+				cfg, skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+				NoMemory(), "Follow AGENTS.md.", "session", "agent", dirURI("/work"), noopPrompter{},
+			)
+			spawner.GenerateDialogueID = func(context.Context, string) string { return "sub-agent-generated" }
+
+			handle, err := spawner.Run(WithDialogueID(t.Context(), "quiet-owl"), RunRequest{
+				Message:                 "hello",
+				SystemPrompt:            "you are the original",
+				InitialMessages:         []llmapi.Message{{Role: llmapi.RoleUser, Content: "earlier"}},
+				ForkOf:                  tt.original.ID,
+				Peer:                    "quiet-owl",
+				OmitProjectInstructions: tt.omit,
+				Cleanup:                 "keep",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantID, handle.DialogueID)
+			assert.Equal(t, "ok", consumeReply(t, handle))
+
+			d, ok := store.getDialogue(tt.wantID)
+			require.True(t, ok)
+			want := tt.original
+			if tt.want != nil {
+				want = *tt.want
+			}
+			assert.Equal(t, tt.original.ID, d.ForkOf)
+			assert.Equal(t, "quiet-owl", d.Peer)
+			assert.Equal(t, want.AgentID, d.AgentID)
+			assert.Equal(t, want.WorkspaceURI, d.WorkspaceURI)
+			assert.Equal(t, want.SubAgent, d.SubAgent)
+			assert.Equal(t, want.ApprovedPlan, d.ApprovedPlan)
+			assert.Equal(t, want.TurnState, d.TurnState)
+			require.NotEmpty(t, d.Messages)
+			assert.Equal(t, "you are the original", d.Messages[0].Content)
+			assert.Equal(t, "earlier", d.Messages[1].Content)
+
+			last := svc.requests[0].Messages[len(svc.requests[0].Messages)-1]
+			text := last.Content
+			for _, part := range last.MultiContent {
+				text += part.Text
+			}
+			if tt.omit {
+				assert.NotContains(t, text, "Follow AGENTS.md.")
+			} else {
+				assert.Contains(t, text, "Follow AGENTS.md.")
+			}
+			parent, peers := spawner.Siblings(tt.wantID)
+			assert.Empty(t, parent, "a copy is no sub-agent of its caller")
+			assert.Empty(t, peers)
+		})
+	}
+}
+
+func TestGoroutineSpawnerSiblings(t *testing.T) {
+	cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", Model: "m", AllowAny: true}})
+	var responses []mockResponse
+	for range 5 {
+		responses = append(responses, stopResponse("ok"))
+	}
+	svc := &mockService{responses: responses}
+	store := newMockStore()
+	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{ID: "rolling-fox"}))
+	spawner := NewGoroutineSpawner(
+		store,
+		func(string) (llmapi.Service, llmapi.ModelEntry, error) {
+			return svc, llmapi.ModelEntry{Name: "test"}, nil
+		},
+		cfg, skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+		NoMemory(), "", "session", "agent", workspaceapi.URI{}, noopPrompter{},
+	)
+	var n int
+	spawner.GenerateDialogueID = func(context.Context, string) string {
+		n++
+		return fmt.Sprintf("sub-agent-%d", n)
+	}
+	parentCtx := WithDialogueID(t.Context(), "parent")
+	run := func(ctx context.Context, req RunRequest) RunHandle {
+		t.Helper()
+		handle, err := spawner.Run(ctx, req)
+		require.NoError(t, err)
+		return handle
+	}
+
+	a := run(parentCtx, RunRequest{Label: "part a", Message: "do a"})
+	b := run(parentCtx, RunRequest{Label: "part b", Message: "do b"})
+	other := run(WithDialogueID(t.Context(), "other"), RunRequest{Label: "x", Message: "do x"})
+	fork := run(parentCtx, RunRequest{Message: "hi", ForkOf: "rolling-fox", Peer: "parent"})
+	consumeReply(t, a)
+	c := run(parentCtx, RunRequest{Label: "part c", Message: "do c"})
+	t.Cleanup(func() {
+		for _, h := range []RunHandle{b, other, fork, c} {
+			consumeReply(t, h)
+		}
+	})
+
+	peerA := PeerAgent{DialogueID: a.DialogueID, Label: "part a", Prompt: "do a"}
+	peerB := PeerAgent{DialogueID: b.DialogueID, Label: "part b", Prompt: "do b", Running: true}
+	peerC := PeerAgent{DialogueID: c.DialogueID, Label: "part c", Prompt: "do c", Running: true}
+	tests := []struct {
+		name       string
+		id         string
+		wantParent string
+		wantPeers  []PeerAgent
+	}{
+		{name: "a finished sub-agent", id: a.DialogueID, wantParent: "parent", wantPeers: []PeerAgent{peerB}},
+		{name: "a running sub-agent", id: b.DialogueID, wantParent: "parent", wantPeers: []PeerAgent{peerA, peerC}},
+		{name: "one started after another ended", id: c.DialogueID, wantParent: "parent", wantPeers: []PeerAgent{peerB}},
+		{name: "the only sub-agent of its parent", id: other.DialogueID, wantParent: "other"},
+		{name: "a copy", id: fork.DialogueID},
+		{name: "the parent", id: "parent"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent, peers := spawner.Siblings(tt.id)
+			assert.Equal(t, tt.wantParent, parent)
+			assert.Equal(t, tt.wantPeers, peers)
+		})
+	}
 }
 
 // consumeReply drains the handle's events, collects EventText into

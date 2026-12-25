@@ -36,7 +36,6 @@ import (
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/handlerrpc/handlerrpctest"
 	"unstable.build/rune/internal/handler/handlertest"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 const testTimeout = 5 * time.Second
@@ -122,30 +121,45 @@ func (f *fakeExtension) next(typ handlerrpc.MessageType) *handlerrpc.ServerMessa
 	}
 }
 
-func (f *fakeExtension) assertNoDrawRequest() {
+func (f *fakeExtension) respond(resp *handlerrpc.DrawStreamResponse) {
 	f.t.Helper()
+	f.answer(resp)
+	assert.Equal(f.t, 1, f.redraws(), "the response did not trigger one redraw")
+}
+
+// answer sends resp and returns once the client processed it.
+func (f *fakeExtension) answer(resp *handlerrpc.DrawStreamResponse) {
+	f.recv <- &handlerrpctest.TestMessage{Type: handlerrpc.MessageType_Draw, Draw: resp}
+	f.sync()
+}
+
+// redraws returns how many redraws were published since the last call.
+func (f *fakeExtension) redraws() int {
+	f.t.Helper()
+	var n int
 	for {
 		select {
-		case msg := <-f.sent:
-			assert.NotEqual(f.t, handlerrpc.MessageType_Draw, msg.GetType(),
-				"unexpected draw request")
+		case ev := <-f.published:
+			if assert.Equal(f.t, term.Event{Type: term.EventInterrupt}, ev) {
+				n++
+			}
 		default:
-			return
+			return n
 		}
 	}
 }
 
-func (f *fakeExtension) respond(resp *handlerrpc.DrawStreamResponse) context.Context {
-	f.t.Helper()
-	f.recv <- &handlerrpctest.TestMessage{Type: handlerrpc.MessageType_Draw, Draw: resp}
+// requests returns how many draw requests were sent since the last call.
+func (f *fakeExtension) requests() int {
+	var n int
 	for {
 		select {
-		case ev := <-f.published:
-			if ev.Type == term.EventInterrupt {
-				return term.ContextWithPayload(context.Background(), ev.Raw)
+		case msg := <-f.sent:
+			if msg.GetType() == handlerrpc.MessageType_Draw {
+				n++
 			}
-		case <-time.After(testTimeout):
-			f.t.Fatal("the response did not trigger a redraw")
+		default:
+			return n
 		}
 	}
 }
@@ -308,13 +322,13 @@ func TestClientStreamDrawsImages(t *testing.T) {
 	v1 := handlerrpctest.Gradient(8, 4, 1)
 	upload(t, arena, "1-0", v1.Pix)
 	placement := &handlerrpc.ImagePlacement{Id: 5, Version: 1, Width: 4, Height: 2}
-	self := ext.respond(&handlerrpc.DrawStreamResponse{
+	ext.respond(&handlerrpc.DrawStreamResponse{
 		Packed:  cells(4, 2),
 		Uploads: []*handlerrpc.ImageUpload{{Id: 5, Version: 1, Seq: 1, File: "1-0", Width: 8, Height: 4}},
 		Images:  []*handlerrpc.ImagePlacement{placement},
 	})
 
-	first := frame(self)
+	first := frame(context.Background())
 	client.Draw(first)
 	assert.Equal(t, 8, first.Cells)
 	assert.Zero(t, first.CellsAfterImage, "the cells must be written before the images")
@@ -326,35 +340,30 @@ func TestClientStreamDrawsImages(t *testing.T) {
 	assert.Equal(t, v1.Pix, got.Pix)
 	assert.Equal(t, v1.Rect, got.Src.Bounds())
 
-	cached := frame(self)
+	cached := frame(context.Background())
 	client.Draw(cached)
 	require.Len(t, cached.Images, 1, "a redraw of the same frame must place the image again")
 	assert.Equal(t, got.ID, cached.Images[0].ID)
 	assert.Same(t, got.Src, cached.Images[0].Src)
-	ext.assertNoDrawRequest()
-
-	client.Draw(frame(context.Background()))
 	req = ext.next(handlerrpc.MessageType_Draw).GetDraw()
 	assert.EqualValues(t, 1, req.GetImageAck(), "the next request must ack the upload read")
 
-	self = ext.respond(&handlerrpc.DrawStreamResponse{
+	ext.answer(&handlerrpc.DrawStreamResponse{
 		CellsUnchanged: true,
 		Images:         []*handlerrpc.ImagePlacement{placement},
 	})
-	unchanged := frame(self)
+	unchanged := frame(context.Background())
 	client.Draw(unchanged)
 	assert.Equal(t, 8, unchanged.Cells, "unchanged cells must be drawn from the last frame")
 	require.Len(t, unchanged.Images, 1)
 	assert.Equal(t, got.ID, unchanged.Images[0].ID)
 	assert.Equal(t, v1.Pix, unchanged.Images[0].Pix)
 
-	client.Draw(frame(context.Background()))
-	ext.next(handlerrpc.MessageType_Draw)
-	self = ext.respond(&handlerrpc.DrawStreamResponse{
+	ext.respond(&handlerrpc.DrawStreamResponse{
 		Packed:   cells(4, 2),
 		Released: []uint64{5},
 	})
-	released := frame(self)
+	released := frame(context.Background())
 	client.Draw(released)
 	assert.Empty(t, released.Images)
 	client.mu.Lock()
@@ -374,14 +383,14 @@ func TestClientStreamDrawsStreamedImages(t *testing.T) {
 
 	v1 := handlerrpctest.Gradient(8, 4, 1)
 	ext.stream(record(1, 1, v1.Pix, 0, 50), record(1, 1, v1.Pix, 50, len(v1.Pix)))
-	self := ext.respond(&handlerrpc.DrawStreamResponse{
+	ext.sync()
+	assert.Zero(t, ext.redraws(), "streamed records must wait for the draw's response")
+	ext.respond(&handlerrpc.DrawStreamResponse{
 		Packed: cells(4, 2),
 		Images: []*handlerrpc.ImagePlacement{{Id: 5, Version: 1, Width: 4, Height: 2}},
 	})
-	ext.sync()
-	assert.Empty(t, ext.published, "streamed records must wait for the draw's response")
 
-	first := frame(self)
+	first := frame(context.Background())
 	client.Draw(first)
 	assert.Equal(t, 8, first.Cells)
 	assert.Zero(t, first.CellsAfterImage, "the cells must be written before the images")
@@ -389,21 +398,18 @@ func TestClientStreamDrawsStreamedImages(t *testing.T) {
 	assert.Equal(t, v1.Pix, first.Images[0].Pix)
 	assert.Equal(t, v1.Rect, first.Images[0].Src.Bounds())
 
-	cached := frame(self)
+	cached := frame(context.Background())
 	client.Draw(cached)
 	require.Len(t, cached.Images, 1, "a redraw of the same frame must place the image again")
 	assert.Same(t, first.Images[0].Src, cached.Images[0].Src)
-	ext.assertNoDrawRequest()
 
-	client.Draw(frame(context.Background()))
-	ext.next(handlerrpc.MessageType_Draw)
 	v2 := handlerrpctest.Gradient(8, 4, 2)
 	ext.stream(record(2, 2, v2.Pix, 0, len(v2.Pix)))
-	self = ext.respond(&handlerrpc.DrawStreamResponse{
+	ext.respond(&handlerrpc.DrawStreamResponse{
 		CellsUnchanged: true,
 		Images:         []*handlerrpc.ImagePlacement{{Id: 5, Version: 2, Width: 4, Height: 2}},
 	})
-	bumped := frame(self)
+	bumped := frame(context.Background())
 	client.Draw(bumped)
 	assert.Equal(t, 8, bumped.Cells)
 	require.Len(t, bumped.Images, 1)
@@ -426,17 +432,15 @@ func TestClientStreamDropsStreamedPixelsPastTheBudget(t *testing.T) {
 
 	// Two uploads in one frame exceed the budget, though only the last is kept.
 	ext.stream(upload(1, 1), upload(2, 2))
-	self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2), Images: placed(2)})
-	w := frame(self)
+	ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2), Images: placed(2)})
+	w := frame(context.Background())
 	client.Draw(w)
 	assert.Equal(t, 8, w.Cells, "the frame's cells must still be drawn")
 	assert.Empty(t, w.Images, "pixels past the budget must not be held")
 
-	client.Draw(frame(context.Background()))
-	ext.next(handlerrpc.MessageType_Draw)
 	ext.stream(upload(3, 3))
-	self = ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2), Images: placed(3)})
-	w = frame(self)
+	ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2), Images: placed(3)})
+	w = frame(context.Background())
 	client.Draw(w)
 	require.Len(t, w.Images, 1, "the next frame within the budget must be shown")
 	assert.Equal(t, pix, w.Images[0].Pix)
@@ -449,11 +453,11 @@ func TestClientStreamImageIDsAreUniqueAcrossStreams(t *testing.T) {
 		ext, client := newFakeExtension(t, WithGraphics(streamGraphics(0)))
 		ext.start(client, frame(context.Background()))
 		ext.stream(&handlerrpc.ImageUpload{Id: 1, Version: 1, Seq: 1, Width: 2, Height: 2, Data: pix})
-		self := ext.respond(&handlerrpc.DrawStreamResponse{
+		ext.respond(&handlerrpc.DrawStreamResponse{
 			Packed: cells(4, 2),
 			Images: []*handlerrpc.ImagePlacement{{Id: 1, Version: 1, Width: 4, Height: 2}},
 		})
-		w := frame(self)
+		w := frame(context.Background())
 		client.Draw(w)
 		require.Len(t, w.Images, 1)
 		ids = append(ids, w.Images[0].ID)
@@ -462,30 +466,13 @@ func TestClientStreamImageIDsAreUniqueAcrossStreams(t *testing.T) {
 		"writers key retained pixels by id, which extensions number from scratch")
 }
 
-func TestClientStreamRequestsAgain(t *testing.T) {
-	t.Run("when the extension has a newer frame", func(t *testing.T) {
-		ext, client := newFakeExtension(t, WithGraphics(GraphicsConfig{}))
-		ext.start(client, frame(context.Background()))
-
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2), Redraw: true})
-		w := frame(self)
-		client.Draw(w)
-		assert.Equal(t, 8, w.Cells, "the frame received must still be drawn")
-		ext.next(handlerrpc.MessageType_Draw)
-
-		self = ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(self))
-		ext.assertNoDrawRequest()
-	})
-
-	t.Run("when the cell pixel size changes without the size in cells", func(t *testing.T) {
+func TestClientStreamTellsTheExtensionWhatItDrawsFrom(t *testing.T) {
+	t.Run("a cell pixel size that changes without the size in cells", func(t *testing.T) {
 		ext, client := newFakeExtension(t, WithGraphics(GraphicsConfig{}))
 		ext.start(client, frameAt(context.Background(), 8, 16))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frameAt(self, 8, 16))
-		ext.assertNoDrawRequest()
+		ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
 
-		client.Draw(frameAt(self, 10.5, 21))
+		client.Draw(frameAt(context.Background(), 10.5, 21))
 		resize := ext.next(handlerrpc.MessageType_Resize).GetResize()
 		assert.EqualValues(t, 4, resize.GetWidth())
 		assert.EqualValues(t, 2, resize.GetHeight())
@@ -494,134 +481,317 @@ func TestClientStreamRequestsAgain(t *testing.T) {
 		ext.next(handlerrpc.MessageType_Draw)
 	})
 
-	t.Run("when frames stop carrying the cell pixel size", func(t *testing.T) {
+	t.Run("frames that stop carrying the cell pixel size", func(t *testing.T) {
 		ext, client := newFakeExtension(t, WithGraphics(GraphicsConfig{}))
 		ext.start(client, frame(context.Background()))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
 
-		client.Draw(&handlerrpctest.ImageRecorder{Ctx: self})
+		client.Draw(&handlerrpctest.ImageRecorder{Ctx: context.Background()})
 		resize := ext.next(handlerrpc.MessageType_Resize).GetResize()
 		assert.Nil(t, resize.GetGraphics(), "the extension must stop placing images")
 		ext.next(handlerrpc.MessageType_Draw)
 	})
 
-	t.Run("not for a new cell pixel size without graphics", func(t *testing.T) {
+	t.Run("not a new cell pixel size without graphics", func(t *testing.T) {
 		ext, client := newFakeExtension(t)
 		ext.start(client, frame(context.Background()))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
 
-		client.Draw(frameAt(self, 10.5, 21))
-		ext.assertNoDrawRequest()
+		client.Draw(frameAt(context.Background(), 10.5, 21))
+		for len(ext.sent) > 0 {
+			assert.NotEqual(t, handlerrpc.MessageType_Resize, (<-ext.sent).GetType())
+		}
 	})
 
-	t.Run("when the window focus changes", func(t *testing.T) {
+	t.Run("a window focus that changes while it renders", func(t *testing.T) {
+		focused := func(focus bool) term.Writer {
+			return frame(term.ContextWithWindowFocus(context.Background(), focus))
+		}
 		ext, client := newFakeExtension(t)
-		_, draw := ext.start(client, frame(term.ContextWithWindowFocus(context.Background(), true)))
+		_, draw := ext.start(client, focused(true))
 		assert.Equal(t, handlerrpc.WindowFocus_WindowFocusFocused, draw.GetWindowFocus())
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(term.ContextWithWindowFocus(self, true)))
-		ext.assertNoDrawRequest()
+		ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+		client.Draw(focused(true))
+		ext.next(handlerrpc.MessageType_Draw)
 
-		client.Draw(frame(term.ContextWithWindowFocus(self, false)))
+		client.Draw(focused(false))
+		ext.answer(&handlerrpc.DrawStreamResponse{CellsUnchanged: true})
 		draw = ext.next(handlerrpc.MessageType_Draw).GetDraw()
 		assert.Equal(t, handlerrpc.WindowFocus_WindowFocusUnfocused, draw.GetWindowFocus())
 	})
 }
 
-func TestClientStreamDrawsTheFrameItHasForAnAnimationFrame(t *testing.T) {
-	animation := animframe.NewContext(context.Background())
+func TestClientStreamKeepsOneRequestInFlight(t *testing.T) {
+	unchanged := &handlerrpc.DrawStreamResponse{CellsUnchanged: true}
+	ext, client := newFakeExtension(t)
+	ext.start(client, frame(context.Background()))
+	ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
 
-	t.Run("and requests none", func(t *testing.T) {
-		ext, client := newFakeExtension(t)
-		ext.start(client, frame(animframe.ContextWithDraw(context.Background(), 1)))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(animframe.ContextWithDraw(self, 2)))
-		ext.assertNoDrawRequest()
-
-		for n := uint64(3); n < 6; n++ {
-			w := frame(animframe.ContextWithDraw(animation, n))
-			client.Draw(w)
-			assert.Equal(t, 8, w.Cells)
-			ext.assertNoDrawRequest()
-		}
-
-		client.Draw(frame(animframe.ContextWithDraw(context.Background(), 6)))
-		ext.next(handlerrpc.MessageType_Draw)
-	})
-
-	t.Run("while it waits for another", func(t *testing.T) {
-		ext, client := newFakeExtension(t)
-		ext.start(client, frame(animframe.ContextWithDraw(context.Background(), 1)))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(animframe.ContextWithDraw(self, 2)))
-		client.Draw(frame(animframe.ContextWithDraw(context.Background(), 3)))
-		ext.next(handlerrpc.MessageType_Draw)
-
-		w := frame(animframe.ContextWithDraw(animation, 4))
+	client.Draw(frame(context.Background()))
+	require.Equal(t, 1, ext.requests())
+	for range 50 {
+		w := frame(context.Background())
 		client.Draw(w)
-		assert.Equal(t, 8, w.Cells)
-		ext.assertNoDrawRequest()
-	})
+		assert.Equal(t, 8, w.Cells, "the last frame must be drawn meanwhile")
+	}
+	assert.Zero(t, ext.requests())
 
-	t.Run("unless what the extension draws from changed", func(t *testing.T) {
-		ext, client := newFakeExtension(t)
-		focused := func(ctx context.Context, focus bool, n uint64) context.Context {
-			return animframe.ContextWithDraw(term.ContextWithWindowFocus(ctx, focus), n)
+	ext.answer(unchanged)
+	assert.Equal(t, 1, ext.requests(), "those draws are owed a frame rendered after them")
+	assert.Zero(t, ext.redraws())
+
+	ext.answer(unchanged)
+	assert.Zero(t, ext.requests())
+	assert.Zero(t, ext.redraws())
+}
+
+func TestClientStreamRedrawsForWhatChanged(t *testing.T) {
+	const width, height = 4, 2
+	packed := func(edit func(*termrpc.PackedCells)) *termrpc.PackedCells {
+		p := cells(width, height)
+		if edit != nil {
+			edit(p)
 		}
-		ext.start(client, frame(focused(context.Background(), true, 1)))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(focused(self, true, 2)))
-		ext.assertNoDrawRequest()
+		return p
+	}
+	rows := func(text string) []*termrpc.CellRow {
+		row := new(termrpc.CellRow)
+		for _, r := range text {
+			var c termrpc.Cell
+			c.FromModel(term.Cell{Ch: r, Width: 1})
+			row.Cells = append(row.Cells, &c)
+		}
+		return []*termrpc.CellRow{row}
+	}
+	cursor := func(x int32) *handlerrpc.DrawStreamResponse_Cursor {
+		return &handlerrpc.DrawStreamResponse_Cursor{
+			Position: &termrpc.Coordinates{X: x}, Show: true,
+		}
+	}
+	placed := func(version uint64) []*handlerrpc.ImagePlacement {
+		return []*handlerrpc.ImagePlacement{{Id: 1, Version: version, Width: 1, Height: 1}}
+	}
+	draw := func(resp *handlerrpc.DrawStreamResponse) *handlerrpctest.TestMessage {
+		return &handlerrpctest.TestMessage{Type: handlerrpc.MessageType_Draw, Draw: resp}
+	}
+	cursorAt := func(x int32) *handlerrpctest.TestMessage {
+		return &handlerrpctest.TestMessage{
+			Type: handlerrpc.MessageType_Cursor,
+			Cursor: &handlerrpc.CursorStreamResponse{
+				Position: &termrpc.Coordinates{X: x}, Show: true,
+			},
+		}
+	}
+	dimensions := func(w int32) *handlerrpctest.TestMessage {
+		return &handlerrpctest.TestMessage{
+			Type:       handlerrpc.MessageType_Dimensions,
+			Dimensions: &handlerrpc.DimensionsStreamResponse{Width: w, Height: 1},
+		}
+	}
+	type answer = []*handlerrpctest.TestMessage
 
-		client.Draw(frame(focused(animation, false, 3)))
-		draw := ext.next(handlerrpc.MessageType_Draw).GetDraw()
-		assert.Equal(t, handlerrpc.WindowFocus_WindowFocusUnfocused, draw.GetWindowFocus())
-	})
+	tests := []struct {
+		name        string
+		first, next answer
+		want        int
+	}{
+		{
+			name:  "nothing, for cells that did not",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{Packed: packed(nil)})},
+			next:  answer{draw(&handlerrpc.DrawStreamResponse{CellsUnchanged: true})},
+		},
+		{
+			name:  "nothing, for the same cells sent again",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{Packed: packed(nil)})},
+			next:  answer{draw(&handlerrpc.DrawStreamResponse{Packed: packed(nil)})},
+		},
+		{
+			name:  "nothing, for the same rows sent again",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{Rows: rows("abcd")})},
+			next:  answer{draw(&handlerrpc.DrawStreamResponse{Rows: rows("abcd")})},
+		},
+		{
+			name: "nothing, for the same cursor and images",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{
+				Packed: packed(nil), Cursor: cursor(1), Images: placed(1),
+			})},
+			next: answer{draw(&handlerrpc.DrawStreamResponse{
+				CellsUnchanged: true, Cursor: cursor(1), Images: placed(1),
+			})},
+		},
+		{
+			name:  "nothing, for the same cursor and dimensions sent apart",
+			first: answer{cursorAt(1), dimensions(3), draw(&handlerrpc.DrawStreamResponse{Rows: rows("a")})},
+			next:  answer{cursorAt(1), dimensions(3), draw(&handlerrpc.DrawStreamResponse{Rows: rows("a")})},
+		},
+		{
+			name:  "a cell",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{Packed: packed(nil)})},
+			next: answer{draw(&handlerrpc.DrawStreamResponse{
+				Packed: packed(func(p *termrpc.PackedCells) { p.Bg[7] = 1 }),
+			})},
+			want: 1,
+		},
+		{
+			name:  "a row",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{Rows: rows("abcd")})},
+			next:  answer{draw(&handlerrpc.DrawStreamResponse{Rows: rows("abcx")})},
+			want:  1,
+		},
+		{
+			name:  "the cursor alone",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{Packed: packed(nil), Cursor: cursor(1)})},
+			next:  answer{draw(&handlerrpc.DrawStreamResponse{CellsUnchanged: true, Cursor: cursor(2)})},
+			want:  1,
+		},
+		{
+			name:  "the cursor alone, sent apart",
+			first: answer{cursorAt(1), draw(&handlerrpc.DrawStreamResponse{Rows: rows("a")})},
+			next:  answer{cursorAt(2), draw(&handlerrpc.DrawStreamResponse{Rows: rows("a")})},
+			want:  1,
+		},
+		{
+			name:  "the dimensions alone",
+			first: answer{dimensions(3), draw(&handlerrpc.DrawStreamResponse{Rows: rows("a")})},
+			next:  answer{dimensions(4), draw(&handlerrpc.DrawStreamResponse{Rows: rows("a")})},
+			want:  1,
+		},
+		{
+			name:  "an image alone",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{Packed: packed(nil), Images: placed(1)})},
+			next:  answer{draw(&handlerrpc.DrawStreamResponse{CellsUnchanged: true, Images: placed(2)})},
+			want:  1,
+		},
+		{
+			name:  "nothing, but the extension has a newer frame",
+			first: answer{draw(&handlerrpc.DrawStreamResponse{Packed: packed(nil)})},
+			next:  answer{draw(&handlerrpc.DrawStreamResponse{CellsUnchanged: true, Redraw: true})},
+			want:  1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ext, client := newFakeExtension(t)
+			ext.start(client, frame(context.Background()))
+			for _, msg := range tt.first {
+				ext.recv <- msg
+			}
+			ext.sync()
+			require.Equal(t, 1, ext.redraws(), "the first frame is always new")
 
-	// An extension that asked for a draw while its handler was hidden got
-	// none it took part in, so it is owed one that asks it for its frame.
-	t.Run("unless it took no part in the draw before", func(t *testing.T) {
-		ext, client := newFakeExtension(t)
-		ext.start(client, frame(animframe.ContextWithDraw(context.Background(), 1)))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(animframe.ContextWithDraw(self, 2)))
-		ext.assertNoDrawRequest()
+			client.Draw(frame(context.Background()))
+			require.Equal(t, 1, ext.requests())
+			for _, msg := range tt.next {
+				ext.recv <- msg
+			}
+			ext.sync()
+			assert.Equal(t, tt.want, ext.redraws())
+			assert.Zero(t, ext.requests())
+		})
+	}
 
-		w := frame(animframe.ContextWithDraw(animation, 4))
-		client.Draw(w)
-		assert.Equal(t, 8, w.Cells, "the frame it has must still be drawn")
-		ext.next(handlerrpc.MessageType_Draw)
-
-		self = ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(animframe.ContextWithDraw(self, 5)))
-		client.Draw(frame(animframe.ContextWithDraw(animation, 6)))
-		ext.assertNoDrawRequest()
-	})
-
-	t.Run("unless the loop does not count its draws", func(t *testing.T) {
+	t.Run("the size alone", func(t *testing.T) {
 		ext, client := newFakeExtension(t)
 		ext.start(client, frame(context.Background()))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(self))
-		ext.assertNoDrawRequest()
+		ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
 
-		client.Draw(frame(animation))
-		ext.next(handlerrpc.MessageType_Draw)
+		client.Resize(5, 2)
+		client.Draw(frame(context.Background()))
+		ext.respond(&handlerrpc.DrawStreamResponse{CellsUnchanged: true})
 	})
+}
 
-	// A draw into a buffer, such as the one a shader shades, is of the
-	// same frame as the draw that the loop counted.
-	t.Run("after a draw that is not counted", func(t *testing.T) {
-		ext, client := newFakeExtension(t)
-		ext.start(client, frame(animframe.ContextWithDraw(context.Background(), 1)))
-		self := ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
-		client.Draw(frame(animframe.ContextWithDraw(self, 2)))
-		client.Draw(frame(self))
-		ext.assertNoDrawRequest()
+func TestClientStreamShowsAChangePublishedWhileItRenders(t *testing.T) {
+	ext, client := newFakeExtension(t)
+	ext.start(client, frame(context.Background()))
+	ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(4, 2)})
+	client.Draw(frame(context.Background()))
+	require.Equal(t, 1, ext.requests())
 
-		client.Draw(frame(animframe.ContextWithDraw(animation, 3)))
-		ext.assertNoDrawRequest()
-	})
+	// The extension rendered its answer, changed, and asked for this draw.
+	client.Draw(frame(context.Background()))
+	ext.answer(&handlerrpc.DrawStreamResponse{CellsUnchanged: true})
+	require.Equal(t, 1, ext.requests(), "the change would never be asked for")
+
+	ext.respond(&handlerrpc.DrawStreamResponse{Packed: cells(3, 2)})
+	w := frame(context.Background())
+	client.Draw(w)
+	assert.Equal(t, 6, w.Cells)
+}
+
+func TestClientStreamsOfAWindowSettle(t *testing.T) {
+	type pane struct {
+		// first and then are how many steps the pane takes to answer its
+		// first request and the ones after.
+		first, then int
+	}
+	tests := []struct {
+		name  string
+		panes []pane
+		// draws is how many times a frame draws each pane, as one that a
+		// shader shades is drawn into a buffer too.
+		draws int
+	}{
+		{"one", []pane{{1, 1}}, 1},
+		{"one that a frame draws twice", []pane{{1, 1}}, 2},
+		{"two that answer together", []pane{{2, 2}, {2, 2}}, 1},
+		{"two that answer in turns", []pane{{3, 4}, {5, 4}}, 1},
+		{"a fast and a slow one", []pane{{1, 1}, {7, 5}}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			type stream struct {
+				pane
+				ext      *fakeExtension
+				client   *ClientStream[*handlerrpctest.TestMessage]
+				answered bool
+				due      int
+			}
+			var streams []*stream
+			for _, p := range tt.panes {
+				ext, client := newFakeExtension(t)
+				client.Resize(4, 2)
+				streams = append(streams, &stream{pane: p, ext: ext, client: client, due: -1})
+			}
+
+			const steps = 200
+			var frames int
+			redraw := true
+			for step := range steps {
+				if redraw {
+					frames++
+					for _, s := range streams {
+						for range tt.draws {
+							s.client.Draw(frame(context.Background()))
+						}
+					}
+				}
+				redraw = false
+				for _, s := range streams {
+					if s.due == step {
+						resp := &handlerrpc.DrawStreamResponse{CellsUnchanged: s.answered}
+						if !s.answered {
+							resp.Packed = cells(4, 2)
+						}
+						s.answered, s.due = true, -1
+						s.ext.answer(resp)
+					}
+					redraw = s.ext.redraws() > 0 || redraw
+					if s.ext.requests() > 0 {
+						latency := s.first
+						if s.answered {
+							latency = s.then
+						}
+						s.due = step + latency
+					}
+				}
+			}
+			assert.LessOrEqual(t, frames, 1+len(streams), "a frame each for what changed")
+			for i, s := range streams {
+				assert.Equal(t, -1, s.due, "pane %d is still asked for frames", i)
+			}
+		})
+	}
 }
 
 func TestClientStreamSendsTheWindowFocus(t *testing.T) {
@@ -658,7 +828,7 @@ func TestClientStreamSurvivesABadUpload(t *testing.T) {
 
 	good := handlerrpctest.Gradient(2, 2, 3)
 	upload(t, arena, "2-0", good.Pix)
-	self := ext.respond(&handlerrpc.DrawStreamResponse{
+	ext.respond(&handlerrpc.DrawStreamResponse{
 		Packed: cells(4, 2),
 		Uploads: []*handlerrpc.ImageUpload{
 			{Id: 1, Version: 1, Seq: 1, File: "../escape", Width: 2, Height: 2},
@@ -669,7 +839,7 @@ func TestClientStreamSurvivesABadUpload(t *testing.T) {
 			{Id: 2, Version: 1, Width: 1, Height: 1},
 		},
 	})
-	w := frame(self)
+	w := frame(context.Background())
 	client.Draw(w)
 	require.Len(t, w.Images, 1, "only the valid upload must be placed")
 	assert.Equal(t, good.Pix, w.Images[0].Pix)

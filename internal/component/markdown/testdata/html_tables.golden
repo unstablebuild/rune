@@ -1,0 +1,299 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== header
+  <table>
+  <thead><tr><th>a</th><th>b</th></tr></thead>
+  <tbody><tr><td>c</td><td>d</td></tr></tbody>
+  </table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|├────┼────┤|
+|│c   │d   │|
+|└────┴────┘|
+|           |
+1:1 bold "a"
+1:6 bold "b"
+
+=== header cells in the first row
+  <table><tr><th>a<th>b<tr><td>c<td>d</table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|├────┼────┤|
+|│c   │d   │|
+|└────┴────┘|
+|           |
+1:1 bold "a"
+1:6 bold "b"
+
+=== cells of a thead
+  <table><thead><tr><td>a<td>b<tbody><tr><td>c<td>d</table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|├────┼────┤|
+|│c   │d   │|
+|└────┴────┘|
+|           |
+1:1 bold "a"
+1:6 bold "b"
+
+=== no header
+  <table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|│c   │d   │|
+|└────┴────┘|
+|           |
+
+=== no header links and wraps
+  <table><tr><td><a href="https://x.y">one two</a></td><td>b</td></tr><tr><td>c</td><td><a href="https://z.y">d</a></td></tr></table>
+---
+|┌────┬────┐|
+|│one │b   │|
+|│two │    │|
+|│c   │d   │|
+|└────┴────┘|
+|           |
+1:1 link "one" -> https://x.y
+2:1 link "two" -> https://x.y
+3:6 link "d" -> https://z.y
+
+=== header cells in a column
+  <table><tr><th>a</th><td>b</td></tr><tr><th>c</th><td>d</td></tr></table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|│c   │d   │|
+|└────┴────┘|
+|           |
+1:1 bold "a"
+2:1 bold "c"
+
+=== cells without a row
+  <table><td>a<td>b</table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|└────┴────┘|
+|           |
+
+=== rows of different lengths
+  <table><tr><td>a<tr><td>b<td>c<td>d<tr><td>e<td>f</table>
+---
+|┌───┬───┬───┐|
+|│a  │   │   │|
+|│b  │c  │d  │|
+|│e  │f  │   │|
+|└───┴───┴───┘|
+|             |
+
+=== colspan
+  <table><tr><th colspan=2>a</th><th>b</th></tr><tr><td>c<td>d<td>e</tr></table>
+---
+|┌───┬───┬───┐|
+|│a  │   │b  │|
+|├───┼───┼───┤|
+|│c  │d  │e  │|
+|└───┴───┴───┘|
+|             |
+1:1 bold "a"
+1:9 bold "b"
+
+=== colspan for the whole row
+  <table><tr><td>a<td>b<tr><td colspan=100>c</table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|│c   │    │|
+|└────┴────┘|
+|           |
+
+=== rowspan
+  <table><tr><td rowspan=2>a<td>b<tr><td>c<tr><td>d<td>e</table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|│    │c   │|
+|│d   │e   │|
+|└────┴────┘|
+|           |
+
+=== rowspan in a later column
+  <table><tr><td>a<td rowspan=3>b<td>c<tr><td>d<td>e<tr><td>f</table>
+---
+|┌───┬───┬───┐|
+|│a  │b  │c  │|
+|│d  │   │e  │|
+|│f  │   │   │|
+|└───┴───┴───┘|
+|             |
+
+=== colspan and rowspan
+  <table><tr><td colspan=2 rowspan=2>a<td>b<tr><td>c<tr><td>d<td>e<td>f</table>
+---
+|┌───┬───┬───┐|
+|│a  │   │b  │|
+|│   │   │c  │|
+|│d  │e  │f  │|
+|└───┴───┴───┘|
+|             |
+
+=== spans that are not numbers
+  <table><tr><td colspan=-1 rowspan=x>a<td colspan=0>b<tr><td rowspan=''>c<td>d</table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|│c   │d   │|
+|└────┴────┘|
+|           |
+
+=== alignment
+  <table><tr><th align=right>a<th align=center>b<th>c<tr><td>1<td>2<td>3</table>
+---
+|┌─────┬─────┬─────┐|
+|│    a│  b  │c    │|
+|├─────┼─────┼─────┤|
+|│    1│  2  │3    │|
+|└─────┴─────┴─────┘|
+|                   |
+1:5 bold "a"
+1:9 bold "b"
+1:13 bold "c"
+
+=== caption
+  <table><caption>t <i>u</i></caption><tr><td>a<td>b</table>
+---
+|t u        |
+|           |
+|┌────┬────┐|
+|│a   │b   │|
+|└────┴────┘|
+|           |
+0:0 bold "t"
+0:2 italic "u"
+
+=== text outside cells
+  <table>x<tr>y<td>a<td>b</tr>z</table>
+---
+|xyz        |
+|           |
+|┌────┬────┐|
+|│a   │b   │|
+|└────┴────┘|
+|           |
+
+=== columns
+  <table><colgroup><col><col></colgroup><tr><td>a<td>b</table>
+---
+|┌────┬────┐|
+|│a   │b   │|
+|└────┴────┘|
+|           |
+
+=== breaks and lists in cells
+  <table><tr><td>a<br>b<td><ul><li>c<li>d</ul></table>
+---
+|┌─────┬─────┐|
+|│a    │• c  │|
+|│b    │• d  │|
+|└─────┴─────┘|
+|             |
+
+=== one cell is a layout
+  <table><tr><td>a<p>b</p></td></tr></table>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== code in a cell makes a layout
+  <table><tr><td>a</td><td><pre>b</pre></td></tr><tr><th>c</th></tr></table>
+---
+|a           |
+|            |
+|b           |
+|            |
+|c           |
+|            |
+2:0 code "b"
+4:0 bold "c"
+
+=== markdown in cells
+  <table>
+  <tr>
+  <td>
+  
+  **a**
+  
+  </td>
+  <td>
+  
+  ```
+  b
+  ```
+  
+  </td>
+  </tr>
+  </table>
+  
+  c
+---
+|a           |
+|            |
+|b           |
+|            |
+|c           |
+|            |
+0:0 bold "a"
+2:0 code "b"
+
+=== a table in a cell
+  <table><tr><td>a<td><table><tr><td>b<td>c</table><td>d</table>e
+---
+|a          |
+|           |
+|┌────┬────┐|
+|│b   │c   │|
+|└────┴────┘|
+|           |
+|d          |
+|           |
+|e          |
+|           |
+
+=== cells without a table
+  <div><td>a</td> <tr><td>b</td></tr></div>
+---
+|a b                                     |
+|                                        |
+
+=== in a list
+  <ul><li>a<table><tr><td>b<td>c</table></ul>
+---
+|• a          |
+|  ┌────┬────┐|
+|  │b   │c   │|
+|  └────┴────┘|
+|             |
+
+=== in a line of text
+  a <table><tr><td>b</td><td>c</td></tr></table> d
+---
+|a          |
+|           |
+|┌────┬────┐|
+|│b   │c   │|
+|└────┴────┘|
+|           |
+|d          |
+|           |
+
+=== empty cells
+  <table><tr><td></td><td></td></tr></table>a
+---
+|a          |
+|           |

@@ -17,6 +17,7 @@
 package ide
 
 import (
+	"bytes"
 	"context"
 	"image"
 	"net"
@@ -24,7 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -299,13 +300,15 @@ func TestRPCSplitDrawsExtensionImages(t *testing.T) {
 }
 
 func testRPCSplitDrawsExtensionImages(t *testing.T, stream bool) {
-	frames := make(chan []byte, 64)
+	redraw := make(chan struct{}, 1)
 	b := newExForTestingWithWorkspace(t, &testLoader{}, texttest.NopEditor(),
 		vte.DefaultConfig(), nopPublishEvent, clipboard.NewInMemory(),
 		text.WithEventPublisher(func(ev term.Event) bool {
-			if ev.Type == term.EventInterrupt &&
-				strings.HasPrefix(string(ev.Raw), "AsyncClient") {
-				frames <- ev.Raw
+			if ev.Type == term.EventInterrupt {
+				select {
+				case redraw <- struct{}{}:
+				default:
+				}
 			}
 			return true
 		}))
@@ -342,22 +345,30 @@ func testRPCSplitDrawsExtensionImages(t *testing.T, stream bool) {
 	require.NoError(t, err)
 
 	cellSize := cell.PixelSize{Width: 8.5, Height: 17.25}
-	draw := func(ctx context.Context) *cell.BufferWriter {
+	draw := func() *cell.BufferWriter {
 		ui.Lock()
 		defer ui.Unlock()
-		w := cell.NewBufferWriter(cell.ContextWithPixelSize(ctx, cellSize), width, height)
+		w := cell.NewBufferWriter(
+			cell.ContextWithPixelSize(context.Background(), cellSize), width, height)
 		b.Draw(w)
 		return w
 	}
+	// frame draws, as often as it is asked to, until the extension's
+	// raster shows.
 	frame := func() *cell.BufferWriter {
 		t.Helper()
-		draw(context.Background())
-		select {
-		case payload := <-frames:
-			return draw(term.ContextWithPayload(context.Background(), payload))
-		case <-time.After(5 * time.Second):
-			t.Fatal("the extension's frame did not arrive")
-			return nil
+		timeout := time.After(5 * time.Second)
+		for {
+			w := draw()
+			if images := w.Images(); len(images) == 1 &&
+				bytes.Equal(ext.Raster().Pix, images[0].Src.(*image.RGBA).Pix) {
+				return w
+			}
+			select {
+			case <-redraw:
+			case <-timeout:
+				t.Fatal("the extension's frame did not arrive")
+			}
 		}
 	}
 	uploads := func() []string {
@@ -401,6 +412,10 @@ func testRPCSplitDrawsExtensionImages(t *testing.T, stream bool) {
 	}
 	assert.Equal(t, files("1-0"), uploads())
 
+	rendered := len(ext.Shown())
+	draw()
+	require.Eventually(t, func() bool { return len(ext.Shown()) > rendered },
+		5*time.Second, time.Millisecond, "a draw must ask the extension for a frame")
 	second := placed(frame())
 	assert.Same(t, first, second, "an unchanged image must be placed without an upload")
 	assert.Equal(t, ext.Raster().Pix, second.Pix)
@@ -411,8 +426,8 @@ func testRPCSplitDrawsExtensionImages(t *testing.T, stream bool) {
 	assert.Equal(t, ext.Raster().Pix, bumped.Pix)
 	assert.NotEqual(t, first.Pix, bumped.Pix)
 	assert.Equal(t, files("1-0", "1-1"), uploads())
-	assert.Equal(t, []bool{true, true, true}, ext.Shown())
+	assert.Equal(t, []bool{true}, slices.Compact(ext.Shown()))
 	want := handlerrpctest.CellPixelSize{Width: cellSize.Width, Height: cellSize.Height}
-	assert.Equal(t, []handlerrpctest.CellPixelSize{want, want, want}, ext.CellPixelSizes(),
+	assert.Equal(t, []handlerrpctest.CellPixelSize{want}, slices.Compact(ext.CellPixelSizes()),
 		"the extension must draw with the cell size of the IDE's frames")
 }

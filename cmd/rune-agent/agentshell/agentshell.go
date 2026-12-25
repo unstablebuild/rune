@@ -976,7 +976,11 @@ func formatHistoryMarkdown(msgs []llmapi.Message, includeSystem bool) string {
 			fmt.Fprintf(&section, "> **system:** %s", msg.Content)
 
 		case llmapi.RoleUser:
-			section.WriteString("# User\n\n")
+			if from, ok := agent.PeerFromSender(msg.Name); ok {
+				fmt.Fprintf(&section, "# Agent %s\n\n", from)
+			} else {
+				section.WriteString("# User\n\n")
+			}
 			section.WriteString(msg.Content)
 
 		case llmapi.RoleAssistant:
@@ -1101,7 +1105,11 @@ func formatAuditMessage(b *strings.Builder, msg llmapi.Message) {
 	case llmapi.RoleSystem:
 		fmt.Fprintf(b, "> **system:** %s\n", msg.Content)
 	case llmapi.RoleUser:
-		fmt.Fprintf(b, "**user:** %s\n", msg.Content)
+		if from, ok := agent.PeerFromSender(msg.Name); ok {
+			fmt.Fprintf(b, "**agent %s:** %s\n", from, msg.Content)
+		} else {
+			fmt.Fprintf(b, "**user:** %s\n", msg.Content)
+		}
 	case llmapi.RoleAssistant:
 		if msg.ReasoningContent != "" {
 			fmt.Fprintf(b, "> *reasoning:* %s\n\n", msg.ReasoningContent)
@@ -1146,7 +1154,11 @@ func (s *shell) exportConversation(
 			if count > 0 {
 				_, _ = fmt.Fprintln(f)
 			}
-			_, _ = fmt.Fprintln(f, "## User")
+			if from, ok := agent.PeerFromSender(msg.Name); ok {
+				_, _ = fmt.Fprintln(f, "## Agent", from)
+			} else {
+				_, _ = fmt.Fprintln(f, "## User")
+			}
 			_, _ = fmt.Fprintln(f)
 			_, _ = fmt.Fprintln(f, msg.Content)
 			count++
@@ -1913,28 +1925,6 @@ func forkPickerDimensions(count, entryWidth, minWidth int) (int, int) {
 	return width, forkPreviewHeight + forkSeparatorHeight + listHeight
 }
 
-func forkID(dialogueID string) string {
-	dialogueID = strings.TrimSuffix(dialogueID, "-fork")
-	return dialogueID + "-fork"
-}
-
-func nextForkID(ctx context.Context, store dialoguemanager.Store, dialogueID string) (string, error) {
-	base := forkID(dialogueID)
-	if _, err := store.Get(ctx, base); errors.Is(err, storageapi.ErrNotFound) {
-		return base, nil
-	} else if err != nil {
-		return "", err
-	}
-	for i := 2; ; i++ {
-		candidate := base + "-" + strconv.Itoa(i)
-		if _, err := store.Get(ctx, candidate); errors.Is(err, storageapi.ErrNotFound) {
-			return candidate, nil
-		} else if err != nil {
-			return "", err
-		}
-	}
-}
-
 // forkCandidates returns the user/assistant messages from msgs as labelled
 // candidates for the fork picker.
 func forkCandidates(messages []llmapi.Message) []forkCandidate {
@@ -1943,6 +1933,9 @@ func forkCandidates(messages []llmapi.Message) []forkCandidate {
 		switch msg.Role {
 		case llmapi.RoleUser:
 			icon := ""
+			if _, ok := agent.PeerFromSender(msg.Name); ok {
+				icon = "󰚩"
+			}
 			candidates = append(candidates, forkCandidate{
 				messageIndex: i,
 				label:        fmt.Sprintf("%s %s", icon, truncatePreview(messagePreview(msg), 80)),
@@ -2044,7 +2037,7 @@ func (s *shell) forkDialogue(ctx context.Context, d dialoguemanager.Dialogue, me
 		end++
 	}
 
-	newID, err := nextForkID(ctx, s.store, d.ID)
+	newID, err := dialoguemanager.NextForkID(ctx, s.store, d.ID)
 	if err != nil {
 		return "", fmt.Errorf("next fork ID for %q: %w", d.ID, err)
 	}

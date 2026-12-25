@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"github.com/unstablebuild/rune-go-sdk/component/comptest"
 	"github.com/unstablebuild/rune-go-sdk/term"
 )
 
@@ -272,7 +273,7 @@ func TestParseBlockquotes(t *testing.T) {
 
 			quote, ok := blocks[0].(*blockquoteBlock)
 			require.True(t, ok, "expected blockquoteBlock")
-			assert.Len(t, quote.content, tt.content)
+			assert.Len(t, quote.blocks, tt.content)
 		})
 	}
 }
@@ -636,10 +637,182 @@ func TestParseImages(t *testing.T) {
 				assert.Equal(t, tt.wantRun, blk.content)
 			case *listBlock:
 				assert.Nil(t, tt.wantItems, "parsed to a list")
-				assert.Equal(t, tt.wantRun, blk.items[0].content)
+				require.Len(t, blk.items[0].blocks, 1)
+				assert.Equal(t, tt.wantRun, blk.items[0].blocks[0].(*paragraphBlock).content)
 			default:
 				t.Fatalf("unexpected block %T", blk)
 			}
+		})
+	}
+}
+
+func TestLiteralTagsDraw(t *testing.T) {
+	tests := []struct {
+		name          string
+		src           string
+		dropped       bool // leaves LiteralTags off
+		width, height int
+		want          string
+	}{
+		{
+			name:  "key names and placeholders are text",
+			src:   "Press <esc>, <c-f>\nor `<tab>` in <path>.",
+			width: 24, height: 3,
+			want: `
+|Press <esc>, <c-f> or   |
+|<tab> in <path>.        |
+|                        |`,
+		},
+		{
+			name: "tags are dropped by default and their text is kept",
+			src:  "Press <esc> now.\n\n<path>\nkept\n\nend", dropped: true,
+			width: 12, height: 6,
+			want: `
+|Press now.  |
+|            |
+|kept        |
+|            |
+|end         |
+|            |`,
+		},
+		{
+			name:  "a placeholder alone on its line keeps what follows",
+			src:   "<path>\nis *it*",
+			width: 14, height: 2,
+			want: `
+|<path> is it  |
+|              |`,
+		},
+		{
+			name:  "elements that are not formatting are text",
+			src:   "Clips on <link> and </html>",
+			width: 28, height: 2,
+			want: `
+|Clips on <link> and </html> |
+|                            |`,
+		},
+		{
+			name:  "capitalized tags are code",
+			src:   "Box<A> or <Table id=\"x\" />",
+			width: 28, height: 2,
+			want: `
+|Box<A> or <Table id="x" />  |
+|                            |`,
+		},
+		{
+			name: "formatting tags are hidden and what they hold is kept",
+			src: "<details open>\n<summary>Logs</summary>\n\nH<sub>2</sub>O\n\n" +
+				"</details>\n\n<p>\n  end\n</p>",
+			width: 8, height: 6,
+			want: `
+|Logs    |
+|        |
+|H2O     |
+|        |
+|end     |
+|        |`,
+		},
+		{
+			name:  "comments are hidden",
+			src:   "a <!-- x --> b\n\n<!-- y\nz -->\n\nc",
+			width: 5, height: 4,
+			want: `
+|a b  |
+|     |
+|c    |
+|     |`,
+		},
+		{
+			name:  "br breaks the line",
+			src:   "one two <br> three<br/><br />\nfour<br>\n\nfive",
+			width: 10, height: 7,
+			want: `
+|one two   |
+|three     |
+|          |
+|four      |
+|          |
+|five      |
+|          |`,
+		},
+		{
+			name:  "br breaks the line of a table cell",
+			src:   "| a | b |\n|---|---|\n| 1<br>2 | 3 |",
+			width: 11, height: 7,
+			want: `
+|┌────┬────┐|
+|│a   │b   │|
+|├────┼────┤|
+|│1   │3   │|
+|│2   │    │|
+|└────┴────┘|
+|           |`,
+		},
+		{
+			name:  "tags inside lists and quotes",
+			src:   "- <esc>\n- a<br>b\n- </p>\n\n> <tab>",
+			width: 9, height: 7,
+			want: `
+|• <esc>  |
+|• a      |
+|  b      |
+|•        |
+|         |
+|│ <tab>  |
+|         |`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.LiteralTags = !tt.dropped
+			md, err := NewWithConfig(tt.src, cfg)
+			require.NoError(t, err)
+			md.Resize(tt.width, tt.height)
+			w := framedScreen{term.NewStringWriter(tt.width, tt.height)}
+			comptest.TestComponent(t, md, w, []comptest.TestCase{{Expected: tt.want}})
+		})
+	}
+}
+
+func TestLiteralTagsStyles(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want textRun
+	}{
+		{
+			name: "a tag takes the style around it",
+			src:  "**hit <esc>**",
+			want: textRun{{text: "hit ", style: styleBold}, {text: "<esc>", style: styleBold}},
+		},
+		{
+			name: "kbd is code up to its closing tag",
+			src:  "a <kbd>Ctrl *X*</kbd> b",
+			want: textRun{
+				{text: "a "},
+				{text: "Ctrl ", style: styleCode},
+				{text: "X", style: styleCode | styleItalic},
+				{text: " b"},
+			},
+		},
+		{
+			name: "a tag in a link is part of the link",
+			src:  "[go <esc>](u)",
+			want: textRun{
+				{text: "go ", style: styleLink, url: "u"},
+				{text: "<esc>", style: styleLink, url: "u"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.LiteralTags = true
+			blocks, err := parse(tt.src, &cfg, images{}, false)
+			require.NoError(t, err)
+			require.Len(t, blocks, 1)
+			assert.Equal(t, tt.want, blocks[0].(*paragraphBlock).content)
 		})
 	}
 }

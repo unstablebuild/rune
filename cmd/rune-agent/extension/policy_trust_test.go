@@ -83,3 +83,16 @@ func TestPolicyTrustMessage(t *testing.T) {
 	assert.Contains(t, msg, "````python\nx = \"```\"\n````")
 	assert.Contains(t, msg, "Rune asks again if the file changes.")
 }
+
+func TestPolicyTrustMessageShowsTheWholeFile(t *testing.T) {
+	for _, tt := range []struct{ name, source, want string }{
+		{name: "a fence", source: "a\n```\n<!--\nb", want: "a ``` <!-- b"},
+		{name: "a fence after carriage returns", source: "a\r```\r<!--\rb", want: "a ``` <!-- b"},
+		{name: "a fence that is kept apart", source: "a\n``\u202e`\n<!--\nb", want: "a `` ` <!-- b"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := trustText(t, policyTrustMessage(policyFile{path: "/w/p.star", source: tt.source}))
+			assert.Contains(t, got, "/w/p.star: "+tt.want+" A turn policy adds guidance")
+		})
+	}
+}

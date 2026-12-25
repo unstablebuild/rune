@@ -1,0 +1,114 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== alt text
+  a <img src="b.png" alt="the  b"> c
+---
+|a the b c                               |
+|                                        |
+0:2 link "the b" -> b.png
+
+=== address without an alt text
+  a <img src="b.png"> c
+---
+|a b.png c                               |
+|                                        |
+0:2 link "b.png" -> b.png
+
+=== nothing to say
+  a <img> c
+---
+|a image c                               |
+|                                        |
+
+=== images are not supported
+  a <img src="b.png" alt="b"> <img src="c.png">
+---
+|a b c.png                               |
+|                                        |
+
+=== in a link
+  a <a href="https://x.y"><img src="b.png" alt="b"></a>
+---
+|a b                                     |
+|                                        |
+0:2 link "b" -> b.png
+
+=== alone
+  <p align="center"><img src="b.png" alt="b" title="c"></p>
+---
+|b                                       |
+|                                        |
+0:0 link "b" -> b.png
+
+=== logo in a heading
+  <h1 align="center"><a href="https://x.y"><img src="b.png" alt="b"></a></h1>
+---
+|b                                       |
+|                                        |
+0:0 link "b" -> b.png
+
+=== logo and text in a heading
+  <h1><img src="b.png" alt="b"><br>Name</h1>
+---
+|b                                       |
+|Name                                    |
+|                                        |
+0:0 link "b" -> b.png
+1:0 bold "Name"
+
+=== badges
+  <p>
+  <a href="https://x.y"><img src="a.png" alt="a"></a>
+  <img src="b.png" alt="b"><br><img src="c.png" alt="c">
+  </p>
+---
+|a b                                     |
+|c                                       |
+|                                        |
+0:0 link "a" -> a.png
+0:2 link "b" -> b.png
+1:0 link "c" -> c.png
+
+=== picture
+  <picture><source srcset="dark.png" media="x"><img src="a.png" alt="a"></picture>
+---
+|a                                       |
+|                                        |
+0:0 link "a" -> a.png
+
+=== in list items and cells
+  <ul><li><img src="a.png" alt="a"></ul><table><tr><td><img src="b.png" alt="b"><td>c</table>
+---
+|• a         |
+|            |
+|┌─────┬────┐|
+|│b    │c   │|
+|└─────┴────┘|
+|            |
+0:2 link "a" -> a.png
+3:1 link "b" -> b.png
+
+=== a markdown image between tags
+  <b>x</b> ![a](a.png)
+---
+|x a                                     |
+|                                        |
+0:0 bold "x"
+0:2 link "a" -> a.png
+
+=== a markdown image in an element
+  <div align=center>
+  
+  ![a](a.png)
+  
+  </div>
+---
+|a                                       |
+|                                        |
+0:0 link "a" -> a.png
+
+=== addresses that are not images to load
+  <img src="data:image/png;base64,AAAA"> <img src="file:///etc/x.png"> <img src="javascript:x"> <img src="//x.y/a.png">
+---
+|image image image image                 |
+|                                        |

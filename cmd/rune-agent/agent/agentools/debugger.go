@@ -440,11 +440,12 @@ func (l launchSpec) promptTitle() string {
 }
 
 func (l launchSpec) promptBody() string {
+	shell := func(words ...string) string { return agent.CodeSpan(agent.CommandLine(words)) }
 	var b strings.Builder
 	switch {
 	case l.addr != "":
 		fmt.Fprintf(&b, "The agent asks to connect the **%s** debugger to the debug adapter "+
-			"listening at `%s` and control the program it debugs.\n\n", l.lang, l.addr)
+			"listening at %s and control the program it debugs.\n\n", l.lang, shell(l.addr))
 	case l.mode == "attach":
 		fmt.Fprintf(&b, "The agent asks to attach the **%s** debugger to process %d "+
 			"and control it.\n\n", l.lang, l.pid)
@@ -454,19 +455,19 @@ func (l launchSpec) promptBody() string {
 			"go through.\n\n", l.lang)
 	}
 	if l.program != "" {
-		fmt.Fprintf(&b, "- Program: `%s`\n", l.program)
+		fmt.Fprintf(&b, "- Program: %s\n", shell(l.program))
 	}
 	if len(l.args) > 0 {
-		fmt.Fprintf(&b, "- Arguments: `%s`\n", strings.Join(l.args, "` `"))
+		fmt.Fprintf(&b, "- Arguments: %s\n", shell(l.args...))
 	}
 	if len(l.env) > 0 {
-		fmt.Fprintf(&b, "- Environment: `%s`\n", strings.Join(l.env, "` `"))
+		fmt.Fprintf(&b, "- Environment: %s\n", shell(l.env...))
 	}
 	if l.cwd != "" {
-		fmt.Fprintf(&b, "- Working directory: `%s`\n", l.cwd)
+		fmt.Fprintf(&b, "- Working directory: %s\n", shell(l.cwd))
 	}
 	if len(l.sets) > 0 {
-		fmt.Fprintf(&b, "- Debugger arguments: `%s`\n", strings.Join(l.sets, "` `"))
+		fmt.Fprintf(&b, "- Debugger arguments: %s\n", shell(l.sets...))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

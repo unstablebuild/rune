@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,7 +35,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/handler/handlertest"
-	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
 	"unstable.build/rune/internal/workspace"
@@ -78,32 +76,6 @@ func TestPluginHandlerTitle(t *testing.T) {
 		h.initState(nopBrowser{}, []string{"echo", "hi"}, 100, cfg)
 		assert.Equal(t, "custom", h.Title())
 	})
-}
-
-func TestPluginHandlerBarInterruptsForAnimationFrames(t *testing.T) {
-	frames := make(framePublisher, 1)
-	h := new(Handler)
-	h.initState(frames, []string{"cmd"}, 100, defaultConfig())
-	t.Cleanup(func() { _ = h.bar.Close() })
-
-	select {
-	case frame := <-frames:
-		assert.True(t, frame, "the status icon asks for a draw that shows nothing new but its next frame")
-	case <-time.After(5 * time.Second):
-		t.Fatal("the status icon never asked for a draw")
-	}
-}
-
-// framePublisher reports whether each interrupt it can queue is for an
-// animation frame.
-type framePublisher chan bool
-
-func (p framePublisher) PublishEvent(ev term.Event) error {
-	select {
-	case p <- animframe.IsEvent(ev):
-	default:
-	}
-	return nil
 }
 
 func TestWithoutBarCommand(t *testing.T) {

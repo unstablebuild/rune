@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,10 +32,8 @@ import (
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/ide/idehistory"
-	"unstable.build/rune/internal/term/animframe"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
-	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/texttest"
 	"unstable.build/rune/internal/workspace"
 )
@@ -139,36 +136,6 @@ func TestAsyncVTE(t *testing.T) {
 
 		require.NotNil(t, av.real)
 		assert.Equal(t, tv.Title(), av.Title())
-		require.NoError(t, av.Close())
-	})
-
-	t.Run("asks for animation frames while the factory blocks", func(t *testing.T) {
-		frames := make(chan struct{}, 1)
-		b := newExForTesting(t, texttest.NopEditor(), text.WithEventPublisher(func(ev term.Event) bool {
-			if animframe.IsEvent(ev) {
-				select {
-				case frames <- struct{}{}:
-				default:
-				}
-			}
-			return true
-		}))
-		defer b.Close()
-
-		release := make(chan struct{})
-		av := newAsyncVTE(b.ex.terminals, func() (vte.View, bool, error) {
-			<-release
-			return newTestVte(), false, nil
-		})
-		select {
-		case <-frames:
-		case <-time.After(5 * time.Second):
-			t.Error("the loading animation never asked for a draw that shows nothing new but its next frame")
-		}
-
-		close(release)
-		b.waitAsyncVTELoads()
-		b.flushScheduled()
 		require.NoError(t, av.Close())
 	})
 

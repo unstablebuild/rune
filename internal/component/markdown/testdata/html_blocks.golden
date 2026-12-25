@@ -1,0 +1,273 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== paragraphs
+  <p>a</p>
+  <p>b</p>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== paragraphs without closing tags
+  <p>a
+  <p>b
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== text around paragraphs
+  <div>a<p>b</p>c</div>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c                                       |
+|                                        |
+
+=== groups
+  <div>a</div><section>b<article>c</article></section><center>d</center>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c                                       |
+|                                        |
+|d                                       |
+|                                        |
+
+=== headings
+  <h1>a</h1><h2>b</h2>
+  <h3 align=center>c <i>d</i></h3><h6>e</h6>
+---
+|                                        |
+| # a                                    |
+|                                        |
+|                                        |
+|## b                                    |
+|                                        |
+|                                        |
+|### c d                                 |
+|                                        |
+|                                        |
+|###### e                                |
+|                                        |
+1:1 h1 "# a"
+4:0 h2 "## b"
+7:0 h3 "### c d"
+10:0 h6 "###### e"
+
+=== heading closed by another level
+  <h2>a</h3>b
+---
+|                                        |
+|## a                                    |
+|                                        |
+|b                                       |
+|                                        |
+1:0 h2 "## a"
+
+=== empty elements
+  a
+  
+  <p></p><div> </div><h2></h2><ul></ul><table></table><blockquote></blockquote><pre></pre>
+  
+  b
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== rule
+  <p>a<hr>b
+---
+|a       |
+|        |
+|────────|
+|        |
+|b       |
+|        |
+
+=== quote
+  <blockquote>a<p>b</p><blockquote>c</blockquote></blockquote>d
+---
+|│ a                                     |
+|│ b                                     |
+|│ │ c                                   |
+|                                        |
+|d                                       |
+|                                        |
+0:0 quote "│"
+0:2 quote "a"
+1:0 quote "│"
+1:2 quote "b"
+2:0 quote "│"
+2:2 quote "│"
+2:4 quote "c"
+
+=== style in a quote
+  <blockquote><b>a</b> b</blockquote>
+---
+|│ a b                                   |
+|                                        |
+0:0 quote "│"
+0:3 quote "b"
+
+=== details
+  <details>
+  <summary>More <code>x</code></summary>
+  
+  - a
+  - b
+  
+  </details>
+  
+  c
+---
+|More x                                  |
+|                                        |
+|• a                                     |
+|• b                                     |
+|                                        |
+|c                                       |
+|                                        |
+0:0 bold "More"
+0:5 code "x"
+
+=== details with html inside
+  <details open><summary>More</summary><p>a</p></details>
+---
+|More                                    |
+|                                        |
+|a                                       |
+|                                        |
+0:0 bold "More"
+
+=== details without a summary
+  <details>a</details>
+---
+|a                                       |
+|                                        |
+
+=== terms
+  <dl><dt>a<dd>b<dd>c<dt>d</dt><dd><p>e</p></dd></dl>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c                                       |
+|                                        |
+|d                                       |
+|                                        |
+|e                                       |
+|                                        |
+0:0 bold "a"
+6:0 bold "d"
+
+=== figure
+  <figure><p>a</p><figcaption>b</figcaption></figure>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+
+=== pre
+  <pre>
+    a
+  
+      b &lt;c&gt;
+  </pre>
+---
+|  a           |
+|              |
+|    b <c>     |
+|              |
+0:0 code "a"
+2:0 code "b <c>"
+
+=== pre keeps its blank space and drops styles
+  <pre>a  <b>b</b>
+  	c</pre>
+---
+|a  b          |
+| c            |
+|              |
+0:0 code "a  b"
+1:0 code "c"
+
+=== pre with code
+  <pre lang="go"><code class="x language-sh">ls</code></pre>
+---
+|ls      |
+|        |
+0:0 code "ls"
+
+=== pre with lines in elements
+  <pre><div>a</div><div>b</div>c<br>d</pre>
+---
+|a       |
+|b       |
+|c       |
+|d       |
+|        |
+0:0 code "a"
+1:0 code "b"
+2:0 code "c"
+3:0 code "d"
+
+=== pre in a line of text
+  a <pre>b</pre> c
+---
+|a       |
+|        |
+|b       |
+|        |
+|c       |
+|        |
+2:0 code "b"
+
+=== pre in a group with a blank line
+  <div><pre>
+  a
+  
+  **b**
+  </pre></div>
+---
+|a       |
+|b       |
+|        |
+0:0 code "a"
+1:0 code "b"
+
+=== a style around blocks
+  <b><p>a</p><ul><li>b</li></ul></b>c
+---
+|a                                       |
+|                                        |
+|• b                                     |
+|                                        |
+|c                                       |
+|                                        |
+0:0 bold "a"
+2:2 bold "b"
+
+=== blocks in a paragraph of text
+  a <div>b</div> c <blockquote>d</blockquote>
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+|c                                       |
+|                                        |
+|│ d                                     |
+|                                        |
+6:0 quote "│"
+6:2 quote "d"

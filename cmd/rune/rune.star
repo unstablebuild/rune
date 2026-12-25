@@ -454,6 +454,11 @@ config = {
         # values scroll faster; fractional deltas from high-resolution devices
         # such as trackpads are accumulated so smooth scrolling is scaled too.
         "scroll_multiplier":    3,
+        # How many times a second the window is drawn at most. Keys and other
+        # input are handled as they come regardless. Raise it to 120 for
+        # smoother scrolling and animations on a 120 Hz display, at the cost
+        # of more CPU. Applied at startup.
+        "max_fps":              60,
         # Pick a theme by name; see the `guithemecolors` command for the full list.
         "default_theme":        "romero",
         # Enables or disables transparent-window rendering, effectively

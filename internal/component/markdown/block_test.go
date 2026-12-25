@@ -151,6 +151,12 @@ func TestCodeBlockHeight(t *testing.T) {
 	}
 }
 
+// textItem returns the item of a paragraph of text followed by nested.
+func textItem(cfg *Config, text string, nested ...block) listItem {
+	paragraph := newParagraphBlock(textRun{{text: text}}, cfg)
+	return listItem{blocks: append([]block{paragraph}, nested...)}
+}
+
 func TestListBlockHeight(t *testing.T) {
 	cfg := DefaultConfig()
 	tests := []struct {
@@ -162,8 +168,8 @@ func TestListBlockHeight(t *testing.T) {
 		{
 			name: "simple list",
 			items: []listItem{
-				{content: textRun{{text: "Item 1"}}},
-				{content: textRun{{text: "Item 2"}}},
+				textItem(&cfg, "Item 1"),
+				textItem(&cfg, "Item 2"),
 			},
 			width:    20,
 			expected: 3, // 2 items + 1 spacing at top level
@@ -171,19 +177,15 @@ func TestListBlockHeight(t *testing.T) {
 		{
 			name: "nested list",
 			items: []listItem{
-				{
-					content: textRun{{text: "Item 1"}},
-					nested: newListBlock(false, 1, []listItem{
-						{content: textRun{{text: "Nested"}}},
-					}, &cfg),
-				},
+				textItem(&cfg, "Item 1",
+					newListBlock(false, 1, []listItem{textItem(&cfg, "Nested")}, &cfg)),
 			},
 			width:    20,
 			expected: 3, // 1 parent item + 1 nested item + 1 spacing (only top level adds spacing)
 		},
 		{
 			name:     "zero width",
-			items:    []listItem{{content: textRun{{text: "Item"}}}},
+			items:    []listItem{textItem(&cfg, "Item")},
 			width:    0,
 			expected: 0,
 		},
@@ -201,31 +203,30 @@ func TestBlockquoteBlockHeight(t *testing.T) {
 	cfg := DefaultConfig()
 	tests := []struct {
 		name     string
-		content  []textRun
-		nested   *blockquoteBlock
+		blocks   []block
 		width    int
 		expected int
 	}{
 		{
 			name:     "simple blockquote",
-			content:  []textRun{{{text: "Quote"}}},
+			blocks:   []block{newParagraphBlock(textRun{{text: "Quote"}}, &cfg)},
 			width:    20,
 			expected: 2,
 		},
 		{
-			name:    "nested blockquote",
-			content: []textRun{{{text: "Outer"}}},
-			nested: newBlockquoteBlock(
-				[]textRun{{{text: "Inner"}}},
-				nil,
-				&cfg,
-			),
+			name: "nested blockquote",
+			blocks: []block{
+				newParagraphBlock(textRun{{text: "Outer"}}, &cfg),
+				newBlockquoteBlock([]block{
+					newParagraphBlock(textRun{{text: "Inner"}}, &cfg),
+				}, &cfg),
+			},
 			width:    20,
-			expected: 4,
+			expected: 3,
 		},
 		{
 			name:     "zero width",
-			content:  []textRun{{{text: "Quote"}}},
+			blocks:   []block{newParagraphBlock(textRun{{text: "Quote"}}, &cfg)},
 			width:    0,
 			expected: 0,
 		},
@@ -233,7 +234,7 @@ func TestBlockquoteBlockHeight(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			block := newBlockquoteBlock(tt.content, tt.nested, &cfg)
+			block := newBlockquoteBlock(tt.blocks, &cfg)
 			assert.Equal(t, tt.expected, block.Height(tt.width))
 		})
 	}
@@ -516,12 +517,12 @@ func TestBlockDraw(t *testing.T) {
 		},
 		{
 			name:         "list",
-			block:        newListBlock(false, 1, []listItem{{content: textRun{{text: "Item"}}}}, &cfg),
+			block:        newListBlock(false, 1, []listItem{textItem(&cfg, "Item")}, &cfg),
 			expectedRows: 2,
 		},
 		{
 			name:         "blockquote",
-			block:        newBlockquoteBlock([]textRun{{{text: "Quote"}}}, nil, &cfg),
+			block:        newBlockquoteBlock([]block{newParagraphBlock(textRun{{text: "Quote"}}, &cfg)}, &cfg),
 			expectedRows: 2,
 		},
 		{
@@ -1449,7 +1450,7 @@ func TestListDrawWideClusters(t *testing.T) {
 	}{
 		{
 			name:     "bullet item with emoji",
-			items:    []listItem{{content: textRun{{text: "🚀 go"}}}},
+			items:    []listItem{textItem(&cfg, "🚀 go")},
 			width:    10,
 			expected: []string{"• 🚀  go"},
 		},
@@ -1457,33 +1458,29 @@ func TestListDrawWideClusters(t *testing.T) {
 			name:     "ordered item with cjk",
 			ordered:  true,
 			start:    3,
-			items:    []listItem{{content: textRun{{text: "中"}}}},
+			items:    []listItem{textItem(&cfg, "中")},
 			width:    10,
 			expected: []string{"3. 中"},
 		},
 		{
 			name: "task items",
 			items: []listItem{
-				{content: textRun{{text: "done"}}, isTask: true, checked: true},
-				{content: textRun{{text: "todo"}}, isTask: true},
+				{blocks: textItem(&cfg, "done").blocks, isTask: true, checked: true},
+				{blocks: textItem(&cfg, "todo").blocks, isTask: true},
 			},
 			width:    10,
 			expected: []string{"☑ done", "☐ todo"},
 		},
 		{
 			name:     "cjk content wraps at the content column",
-			items:    []listItem{{content: textRun{{text: "中文字"}}}},
+			items:    []listItem{textItem(&cfg, "中文字")},
 			width:    6,
 			expected: []string{"• 中 文", "  字"},
 		},
 		{
 			name: "nested list indents wide content",
-			items: []listItem{{
-				content: textRun{{text: "a"}},
-				nested: newListBlock(false, 1, []listItem{
-					{content: textRun{{text: "中"}}},
-				}, &cfg),
-			}},
+			items: []listItem{textItem(&cfg, "a",
+				newListBlock(false, 1, []listItem{textItem(&cfg, "中")}, &cfg))},
 			width:    10,
 			expected: []string{"• a", "  • 中"},
 		},
@@ -1503,7 +1500,6 @@ func TestBlockquoteDrawWideClusters(t *testing.T) {
 	tests := []struct {
 		name     string
 		content  []textRun
-		nested   *blockquoteBlock
 		width    int
 		expected []string
 	}{
@@ -1529,7 +1525,11 @@ func TestBlockquoteDrawWideClusters(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			block := newBlockquoteBlock(tt.content, tt.nested, &cfg)
+			var blocks []block
+			for _, content := range tt.content {
+				blocks = append(blocks, newParagraphBlock(content, &cfg))
+			}
+			block := newBlockquoteBlock(blocks, &cfg)
 			got := drawBlockLines(t, block, tt.width, len(tt.expected)+2)
 			assertDrawnLines(t, got, tt.expected)
 		})
@@ -1578,17 +1578,14 @@ func TestNestedListSpacing(t *testing.T) {
 
 	// Create a nested list similar to a table of contents
 	nestedList := newListBlock(false, 1, []listItem{
-		{content: textRun{{text: "Sub 1"}}},
-		{content: textRun{{text: "Sub 2"}}},
+		textItem(&cfg, "Sub 1"),
+		textItem(&cfg, "Sub 2"),
 	}, &cfg)
 
 	parentList := newListBlock(false, 1, []listItem{
-		{content: textRun{{text: "Item 1"}}},
-		{
-			content: textRun{{text: "Item 2"}},
-			nested:  nestedList,
-		},
-		{content: textRun{{text: "Item 3"}}},
+		textItem(&cfg, "Item 1"),
+		textItem(&cfg, "Item 2", nestedList),
+		textItem(&cfg, "Item 3"),
 	}, &cfg)
 
 	// Expected height:
@@ -1612,16 +1609,13 @@ func TestNestedListDraw(t *testing.T) {
 	cfg := DefaultConfig()
 
 	nestedList := newListBlock(false, 1, []listItem{
-		{content: textRun{{text: "Child A"}}},
-		{content: textRun{{text: "Child B"}}},
+		textItem(&cfg, "Child A"),
+		textItem(&cfg, "Child B"),
 	}, &cfg)
 
 	parentList := newListBlock(false, 1, []listItem{
-		{
-			content: textRun{{text: "Parent 1"}},
-			nested:  nestedList,
-		},
-		{content: textRun{{text: "Parent 2"}}},
+		textItem(&cfg, "Parent 1", nestedList),
+		textItem(&cfg, "Parent 2"),
 	}, &cfg)
 
 	width := 30
@@ -1647,13 +1641,13 @@ func TestNestedListDrawDeep(t *testing.T) {
 	cfg := DefaultConfig()
 
 	grandchild := newListBlock(false, 1, []listItem{
-		{content: textRun{{text: "Grandchild"}}},
+		textItem(&cfg, "Grandchild"),
 	}, &cfg)
 	child := newListBlock(false, 1, []listItem{
-		{content: textRun{{text: "Child"}}, nested: grandchild},
+		textItem(&cfg, "Child", grandchild),
 	}, &cfg)
 	root := newListBlock(false, 1, []listItem{
-		{content: textRun{{text: "Root"}}, nested: child},
+		textItem(&cfg, "Root", child),
 	}, &cfg)
 
 	width := 30

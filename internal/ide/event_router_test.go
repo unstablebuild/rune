@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 // newTestPublishOverride lets a test install a custom publish closure
@@ -92,8 +91,6 @@ func TestEventRouterDropsNonFocusPureInterrupts(t *testing.T) {
 	withRaw := term.Event{Type: term.EventInterrupt, Raw: []byte("x")}
 	withCtx := term.Event{Type: term.EventInterrupt, Context: context.Background()}
 	keyEv := term.Event{Type: term.EventKey, Key: term.KeyEnter}
-	animationPayload, _ := term.PayloadFromContext(animframe.NewContext(context.Background()))
-	animationFrame := term.Event{Type: term.EventInterrupt, Raw: animationPayload}
 
 	cases := []struct {
 		name      string
@@ -102,7 +99,6 @@ func TestEventRouterDropsNonFocusPureInterrupts(t *testing.T) {
 		returnVal bool
 	}{
 		{"pure-redraw", pureInterrupt, false, true},
-		{"animation-frame", animationFrame, false, true},
 		{"user-func", withUserFunc, true, true},
 		{"raw-payload", withRaw, true, true},
 		{"context", withCtx, true, true},

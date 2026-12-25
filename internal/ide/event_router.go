@@ -22,7 +22,6 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 type eventRouter struct {
@@ -50,8 +49,8 @@ func (r *eventRouter) globalPublisher() func(term.Event) bool {
 
 func (r *eventRouter) newPublisher(uri workspaceapi.URI) func(term.Event) bool {
 	return func(ev term.Event) bool {
-		if ev.Type == term.EventInterrupt && ev.UserFunc == nil && ev.Context == nil &&
-			(ev.Raw == nil || animframe.IsEvent(ev)) {
+		if ev.Type == term.EventInterrupt &&
+			ev.UserFunc == nil && ev.Raw == nil && ev.Context == nil {
 			focus := r.focusURI.Load()
 			if focus != nil && uri != *focus {
 				// Pretend success so the caller does not retry a

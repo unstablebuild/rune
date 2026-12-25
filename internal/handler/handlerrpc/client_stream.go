@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,9 +37,9 @@ import (
 	grpc "google.golang.org/grpc"
 	codes "google.golang.org/grpc/codes"
 	status "google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/debug"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 // ClientStream implements a tui.Handler (+handler.Floating) server over
@@ -47,6 +48,7 @@ type ClientStream[T handlerrpc.StreamMessage] struct {
 	ctx       context.Context
 	cancel    func()
 	stream    grpc.ServerStream
+	sendMu    sync.Mutex // serializes stream.SendMsg, as grpc requires
 	closeChan chan error
 	publisher func(ev term.Event) error
 	exit      atomic.Bool
@@ -76,14 +78,20 @@ type ClientStream[T handlerrpc.StreamMessage] struct {
 	unpreset      term.PointerShape
 
 	// these are all cached when client calls Draw
-	mu             sync.Mutex
-	contextPayload string
-	height         int
-	width          int
-	state          asyncState
-	cursor         *handlerrpc.CursorStreamResponse
-	selection      *handlerrpc.SelectionStreamResponse
-	dimensions     *handlerrpc.DimensionsStreamResponse
+	mu         sync.Mutex
+	height     int
+	width      int
+	state      asyncState
+	cursor     *handlerrpc.CursorStreamResponse
+	selection  *handlerrpc.SelectionStreamResponse
+	dimensions *handlerrpc.DimensionsStreamResponse
+	// askAgain is whether there was a draw since the pending request. The
+	// peer may have changed what it draws and asked for that draw after it
+	// rendered its response, which would then miss the change.
+	askAgain bool
+	// changed is whether the peer sent, since its last draw response,
+	// something new that a draw shows.
+	changed bool
 	// cursorInDraw records that the peer piggybacks the cursor on the draw
 	// response, which makes the separate cursor request redundant.
 	cursorInDraw      bool
@@ -91,20 +99,13 @@ type ClientStream[T handlerrpc.StreamMessage] struct {
 	cellPixelSize     pixelSize
 	resized           bool
 	sentCellPixelSize pixelSize
-	forceRequest      bool
 	windowFocus       handlerrpc.WindowFocus
-	// lastDraw is the count of the last draw the stream took part in, of
-	// those an event loop counted, if drawCounted.
-	lastDraw    uint64
-	drawCounted bool
 
 	req struct {
 		height, width int
-		ctx           context.Context
 	}
 	resp struct {
 		*handlerrpc.DrawStreamResponse
-		ctx           context.Context
 		height, width int
 	}
 }
@@ -145,8 +146,6 @@ func NewClientStream[T handlerrpc.StreamMessage](
 		publisher: publisher,
 	}
 	s.images = imageStore{cfg: o.graphics, enabled: o.enabled, log: s.log}
-	s.contextPayload = makeContextPayload(s)
-	s.resp.ctx = context.Background()
 	return s
 }
 
@@ -159,6 +158,12 @@ func (s *ClientStream[T]) ScheduleResponse(resp *handlerrpc.ServerMessage) {
 		panic("cannot call ScheduleResponse twice")
 	}
 	s.respPendingMsg = resp
+}
+
+func (s *ClientStream[T]) send(msg *handlerrpc.ServerMessage) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	return s.stream.SendMsg(msg)
 }
 
 // ReceiveMessages blocks until all messages have been received and the stream
@@ -201,7 +206,7 @@ func (s *ClientStream[T]) Handle(ev term.Event) (exit, handled bool) {
 	}
 	pending := s.respPending.CompareAndSwap(true, false)
 	if pending {
-		if err := s.stream.SendMsg(s.respPendingMsg); err != nil {
+		if err := s.send(s.respPendingMsg); err != nil {
 			s.closeStream(fmt.Errorf("send install response: %w", err))
 			return
 		}
@@ -217,7 +222,7 @@ func (s *ClientStream[T]) Handle(ev term.Event) (exit, handled bool) {
 	if ev.Type == term.EventMouse {
 		s.presetPointerShape(ev)
 	}
-	if err := s.stream.SendMsg(&sendMsg); err != nil {
+	if err := s.send(&sendMsg); err != nil {
 		s.closeStream(fmt.Errorf("send handle message: %w", err))
 		return
 	}
@@ -271,7 +276,7 @@ func (s *ClientStream[T]) Resize(width, height int) {
 
 	pending := s.respPending.CompareAndSwap(true, false)
 	if pending {
-		if err := s.stream.SendMsg(s.respPendingMsg); err != nil {
+		if err := s.send(s.respPendingMsg); err != nil {
 			s.closeStream(fmt.Errorf("send install response: %w", err))
 			return
 		}
@@ -289,7 +294,7 @@ func (s *ClientStream[T]) sendResize() {
 		Graphics: s.images.graphics(s.cellPixelSize),
 	}
 	sendMsg := handlerrpc.ServerMessage{Type: handlerrpc.MessageType_Resize, Resize: &req}
-	if err := s.stream.SendMsg(&sendMsg); err != nil {
+	if err := s.send(&sendMsg); err != nil {
 		s.closeStream(fmt.Errorf("send resize message: %w", err))
 	}
 }
@@ -306,11 +311,12 @@ func (s *ClientStream[T]) Dimensions() (width int, height int) {
 	return
 }
 
-// Draw satisfies Handler.
+// Draw satisfies Handler. It draws the last frame received and asks the
+// peer for a new one, which it interrupts for only if that frame differs.
 func (s *ClientStream[T]) Draw(w term.Writer) {
 	pending := s.respPending.CompareAndSwap(true, false)
 	if pending {
-		if err := s.stream.SendMsg(s.respPendingMsg); err != nil {
+		if err := s.send(s.respPendingMsg); err != nil {
 			s.closeStream(fmt.Errorf("send install response: %w", err))
 			return
 		}
@@ -324,68 +330,26 @@ func (s *ClientStream[T]) Draw(w term.Writer) {
 	if s.images.enabled && s.resized && !s.closed.Load() &&
 		s.cellPixelSize != s.sentCellPixelSize {
 		s.sendResize()
-		s.forceRequest = true
 	}
-	// The peer draws the focus style from the request, so a cached response
-	// is stale once the focus changes.
-	if focus := windowFocusOf(w.Context()); focus != s.windowFocus {
-		s.windowFocus = focus
-		s.forceRequest = true
-	}
-
-	ctx := w.Context()
-	iterationID, reqIsTick := tui.IterationFromContext(ctx)
-	// The peer asks for a draw when it has a new frame, and a draw that
-	// left the stream out, hidden as it was, asked the peer for nothing.
-	// Only a stream that was part of the draw before is owed none.
-	draw, counted := animframe.DrawFromContext(ctx)
-	missedNone := counted && s.drawCounted && draw-s.lastDraw <= 1
-	if counted {
-		s.lastDraw, s.drawCounted = draw, true
-	}
-	// Neither the frame of another async client nor the next frame of an
-	// animation changes what the peer draws: asking it for a frame would
-	// get the same one, and draw everything again to show it.
-	nothingNew := s.contextPayloadIsOtherAsyncClient(ctx) || animframe.FromContext(ctx) && missedNone
+	s.windowFocus = windowFocusOf(w.Context())
 
 	switch s.state {
 	case stateAsyncIdle:
-		readySameDimensions := s.width == s.resp.width &&
-			s.height == s.resp.height
-		respIterationID, respIsTick := tui.IterationFromContext(s.resp.ctx)
-		olderIterationID := respIsTick && iterationID <= respIterationID
-		reqIsSameIterationID := (reqIsTick && olderIterationID)
-		selfInterrupt := !reqIsTick && !respIsTick && s.contextPayloadIsSelf(ctx)
-
-		if !s.forceRequest && readySameDimensions && (reqIsSameIterationID || selfInterrupt || nothingNew) {
-			s.drawReady(w)
-		} else if s.scheduleDrawRequest(ctx, reqIsTick) {
-			s.drawPending(w)
-		} else {
-			s.log(log.TraceLevel, "could not schedule draw request")
+		if !s.requestDraw() {
+			s.log(log.TraceLevel, "could not request draw")
 			s.drawError(w)
+			return
 		}
 	case stateAsyncPending:
-		pendingRespSameDimensions := s.width == s.req.width &&
-			s.height == s.req.height
-		pendingResponseIterationID, pendingResponseIsTick := tui.IterationFromContext(s.req.ctx)
-		olderIterationID := pendingResponseIsTick && iterationID <= pendingResponseIterationID
-		pendingResponseIsSameIterationID := (reqIsTick && olderIterationID)
-
-		if !s.forceRequest && pendingRespSameDimensions && (pendingResponseIsSameIterationID || nothingNew) {
-			s.drawPending(w)
-		} else if s.scheduleDrawRequest(ctx, reqIsTick) {
-			s.drawPending(w)
-		} else {
-			s.log(log.TraceLevel, "could not schedule draw request")
-			s.drawError(w)
-		}
+		s.askAgain = true
 	case stateAsyncCircuitBreak:
 		s.log(log.TraceLevel, "received draw but state is circuit break")
 		s.drawError(w)
+		return
 	default:
 		panic("unknown state")
 	}
+	s.drawPending(w)
 }
 
 // Close satisfies Handler.
@@ -396,7 +360,7 @@ func (s *ClientStream[T]) Close() error {
 	s.log(log.TraceLevel, "Close")
 	var req handlerrpc.CloseStreamRequest
 	msg := handlerrpc.ServerMessage{Type: handlerrpc.MessageType_Close, Close: &req}
-	err := s.stream.SendMsg(&msg)
+	err := s.send(&msg)
 	if err != nil {
 		err = fmt.Errorf("send close message: %w", err)
 		s.closeStream(err)
@@ -416,18 +380,11 @@ const (
 	stateAsyncCircuitBreak
 )
 
-func (s *ClientStream[T]) scheduleDrawRequest(ctx context.Context, reqIsTick bool) bool {
-	// make sure that all requests that we schedule interrupts for have
-	// either an iteration ID or a payload that we can recognize.
-	if !reqIsTick {
-		ctx = s.contextWithSelfPayload(ctx)
-	}
-
+func (s *ClientStream[T]) requestDraw() bool {
 	s.state = stateAsyncPending
+	s.askAgain = false
 	s.req.width = s.width
 	s.req.height = s.height
-	s.req.ctx = ctx
-	s.forceRequest = false
 
 	// SDKs that piggyback the cursor on the draw response make this
 	// request redundant, and answering it before the draw is what makes
@@ -436,7 +393,7 @@ func (s *ClientStream[T]) scheduleDrawRequest(ctx context.Context, reqIsTick boo
 	if !s.cursorInDraw {
 		var req handlerrpc.CursorStreamRequest
 		sendMsg := handlerrpc.ServerMessage{Type: handlerrpc.MessageType_Cursor, Cursor: &req}
-		err := s.stream.SendMsg(&sendMsg)
+		err := s.send(&sendMsg)
 		if err != nil {
 			err := fmt.Errorf("send cursor message: %w", err)
 			s.closeStream(err)
@@ -446,7 +403,7 @@ func (s *ClientStream[T]) scheduleDrawRequest(ctx context.Context, reqIsTick boo
 	{
 		var req handlerrpc.SelectionStreamRequest
 		sendMsg := handlerrpc.ServerMessage{Type: handlerrpc.MessageType_Selection, Selection: &req}
-		err := s.stream.SendMsg(&sendMsg)
+		err := s.send(&sendMsg)
 		if err != nil {
 			err := fmt.Errorf("send selection message: %w", err)
 			s.closeStream(err)
@@ -456,7 +413,7 @@ func (s *ClientStream[T]) scheduleDrawRequest(ctx context.Context, reqIsTick boo
 	{
 		var req handlerrpc.DimensionsStreamRequest
 		sendMsg := handlerrpc.ServerMessage{Type: handlerrpc.MessageType_Dimensions, Dimensions: &req}
-		err := s.stream.SendMsg(&sendMsg)
+		err := s.send(&sendMsg)
 		if err != nil {
 			err := fmt.Errorf("send dimensions message: %w", err)
 			s.closeStream(err)
@@ -473,7 +430,7 @@ func (s *ClientStream[T]) scheduleDrawRequest(ctx context.Context, reqIsTick boo
 			WindowFocus:      s.windowFocus,
 		}
 		sendMsg := handlerrpc.ServerMessage{Type: handlerrpc.MessageType_Draw, Draw: &req}
-		err := s.stream.SendMsg(&sendMsg)
+		err := s.send(&sendMsg)
 		if err != nil {
 			err := fmt.Errorf("send draw message: %w", err)
 			s.closeStream(err)
@@ -493,20 +450,27 @@ func (s *ClientStream[T]) processDraw(resp *handlerrpc.DrawStreamResponse) {
 		readUploads(jobs)
 	}
 
+	if s.applyDraw(resp, jobs) {
+		//nolint:errcheck
+		s.publisher(term.Event{Type: term.EventInterrupt})
+	}
+}
+
+// applyDraw makes resp the frame to draw and reports whether a draw would
+// show something new.
+func (s *ClientStream[T]) applyDraw(resp *handlerrpc.DrawStreamResponse, jobs []uploadJob) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	payload, _ := term.PayloadFromContext(s.req.ctx)
-
-	//nolint:errcheck
-	defer s.publisher(term.Event{Type: term.EventInterrupt, Raw: payload})
+	redraw := s.changed || resp.GetRedraw() || !sameFrame(s.resp.DrawStreamResponse, resp) ||
+		s.resp.width != s.req.width || s.resp.height != s.req.height
+	s.changed = false
 
 	if resp.GetCellsUnchanged() {
 		prev := s.resp.DrawStreamResponse
 		resp.Rows, resp.Packed = prev.GetRows(), prev.GetPacked()
 	}
 	s.images.commit(resp, jobs)
-	s.forceRequest = resp.GetRedraw()
 	s.resp.DrawStreamResponse = resp
 
 	if cursor := resp.GetCursor(); cursor != nil {
@@ -520,11 +484,34 @@ func (s *ClientStream[T]) processDraw(resp *handlerrpc.DrawStreamResponse) {
 		}
 	}
 
-	s.resp.ctx = s.req.ctx
-	s.resp.height = int(s.req.height)
-	s.resp.width = int(s.req.width)
+	s.resp.height = s.req.height
+	s.resp.width = s.req.width
 
 	s.state = stateAsyncIdle
+	// Asking for a redraw instead would never end: it has every other
+	// stream of the window render again, and those still at it once the
+	// redraw comes would ask for another in turn.
+	if s.askAgain && !redraw {
+		s.requestDraw()
+	}
+	return redraw
+}
+
+// sameFrame reports whether next draws what prev, the response before it,
+// did.
+func sameFrame(prev, next *handlerrpc.DrawStreamResponse) bool {
+	if prev == nil || len(next.GetUploads()) > 0 {
+		return false
+	}
+	sameCells := next.GetCellsUnchanged() ||
+		proto.Equal(prev.GetPacked(), next.GetPacked()) &&
+			equalMessages(prev.GetRows(), next.GetRows())
+	return sameCells && proto.Equal(prev.GetCursor(), next.GetCursor()) &&
+		equalMessages(prev.GetImages(), next.GetImages())
+}
+
+func equalMessages[M proto.Message](a, b []M) bool {
+	return slices.EqualFunc(a, b, func(x, y M) bool { return proto.Equal(x, y) })
 }
 
 func (s *ClientStream[T]) receiveMessages() (ret error) {
@@ -571,6 +558,7 @@ func (s *ClientStream[T]) receiveMessages() (ret error) {
 				return
 			}
 			s.mu.Lock()
+			s.changed = s.changed || !proto.Equal(s.cursor, cursor)
 			s.cursor = cursor
 			s.mu.Unlock()
 		case handlerrpc.MessageType_Selection:
@@ -580,6 +568,7 @@ func (s *ClientStream[T]) receiveMessages() (ret error) {
 				return
 			}
 			s.mu.Lock()
+			s.changed = s.changed || !proto.Equal(s.selection, selection)
 			s.selection = selection
 			s.mu.Unlock()
 		case handlerrpc.MessageType_Dimensions:
@@ -589,6 +578,7 @@ func (s *ClientStream[T]) receiveMessages() (ret error) {
 				return
 			}
 			s.mu.Lock()
+			s.changed = s.changed || !proto.Equal(s.dimensions, dimensions)
 			s.dimensions = dimensions
 			s.mu.Unlock()
 		case handlerrpc.MessageType_Handle:
@@ -615,7 +605,7 @@ func (s *ClientStream[T]) receiveMessages() (ret error) {
 				if s.closed.CompareAndSwap(false, true) {
 					var req handlerrpc.CloseStreamRequest
 					msg := handlerrpc.ServerMessage{Type: handlerrpc.MessageType_Close, Close: &req}
-					ret = s.stream.SendMsg(&msg)
+					ret = s.send(&msg)
 				}
 			} else if !handle.GetHandled() {
 				// re-publish event that wasn't handled, so we can return handled=false to Handle
@@ -746,26 +736,6 @@ func (s *ClientStream[T]) log(level log.Level, msg string, args ...any) {
 		logging.KeyClass: "handlerrpc.ClientStream",
 		"instance":       fmt.Sprintf("%p", s),
 	}).Logf(level, msg, args...)
-}
-
-func (s *ClientStream[T]) contextPayloadIsSelf(ctx context.Context) bool {
-	payload, ok := term.PayloadFromContext(ctx)
-	return ok && s.contextPayload == string(payload)
-}
-
-func (s *ClientStream[T]) contextPayloadIsOtherAsyncClient(ctx context.Context) bool {
-	payload, ok := term.PayloadFromContext(ctx)
-	return ok && strings.HasPrefix(string(payload), ctxPayloadPrefix)
-}
-
-const ctxPayloadPrefix = "AsyncClient"
-
-func (s *ClientStream[T]) contextWithSelfPayload(ctx context.Context) context.Context {
-	return term.ContextWithPayload(ctx, []byte(s.contextPayload))
-}
-
-func makeContextPayload[T handlerrpc.StreamMessage](s *ClientStream[T]) string {
-	return fmt.Sprintf("%s:%p", ctxPayloadPrefix, s)
 }
 
 // doDraw blits a draw frame into w. Extensions that negotiated the packed

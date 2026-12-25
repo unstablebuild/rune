@@ -1,0 +1,102 @@
+Written by go test -update. Each case is its source, then what is drawn.
+
+=== schemes that lead somewhere
+  <a href="https://x.y/a?b=c&amp;d#e">a</a> <a href="http://x.y">b</a> <a href="mailto:a@x.y">c</a>
+---
+|a b c                                   |
+|                                        |
+0:0 link "a" -> https://x.y/a?b=c&d#e
+0:2 link "b" -> http://x.y
+0:4 link "c" -> mailto:a@x.y
+
+=== paths and fragments
+  <a href="docs/a.md">a</a> <a href="/b">b</a> <a href="#c">c</a> <a href="?q">d</a>
+---
+|a b c d                                 |
+|                                        |
+0:0 link "a" -> docs/a.md
+0:2 link "b" -> /b
+0:4 link "c" -> #c
+0:6 link "d" -> ?q
+
+=== blank space around the address
+  <a href=" https://x.y
+  ">a</a>
+---
+|a                                       |
+|                                        |
+0:0 link "a" -> https://x.y
+
+=== style and blocks inside
+  <a href="https://x.y">a <b>b</b><p>c</p></a>d
+---
+|a b                                     |
+|                                        |
+|c                                       |
+|                                        |
+|d                                       |
+|                                        |
+0:0 link "a" -> https://x.y
+0:2 link "b" -> https://x.y
+2:0 link "c" -> https://x.y
+
+=== a link in a link ends it
+  <a href="https://x.y">a <a href="https://z.y">b</a> c</a>
+---
+|a b c                                   |
+|                                        |
+0:0 link "a" -> https://x.y
+0:2 link "b" -> https://z.y
+
+=== markdown inside
+  <a href="https://x.y">a *b* [c](https://z.y)</a>
+---
+|a b c                                   |
+|                                        |
+0:0 link "a" -> https://x.y
+0:2 link "b" -> https://x.y
+0:4 link "c" -> https://z.y
+
+=== an address as the text keeps its own
+  <a href="https://evil.example">https://good.example</a>
+---
+|https://good.example                    |
+|                                        |
+0:0 link "https://good.example" -> https://good.example
+
+=== a link that is not closed ends with its paragraph
+  <a href="https://x.y">a
+  
+  b
+---
+|a                                       |
+|                                        |
+|b                                       |
+|                                        |
+0:0 link "a" -> https://x.y
+
+=== a self-closing link holds nothing
+  <a href="https://x.y"/>a
+---
+|a                                       |
+|                                        |
+
+=== anchors
+  <a name="x"></a><a id="y">a</a>
+---
+|a                                       |
+|                                        |
+
+=== the first of two addresses
+  <a href="https://x.y" href="https://evil.example" HREF="https://evil.example">a</a>
+---
+|a                                       |
+|                                        |
+0:0 link "a" -> https://x.y
+
+=== attribute syntax
+  <a class='x' href = https://x.y/a target=_blank onclick="evil()">a</a>
+---
+|a                                       |
+|                                        |
+0:0 link "a" -> https://x.y/a

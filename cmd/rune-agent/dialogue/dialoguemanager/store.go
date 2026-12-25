@@ -108,6 +108,12 @@ type Dialogue struct {
 	ApprovedPlan *ApprovedPlan
 	TurnState    TurnState
 	SubAgent     bool
+	// ForkOf is the dialogue this one is a copy of, or "" when it is no
+	// copy.
+	ForkOf string
+	// Peer is the dialogue on the other side of the conversation a copy
+	// was made for, or "" when it was made for none.
+	Peer         string
 	Version      int64
 	MessageCount int
 	MessagesPath string
@@ -124,6 +130,8 @@ type storedDialogue struct {
 	ApprovedPlan      *ApprovedPlan
 	TurnState         TurnState
 	SubAgent          bool
+	ForkOf            string `json:",omitempty"`
+	Peer              string `json:",omitempty"`
 	Version           int64
 	MessageCount      int
 	MessagesPath      string
@@ -142,6 +150,8 @@ type DialogueHeader struct {
 	WorkspaceURI    string
 	HasApprovedPlan bool
 	SubAgent        bool
+	ForkOf          string `json:",omitempty"`
+	Peer            string `json:",omitempty"`
 	Version         int64
 	MessageCount    int
 	Usage           llmapi.DialogueUsage
@@ -199,6 +209,8 @@ func (d Dialogue) Header() DialogueHeader {
 		WorkspaceURI:    d.WorkspaceURI,
 		HasApprovedPlan: d.ApprovedPlan != nil,
 		SubAgent:        d.SubAgent,
+		ForkOf:          d.ForkOf,
+		Peer:            d.Peer,
 		Version:         d.Version,
 		MessageCount:    messageCount,
 		Usage:           d.Usage,
@@ -215,6 +227,8 @@ func storedDialogueFromDialogue(d Dialogue) storedDialogue {
 		ApprovedPlan:      d.ApprovedPlan,
 		TurnState:         d.TurnState,
 		SubAgent:          d.SubAgent,
+		ForkOf:            d.ForkOf,
+		Peer:              d.Peer,
 		Version:           d.Version,
 		MessageCount:      d.MessageCount,
 		MessagesPath:      d.MessagesPath,
@@ -237,6 +251,8 @@ func dialogueFromStoredDialogue(d storedDialogue) Dialogue {
 		ApprovedPlan: d.ApprovedPlan,
 		TurnState:    d.TurnState,
 		SubAgent:     d.SubAgent,
+		ForkOf:       d.ForkOf,
+		Peer:         d.Peer,
 		Version:      d.Version,
 		MessageCount: d.MessageCount,
 		MessagesPath: d.MessagesPath,

@@ -78,6 +78,31 @@ func TestComponentDimensions(t *testing.T) {
 	assert.Equal(t, 7, height)
 }
 
+func TestComponentDimensionsWithLineBreaks(t *testing.T) {
+	tests := []struct {
+		name          string
+		src           string
+		width, height int
+	}{
+		{name: "paragraph", src: "one<br>three<br>", width: 5, height: 3},
+		{name: "heading", src: "# one<br>three", width: 7, height: 4},
+		{name: "table", src: "| a<br>bc | d |\n|---|---|\n| e | f<br><br>g |",
+			width: 6, height: 9},
+		{name: "list", src: "- one<br>three\n- two", width: 7, height: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.LiteralTags = true
+			md, err := NewWithConfig(tt.src, cfg)
+			require.NoError(t, err)
+			width, height := md.Dimensions()
+			assert.Equal(t, tt.width, width, "width")
+			assert.Equal(t, tt.height, height, "height")
+		})
+	}
+}
+
 func TestComponentDimensionsWithWrappedCodeBlocks(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -857,6 +882,22 @@ func TestTableWrappedCellLinkAt(t *testing.T) {
 	assert.Nil(t, link, "no link in non-link wrapped line")
 }
 
+func TestTableAlignedCells(t *testing.T) {
+	md, err := New("| L | C | R |\n|:--|:-:|--:|\n| [a](l) | [b](c) | [d](r) |")
+	require.NoError(t, err)
+	md.Resize(19, 7)
+
+	links := map[int]string{}
+	for x := range 19 {
+		if link := md.LinkAt(x, 3); link != nil {
+			links[x] = link.URL
+		}
+	}
+	assert.Equal(t, map[int]string{1: "l", 9: "c", 17: "r"}, links)
+	assert.Equal(t, "│a    │  b  │    d│",
+		md.TextRange(term.Coordinates{Y: 3}, term.Coordinates{Y: 4}))
+}
+
 func TestComponentHeight(t *testing.T) {
 	md, err := New("# Hello\n\nWorld")
 	require.NoError(t, err)
@@ -1296,6 +1337,17 @@ func TestCodeBlockCopyTargets(t *testing.T) {
 				{Pos: term.Coordinates{X: 8, Y: 1}, Width: iconWidth, Code: "ls"},
 			},
 		},
+		{
+			name:    "code inside lists and quotes",
+			content: "1. Run:\n   ```\n   ls\n   ```\n\n> - ```\n>   pwd\n>   ```",
+			enabled: true,
+			padding: testCodePadding,
+			width:   20, height: 10,
+			want: []CodeBlockCopyTarget{
+				{Pos: term.Coordinates{X: 18, Y: 1}, Width: iconWidth, Code: "ls"},
+				{Pos: term.Coordinates{X: 18, Y: 5}, Width: iconWidth, Code: "pwd"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1307,7 +1359,14 @@ func TestCodeBlockCopyTargets(t *testing.T) {
 			md.Resize(tt.width, tt.height)
 			md.SeekTo(tt.seek)
 
-			assert.Equal(t, tt.want, md.CodeBlockCopyTargets())
+			targets := md.CodeBlockCopyTargets()
+			assert.Equal(t, tt.want, targets)
+			w := term.NewStringWriter(tt.width, tt.height)
+			md.Draw(w)
+			for _, target := range targets {
+				icon := w.Cells()[target.Pos.Y*tt.width+target.Pos.X]
+				assert.Equal(t, cfg.CodeBlockCopyIcon, icon.Ch, "drawn at %v", target.Pos)
+			}
 		})
 	}
 }

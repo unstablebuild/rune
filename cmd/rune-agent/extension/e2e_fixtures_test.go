@@ -287,7 +287,16 @@ func (s *memDialogueStore) AppendMessages(
 func (s *memDialogueStore) List(
 	context.Context,
 ) (iterator.Iterator[dialoguemanager.DialogueHeader], error) {
-	return iterator.FromSlice[dialoguemanager.DialogueHeader](nil), nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	headers := make([]dialoguemanager.DialogueHeader, 0, len(s.dialogues))
+	for _, d := range s.dialogues {
+		headers = append(headers, d.Header())
+	}
+	slices.SortFunc(headers, func(a, b dialoguemanager.DialogueHeader) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return iterator.FromSlice(headers), nil
 }
 
 func (s *memDialogueStore) ArchiveAndReplace(

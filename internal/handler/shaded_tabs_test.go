@@ -34,7 +34,6 @@ import (
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
 	"unstable.build/rune/internal/handler/handlertest"
-	"unstable.build/rune/internal/term/animframe"
 )
 
 func newTestShadedTabs(cfg ShadedTabsConfig) *ShadedTabs {
@@ -295,47 +294,6 @@ func TestShadedTabsHonoursConfiguredFPS(t *testing.T) {
 				int(shaderloop.Duration/(time.Second/time.Duration(tc.want))),
 				s.shader.(*shader.Component).Total())
 			require.True(t, s.SetRunning(false))
-		})
-	}
-}
-
-func TestShadedTabsInterruptsForAnimationFrames(t *testing.T) {
-	tests := []struct {
-		name   string
-		effect TabEffect
-	}{
-		{name: "the effect", effect: TabEffect{Shader: "pulse", FPS: 100}},
-		{
-			name: "the effect that plays where Kage cannot run",
-			effect: TabEffect{
-				Shader: "pulse", FPS: 100, Kage: gshader.FromProgram(tabKage, nil),
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			frames := make(chan bool, 1)
-			s := newTestShadedTabs(ShadedTabsConfig{
-				TabEffect: tt.effect,
-				Interrupter: term.FuncInterrupter(func(ctx context.Context) error {
-					select {
-					case frames <- animframe.FromContext(ctx):
-					default:
-					}
-					return nil
-				}),
-				Active: func() []int { return []int{1} },
-			})
-			require.True(t, s.SetRunning(true))
-			defer s.SetRunning(false)
-			_ = drawShadedTabs(s)
-
-			select {
-			case frame := <-frames:
-				assert.True(t, frame, "the effect asks for a draw that shows nothing new but its next frame")
-			case <-time.After(5 * time.Second):
-				t.Fatal("the effect never interrupted")
-			}
 		})
 	}
 }

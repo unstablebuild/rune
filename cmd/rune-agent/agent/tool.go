@@ -43,6 +43,9 @@ type ToolResult struct {
 	DropToolResultIDs   []string         // Tool call IDs whose results should be truncated in history.
 	TouchedFiles        []string         // Files that were created or modified (not deleted) by this tool.
 	ReadObservation     *ReadObservation // Optional successful text-read coverage; not persisted.
+	// EndTurn ends the turn once the batch's results are stored, without
+	// another request, as if the model had stopped.
+	EndTurn bool
 }
 
 // ReadObservation identifies the full file version and the zero-based,
@@ -332,6 +335,27 @@ func (r *Registry) WithPolicy(p toolpolicy.Policy) *Registry {
 		}
 	}
 	return filtered
+}
+
+// With returns a copy of r with tools added, replacing base tools of the
+// same name. r is unchanged, and tools added to r later do not show in
+// the copy.
+func (r *Registry) With(tools ...Tool) *Registry {
+	r.mu.RLock()
+	c := &Registry{
+		tools:        maps.Clone(r.tools),
+		overrides:    make(map[string]map[string]Tool, len(r.overrides)),
+		replacements: make(map[string]map[string]string, len(r.replacements)),
+	}
+	for provider, provTools := range r.overrides {
+		c.overrides[provider] = maps.Clone(provTools)
+	}
+	for provider, repl := range r.replacements {
+		c.replacements[provider] = maps.Clone(repl)
+	}
+	r.mu.RUnlock()
+	c.Add(tools...)
+	return c
 }
 
 // Tools returns llmapi.Tool definitions for all registered tools,

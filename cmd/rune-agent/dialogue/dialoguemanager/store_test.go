@@ -753,6 +753,48 @@ func TestStoreCreateRoundTripsApprovedPlan(t *testing.T) {
 	assert.Len(t, got.Messages, 1)
 }
 
+func TestStoreRoundTripsCopies(t *testing.T) {
+	tests := []struct {
+		name         string
+		forkOf, peer string
+	}{
+		{name: "a copy", forkOf: "rolling-fox", peer: "quiet-owl"},
+		{name: "no copy"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := newTempStore(t, storagestub.NewInMemoryService())
+			d := Dialogue{
+				ID: "rolling-fox-fork", ForkOf: tt.forkOf, Peer: tt.peer,
+				Messages: []llmapi.Message{{Role: llmapi.RoleSystem, Content: "sys"}},
+			}
+			require.NoError(t, s.Create(ctx, d))
+			require.NoError(t, s.AppendMessages(ctx, d, []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}},
+				llmapi.DialogueUsage{}))
+			require.NoError(t, s.ArchiveAndReplace(ctx, ArchiveAndReplaceParams{
+				Dialogue: d, ArchivedDialogueID: d.ID + "-archived", Messages: d.Messages,
+			}))
+
+			for _, id := range []string{d.ID, d.ID + "-archived"} {
+				got, err := s.Get(ctx, id)
+				require.NoError(t, err)
+				assert.Equal(t, tt.forkOf, got.ForkOf, id)
+				assert.Equal(t, tt.peer, got.Peer, id)
+			}
+			it, err := s.List(ctx)
+			require.NoError(t, err)
+			headers, err := iterator.ToSlice(ctx, it)
+			require.NoError(t, err)
+			require.Len(t, headers, 2)
+			for _, h := range headers {
+				assert.Equal(t, tt.forkOf, h.ForkOf, h.ID)
+				assert.Equal(t, tt.peer, h.Peer, h.ID)
+			}
+		})
+	}
+}
+
 func TestStoreTurnState(t *testing.T) {
 	ctx := context.Background()
 	s := newTempStore(t, storagestub.NewInMemoryService())

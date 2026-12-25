@@ -190,6 +190,8 @@ type dialogueHandler struct {
 	mu            sync.Locker
 	commands      CommandHandler
 	completer     ContextCompleter
+	// conversations supplies the '@' completion of the workspace's chats.
+	conversations ContextCompleter
 	// attachmentOpener previews attachments clicked in the transcript.
 	attachmentOpener AttachmentOpener
 	toolCallOpener   ToolCallOpener
@@ -240,10 +242,12 @@ type dialogueHandler struct {
 	pasting  bool
 	pasteBuf []term.Event
 
-	// compList is the '#' context completion band, non-nil only while
-	// the band is open. compQuery mirrors the characters typed after the
-	// '#' into the list's filter; the compose box keeps showing them.
+	// compList is the '#' or '@' completion band, non-nil only while the
+	// band is open. compSource is the completer that opened it, and
+	// compQuery mirrors the characters typed after its trigger into the
+	// list's filter; the compose box keeps showing them.
 	compList              *search.List
+	compSource            ContextCompleter
 	compQuery             []rune
 	compCancel            context.CancelFunc
 	compDone              chan struct{}
@@ -564,11 +568,12 @@ func (s *dialogueHandler) Handle(ev term.Event) (exit, handled bool) {
 	if s.compList != nil && s.handleCompletionKey(ev) {
 		return false, true
 	}
-	if s.completer != nil && s.compList == nil &&
-		ev.Ch == '#' && ev.Mod == 0 && s.atWordBoundary() {
-		s.comp.Input().Handle(ev)
-		s.openCompletion()
-		return false, true
+	if s.compList == nil && ev.Mod == 0 {
+		if source := s.completionSource(ev.Ch); source != nil && s.atWordBoundary() {
+			s.comp.Input().Handle(ev)
+			s.openCompletion(source)
+			return false, true
+		}
 	}
 
 	switch {

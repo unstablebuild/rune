@@ -560,6 +560,33 @@ func TestGetGUISoundVolume(t *testing.T) {
 	}
 }
 
+func TestGetGUIMaxFPS(t *testing.T) {
+	cases := []struct {
+		name  string
+		cfg   map[string]any
+		want  int
+		error bool
+	}{
+		{name: "absent", cfg: map[string]any{}, want: 60},
+		{name: "set", cfg: map[string]any{"max_fps": 120}, want: 120},
+		{name: "one", cfg: map[string]any{"max_fps": 1}, want: 1},
+		{name: "zero", cfg: map[string]any{"max_fps": 0}, want: 60, error: true},
+		{name: "negative", cfg: map[string]any{"max_fps": -30}, want: 60, error: true},
+		{name: "not a number", cfg: map[string]any{"max_fps": "fast"}, want: 60, error: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			b := browsertest.NewMockBrowser(ctrl)
+			if tc.error {
+				b.EXPECT().Notify(browserapi.LevelError, gomock.Any(), gomock.Any()).
+					Return("", nil)
+			}
+			assert.Equal(t, tc.want, getGUIMaxFPS(b, config.MapConfig(tc.cfg)))
+		})
+	}
+}
+
 func TestGetGUIColorThemesFocusBackground(t *testing.T) {
 	cases := []struct {
 		name  string

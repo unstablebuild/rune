@@ -278,3 +278,96 @@ data: {"type":"error","error":{"details":null,"type":"overloaded_error","message
 
 `
 }
+
+func TestStreamUsageUsesCumulativeMessageDelta(t *testing.T) {
+	tests := []struct {
+		name string
+		sse  string
+		want llmapi.Usage
+	}{
+		{
+			name: "cumulative input and cache totals in message_delta",
+			sse: `event: message_start
+data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","content":[],"model":"test","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1,"cache_creation_input_tokens":2000,"cache_read_input_tokens":50000}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":10,"output_tokens":250,"cache_creation_input_tokens":2000,"cache_read_input_tokens":50000}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`,
+			want: llmapi.Usage{
+				TokensSent:         52010,
+				TokensReceived:     250,
+				TokensCached:       50000,
+				TokensCacheCreated: 2000,
+			},
+		},
+		{
+			name: "omitted input fields in message_delta keep message_start totals",
+			sse: `event: message_start
+data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","content":[],"model":"test","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1,"cache_creation_input_tokens":300,"cache_read_input_tokens":4000}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`,
+			want: llmapi.Usage{
+				TokensSent:         4310,
+				TokensReceived:     5,
+				TokensCached:       4000,
+				TokensCacheCreated: 300,
+			},
+		},
+		{
+			name: "explicit zero input field in message_delta overwrites message_start",
+			sse: `event: message_start
+data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","content":[],"model":"test","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":7}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`,
+			want: llmapi.Usage{
+				TokensSent:     0,
+				TokensReceived: 7,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tt.sse))
+			}))
+			t.Cleanup(srv.Close)
+
+			it, err := newTestClient(srv.URL).CreateCompletion(context.Background(),
+				llmapi.ModelEntry{Name: "claude-test"},
+				llmapi.Request{Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}}})
+			require.NoError(t, err)
+
+			done, _ := collectDone(t, it)
+			require.NotNil(t, done)
+			assert.Equal(t, tt.want, done.Usage)
+		})
+	}
+}

@@ -29,6 +29,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/syntaxapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/vctrl"
@@ -338,26 +339,7 @@ func locationList(content string) string {
 			b.WriteByte('\n')
 		}
 		b.WriteString("- ")
-		b.WriteString(codeSpan(line))
+		b.WriteString(agent.CodeSpan(line))
 	}
 	return b.String()
-}
-
-// codeSpan wraps s in a backtick run longer than any run it contains,
-// which is how CommonMark lets a code span hold literal backticks.
-func codeSpan(s string) string {
-	longest, run := 0, 0
-	for _, r := range s {
-		if r != '`' {
-			run = 0
-			continue
-		}
-		run++
-		longest = max(longest, run)
-	}
-	fence := strings.Repeat("`", longest+1)
-	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
-		return fence + " " + s + " " + fence
-	}
-	return fence + s + fence
 }

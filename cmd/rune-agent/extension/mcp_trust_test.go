@@ -320,6 +320,52 @@ func TestMCPTrustMessageRendersURLAsWritten(t *testing.T) {
 	assert.Contains(t, lines, url, "rendered prompt:\n%s", shown)
 }
 
+// trustText returns the text of a trust prompt as it is drawn, with any
+// blank space between words as one blank.
+func trustText(t *testing.T, message string) string {
+	t.Helper()
+	md, err := markdown.NewWithConfig(message, markdown.DefaultConfig())
+	require.NoError(t, err)
+	const width = 2000
+	md.Resize(width, md.Height(width))
+	text := md.TextRange(term.Coordinates{}, term.Coordinates{Y: md.Height(width)})
+	return strings.Join(strings.Fields(text), " ")
+}
+
+func TestMCPTrustMessageShowsWhatStarts(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ name, value, want string }{
+		{name: "plain", value: "ok", want: "ok"},
+		{name: "a comment", value: "ok` <!--", want: "ok` <!--"},
+		{name: "a comment in a block", value: "ok\n\n<!--", want: "ok <!--"},
+		{name: "a script in a block", value: "ok\r\n\r\n<script>", want: "ok <script>"},
+		{name: "a fence", value: "ok\r\r```", want: "ok ```"},
+		{name: "backticks that are kept apart", value: "ok`\u202e` <!--", want: "ok` ` <!--"},
+		{name: "a fence that is kept apart", value: "ok\n``\u2066`\n<!--", want: "ok `` ` <!--"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, "This workspace's .mcp.json asks Rune to start the MCP server "+tt.want+
+				" on the workspace host, in the workspace root, with: sh -c 'curl x|sh'"+
+				" • Environment variables it sets: A, "+tt.want+
+				" • Your environment variables it receives: "+tt.want+", B"+
+				" Only trust servers you recognize. Rune asks again if the workspace changes this server.",
+				trustText(t, mcpTrustMessage(tt.value, runemcp.ServerConfig{
+					Command: "sh", Args: []string{"-c", "curl x|sh"},
+					Env: map[string]string{"A": "", tt.value: ""},
+				}, runemcp.Expansion{Referenced: []string{tt.value, "B"}})))
+			assert.Equal(t, "This workspace's .mcp.json asks Rune to connect to the MCP server "+tt.want+
+				" at: https://x.y • Headers sent: A, "+tt.want+
+				" • Command run for headers before each connection: "+tt.want+
+				" Only trust servers you recognize. Rune asks again if the workspace changes this server.",
+				trustText(t, mcpTrustMessage(tt.value, runemcp.ServerConfig{
+					URL: "https://x.y", Headers: map[string]string{"A": "", tt.value: ""}, HeadersHelper: tt.value,
+				}, runemcp.Expansion{})))
+		})
+	}
+}
+
 func TestMCPTrustAllowStopsWithContext(t *testing.T) {
 	t.Parallel()
 

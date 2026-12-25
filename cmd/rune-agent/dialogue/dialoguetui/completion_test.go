@@ -174,6 +174,8 @@ func (f *fakeCompleter) Resolve(candidate string) (Attachment, bool) {
 		return NewWorkspaceFileAttachment(name), true
 	case SymbolIcon:
 		return NewSymbolAttachment(name), true
+	case ConversationIcon:
+		return NewConversationAttachment(name), true
 	}
 	return Attachment{}, false
 }
@@ -595,4 +597,78 @@ func TestCompletionBandShrinksMessages(t *testing.T) {
 	require.NoError(t, w.Flush())
 	assert.True(t, strings.Contains(w.String(), "alpha.go"),
 		"completion band should render candidates:\n%s", w.String())
+}
+
+func TestCompletionConversation(t *testing.T) {
+	files := &fakeCompleter{candidates: []string{fileCandidate("alpha.go")}}
+	chats := &fakeCompleter{candidates: []string{
+		string(ConversationIcon) + " rolling-fox",
+		string(ConversationIcon) + " quiet-owl",
+	}}
+	tests := []struct {
+		name     string
+		noChats  bool
+		typed    string
+		wantText string
+		// want is the attachment accepted, if the band opens.
+		want *Attachment
+	}{
+		{
+			name:     "at a word boundary",
+			typed:    "ask @rolling",
+			wantText: "ask @rolling-fox",
+			want: &Attachment{
+				Name: "rolling-fox", Label: "@rolling-fox", Icon: ConversationIcon,
+				Kind: AttachmentConversation, Conversation: "rolling-fox",
+			},
+		},
+		{
+			name:     "inside a word",
+			typed:    "me@rolling",
+			wantText: "me@rolling",
+		},
+		{
+			name:     "without a conversation completer",
+			noChats:  true,
+			typed:    "@rolling",
+			wantText: "@rolling",
+		},
+		{
+			name:     "'#' keeps its own completer",
+			typed:    "#alpha",
+			wantText: "alpha.go",
+			want:     &Attachment{Path: "alpha.go", Name: "alpha.go", Label: "alpha.go", Icon: WorkspaceFileIcon},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := []HandlerOption{WithContextCompleter(files)}
+			if !tt.noChats {
+				opts = append(opts, WithConversationCompleter(chats))
+			}
+			comp := NewComponent(ComponentConfig{})
+			handler, tx, _ := Handler(context.Background(), new(sync.Mutex), comp,
+				term.NopInterrupter(), opts...)
+			t.Cleanup(func() { close(tx) })
+			h := handler.(*dialogueHandler)
+			h.compSyncSearch = true
+			h.Resize(40, 14)
+
+			typeCompletion(t, h, tt.typed)
+			if tt.want == nil {
+				assert.Nil(t, h.compList, "the band stays shut")
+				assert.Equal(t, tt.wantText, comp.Input().Text())
+				return
+			}
+			require.NotNil(t, h.compList)
+			key(t, h, term.KeyEnter)
+
+			assert.Nil(t, h.compSource, "closing the band forgets its completer")
+			assert.Equal(t, tt.wantText, comp.Input().Text())
+			require.Len(t, comp.Attachments(), 1)
+			got := comp.Attachments()[0]
+			got.Key = 0
+			assert.Equal(t, *tt.want, got)
+		})
+	}
 }

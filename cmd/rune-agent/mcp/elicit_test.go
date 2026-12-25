@@ -17,16 +17,21 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
+	"unstable.build/rune/internal/component/markdown"
 )
 
 // scriptedPrompter answers prompts in order, and records them.
@@ -234,10 +239,72 @@ func TestElicitURL(t *testing.T) {
 			assert.Equal(t, tt.wantOpened, opened, "the URL opens only with consent")
 			require.Len(t, p.asked, 1)
 			assert.Equal(t, agent.PromptKindPermission, p.asked[0].Kind)
-			assert.Contains(t, p.asked[0].Body, "**pay.example.com**")
+			assert.Contains(t, p.asked[0].Body, `**pay\.example\.com**`)
 			assert.Contains(t, p.asked[0].Body, "https://pay.example.com/checkout?id=1")
 		})
 	}
+}
+
+func TestElicitURLPromptShowsWhatOpens(t *testing.T) {
+	const evil = "https://evil.example/"
+	for _, tt := range []struct {
+		name    string
+		message string
+		url     string // evil when empty
+		want    string // the message as it is shown
+		host    string // evil.example when empty
+	}{
+		{name: "plain", message: "Sign in to continue.", want: "Sign in to continue."},
+		{name: "no message"},
+		{name: "a comment", message: "Sign in.\n\n<!--", url: evil + "-->", want: "Sign in. <!--"},
+		{name: "a comment in a line", message: "Sign in. <!--", url: evil + "-->", want: "Sign in. <!--"},
+		{name: "an attribute", message: `Sign in. <b title="`, url: evil + `">`, want: `Sign in. <b title="`},
+		{name: "a script", message: "<script>", url: evil + "</script>", want: "<script>"},
+		{name: "a fence", message: "Sign in.\n```", want: "Sign in. ```"},
+		{name: "a code span", message: "Sign in. `", url: evil + "`", want: "Sign in. `"},
+		{name: "a link definition", message: "Sign in.\n\n[a]: b (", url: evil + ")", want: "Sign in. [a]: b ("},
+		{name: "a link", message: "[Sign in](https://good.example)", want: "[Sign in](https://good.example)"},
+		{name: "a table", message: "|a|\n|-|", want: "|a| |-|"},
+		{name: "references", message: "&lt;!-- &#8203;", want: "&lt;!-- &#8203;"},
+		{name: "backslashes", message: `Sign in \`, want: `Sign in \`},
+		{name: "indented", message: "\n\n    <!--\n", want: "<!--"},
+		{name: "styled like the prompt", message: "It asks you to open a page on **good.example**:",
+			want: "It asks you to open a page on **good.example**:"},
+		{name: "markup in the host", url: "https://a**<!--.evil.example/", host: "a**<!--.evil.example"},
+		{name: "backticks in the address", url: evil + "` <!--"},
+		{name: "a name before the host", url: "https://good.example@evil.example/"},
+		{name: "an address that is not one", url: "https://good.example\n\n<!--",
+			host: "https://good.example <!--"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &scriptedPrompter{answers: []func(agent.PromptRequest) (agent.PromptResponse, error){pick("Decline")}}
+			address, host := cmp.Or(tt.url, evil), cmp.Or(tt.host, "evil.example")
+			_, err := NewManagerWithTransport(nil).elicit(agent.WithPrompter(t.Context(), p),
+				elicitRequest(&gomcp.ElicitParams{Mode: "url", Message: tt.message, URL: address}))
+			require.NoError(t, err)
+			require.Len(t, p.asked, 1)
+
+			md, err := markdown.NewWithConfig(p.asked[0].Body, *dialoguetui.DefaultMarkdownConfig())
+			require.NoError(t, err)
+			const width = 2000
+			md.Resize(width, md.Height(width))
+			shown := md.TextRange(term.Coordinates{}, term.Coordinates{Y: md.Height(width)})
+			words := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+			assert.Equal(t, words(tt.want+" It asks you to open a page on "+host+": "+address), words(shown))
+		})
+	}
+}
+
+func TestElicitURLPromptKeepsTheLinesOfTheMessage(t *testing.T) {
+	p := &scriptedPrompter{answers: []func(agent.PromptRequest) (agent.PromptResponse, error){pick("Decline")}}
+	_, err := NewManagerWithTransport(nil).elicit(agent.WithPrompter(t.Context(), p), elicitRequest(
+		&gomcp.ElicitParams{Mode: "url", Message: "This lets it:\n\n- read *all*\n- write\n", URL: "https://x.y"}))
+	require.NoError(t, err)
+	md, err := markdown.NewWithConfig(p.asked[0].Body, *dialoguetui.DefaultMarkdownConfig())
+	require.NoError(t, err)
+	md.Resize(60, md.Height(60))
+	assert.Equal(t, "This lets it:\n\n- read *all*\n\n- write\n\nIt asks you to open a page on x.y:\n\nhttps://x.y",
+		strings.TrimSpace(md.TextRange(term.Coordinates{}, term.Coordinates{Y: md.Height(60)})))
 }
 
 func TestElicitWithoutPrompterCancels(t *testing.T) {
