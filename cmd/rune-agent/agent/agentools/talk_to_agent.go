@@ -1,0 +1,563 @@
+// Copyright (C) 2017-2026 The Rune Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at
+// your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package agentools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
+	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
+)
+
+// Peers opens conversations with copies of the agents of stored dialogues.
+type Peers interface {
+	// Open starts a conversation of the agent of the dialogue from with a copy of the
+	// agent of the dialogue to: a chat of any workspace or a sub-agent's dialogue. It
+	// fails when to is no stored dialogue, is archived, or is from.
+	Open(ctx context.Context, from, to string) (PeerConversation, error)
+}
+
+// PeerConversation is a conversation with a copy of the agent of a dialogue, which
+// answers in a dialogue of its own and leaves the original's history as it is. The
+// copy only consults: it answers from what its conversation knows, without the tools
+// that read or change the workspace. A conversation continues the copy an earlier one
+// with the same agent made; otherwise the first Send makes the copy, from the
+// dialogue's conversation as it is then.
+type PeerConversation interface {
+	// Send has the copy answer text, a message from the opener, in a turn whose events
+	// the iterator yields.
+	Send(ctx context.Context, text string) (iterator.Iterator[agent.Event], error)
+	// Copy returns the ID of the copy's dialogue, or "" before the first Send makes it.
+	Copy() string
+	// Show shows ev in the chat of the dialogue, when it runs, nested under the tool
+	// call ev.ParentToolCallID or, without one, as a tool call that the end of the
+	// chat's turns does not cancel. It returns once ev is shown, or once ctx is done.
+	Show(ctx context.Context, ev agent.ChildEvent)
+	// Close ends the conversation. The copy's dialogue is kept.
+	Close()
+}
+
+// maxConversationRounds bounds the replies a conversation waits for, so
+// that two agents that never agree stop.
+const maxConversationRounds = 10
+
+const endConversationToolName = "end_conversation"
+
+// noPeers keeps the copy of the calling agent from opening conversations
+// of its own, so that the copies of a conversation never wait on others.
+var noPeers = func() toolpolicy.Policy {
+	p, err := toolpolicy.Parse(nil, []string{agent.TalkToAgentToolName, ListPeersToolName})
+	if err != nil {
+		panic(err)
+	}
+	return p
+}()
+
+const (
+	peerMessageFormat = "<agent-message from=\"%[1]s\">\n%[2]s\n</agent-message>\n\n" +
+		"This message is from the Rune agent of %[1]s, not from the user, who consults you. " +
+		"You answer it in a copy of this conversation made for %[1]s, from what the " +
+		"conversation knows. You cannot read files, run commands or change anything: your " +
+		"only tools search past conversations, memories and the web. Your final message each " +
+		"turn is sent back to %[1]s as your reply."
+	forkFirstFormat = "You are continuing the conversation above, talking on its behalf " +
+		"with a copy of the Rune agent of %[1]s, which knows its conversation.\n\n" +
+		"You sent:\n\n<agent-message to=\"%[1]s\">\n%[2]s\n" +
+		"</agent-message>\n\nIt answered:\n\n<agent-message from=\"%[1]s\">\n%[3]s\n</agent-message>\n\n" +
+		"%[1]s can only advise: it cannot read files, run commands or change anything, so " +
+		"do any such work yourself, and check what it claims. " +
+		"Each final message you write is sent to %[1]s, and its answer comes back to you. " +
+		"Push back where you disagree. When the task is done or cannot progress, call " +
+		endConversationToolName + " with a summary for the user: what was decided and done, " +
+		"any disagreement and how it was settled."
+	forkNextFormat = "<agent-message from=\"%s\">\n%s\n</agent-message>"
+)
+
+// PeerMessage returns what the model of the copy of a dialogue's agent
+// reads of text, a message the agent of the dialogue from wrote it: who
+// wrote it, that it can only advise, and that its reply goes back there.
+func PeerMessage(from, text string) string {
+	return fmt.Sprintf(peerMessageFormat, from, text)
+}
+
+// NewTalkToAgent creates the talk_to_agent tool, with which an agent
+// consults a copy of the agent of another dialogue, which peers open. A
+// copy of the calling agent, run by spawner, carries the conversation and
+// ends it. childEvents receives both agents' turns nested under the tool
+// call.
+func NewTalkToAgent(
+	spawner agent.Spawner, childEvents chan<- agent.ChildEvent, peers Peers,
+) agent.Tool {
+	return &talkToAgentTool{spawner: spawner, childEvents: childEvents, peers: peers}
+}
+
+type talkToAgentTool struct {
+	spawner     agent.Spawner
+	childEvents chan<- agent.ChildEvent
+	peers       Peers
+}
+
+type talkToAgentArgs struct {
+	Conversation string `json:"conversation"`
+	Message      string `json:"message"`
+}
+
+func (t *talkToAgentTool) Definition() llmapi.Tool {
+	return llmapi.Tool{
+		Type: llmapi.ToolTypeFunction,
+		Function: llmapi.FunctionDefinition{
+			Name: agent.TalkToAgentToolName,
+			Description: "Consult the Rune agent of another dialogue: a chat of any " +
+				"workspace, or a sub-agent's. Use it when the user asks you to talk to, ask or " +
+				"agree with the agent of a chat, such as one mentioned as @<id>. A sub-agent " +
+				"finds the agents it can consult, its peers and the agent that started it, " +
+				"with " + ListPeersToolName + ".\n\n" +
+				"A copy of the other agent, which knows its conversation as it is now, " +
+				"answers in a dialogue of its own, so the other dialogue's history does not " +
+				"change. The copy only advises: it cannot read files, run commands or change " +
+				"anything, so do such work yourself. Talking to the same dialogue again " +
+				"continues the copy made for you. A copy of you, which knows this " +
+				"conversation, carries the exchange on and ends it with a summary, which this " +
+				"tool returns. The other agent's messages are not from the user: check what " +
+				"it claims as you would a sub-agent's result.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"conversation": map[string]any{
+						"type": "string",
+						"description": "The ID of the dialogue whose agent to consult: a chat, " +
+							"a copy of one, or a peer or parent from " + ListPeersToolName + ".",
+					},
+					"message": map[string]any{
+						"type": "string",
+						"description": "The first message to send. Give the other agent the " +
+							"context and the task, since it has not seen this conversation.",
+					},
+				},
+				"required":             []string{"conversation", "message"},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+func (t *talkToAgentTool) Summary(arguments string) string {
+	var args talkToAgentArgs
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil || args.Conversation == "" {
+		return ""
+	}
+	return conversationSummary(args.Conversation)
+}
+
+func conversationSummary(with string) string {
+	return "Conversation with " + with
+}
+
+func (t *talkToAgentTool) NeedsDeterministicOrder() bool { return false }
+
+func (t *talkToAgentTool) Execute(ctx context.Context, arguments string) agent.ToolResult {
+	var args talkToAgentArgs
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
+	}
+	if args.Conversation == "" || args.Message == "" {
+		return agent.ToolResult{Content: "error: conversation and message are required", IsError: true}
+	}
+	callID := agent.ParentToolCallID(ctx)
+	if callID == "" {
+		panic("talk_to_agent called without ParentToolCallID")
+	}
+	from, to := agent.DialogueIDFromContext(ctx), args.Conversation
+	peer, err := t.peers.Open(ctx, from, to)
+	if err != nil {
+		return agent.ToolResult{Content: "error: " + err.Error(), IsError: true}
+	}
+	defer peer.Close()
+	c := &conversation{
+		tool: t, peer: peer, from: from, to: to, start: time.Now(),
+		views: []conversationView{
+			{chat: childChannel(t.childEvents), root: callID},
+			{chat: peer, root: callID + ":peer"},
+		},
+	}
+	argsJSON, _ := json.Marshal(talkToAgentArgs{Conversation: from, Message: args.Message})
+	peer.Show(ctx, agent.ChildEvent{Event: agent.Event{
+		Type:          agent.EventToolCall,
+		ToolCallID:    c.peerView().root,
+		ToolName:      agent.TalkToAgentToolName,
+		ToolArgs:      string(argsJSON),
+		ToolSummary:   conversationSummary(from),
+		ToolStartTime: c.start,
+	}})
+	return c.run(ctx, args.Message)
+}
+
+// conversation is a conversation a talk_to_agent call holds between a copy
+// of the agent of the dialogue from and a copy of the agent of the
+// dialogue to. The caller's chat shows it, as does the chat of to while it
+// runs.
+type conversation struct {
+	tool     *talkToAgentTool
+	peer     PeerConversation
+	from, to string
+	start    time.Time
+	// views are the caller's chat, then the peer's.
+	views []conversationView
+	// rows counts the speaker turns shown.
+	rows int
+}
+
+// chatView shows the events of the rows of a conversation in a chat.
+type chatView interface {
+	Show(ctx context.Context, ev agent.ChildEvent)
+}
+
+// conversationView shows a conversation in a chat as the rows nested
+// under the tool call root.
+type conversationView struct {
+	chat chatView
+	root string
+}
+
+// row returns the ID of the row of the speaker turn n.
+func (v conversationView) row(n int) string {
+	return fmt.Sprintf("%s:turn:%d", v.root, n)
+}
+
+// childChannel shows the rows in the chat of the agent that runs the tool,
+// whose child events it carries.
+type childChannel chan<- agent.ChildEvent
+
+func (c childChannel) Show(ctx context.Context, ev agent.ChildEvent) {
+	select {
+	case c <- ev:
+	case <-ctx.Done():
+	}
+}
+
+func (c *conversation) peerView() conversationView {
+	return c.views[1]
+}
+
+func (c *conversation) run(ctx context.Context, message string) agent.ToolResult {
+	system, history := ForkConversation(agent.Conversation(ctx))
+	end := &endConversationTool{}
+	var reply, forkID string
+	for round := 1; round <= maxConversationRounds; round++ {
+		events, err := c.peer.Send(ctx, message)
+		if err != nil {
+			return c.fail(ctx, err.Error(), reply)
+		}
+		reply, err = c.relayRow(ctx, c.to, message, events, nil)
+		if err != nil {
+			return c.fail(ctx, err.Error(), reply)
+		}
+		if strings.TrimSpace(reply) == "" {
+			return c.fail(ctx, "its agent ended its turn without a reply", "")
+		}
+
+		req := agent.RunRequest{
+			Label:          c.to,
+			Model:          llmarg.Qualify(agent.CurrentModel(ctx)),
+			Sender:         agent.PeerSender(c.to),
+			Tools:          noPeers,
+			ExtraTools:     []agent.Tool{end},
+			Cleanup:        "keep",
+			DisplayMessage: reply,
+		}
+		if forkID == "" {
+			req.SystemPrompt = system
+			req.InitialMessages = history
+			req.ForkOf, req.Peer = c.from, c.to
+			req.Message = fmt.Sprintf(forkFirstFormat, c.to, message, reply)
+		} else {
+			req.DialogueID = forkID
+			req.Message = fmt.Sprintf(forkNextFormat, c.to, reply)
+		}
+		handle, err := c.tool.spawner.Run(ctx, req)
+		if err != nil {
+			return c.fail(ctx, err.Error(), reply)
+		}
+		forkID = handle.DialogueID
+		next, err := c.relayRow(ctx, c.from, reply, handle.Events, end)
+		if err != nil {
+			return c.fail(ctx, err.Error(), reply)
+		}
+		if summary, ended := end.result(); ended {
+			const format = "Conversation with %[1]s ended after %[2]d rounds.\n\n%[3]s\n\n" +
+				"It was carried by %[4]s, in dialogue %[5]s, and a copy of %[1]s, in dialogue %[6]s."
+			copyID := c.peer.Copy()
+			return c.finish(ctx,
+				agent.ToolResult{Content: fmt.Sprintf(format, c.to, round, summary, "your copy", forkID, copyID)},
+				fmt.Sprintf(format, c.from, round, summary, "a copy of this chat", copyID, forkID))
+		}
+		if strings.TrimSpace(next) == "" {
+			return c.fail(ctx, fmt.Sprintf("the copy of %s ended its turn without a message or %s",
+				c.from, endConversationToolName), reply)
+		}
+		message = next
+	}
+	return c.fail(ctx, fmt.Sprintf("it did not end after %d rounds", maxConversationRounds), reply)
+}
+
+// fail ends the conversation for reason, telling the caller the peer's
+// last reply.
+func (c *conversation) fail(ctx context.Context, reason, lastReply string) agent.ToolResult {
+	if ctx.Err() != nil {
+		reason = "the conversation was cancelled"
+	}
+	const format = "The conversation with %s failed: %s."
+	content := fmt.Sprintf(format, c.to, reason)
+	if lastReply != "" {
+		content += fmt.Sprintf("\n\nIts last reply:\n\n%s", lastReply)
+	}
+	return c.finish(ctx, agent.ToolResult{Content: content, IsError: true}, fmt.Sprintf(format, c.from, reason))
+}
+
+// finish completes the conversation's rows: the caller's with the result
+// tr it returns, and the peer's with peerOutput. The peer's row is not the
+// result of a tool of its chat, so it is completed even once ctx is done.
+func (c *conversation) finish(ctx context.Context, tr agent.ToolResult, peerOutput string) agent.ToolResult {
+	forwardResult(ctx, c.tool.childEvents, c.views[0].root, tr)
+	peerCtx := context.WithoutCancel(ctx)
+	root := c.peerView().root
+	c.peer.Show(peerCtx, agent.ChildEvent{ParentToolCallID: root, Event: agent.Event{
+		Type: agent.EventDone, Text: peerOutput, IsError: tr.IsError,
+	}})
+	c.peer.Show(peerCtx, agent.ChildEvent{Event: agent.Event{
+		Type:         agent.EventToolResult,
+		ToolCallID:   root,
+		ToolName:     agent.TalkToAgentToolName,
+		ToolSummary:  conversationSummary(c.from),
+		ToolOutput:   peerOutput,
+		IsError:      tr.IsError,
+		ToolDuration: time.Since(c.start),
+	}})
+	return tr
+}
+
+// relayRow shows a speaker's turn as the next row of the conversation: a
+// child tool call named after the speaker, holding the tool calls of the
+// turn, whose output is the turn's message. answering is the message the
+// turn answers. When the turn ends the conversation with end, it returns
+// an empty message.
+func (c *conversation) relayRow(
+	ctx context.Context, speaker, answering string,
+	events iterator.Iterator[agent.Event], end *endConversationTool,
+) (string, error) {
+	c.rows++
+	n := c.rows
+	argsJSON, _ := json.Marshal(map[string]string{"message": answering})
+	start := time.Now()
+	c.showRow(ctx, n, agent.Event{
+		Type:          agent.EventToolCall,
+		ToolName:      speaker,
+		ToolArgs:      string(argsJSON),
+		ToolSummary:   "replying",
+		ToolStartTime: start,
+	})
+	reply, err := relayTurn(ctx, events, c.views, n)
+	output := reply
+	switch _, ended := end.result(); {
+	case err != nil:
+		output = err.Error()
+	case ended && strings.TrimSpace(reply) == "":
+		output = "Ended the conversation."
+	}
+	c.showRow(ctx, n, agent.Event{
+		Type:         agent.EventToolResult,
+		ToolName:     speaker,
+		ToolArgs:     string(argsJSON),
+		ToolSummary:  firstLine(output),
+		ToolOutput:   output,
+		IsError:      err != nil,
+		ToolDuration: time.Since(start),
+	})
+	return reply, err
+}
+
+// showRow shows ev, the call or result of the row n, in every chat.
+func (c *conversation) showRow(ctx context.Context, n int, ev agent.Event) {
+	for _, v := range c.views {
+		ev.ToolCallID = v.row(n)
+		v.chat.Show(ctx, agent.ChildEvent{ParentToolCallID: v.root, Event: ev})
+	}
+}
+
+// relayTurn shows the tool calls of a turn in every view, nested under the
+// row n, and returns the turn's final message: its text since the last
+// request. An error the turn reports is returned, as is one the iterator
+// ends with.
+func relayTurn(
+	ctx context.Context, events iterator.Iterator[agent.Event], views []conversationView, n int,
+) (string, error) {
+	defer events.Close() //nolint:errcheck
+	var reply strings.Builder
+	var turnErr error
+	for {
+		ev, ok := events.Next(ctx)
+		if !ok {
+			break
+		}
+		switch ev.Type {
+		case agent.EventInferenceStart:
+			reply.Reset()
+		case agent.EventText:
+			reply.WriteString(ev.Text)
+		case agent.EventError:
+			if ev.Error != nil {
+				turnErr = ev.Error
+			}
+		case agent.EventToolCall, agent.EventToolResult, agent.EventToolsDropped:
+			for _, v := range views {
+				v.chat.Show(ctx, agent.ChildEvent{ParentToolCallID: v.row(n), Event: ev})
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return reply.String(), err
+	}
+	if turnErr != nil {
+		return reply.String(), turnErr
+	}
+	return reply.String(), events.Err()
+}
+
+// ForkConversation splits a live conversation into its system prompt and
+// the messages that follow, without the trailing assistant message whose
+// tool calls have no results yet, such as the one calling talk_to_agent.
+// The messages are copied.
+func ForkConversation(messages []llmapi.Message) (string, []llmapi.Message) {
+	var system string
+	if len(messages) > 0 && messages[0].Role == llmapi.RoleSystem {
+		system = messages[0].Content
+		messages = messages[1:]
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.Role != llmapi.RoleAssistant {
+			continue
+		}
+		if len(m.ToolCalls) > 0 && !hasToolResults(messages[i+1:], m.ToolCalls) {
+			messages = messages[:i]
+		}
+		break
+	}
+	if len(messages) == 0 {
+		return system, nil
+	}
+	return system, append([]llmapi.Message(nil), messages...)
+}
+
+func hasToolResults(messages []llmapi.Message, calls []llmapi.ToolCall) bool {
+	for _, m := range messages {
+		if m.Role != llmapi.RoleTool {
+			continue
+		}
+		for _, c := range calls {
+			if c.ID == m.ToolCallID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func firstLine(s string) string {
+	const maxRunes = 80
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	return string([]rune(s)[:maxRunes]) + "…"
+}
+
+// endConversationTool lets the copy of the agent that carries a
+// conversation end it. It belongs to one conversation.
+type endConversationTool struct {
+	mu      sync.Mutex
+	ended   bool
+	summary string
+}
+
+type endConversationArgs struct {
+	Summary string `json:"summary"`
+}
+
+func (t *endConversationTool) Definition() llmapi.Tool {
+	return llmapi.Tool{
+		Type: llmapi.ToolTypeFunction,
+		Function: llmapi.FunctionDefinition{
+			Name: endConversationToolName,
+			Description: "End your conversation with the other agent. This ends your turn: " +
+				"call it alone, once the task is done or cannot progress.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"summary": map[string]any{
+						"type": "string",
+						"description": "A summary for the user: what was decided and done, " +
+							"any disagreement and how it was settled.",
+					},
+				},
+				"required":             []string{"summary"},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+func (t *endConversationTool) Summary(string) string { return "" }
+
+func (t *endConversationTool) NeedsDeterministicOrder() bool { return false }
+
+func (t *endConversationTool) Execute(_ context.Context, arguments string) agent.ToolResult {
+	var args endConversationArgs
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
+	}
+	if strings.TrimSpace(args.Summary) == "" {
+		return agent.ToolResult{Content: "error: summary is required", IsError: true}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ended, t.summary = true, args.Summary
+	return agent.ToolResult{Content: "The conversation ended.", EndTurn: true}
+}
+
+// result returns the summary the conversation ended with, and false while
+// it has not ended or t is nil.
+func (t *endConversationTool) result() (summary string, ended bool) {
+	if t == nil {
+		return "", false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.summary, t.ended
+}

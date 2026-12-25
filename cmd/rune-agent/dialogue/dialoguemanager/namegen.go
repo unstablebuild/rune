@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 
 	petname "github.com/dustinkirkland/golang-petname"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
@@ -52,4 +54,25 @@ func GenerateUniqueID(ctx context.Context, store Store, prefix string) string {
 	var buf [4]byte
 	_, _ = rand.Read(buf[:])
 	return prefix + petname.Generate(2, "-") + "-" + fmt.Sprintf("%x", buf[:])
+}
+
+// NextForkID returns the ID for a new copy of the dialogue id that no
+// dialogue of store has: id with the suffix "-fork", then "-fork-2",
+// "-fork-3" and so on. A copy of a copy named "<id>-fork" counts as a
+// copy of id, so its suffix is not repeated.
+func NextForkID(ctx context.Context, store Store, id string) (string, error) {
+	base := strings.TrimSuffix(id, "-fork") + "-fork"
+	for i := 1; ; i++ {
+		candidate := base
+		if i > 1 {
+			candidate += "-" + strconv.Itoa(i)
+		}
+		_, err := store.Get(ctx, candidate)
+		if errors.Is(err, storageapi.ErrNotFound) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
 }

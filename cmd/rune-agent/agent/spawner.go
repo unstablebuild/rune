@@ -61,6 +61,48 @@ type RunRequest struct {
 	// a snapshot of the parent dialogue so it can act on existing
 	// conversation context (see skills.Skill.ContextSharing).
 	InitialMessages []llmapi.Message
+
+	// DialogueID, when set, runs the turn on that existing child
+	// dialogue instead of a new one, which continues its conversation.
+	// InitialMessages and ForkOf are then ignored.
+	DialogueID string
+	// ForkOf, when set, makes the child dialogue a copy of the dialogue
+	// it names, seeded with InitialMessages: it is named after it (see
+	// dialoguemanager.NextForkID), keeps its agent, workspace, sub-agent
+	// flag, approved plan and turn state, and records ForkOf and Peer. An
+	// original not stored yet, as a live agent's before its first tool
+	// calls end, is taken to be of the spawner's workspace and agent, and a
+	// sub-agent's unless it is the spawner's chat. A copy is not one of the
+	// caller's sub-agents, so it has no peers and is no one's peer (see
+	// GoroutineSpawner.Siblings).
+	ForkOf string
+	// Peer names the dialogue on the other side of the conversation the
+	// copy ForkOf makes is for.
+	Peer string
+	// OmitProjectInstructions keeps the project instructions of the
+	// spawner's workspace from the sub-agent, as from the copy of a
+	// dialogue of another workspace.
+	OmitProjectInstructions bool
+	// ExtraTools are tools only this sub-agent has, on top of those its
+	// tool policy allows.
+	ExtraTools []Tool
+	// Sender, when set, marks Message as written by someone other than
+	// the caller (see WithSender).
+	Sender string
+}
+
+// TalkToAgentToolName names the tool with which an agent talks with a copy
+// of the agent of another dialogue.
+const TalkToAgentToolName = "talk_to_agent"
+
+// PeerAgent is a sub-agent that runs beside another for the same parent.
+type PeerAgent struct {
+	DialogueID string
+	// Label is the description its parent gave it.
+	Label string
+	// Prompt is the message it started with.
+	Prompt  string
+	Running bool
 }
 
 // RunHandle is the result of a Run call.

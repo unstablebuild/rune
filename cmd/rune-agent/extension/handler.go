@@ -1620,17 +1620,19 @@ func (h *aiEditorHandler) newChat(
 		return nil, err
 	}
 	for {
-		v, loaded := h.openChats.LoadOrStore(d.ID, struct{}{})
-		if !loaded {
-			break
-		}
-		s, ok := v.(*chatSession)
-		if !ok {
-			return nil, fmt.Errorf("agent chat %q is still opening", d.ID)
+		s, started, err := h.sessionFor(d, model, uri)
+		if err != nil {
+			return nil, err
 		}
 		c, err := s.attach(uri)
-		if !errors.Is(err, errChatClosed) {
-			return c, err
+		switch {
+		case err == nil:
+			return c, nil
+		case started:
+			s.end(sessionEndTabClose)
+			return nil, err
+		case !errors.Is(err, errChatClosed):
+			return nil, err
 		}
 		select {
 		case <-s.done:
@@ -1638,18 +1640,40 @@ func (h *aiEditorHandler) newChat(
 			return nil, h.ctx.Err()
 		}
 	}
+}
+
+// sessionFor returns the session of the chat of d, and whether it started
+// it, with model and its views shown at uri as startChat takes them,
+// because the chat was not running. A session that ended is waited out,
+// so that the dialogue can be opened again.
+func (h *aiEditorHandler) sessionFor(
+	d dialoguemanager.Dialogue, model string, uri workspaceapi.URI,
+) (*chatSession, bool, error) {
+	for {
+		v, loaded := h.openChats.LoadOrStore(d.ID, struct{}{})
+		if !loaded {
+			break
+		}
+		s, ok := v.(*chatSession)
+		if !ok {
+			return nil, false, fmt.Errorf("agent chat %q is still opening", d.ID)
+		}
+		if !s.isEnded() {
+			return s, false, nil
+		}
+		select {
+		case <-s.done:
+		case <-h.ctx.Done():
+			return nil, false, h.ctx.Err()
+		}
+	}
 	s, err := h.startChat(d, model, uri)
 	if err != nil {
 		h.openChats.Delete(d.ID)
-		return nil, err
+		return nil, false, err
 	}
 	h.openChats.Store(d.ID, s)
-	c, err := s.attach(uri)
-	if err != nil {
-		s.end(sessionEndTabClose)
-		return nil, err
-	}
-	return c, nil
+	return s, true, nil
 }
 
 // startChat starts the session of the chat of d with model. Its views
@@ -1756,16 +1780,18 @@ func (h *aiEditorHandler) startChat(
 	childEvents := make(chan agent.ChildEvent, 64)
 	sessionTools := agentools.SessionTools(spawner, spawner.ListAgents(), childEvents, h.skillRegistry)
 	skillTool := agentools.NewSkillTool(h.skillRegistry, spawner, childEvents)
+	talkToAgent := agentools.NewTalkToAgent(spawner, childEvents, &peerHost{h: h, spawner: spawner})
 	taskStore := taskstore.New()
 	progressUpdater := newTUIProgressUpdater(s.tx, s.tab)
 	taskTools := agentools.NewTaskTools(taskStore, progressUpdater)
-	allTools := make([]agent.Tool, 0, len(baseTools)+len(sessionTools)+len(taskTools)+5)
+	allTools := make([]agent.Tool, 0, len(baseTools)+len(sessionTools)+len(taskTools)+6)
 	allTools = append(allTools, baseTools...)
 	allTools = append(allTools, sessionTools...)
 	allTools = append(allTools, askUser)
 	allTools = append(allTools, requestSkill)
 	allTools = append(allTools, exitPlan)
 	allTools = append(allTools, skillTool) // overrides nil-spawner skill tool from baseTools
+	allTools = append(allTools, talkToAgent)
 	allTools = append(allTools, taskTools...)
 	s.webBrowser = h.webBrowser(d.ID)
 	if s.webBrowser != nil {
@@ -1800,6 +1826,7 @@ func (h *aiEditorHandler) startChat(
 		"TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "ask_user_question",
 	)
 	spawner.SetRegistry(chatRegistry)
+	spawner.SetChildTools(agentools.NewListPeers(spawner))
 	spawner.SetHooks(h.hookRunner)
 	spawner.SetAttribution(h.attribution)
 	spawner.SetOutputs(h.outputStore)
@@ -2157,11 +2184,15 @@ func (h *aiEditorHandler) completeWithDialoguesIterator(ctx context.Context, sho
 	}
 
 	// Current-workspace dialogues stay pinned above newer sibling worktree
-	// dialogues so completions prefer the user's active context.
+	// dialogues so completions prefer the user's active context, and the
+	// copies of chats below the chats they could be mistaken for.
 	sort.SliceStable(filtered, func(i, j int) bool {
 		ti, tj := dialogueTier(filtered[i]), dialogueTier(filtered[j])
 		if ti != tj {
 			return ti < tj
+		}
+		if ci, cj := filtered[i].ForkOf != "", filtered[j].ForkOf != ""; ci != cj {
+			return cj
 		}
 		return filtered[i].UpdatedAt.After(filtered[j].UpdatedAt)
 	})
@@ -2379,6 +2410,10 @@ func addMessage(c *dialoguetui.Component, msg llmapi.Message, pendingTools map[s
 			}
 		}
 	case llmapi.RoleUser:
+		if from, ok := agent.PeerFromSender(msg.Name); ok {
+			c.AddAgentMessage(from, msg.Content)
+			return
+		}
 		attachments := replayedAttachments(msg)
 		// Tool images are carried in synthetic user messages for providers
 		// that cannot accept images in tool results. They are not user turns.
@@ -2479,6 +2514,17 @@ func childToolMessage(parentID string, ev agent.Event) dialoguetui.MessageEvent 
 	return msg
 }
 
+// childResultMessage returns the chat event that shows the result of the
+// sub-agent whose final event is cev, under the tool call that ran it.
+func childResultMessage(cev agent.ChildEvent) dialoguetui.MessageEvent {
+	return dialoguetui.MessageEvent{
+		Type:             dialoguetui.MessageEventChildResult,
+		ParentToolCallID: cev.ParentToolCallID,
+		ToolOutput:       cev.Event.Text,
+		IsError:          cev.Event.IsError,
+	}
+}
+
 func firstModel(svc llmapi.Service) string {
 	it := svc.Models()
 	defer func() { _ = it.Close() }()
@@ -2550,7 +2596,7 @@ func reportTurnOutcome(tab *tabStatusReporter, outcome turnOutcome, reason, repl
 // spawnsSubAgent reports whether the tool named name may run a
 // sub-agent whose events arrive as agent.ChildEvents of its call.
 func spawnsSubAgent(name string) bool {
-	return name == "agent" || name == "skill"
+	return name == "agent" || name == "skill" || name == agent.TalkToAgentToolName
 }
 
 func outcomeAndReasonForFinishReason(reason llmapi.FinishReason) (turnOutcome, string) {
@@ -2701,12 +2747,7 @@ func createAgentCompletions(
 						}
 						continue
 					case agent.EventDone:
-						msg = dialoguetui.MessageEvent{
-							Type:             dialoguetui.MessageEventChildResult,
-							ParentToolCallID: cev.ParentToolCallID,
-							ToolOutput:       cev.Event.Text,
-							IsError:          cev.Event.IsError,
-						}
+						msg = childResultMessage(cev)
 					default:
 						continue
 					}

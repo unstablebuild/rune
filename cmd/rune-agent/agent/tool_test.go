@@ -328,6 +328,53 @@ func TestRegistryRemove(t *testing.T) {
 	assert.Equal(t, override, got)
 }
 
+func TestRegistryWith(t *testing.T) {
+	tests := []struct {
+		name       string
+		add        []Tool
+		wantCopy   []string
+		wantOpenAI []string
+	}{
+		{
+			name:       "adds a tool",
+			add:        []Tool{&mockTool{name: "end_conversation"}},
+			wantCopy:   []string{"bash", "end_conversation", "search"},
+			wantOpenAI: []string{"end_conversation", "exec_command", "search"},
+		},
+		{
+			name:       "replaces a base tool",
+			add:        []Tool{&mockTool{name: "search", result: ToolResult{Content: "new"}}},
+			wantCopy:   []string{"bash", "search"},
+			wantOpenAI: []string{"exec_command", "search"},
+		},
+		{
+			name:       "adds nothing",
+			wantCopy:   []string{"bash", "search"},
+			wantOpenAI: []string{"exec_command", "search"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			search := &mockTool{name: "search", result: ToolResult{Content: "old"}}
+			r := NewRegistry(search, &mockTool{name: "bash"})
+			r.RegisterReplacement("openai", "bash", &mockTool{name: "exec_command"})
+
+			c := r.With(tt.add...)
+
+			assert.Equal(t, tt.wantCopy, toolNames(c, ""))
+			assert.Equal(t, tt.wantOpenAI, toolNames(c, "openai"))
+			assert.Equal(t, "exec_command", c.ReplacementFor("bash", "openai"))
+			assert.Equal(t, []string{"bash", "search"}, toolNames(r, ""))
+			got, ok := r.Get("search", "")
+			require.True(t, ok)
+			assert.Same(t, search, got)
+
+			r.Add(&mockTool{name: "later"})
+			assert.NotContains(t, toolNames(c, ""), "later")
+		})
+	}
+}
+
 func TestRegistryRegisterReplacement(t *testing.T) {
 	t.Run("excludes base, adds replacement, records pairing", func(t *testing.T) {
 		r := NewRegistry(

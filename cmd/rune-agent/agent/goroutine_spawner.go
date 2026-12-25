@@ -19,12 +19,15 @@ package agent
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
@@ -58,10 +61,32 @@ type GoroutineSpawner struct {
 	prompter            Prompter
 	attribution         Attribution
 	outputs             Outputs
+	childTools          []Tool
+
+	mu sync.Mutex
+	// children are the sub-agents run, copies aside, in the order they
+	// started.
+	children []*childRun
 
 	// GenerateDialogueID, when non-nil, replaces the default
 	// petname generator for child dialogue IDs. Intended for testing.
 	GenerateDialogueID func(ctx context.Context, agentID string) string
+}
+
+// childRun is a run of a sub-agent.
+type childRun struct {
+	id, label, prompt string
+	// parent is the dialogue of the agent that started it.
+	parent string
+	start  time.Time
+	// end is zero while it runs.
+	end time.Time
+}
+
+// overlaps reports whether c and o ran at the same time at some point.
+func (c *childRun) overlaps(o *childRun) bool {
+	notAfter := func(t, end time.Time) bool { return end.IsZero() || !end.Before(t) }
+	return notAfter(c.start, o.end) && notAfter(o.start, c.end)
 }
 
 // NewGoroutineSpawner creates a GoroutineSpawner for the
@@ -121,6 +146,56 @@ func (s *GoroutineSpawner) SetAttribution(attribution Attribution) {
 // SetOutputs sets the output store child agents save tool outputs to.
 func (s *GoroutineSpawner) SetOutputs(o Outputs) {
 	s.outputs = o
+}
+
+// SetChildTools sets tools that the sub-agents get on top of those of the
+// registry, where their tool policy allows them. Must be called before
+// any Run calls.
+func (s *GoroutineSpawner) SetChildTools(tools ...Tool) {
+	s.childTools = tools
+}
+
+// Siblings returns the parent of the sub-agent id, the dialogue of the
+// agent that started it, and its peers: the other sub-agents that parent
+// started whose runs overlap the run of id, in the order they started.
+// It returns "" and no peers when id is not a sub-agent this spawner
+// ran, as for a copy (see RunRequest.ForkOf).
+func (s *GoroutineSpawner) Siblings(id string) (parent string, peers []PeerAgent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.IndexFunc(s.children, func(c *childRun) bool { return c.id == id })
+	if i < 0 {
+		return "", nil
+	}
+	self := s.children[i]
+	for _, c := range s.children {
+		if c == self || c.parent != self.parent || !c.overlaps(self) {
+			continue
+		}
+		peers = append(peers, PeerAgent{
+			DialogueID: c.id, Label: c.label, Prompt: c.prompt, Running: c.end.IsZero(),
+		})
+	}
+	return self.parent, peers
+}
+
+// record adds a run of the sub-agent id that started now, and returns
+// the function that ends it.
+func (s *GoroutineSpawner) record(ctx context.Context, id string, req RunRequest) func() {
+	c := &childRun{
+		id: id, label: req.Label, prompt: req.Message,
+		parent: DialogueIDFromContext(ctx), start: time.Now(),
+	}
+	s.mu.Lock()
+	s.children = append(s.children, c)
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if c.end.IsZero() {
+			c.end = time.Now()
+		}
+	}
 }
 
 // Run validates the request, creates a sub-agent, and returns
@@ -189,10 +264,33 @@ func (s *GoroutineSpawner) Run(
 		return RunHandle{}, fmt.Errorf("create service for model %q: %w", model, err)
 	}
 
+	fork := req.DialogueID == "" && req.ForkOf != ""
+	var original dialoguemanager.Dialogue
 	var dialogueID string
-	if s.GenerateDialogueID != nil {
+	switch {
+	case req.DialogueID != "":
+		dialogueID = req.DialogueID
+	case fork:
+		original, err = s.store.Get(ctx, req.ForkOf)
+		switch {
+		case errors.Is(err, storageapi.ErrNotFound):
+			// An agent stores its dialogue only once its first tool
+			// calls end, so a live one being copied may not have yet.
+			original = dialoguemanager.Dialogue{
+				AgentID:      agentID,
+				WorkspaceURI: s.workspace.String(),
+				SubAgent:     req.ForkOf != s.sessionKey,
+			}
+		case err != nil:
+			return RunHandle{}, fmt.Errorf("get dialogue %s: %w", req.ForkOf, err)
+		}
+		dialogueID, err = dialoguemanager.NextForkID(ctx, s.store, req.ForkOf)
+		if err != nil {
+			return RunHandle{}, fmt.Errorf("name the copy of %s: %w", req.ForkOf, err)
+		}
+	case s.GenerateDialogueID != nil:
 		dialogueID = s.GenerateDialogueID(ctx, agentID)
-	} else {
+	default:
 		prefix := "sub-agent-" + agentID + "-"
 		dialogueID = dialoguemanager.GenerateUniqueID(ctx, s.store, prefix)
 	}
@@ -210,6 +308,16 @@ func (s *GoroutineSpawner) Run(
 	// restricted agent cannot escape them through an unrestricted child.
 	policy := toolpolicy.Intersect(ToolPolicyFromContext(ctx), req.Tools)
 	registry = registry.WithPolicy(policy)
+	var extra []Tool
+	for _, t := range s.childTools {
+		if policy.AllowsTool(t.Definition().Function.Name) {
+			extra = append(extra, t)
+		}
+	}
+	extra = append(extra, req.ExtraTools...)
+	if len(extra) > 0 {
+		registry = registry.With(extra...)
+	}
 	prompt := req.SystemPrompt
 	if prompt == "" {
 		prompt = def.SystemPrompt
@@ -217,10 +325,14 @@ func (s *GoroutineSpawner) Run(
 	if prompt == "" {
 		prompt = "You are a sub-agent. Complete the task."
 	}
+	projectInstructions := s.projectInstructions
+	if req.OmitProjectInstructions {
+		projectInstructions = ""
+	}
 	ag := NewAgent(svc, registry, s.skillRegistry, s.store, s.memory, Config{
 		SystemPrompt:        prompt,
 		Attribution:         s.attribution,
-		ProjectInstructions: s.projectInstructions,
+		ProjectInstructions: projectInstructions,
 		SessionKey:          sessionKey,
 		AgentID:             agentID,
 		Model:               entry,
@@ -245,19 +357,36 @@ func (s *GoroutineSpawner) Run(
 	// then load this dialogue and append the current task message. The
 	// dialogue's metadata mirrors what Agent.Run would write for a
 	// freshly-created sub-agent dialogue (same WorkspaceURI source,
-	// same SubAgent flag, same AgentID/Model).
-	if len(req.InitialMessages) > 0 {
+	// same SubAgent flag, same AgentID/Model), or for a copy, the
+	// original's.
+	if fork || (req.DialogueID == "" && len(req.InitialMessages) > 0) {
 		seed := make([]llmapi.Message, 0, 1+len(req.InitialMessages))
 		seed = append(seed, llmapi.Message{Role: llmapi.RoleSystem, Content: prompt})
 		seed = append(seed, req.InitialMessages...)
-		if createErr := s.store.Create(runCtx, dialoguemanager.Dialogue{
+		d := dialoguemanager.Dialogue{
 			ID:           dialogueID,
 			AgentID:      agentID,
 			Model:        model,
 			WorkspaceURI: s.workspace.String(),
 			SubAgent:     true,
 			Messages:     seed,
-		}); createErr != nil {
+		}
+		if fork {
+			d.AgentID = original.AgentID
+			d.WorkspaceURI = original.WorkspaceURI
+			d.SubAgent = original.SubAgent
+			d.ApprovedPlan = original.ApprovedPlan
+			d.TurnState = original.TurnState
+			d.ForkOf = req.ForkOf
+			d.Peer = req.Peer
+		}
+		if createErr := s.store.Create(runCtx, d); createErr != nil {
+			// Without its seed the copy would answer with no knowledge
+			// of the original, or in a dialogue of another copy.
+			if fork {
+				cancel()
+				return RunHandle{}, fmt.Errorf("create the copy of %s: %w", req.ForkOf, createErr)
+			}
 			slog.Warn("spawner: seed child dialogue",
 				"error", createErr, "dialogueID", dialogueID)
 		}
@@ -273,10 +402,18 @@ func (s *GoroutineSpawner) Run(
 	if req.AdditionalContext != "" {
 		runOpts = append(runOpts, WithAdditionalContext(req.AdditionalContext))
 	}
+	if req.Sender != "" {
+		runOpts = append(runOpts, WithSender(req.Sender))
+	}
 	inner := ag.Run(runCtx, dialogueID, req.Message, runOpts...)
+	end := func() {}
+	if req.DialogueID == "" && !fork {
+		end = s.record(ctx, dialogueID, req)
+	}
 	it := &spawnerIterator{
 		inner:      inner,
 		cancel:     cancel,
+		end:        end,
 		store:      s.store,
 		dialogueID: dialogueID,
 		cleanup:    req.Cleanup,
@@ -318,8 +455,10 @@ func (s *GoroutineSpawner) isAllowed(targetID string) bool {
 // cancels the sub-agent's context and optionally deletes
 // its dialogue.
 type spawnerIterator struct {
-	inner      iterator.Iterator[Event]
-	cancel     context.CancelFunc
+	inner  iterator.Iterator[Event]
+	cancel context.CancelFunc
+	// end ends the run's record once its events end.
+	end        func()
 	store      dialoguemanager.Store
 	dialogueID string
 	cleanup    string
@@ -328,7 +467,11 @@ type spawnerIterator struct {
 }
 
 func (s *spawnerIterator) Next(ctx context.Context) (Event, bool) {
-	return s.inner.Next(ctx)
+	ev, ok := s.inner.Next(ctx)
+	if !ok {
+		s.end()
+	}
+	return ev, ok
 }
 
 func (s *spawnerIterator) Err() error {
@@ -338,6 +481,7 @@ func (s *spawnerIterator) Err() error {
 func (s *spawnerIterator) Close() error {
 	s.cancel()
 	err := s.inner.Close()
+	s.end()
 	// SessionEnd hook (reason=subagent): fire-and-forget once the
 	// child agent loop has exited.
 	s.hooks.Run(context.Background(), hooks.Payload{

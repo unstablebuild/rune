@@ -611,6 +611,7 @@ func TestAttachmentContentPartsV1Roundtrip(t *testing.T) {
 		dialoguetui.NewWorkspaceFileAttachment("main.go"),
 		dialoguetui.NewResolvedSymbolAttachment(
 			"value", "## Definition\n- `scope.go:3`"),
+		dialoguetui.NewConversationAttachment("rolling-fox"),
 	}
 	finalized := make([]finalizedAttachment, len(sent))
 	for i, a := range sent {
@@ -618,10 +619,12 @@ func TestAttachmentContentPartsV1Roundtrip(t *testing.T) {
 	}
 
 	parts := h.attachmentContentParts(context.Background(), finalized)
-	require.Len(t, parts, 2)
+	require.Len(t, parts, 3)
 	for _, p := range parts {
 		assert.Contains(t, p.Text, attachmentPartV1Prefix)
 	}
+	assert.Contains(t, parts[2].Text,
+		`Rune Agent chat rolling-fox. To consult its agent, call talk_to_agent with conversation "rolling-fox".`)
 
 	msg := llmapi.Message{
 		Role:    llmapi.RoleUser,

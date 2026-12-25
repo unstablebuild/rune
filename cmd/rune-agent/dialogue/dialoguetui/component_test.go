@@ -953,6 +953,9 @@ func TestComponentApplyEvent(t *testing.T) {
 		{name: "text", ev: MessageEvent{Type: MessageEventText, Text: "streamed"}, applied: true, shown: "streamed"},
 		{name: "warning", ev: MessageEvent{Type: MessageEventWarning, Text: "careful"}, applied: true, shown: "careful"},
 		{name: "user message", ev: MessageEvent{Type: MessageEventUserMessage, Text: "asked"}, applied: true, shown: "asked"},
+		{name: "detached tool call", ev: MessageEvent{
+			Type: MessageEventToolCall, ToolCallID: "c1", ToolName: "talk_to_agent", Detached: true,
+		}, applied: true, shown: "talk_to_agent"},
 		{name: "prompt", ev: MessageEvent{Type: MessageEventPrompt, PromptTitle: "pick"}},
 		{name: "prompt dismiss", ev: MessageEvent{Type: MessageEventPromptDismiss}},
 		{name: "busy", ev: MessageEvent{Type: MessageEventBusy, Busy: true}},
@@ -1035,6 +1038,47 @@ func TestComponentToolCallBreaksTextStream(t *testing.T) {
 				comp.AddReceiveMessageChunk("World")
 			},
 			Expected: "Hello                \n                     \n✓ read_file          \noutput               \nWorld                \n                     \n                     \n ┌──────────────┐    \n │              │    \n └──────────────┘    \n                     ",
+		},
+	}
+	comptest.TestComponent(t, comp, w, tests)
+}
+
+func TestComponentDetachedToolCall(t *testing.T) {
+	comp := NewComponent(ComponentConfig{})
+	comp.Resize(20, 10)
+
+	w := term.NewStringWriter(21, 11)
+	tests := []comptest.TestCase{
+		{
+			Action: func() {
+				comp.AddReceiveMessageChunk("Hello ")
+				comp.AddDetachedToolCall("peer", "talk_to_agent", "", "")
+				comp.AddToolCall("c1", "read_file", "", "")
+				comp.AddReceiveMessageBreak()
+			},
+			Expected: "Hello                \n                     \n⚙ talk_to_agent      \n✗ read_file          \ncanceled             \n                     \n                     \n ┌──────────────┐    \n │              │    \n └──────────────┘    \n                     ",
+		},
+		{
+			Action: func() {
+				comp.CompleteToolCall("peer", "talk_to_agent", "", "", "agreed", false)
+			},
+			Expected: "Hello                \n                     \n✓ talk_to_agent      \nagreed               \n✗ read_file          \ncanceled             \n                     \n ┌──────────────┐    \n │              │    \n └──────────────┘    \n                     ",
+		},
+	}
+	comptest.TestComponent(t, comp, w, tests)
+}
+
+func TestComponentAddAgentMessage(t *testing.T) {
+	comp := NewComponent(ComponentConfig{})
+	comp.Resize(20, 10)
+
+	w := term.NewStringWriter(21, 11)
+	tests := []comptest.TestCase{
+		{
+			Action: func() {
+				comp.AddAgentMessage("quiet-owl", "Pick a name")
+			},
+			Expected: "\U000f06a9  quiet-owl         \nPick a name          \n                     \n                     \n                     \n                     \n                     \n ┌──────────────┐    \n │              │    \n └──────────────┘    \n                     ",
 		},
 	}
 	comptest.TestComponent(t, comp, w, tests)
@@ -5486,6 +5530,12 @@ func TestComponentSetSendMessageStringConfig(t *testing.T) {
 			},
 			find: "main.go",
 			want: restyled.Attributes,
+		},
+		{
+			name:   "the line naming the agent that sent a message",
+			before: func(c *Component) { c.AddAgentMessage("quiet-owl", "hello") },
+			find:   "quiet-owl",
+			want:   restyled.Attributes,
 		},
 		{
 			name: "the pinned message",

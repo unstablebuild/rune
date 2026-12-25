@@ -27,8 +27,8 @@ import (
 )
 
 // ContextCompleter supplies the candidates offered when the user types
-// '#' in the compose box, and turns an accepted candidate back into an
-// Attachment.
+// '#' or '@' in the compose box, and turns an accepted candidate back
+// into an Attachment.
 type ContextCompleter interface {
 	// Candidates streams icon-prefixed "<icon> <value>" entries.
 	Candidates(ctx context.Context, query string) (iterator.Iterator[string], error)
@@ -43,9 +43,28 @@ func WithContextCompleter(c ContextCompleter) HandlerOption {
 	return func(dh *dialogueHandler) { dh.completer = c }
 }
 
-// openCompletion opens the '#' completion band and streams the
-// completer's candidates into it off the event loop.
-func (s *dialogueHandler) openCompletion() {
+// WithConversationCompleter enables '@' completion of other chats in the
+// compose box.
+func WithConversationCompleter(c ContextCompleter) HandlerOption {
+	return func(dh *dialogueHandler) { dh.conversations = c }
+}
+
+// completionSource returns the completer that the character ch opens, or
+// nil when ch opens none.
+func (s *dialogueHandler) completionSource(ch rune) ContextCompleter {
+	switch ch {
+	case '#':
+		return s.completer
+	case '@':
+		return s.conversations
+	}
+	return nil
+}
+
+// openCompletion opens the completion band of source and streams its
+// candidates into it off the event loop.
+func (s *dialogueHandler) openCompletion(source ContextCompleter) {
+	s.compSource = source
 	s.compQuery = s.compQuery[:0]
 	s.refreshCompletion()
 }
@@ -74,7 +93,7 @@ func (s *dialogueHandler) refreshCompletion() {
 	s.comp.SetCompletion(list)
 	query := string(s.compQuery)
 	list.Buffer().Replace(query)
-	iter, err := s.completer.Candidates(s.ctx, query)
+	iter, err := s.compSource.Candidates(s.ctx, query)
 	if err != nil {
 		slog.Error("dialoguetui: context completion candidates",
 			"struct", "dialogue.handler", "error", err)
@@ -157,10 +176,11 @@ func (s *dialogueHandler) stopCompletionStream() {
 }
 
 // acceptCompletion attaches the focused candidate and replaces the
-// "#query" token that opened the band with the attachment's full label,
-// linked to the chip that keeps holding its content.
+// "#query" or "@query" token that opened the band with the attachment's
+// full label, linked to the chip that keeps holding its content.
 func (s *dialogueHandler) acceptCompletion() {
 	list := s.compList
+	source := s.compSource
 	typed := len(s.compQuery)
 	s.stopCompletionStream()
 	list.Cancel()
@@ -170,7 +190,7 @@ func (s *dialogueHandler) acceptCompletion() {
 	if !ok {
 		return
 	}
-	a, ok := s.completer.Resolve(string(match.Data()))
+	a, ok := source.Resolve(string(match.Data()))
 	if !ok {
 		return
 	}
@@ -185,14 +205,15 @@ func (s *dialogueHandler) closeCompletion() {
 	s.stopCompletionStream()
 	list := s.compList
 	s.compList = nil
+	s.compSource = nil
 	s.compQuery = s.compQuery[:0]
 	_ = list.Close()
 	s.comp.ClearCompletion()
 }
 
-// atWordBoundary reports whether a '#' typed now starts a new token
-// rather than continuing one, so "foo#bar" and markdown "a # b" do not
-// open the band.
+// atWordBoundary reports whether a '#' or '@' typed now starts a new
+// token rather than continuing one, so "foo#bar", "me@example.com" and
+// markdown "a # b" do not open the band.
 func (s *dialogueHandler) atWordBoundary() bool {
 	return s.comp.Input().AtWordBoundary()
 }

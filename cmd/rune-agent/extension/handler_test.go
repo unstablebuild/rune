@@ -108,6 +108,264 @@ func TestAddMessageHiddenToolImages(t *testing.T) {
 	}
 }
 
+func TestTalkToAgentBetweenChats(t *testing.T) {
+	const owl, fox = "owl-agent", "fox-agent"
+	const width, height = 80, 30
+	tests := []struct {
+		name string
+		// foxShown opens rolling-fox in a tab first, which shows the
+		// conversation live. Otherwise rolling-fox does not start.
+		foxShown bool
+	}{
+		{name: "rolling-fox in a tab", foxShown: true},
+		{name: "rolling-fox without a tab", foxShown: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router := newAgentRouter(sessionTestModels, owl, fox)
+			router.script(owl,
+				llmtest.Response{
+					ToolCalls: []llmapi.ToolCall{{
+						ID: "call-1", Type: llmapi.ToolTypeFunction,
+						Function: llmapi.FunctionCall{Name: agent.TalkToAgentToolName,
+							Arguments: `{"conversation":"rolling-fox","message":"Pick a name for X."}`},
+					}},
+					FinishReason: llmapi.FinishReasonToolCall,
+				},
+				llmtest.Response{Chunks: []string{"Owl it is, agreed?"}},
+				llmtest.Response{
+					ToolCalls: []llmapi.ToolCall{{
+						ID: "end-1", Type: llmapi.ToolTypeFunction,
+						Function: llmapi.FunctionCall{Name: "end_conversation",
+							Arguments: `{"summary":"We agreed on owl."}`},
+					}},
+					FinishReason: llmapi.FinishReasonToolCall,
+				},
+				llmtest.Response{Chunks: []string{"X is called owl."}},
+				llmtest.Response{
+					ToolCalls: []llmapi.ToolCall{{
+						ID: "call-2", Type: llmapi.ToolTypeFunction,
+						Function: llmapi.FunctionCall{Name: agent.TalkToAgentToolName,
+							Arguments: `{"conversation":"rolling-fox","message":"Still owl?"}`},
+					}},
+					FinishReason: llmapi.FinishReasonToolCall,
+				},
+				llmtest.Response{
+					ToolCalls: []llmapi.ToolCall{{
+						ID: "end-2", Type: llmapi.ToolTypeFunction,
+						Function: llmapi.FunctionCall{Name: "end_conversation",
+							Arguments: `{"summary":"Still owl."}`},
+					}},
+					FinishReason: llmapi.FinishReasonToolCall,
+				},
+				llmtest.Response{Chunks: []string{"Still owl."}},
+			)
+			router.script(fox,
+				llmtest.Response{Chunks: []string{"How about owl?"}},
+				llmtest.Response{Chunks: []string{"Agreed."}},
+				llmtest.Response{Chunks: []string{"Yes, owl."}},
+			)
+			h := newPeerTestHandler(t, router)
+			seedChat(t, h, peerFromID, owl)
+			seedChat(t, h, peerToID, fox)
+			foxHistory, err := h.dialogueStore.Get(t.Context(), peerToID)
+			require.NoError(t, err)
+			var foxChat *chat
+			if tt.foxShown {
+				foxChat = openChat(t, h, peerToID, width, height)
+			}
+			owlChat := openChat(t, h, peerFromID, width, height)
+
+			typeInto(t, owlChat, "talk to @rolli")
+			awaitScreen(t, owlChat, width, height, "rolling-fox")
+			typeInto(t, owlChat, "<enter>")
+			awaitScreen(t, owlChat, width, height, "talk to @rolling-fox")
+			typeInto(t, owlChat, "<enter>")
+
+			awaitScreen(t, owlChat, width, height, "X is called owl.",
+				"talk_to_agent Conversation with rolling-fox", "rolling-fox How about owl?",
+				"quiet-owl Owl it is, agreed?", "rolling-fox Agreed.", "end_conversation")
+			if tt.foxShown {
+				screen := awaitScreen(t, foxChat, width, height,
+					"talk_to_agent Conversation with quiet-owl", "rolling-fox How about owl?",
+					"quiet-owl Owl it is, agreed?", "rolling-fox Agreed.", "We agreed on owl.")
+				assert.NotContains(t, screen, "agent-message", "the model's wrapping is not shown")
+			} else {
+				_, running := h.runningChat(peerToID)
+				assert.False(t, running, "rolling-fox does not start")
+			}
+
+			typeInto(t, owlChat, "ask again<enter>")
+			awaitScreen(t, owlChat, width, height, "Still owl.", "rolling-fox Yes, owl.")
+
+			lastMessage := func(marker string, i int) llmapi.Message {
+				msgs := router.requests(marker)[i].Request.Messages
+				return msgs[len(msgs)-1]
+			}
+			owlRequests, foxRequests := router.requests(owl), router.requests(fox)
+			require.Len(t, owlRequests, 7)
+			require.Len(t, foxRequests, 3)
+			assert.Contains(t, modelText(lastMessage(owl, 0)),
+				`call talk_to_agent with conversation "rolling-fox"`)
+			for _, want := range []struct {
+				marker  string
+				request int
+				name    string
+				text    string
+			}{
+				{fox, 0, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Pick a name for X.")},
+				{owl, 1, "agent:rolling-fox", "How about owl?"},
+				{fox, 1, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Owl it is, agreed?")},
+				{owl, 2, "agent:rolling-fox", "<agent-message from=\"rolling-fox\">\nAgreed.\n</agent-message>"},
+				{fox, 2, "agent:quiet-owl", agentools.PeerMessage(peerFromID, "Still owl?")},
+			} {
+				got := lastMessage(want.marker, want.request)
+				assert.Equal(t, llmapi.RoleUser, got.Role)
+				assert.Equal(t, want.name, got.Name)
+				assert.Contains(t, modelText(got), want.text)
+			}
+			assert.True(t, slices.ContainsFunc(foxRequests[1].Request.Messages, func(m llmapi.Message) bool {
+				return m.Role == llmapi.RoleAssistant && m.Content == "How about owl?"
+			}), "the copy of rolling-fox carries the whole conversation")
+			assert.True(t, slices.ContainsFunc(foxRequests[2].Request.Messages, func(m llmapi.Message) bool {
+				return m.Role == llmapi.RoleAssistant && m.Content == "Agreed."
+			}), "the second conversation continues the copy of rolling-fox")
+			for _, req := range foxRequests {
+				assert.Equal(t, []string{"list_conversations", "web_search"}, requestTools(req.Request),
+					"the copy of rolling-fox only consults")
+			}
+			forkTools := requestTools(owlRequests[1].Request)
+			assert.Contains(t, forkTools, "end_conversation")
+			assert.Contains(t, forkTools, "bash", "the copy of quiet-owl does the work")
+			assert.NotContains(t, forkTools, agent.TalkToAgentToolName)
+			result, ok := findToolResult(owlRequests[3].Request.Messages, "call-1")
+			require.True(t, ok)
+			assert.Contains(t, result, "Conversation with rolling-fox ended after 2 rounds.\n\nWe agreed on owl.")
+			assert.Contains(t, result, "a copy of rolling-fox, in dialogue rolling-fox-fork.")
+			result, ok = findToolResult(owlRequests[6].Request.Messages, "call-2")
+			require.True(t, ok)
+			assert.Contains(t, result, "a copy of rolling-fox, in dialogue rolling-fox-fork.",
+				"the second conversation continues the copy")
+
+			stored, err := h.dialogueStore.Get(t.Context(), peerToID)
+			require.NoError(t, err)
+			assert.Equal(t, foxHistory.Messages, stored.Messages, "rolling-fox's history does not change")
+			copied, err := h.dialogueStore.Get(t.Context(), peerToID+"-fork")
+			require.NoError(t, err)
+			assert.Equal(t, peerToID, copied.ForkOf)
+			assert.Equal(t, peerFromID, copied.Peer)
+			carrier, err := h.dialogueStore.Get(t.Context(), peerFromID+"-fork")
+			require.NoError(t, err)
+			assert.Equal(t, peerFromID, carrier.ForkOf)
+			assert.Equal(t, peerToID, carrier.Peer)
+
+			chats, err := (&conversationCompleter{h: h, id: peerFromID}).chats(t.Context())
+			require.NoError(t, err)
+			i, j := slices.Index(chats, peerToID), slices.Index(chats, peerToID+"-fork")
+			require.GreaterOrEqual(t, i, 0, "chats: %q", chats)
+			assert.Greater(t, j, i, "the copy is listed after rolling-fox: %q", chats)
+		})
+	}
+}
+
+func TestTalkToAgentBetweenSubAgents(t *testing.T) {
+	const owl, alpha, beta = "owl-agent", "alpha-agent", "beta-agent"
+	const width, height = 80, 30
+	router := newAgentRouter(sessionTestModels, owl, alpha, beta)
+	call := func(id, name, args string) llmtest.Response {
+		return llmtest.Response{
+			ToolCalls: []llmapi.ToolCall{{
+				ID: id, Type: llmapi.ToolTypeFunction,
+				Function: llmapi.FunctionCall{Name: name, Arguments: args},
+			}},
+			FinishReason: llmapi.FinishReasonToolCall,
+		}
+	}
+	router.script(owl,
+		llmtest.Response{
+			ToolCalls: []llmapi.ToolCall{
+				{ID: "agent-a", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "agent",
+					Arguments: `{"description":"Review","prompt":"Review the API.","subagent_type":"alpha"}`}},
+				{ID: "agent-b", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "agent",
+					Arguments: `{"description":"Docs","prompt":"Write the docs.","subagent_type":"beta"}`}},
+			},
+			FinishReason: llmapi.FinishReasonToolCall,
+		},
+		llmtest.Response{Chunks: []string{"All done."}},
+	)
+	router.script(alpha,
+		call("peers-1", agentools.ListPeersToolName, `{}`),
+		call("talk-1", agent.TalkToAgentToolName,
+			`{"conversation":"sub-agent-beta","message":"Where do the docs go?"}`),
+		// The copy of alpha that carries the conversation.
+		call("end-1", "end_conversation", `{"summary":"The docs go in docs/."}`),
+		llmtest.Response{Chunks: []string{"Reviewed; the docs go in docs/."}},
+	)
+	router.script(beta,
+		llmtest.Response{Chunks: []string{"Wrote docs/api.md."}},
+		// The copy of beta that alpha consults.
+		llmtest.Response{Chunks: []string{"In docs/."}},
+	)
+	h := newPeerTestHandler(t, router)
+	h.agentsConfig = agent.NewConfig([]agent.Definition{
+		{ID: "default", AllowAny: true},
+		{ID: "alpha", Name: "Alpha", SystemPrompt: alpha},
+		{ID: "beta", Name: "Beta", SystemPrompt: beta},
+	})
+	h.generateDialogueID = func(_ context.Context, agentID string) string { return "sub-agent-" + agentID }
+	// alpha consults beta once beta has done its work, so that it can
+	// copy it.
+	var once sync.Once
+	router.agents[alpha].BeforeCompletion = func() {
+		once.Do(func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				d, err := h.dialogueStore.Get(context.Background(), "sub-agent-beta")
+				if err == nil && d.Messages[len(d.Messages)-1].Content == "Wrote docs/api.md." {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		})
+	}
+	seedChat(t, h, peerFromID, owl)
+	owlChat := openChat(t, h, peerFromID, width, height)
+	typeInto(t, owlChat, "split the work<enter>")
+	awaitScreen(t, owlChat, width, height, "All done.")
+
+	alphaRequests, betaRequests := router.requests(alpha), router.requests(beta)
+	require.Len(t, alphaRequests, 4)
+	require.Len(t, betaRequests, 2)
+	assert.Contains(t, requestTools(alphaRequests[0].Request), agentools.ListPeersToolName)
+	assert.Contains(t, requestTools(alphaRequests[0].Request), agent.TalkToAgentToolName)
+	peers, ok := findToolResult(alphaRequests[1].Request.Messages, "peers-1")
+	require.True(t, ok)
+	assert.Contains(t, peers, "You were started by quiet-owl.")
+	assert.Contains(t, peers, `<peer id="sub-agent-beta"`)
+	assert.Contains(t, peers, "<description>Docs</description>")
+	assert.Contains(t, peers, "<prompt>\nWrite the docs.\n</prompt>")
+
+	consulted := betaRequests[1].Request.Messages
+	assert.Contains(t, modelText(consulted[len(consulted)-1]),
+		agentools.PeerMessage("sub-agent-alpha", "Where do the docs go?"))
+	assert.True(t, slices.ContainsFunc(consulted, func(m llmapi.Message) bool {
+		return m.Role == llmapi.RoleAssistant && m.Content == "Wrote docs/api.md."
+	}), "the copy of beta knows its work")
+	assert.Equal(t, []string{"list_conversations", "web_search"}, requestTools(betaRequests[1].Request))
+	assert.NotContains(t, requestTools(alphaRequests[2].Request), agent.TalkToAgentToolName,
+		"the copy of alpha opens no conversation of its own")
+	result, ok := findToolResult(alphaRequests[3].Request.Messages, "talk-1")
+	require.True(t, ok)
+	assert.Contains(t, result, "Conversation with sub-agent-beta ended after 1 rounds.\n\nThe docs go in docs/.")
+	assert.Contains(t, result, "in dialogue sub-agent-beta-fork.")
+
+	copied, err := h.dialogueStore.Get(t.Context(), "sub-agent-beta-fork")
+	require.NoError(t, err)
+	assert.True(t, copied.SubAgent)
+	assert.Equal(t, "sub-agent-beta", copied.ForkOf)
+	assert.Equal(t, "sub-agent-alpha", copied.Peer)
+}
+
 func TestAddMessageGeneratedImageReplay(t *testing.T) {
 	var data bytes.Buffer
 	require.NoError(t, png.Encode(&data, stdimage.NewRGBA(stdimage.Rect(0, 0, 2, 2))))

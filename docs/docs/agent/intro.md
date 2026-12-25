@@ -168,6 +168,10 @@ the conversation after you send the message. Click a sent file attachment to
 open it in an editor tab, or click a sent symbol attachment to open its rendered
 context. Before sending, click the `ˣ` on an attachment to remove it.
 
+Type `@` at a word boundary to list other chats instead, of this workspace
+and others. Accepting one inserts it as `@<id>` and lets the agent consult a
+copy of that chat's agent. See [Working with another chat](./sub-agents.md#working-with-another-chat).
+
 Use `chataddsymbol` when the code you want is already under the editor cursor.
 The command resolves that exact file position, which distinguishes local
 variables and other same-named symbols, then attaches a snapshot of its

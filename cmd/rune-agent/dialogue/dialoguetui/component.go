@@ -280,7 +280,10 @@ type Component struct {
 	// plainSent are the nodes of sentText shown as plain text rather than
 	// markdown, in the style of ComponentConfig.SendMessageStringConfig.
 	plainSent []component.ListNode
-	pin       pinnedMessage
+	// senders are the lines that name the chat whose agent sent the
+	// message below each, drawn in the style of plainSent.
+	senders []senderLine
+	pin     pinnedMessage
 	// jumpHovered is whether the pointer is over the jump-to-bottom arrow.
 	jumpHovered bool
 
@@ -515,6 +518,9 @@ func (c *Component) SetSendMessageStringConfig(cfg component.StringConfig) {
 	c.cfg.SendMessageStringConfig = cfg
 	for _, node := range c.plainSent {
 		node.SetValue(c.plainSentMessage(c.sentText[node]))
+	}
+	for _, s := range c.senders {
+		s.node.SetValue(c.senderLine(s.from))
 	}
 	for _, e := range c.sentAttachments {
 		e.grid.setAttr(cfg.Attributes)
@@ -1177,6 +1183,40 @@ func (c *Component) AddSendMessageAttachments(msg string, atts []Attachment) {
 	maxOff, scrolled := c.scrollState()
 	defer c.restoreScroll(maxOff, scrolled)
 	c.clearProgress()
+	c.addSentMessage(msg, atts)
+}
+
+// AddAgentMessage adds msg as a message the agent of the chat from sent,
+// under a line that names that chat.
+func (c *Component) AddAgentMessage(from, msg string) {
+	maxOff, scrolled := c.scrollState()
+	defer c.restoreScroll(maxOff, scrolled)
+	c.clearProgress()
+	node := c.messages.PushBack(c.senderLine(from))
+	c.senders = append(c.senders, senderLine{node: node, from: from})
+	c.addSentMessage(msg, nil)
+}
+
+// senderLine is the line that names the chat from whose agent sent the
+// message below it.
+type senderLine struct {
+	node component.ListNode
+	from string
+}
+
+// senderLine returns the line that names the chat from, whose agent sent
+// the message below it.
+func (c *Component) senderLine(from string) component.Responsive {
+	str := component.NewResponsiveString(string(ConversationIcon)+" "+from, component.StringResponsiveConfig{
+		NoSplitWords: true,
+		StringConfig: c.cfg.SendMessageStringConfig,
+	})
+	return component.NewSpan(str, c.cfg.SendMessageSpanConfig)
+}
+
+// addSentMessage adds msg as a sent message, preceded by a grid of chips
+// for the attachments sent with it.
+func (c *Component) addSentMessage(msg string, atts []Attachment) {
 	if len(atts) > 0 {
 		grid := newAttachmentGrid(atts, c.cfg.SendMessageStringConfig.Attributes)
 		span := component.NewSpan(grid, c.cfg.SendMessageSpanConfig)
@@ -1787,6 +1827,23 @@ func (c *Component) AddToolCall(id, name, args, summary string) {
 	c.moveTrailingToBack()
 }
 
+// AddDetachedToolCall adds a tool call that runs apart from the chat's
+// turns, such as a conversation another chat's agent holds with a copy of
+// this one, as a turn of its own. The end of a turn does not cancel it,
+// and the tool calls that follow it go to the next turn.
+func (c *Component) AddDetachedToolCall(id, name, args, summary string) {
+	maxOff, scrolled := c.scrollState()
+	defer c.restoreScroll(maxOff, scrolled)
+	c.breakReasoning()
+	c.breakReceiveMessage()
+	c.currentTurn, c.turnNode = nil, nil
+	c.ensureCurrentTurn()
+	c.currentTurn.AddToolCall(id, name, args, summary)
+	c.currentTurn.tools[id].detached = true
+	c.currentTurn, c.turnNode = nil, nil
+	c.moveTrailingToBack()
+}
+
 // CompleteToolCall replaces the running tool indicator with a completed
 // header (✓ or ✗) and truncated output, in the newest turn holding id. If
 // no turn holds it (e.g. when replaying stored messages), a new entry is
@@ -1889,10 +1946,15 @@ func (c *Component) parentTurn(id string) *Turn {
 // SetToolStartTime sets the start time for a tool call, used for live
 // elapsed display in collapsed mode.
 func (c *Component) SetToolStartTime(id string, t time.Time) {
-	if c.currentTurn == nil {
+	turn := c.currentTurn
+	if turn == nil {
+		// A detached call is a turn of its own, which is never current.
+		turn = c.toolTurn(id)
+	}
+	if turn == nil {
 		return
 	}
-	c.currentTurn.SetToolStartTime(id, t)
+	turn.SetToolStartTime(id, t)
 }
 
 // SetToolDuration sets the final execution duration for a completed
@@ -2304,9 +2366,12 @@ func (c *Component) ApplyEvent(ev MessageEvent) bool {
 		if IsTaskTool(ev.ToolName) {
 			break
 		}
-		if ev.ParentToolCallID != "" {
+		switch {
+		case ev.ParentToolCallID != "":
 			c.AddChildToolCall(ev.ParentToolCallID, ev.ToolCallID, ev.ToolName, ev.ToolArgs, ev.ToolSummary)
-		} else {
+		case ev.Detached:
+			c.AddDetachedToolCall(ev.ToolCallID, ev.ToolName, ev.ToolArgs, ev.ToolSummary)
+		default:
 			c.AddToolCall(ev.ToolCallID, ev.ToolName, ev.ToolArgs, ev.ToolSummary)
 		}
 		if !ev.ToolStartTime.IsZero() {
@@ -2411,6 +2476,7 @@ func (c *Component) resetContent() {
 	c.sentAttachments = nil
 	clear(c.sentText)
 	c.plainSent = nil
+	c.senders = nil
 	c.jumpHovered = false
 	c.pin.hovered = false
 	c.msg.Reset()

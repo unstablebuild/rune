@@ -37,6 +37,9 @@ const (
 	// AttachmentSymbol is a workspace symbol expanded into definition,
 	// reference and documentation context when the message is sent.
 	AttachmentSymbol
+	// AttachmentConversation is another chat of the workspace, whose ID
+	// the model is told along with how to talk to its agent.
+	AttachmentConversation
 )
 
 // Attachment is a file queued to be sent along with the next user
@@ -66,6 +69,9 @@ type Attachment struct {
 	Kind AttachmentKind
 	// Symbol is the workspace symbol name when Kind is AttachmentSymbol.
 	Symbol string
+	// Conversation is the chat's dialogue ID when Kind is
+	// AttachmentConversation.
+	Conversation string
 	// Content is the inline text a non-file attachment contributes to the
 	// next user message: a virtual attachment's body when ID is set, or
 	// an already-resolved symbol snapshot when Kind is AttachmentSymbol.
@@ -87,6 +93,9 @@ const (
 	// SymbolIcon marks a workspace symbol picked from the '#'
 	// completion list.
 	SymbolIcon = '\U000F0295'
+	// ConversationIcon marks another chat of the workspace, picked from
+	// the '@' completion list, and the messages its agent sends.
+	ConversationIcon = '\U000F06A9'
 	// removeAttachmentIcon is the affordance for dropping a pending
 	// attachment, rendered at the right edge of its tab.
 	removeAttachmentIcon = 'ˣ'
@@ -149,6 +158,18 @@ func NewResolvedSymbolAttachment(name, content string) Attachment {
 	a := NewSymbolAttachment(name)
 	a.Content = content
 	return a
+}
+
+// NewConversationAttachment builds an Attachment for the chat id picked
+// from the '@' completion list.
+func NewConversationAttachment(id string) Attachment {
+	return Attachment{
+		Name:         truncateAttachmentName(id),
+		Label:        "@" + id,
+		Icon:         ConversationIcon,
+		Kind:         AttachmentConversation,
+		Conversation: id,
+	}
 }
 
 func truncateAttachmentName(name string) string {
