@@ -1183,7 +1183,7 @@ func (vi *viHandlerImpl) handleNormal(ev term.Event) (quit, handled bool) {
 		case 'x':
 			vi.deleteChars(vi.count, false)
 		case '~':
-			vi.cursor.ToggleCase()
+			vi.toggleCaseChars(vi.count)
 		case 's':
 			vi.deleteChars(vi.count, false)
 			vi.setInsertMode()
@@ -1957,6 +1957,24 @@ func (vi *viHandlerImpl) deleteChars(n int, before bool) bool {
 	vi.cursor.SelectRange(from, to)
 	vi.deleteSelection(false)
 	return true
+}
+
+// toggleCaseChars toggles the case of n characters from the cursor, or of
+// those up to the end of the line, in one edit, and moves the cursor past
+// them, as ~ does.
+func (vi *viHandlerImpl) toggleCaseChars(n int) {
+	from := vi.cursor.CursorAtScroll()
+	if from.Y >= vi.less.Buffer().Rows() {
+		return
+	}
+	to := from
+	to.X += min(n, vi.less.Buffer().Columns(from.Y)-from.X)
+	if to.X <= from.X {
+		return
+	}
+	vi.cursor.SelectRange(from, to)
+	vi.changeCase(vi.cursor.ToggleCaseSelection)
+	vi.cursor.MoveToScroll(to)
 }
 
 // changeLine empties the cursor line for an insert, as cc and S do: the
