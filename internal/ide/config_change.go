@@ -202,6 +202,7 @@ var HUDLivePaths = [][]string{
 	{"workspace", "focus_wallpaper_density_characters"},
 	{"workspace", "focus_wallpaper_image"},
 	{"workspace", "focus_wallpaper_image_ascii"},
+	{"workspace", "focus_wallpaper_script"},
 	{"workspace", "focus_wallpaper_shader"},
 	{"workspace", "tab_images"},
 	{"workspace", "tab_sounds"},
@@ -212,6 +213,7 @@ var HUDLivePaths = [][]string{
 	{"workspace", "wallpaper_density_characters"},
 	{"workspace", "wallpaper_image"},
 	{"workspace", "wallpaper_image_ascii"},
+	{"workspace", "wallpaper_script"},
 	{"workspace", "wallpaper_shader"},
 }
 

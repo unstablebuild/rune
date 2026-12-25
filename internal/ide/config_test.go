@@ -47,6 +47,7 @@ import (
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/ansiart"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/gshader/kageshader"
@@ -2761,6 +2762,123 @@ func TestConfigWallpaperResolvesTheImagesThenTheTextThenTheLogo(t *testing.T) {
 			assert.Equal(t, tc.wantErrs, errs)
 		})
 	}
+}
+
+func TestConfigWallpaperScript(t *testing.T) {
+	navy := map[string]any{"bg": "navy"}
+	for _, tc := range []struct {
+		name          string
+		workspace     map[string]any
+		normal, focus string
+		wantErrs      []string
+	}{
+		{
+			name:      "script",
+			workspace: map[string]any{"wallpaper_script": "art"},
+			normal:    "art",
+		},
+		{
+			name:      "before the other wallpapers",
+			workspace: map[string]any{"wallpaper_script": "art", "wallpaper_ascii": "text"},
+			normal:    "art",
+		},
+		{
+			name:      "blank script",
+			workspace: map[string]any{"wallpaper_script": " \n", "wallpaper_ascii": "text"},
+			normal:    "text",
+		},
+		{
+			name:      "not a string",
+			workspace: map[string]any{"wallpaper_script": 42, "wallpaper_ascii": "text"},
+			normal:    "text",
+			wantErrs:  []string{"workspace.wallpaper_script"},
+		},
+		{
+			name:      "focus",
+			workspace: map[string]any{"focus_wallpaper_script": "focus", "wallpaper_ascii": "text"},
+			normal:    "text",
+			focus:     "focus",
+		},
+		{
+			name:      "focus takes the script",
+			workspace: map[string]any{"wallpaper_script": "art", "focus_wallpaper_background_attr": navy},
+			normal:    "art",
+			focus:     "art",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The fake script prints itself.
+			scripts := ansiart.NewScripts(func(_ context.Context, script string) ([]byte, error) {
+				return []byte(script), nil
+			}, nil)
+			cfg := ideConfig{
+				cfg:              map[string]any{"workspace": tc.workspace},
+				errors:           map[string]error{},
+				wallpaperScripts: scripts,
+			}
+			wallpaper := cfg.wallpaper()
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.Equal(c, tc.normal, drawnText(wallpaper))
+				if tc.focus != "" && assert.NotNil(c, wallpaper.Focus) {
+					assert.Equal(c, tc.focus, drawnText(*wallpaper.Focus))
+				}
+			}, 5*time.Second, time.Millisecond)
+			assert.ElementsMatch(t, tc.wantErrs, slices.Collect(maps.Keys(cfg.errors)))
+		})
+	}
+}
+
+func TestConfigWallpaperScriptBackground(t *testing.T) {
+	scripts := ansiart.NewScripts(func(context.Context, string) ([]byte, error) {
+		return []byte("\x1b[41mx\x1b[0my"), nil
+	}, nil)
+	cfg := ideConfig{
+		cfg: map[string]any{"workspace": map[string]any{
+			"wallpaper_script":          "art",
+			"wallpaper_background_attr": map[string]any{"bg": "navy"},
+		}},
+		errors:           map[string]error{},
+		wallpaperScripts: scripts,
+	}
+	wallpaper := cfg.wallpaper()
+	// Drawn on the background, the art would lose its own.
+	assert.Equal(t, term.Attributes{}, wallpaper.BackgroundAttr)
+	comp := wallpaper.NewComponent()
+	comp.Resize(2, 1)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		w := cell.NewBufferWriter(context.Background(), 2, 1)
+		comp.Draw(w)
+		row := w.RawCells()[0]
+		assert.Equal(c, []rune{'x', 'y'}, []rune{row[0].Ch, row[1].Ch})
+		assert.Equal(c, []term.Color{term.ColorMaroon, term.ColorNavy}, []term.Color{row[0].Bg, row[1].Bg})
+	}, 5*time.Second, time.Millisecond)
+}
+
+func TestConfigWallpaperScriptWithoutScripts(t *testing.T) {
+	cfg := ideConfig{
+		cfg:    map[string]any{"workspace": map[string]any{"wallpaper_script": "art", "wallpaper_ascii": "text"}},
+		errors: map[string]error{},
+	}
+	assert.Empty(t, drawnText(cfg.wallpaper()))
+}
+
+// drawnText returns the characters the component of w draws, without the
+// spaces.
+func drawnText(w browser.Wallpaper) string {
+	comp := w.NewComponent()
+	defer func() { _ = comp.Close() }()
+	comp.Resize(10, 3)
+	buf := cell.NewBufferWriter(context.Background(), 10, 3)
+	comp.Draw(buf)
+	var b strings.Builder
+	for _, row := range buf.RawCells() {
+		for _, c := range row {
+			if c.Ch != 0 && c.Ch != ' ' {
+				b.WriteRune(c.Ch)
+			}
+		}
+	}
+	return b.String()
 }
 
 func TestConfigLogoBackground(t *testing.T) {

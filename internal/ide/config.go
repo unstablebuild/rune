@@ -57,6 +57,7 @@ import (
 	yaml "gopkg.in/yaml.v3"
 	"unstable.build/rune/internal/browser"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/ansiart"
 	"unstable.build/rune/internal/component/asciiart"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/gshader/kageshader"
@@ -440,6 +441,10 @@ type ideConfig struct {
 	// images holds the images of the HUD, shared across workspaces. Nil
 	// draws none, as in validation paths and tests that draw none.
 	images *imageuri.Cache
+	// wallpaperScripts runs the scripts of workspace.wallpaper_script. Each
+	// config read gets its own, so reading the config again runs them
+	// again. Nil draws none, as in validation paths and tests.
+	wallpaperScripts *ansiart.Scripts
 	// goos overrides runtime.GOOS for the gui.meta_key options; see hostOS.
 	goos string
 }
@@ -5491,16 +5496,16 @@ func (c ideConfig) intro() initShaderConfig {
 }
 
 // resolveWallpaper returns the wallpaper of windows without a tab: the shader
-// of workspace.wallpaper_shader, else the picture of
-// workspace.wallpaper_image, else the ASCII art of
+// of workspace.wallpaper_shader, else the art workspace.wallpaper_script
+// prints, else the picture of workspace.wallpaper_image, else the ASCII art of
 // workspace.wallpaper_image_ascii, else the text of workspace.wallpaper_ascii,
 // else the built-in logo, which it returns too. A shader shows the rest of
 // that chain where shaders cannot run, and reads the image of the picture
 // as imageSrc0. An empty value turns its wallpaper
-// off, as the defaults do, so the logo shows when all four are empty. Its
+// off, as the defaults do, so the logo shows when all five are empty. Its
 // Focus is the wallpaper the focus_ keys resolve to the same way, or nil
 // when none is set and the shader does not declare the Focused uniform.
-// The focus wallpaper takes its shader, picture, art or text from the
+// The focus wallpaper takes its shader, script, picture, art or text from the
 // normal keys unless a focus_ one of them is set, and each attribute and
 // the density characters a focus_ key leaves out from the normal key. A
 // focus_ shader reads the image of the focus_ picture alone. The shader
@@ -5517,7 +5522,9 @@ func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
 			return !errors.Is(err, config.ErrNotFound)
 		})
 	}
-	content := []string{"wallpaper_shader", "wallpaper_image", "wallpaper_image_ascii", "wallpaper_ascii"}
+	content := []string{
+		"wallpaper_shader", "wallpaper_script", "wallpaper_image", "wallpaper_image_ascii", "wallpaper_ascii",
+	}
 	style := []string{"wallpaper_attr", "wallpaper_background_attr", "wallpaper_density_characters"}
 	if !has(content...) && !has(style...) {
 		if wallpaperShaderDeclares(cfg, "wallpaper_shader", gshader.UniformFocused) {
@@ -5536,7 +5543,7 @@ func (c ideConfig) resolveWallpaper() (browser.Wallpaper, Logo) {
 }
 
 // resolveWallpaperKeys resolves a wallpaper as resolveWallpaper does, from
-// the picture, art and text keys named with content before them, and the
+// the script, picture, art and text keys named with content before them, and the
 // attribute and density keys named with style before them, or without it
 // when those are not set, for focused windows if focused.
 func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (browser.Wallpaper, Logo) {
@@ -5547,7 +5554,9 @@ func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (br
 	if c.cfg != nil {
 		cfg := c.workspace()
 		var picture image.Image
-		if w, img, ok := c.wallpaperImage(cfg, content, style); ok {
+		if w, ok := c.wallpaperScript(cfg, content, background); ok {
+			wallpaper, ownBackground = w, true
+		} else if w, img, ok := c.wallpaperImage(cfg, content, style); ok {
 			wallpaper, picture = w, img
 		} else if w, ok := c.wallpaperImageASCII(cfg, content, style); ok {
 			wallpaper = w
@@ -5571,6 +5580,34 @@ func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (br
 		wallpaper.BackgroundAttr = background
 	}
 	return wallpaper, logo
+}
+
+// wallpaperScript returns the art that workspace.wallpaper_script, named
+// with prefix before it, prints: a bash script whose output is drawn as a
+// terminal draws it, on background. A blank script turns it off.
+func (c ideConfig) wallpaperScript(
+	cfg config.Config, prefix string, background term.Attributes,
+) (browser.Wallpaper, bool) {
+	key := prefix + "wallpaper_script"
+	script, err := cfg.GetString(key)
+	if err != nil {
+		if err != config.ErrNotFound {
+			c.errors["workspace."+key] = err
+		}
+		return browser.Wallpaper{}, false
+	}
+	if strings.TrimSpace(script) == "" {
+		return browser.Wallpaper{}, false
+	}
+	scripts := c.wallpaperScripts
+	return browser.Wallpaper{
+		NewComponent: func() browser.ComponentCloser {
+			if scripts == nil {
+				return browser.NopCloser(component.Nop())
+			}
+			return browser.NopCloser(scripts.Component(script, background))
+		},
+	}, true
 }
 
 // defaultWallpaperImage sizes the picture of a workspace.wallpaper_image that
