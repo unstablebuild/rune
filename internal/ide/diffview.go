@@ -257,9 +257,18 @@ func (r diffviewReviews) Subscribe(ctx context.Context, fn func(diffapi.Event)) 
 	return nil
 }
 
-func (r diffviewReviews) AddSink(ctx context.Context, label string, s diffapi.Sink) error {
+func (r diffviewReviews) AddComments(
+	ctx context.Context, root workspaceapi.URI, head string, cs []diffapi.Comment,
+) (errs []error, err error) {
+	if runErr := r.run(ctx, func() { errs, err = r.d.AddComments(root, head, cs) }); runErr != nil {
+		return nil, runErr
+	}
+	return errs, err
+}
+
+func (r diffviewReviews) AddAction(ctx context.Context, cfg diffapi.ActionConfig, a diffapi.Action) error {
 	var remove func()
-	if err := r.run(ctx, func() { remove = r.d.AddSink(label, s) }); err != nil {
+	if err := r.run(ctx, func() { remove = r.d.AddAction(cfg, a) }); err != nil {
 		return err
 	}
 	r.untilDone(ctx, remove)

@@ -47,6 +47,8 @@ extensions:
 | `policy.file` | string | unset | The turn policy every chat starts with: a name from `policies`, or a path. Left unset, chats start with the default policy. |
 | `policy.rules` | map | none | Properties every turn policy must have before it loads. See [Rules](#rules). |
 | `web_search.provider` | string | unset | Gives the agent a `web_search` tool that sends its search queries to a search API instead of opening a search engine in headless Chrome. The only provider is `keenable` ([Keenable](https://docs.keenable.ai)), which needs no account; set `KEENABLE_API_KEY` in Rune's environment for higher rate limits. Left unset, the agent has no `web_search` tool. `web_browser` is not affected. |
+| `review_agent` | string | unset | The [agent skill](./skills.md#sub-agents-and-planning) (`type: agent`) that the diffview's **Ask agent** button runs to [review changes](./intro.md#reviewing-changes). Left unset, the default agent reviews them. The name is looked up when you click the button, which fails if no agent skill has it. |
+| `review_model` | string | the `default` alias | The model **Ask agent** reviews with, as `provider/name`, a bare name or an alias. It is checked when the agent starts: a model that isn't available is reported and the `default` alias is used instead. An agent skill's own `model` wins over it. |
 
 ## Too many permission prompts?
 

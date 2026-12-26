@@ -426,6 +426,13 @@ func (s *chatSession) answer(id int, vals []string) {
 // own when uri is zero. It fails with errChatClosed once the session
 // ended.
 func (s *chatSession) attach(uri workspaceapi.URI) (*chat, error) {
+	return s.attachView(uri, true)
+}
+
+// attachView is attach for a view that opens in focus or, when focused
+// is false, in a tab no window shows, which leaves the workspace commands
+// and the reviews sent to the agent to the chat focused last.
+func (s *chatSession) attachView(uri workspaceapi.URI, focused bool) (*chat, error) {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 	s.mu.Lock()
@@ -445,9 +452,11 @@ func (s *chatSession) attach(uri workspaceapi.URI) (*chat, error) {
 	s.views = append(s.views, v)
 	s.mu.Unlock()
 	s.h.focusedViews.Store(s.id, v)
-	// A view opens in focus, so its chat takes the workspace commands
-	// and the reviews sent to the agent until another chat takes input.
-	s.h.recordFocusedChat(s.id)
+	if focused {
+		// A view opens in focus, so its chat takes the workspace commands
+		// and the reviews sent to the agent until another chat takes input.
+		s.h.recordFocusedChat(s.id)
+	}
 	return &chat{content: v.content(), id: s.id, uri: uri}, nil
 }
 

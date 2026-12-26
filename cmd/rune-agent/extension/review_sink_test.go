@@ -108,7 +108,7 @@ func TestReviewSinkSubmit(t *testing.T) {
 			tt.open(t, h)
 			sink := reviewSink{h: h}
 			for _, r := range tt.send {
-				res, err := sink.Submit(context.Background(), r)
+				res, err := sink.Run(context.Background(), r)
 				if tt.wantErr != nil {
 					require.ErrorIs(t, err, tt.wantErr)
 					continue
@@ -141,6 +141,6 @@ func TestReviewSinkWithAChatShownNowhere(t *testing.T) {
 	v := openTestChat(t, h, "rolling-fox")
 	h.recordFocusedChat("rolling-fox")
 	v.s.detach(v)
-	_, err := reviewSink{h: h}.Submit(context.Background(), diffapi.Review{Summary: "LGTM"})
+	_, err := reviewSink{h: h}.Run(context.Background(), diffapi.Review{Summary: "LGTM"})
 	assert.ErrorIs(t, err, errNoChatForReview)
 }

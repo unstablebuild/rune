@@ -120,6 +120,7 @@ func TestReviewAPI(t *testing.T) {
 				{ID: 1, Anchor: Anchor{Path: "a.go", File: true}, Body: "Split it."},
 				{
 					ID:     2,
+					Author: "Agent",
 					Anchor: Anchor{Path: "a.go", Start: Position{SideOld, 9}, End: Position{SideNew, 9}},
 					Body:   "Why?", Quote: []string{"-a", "+b"}, Outdated: true,
 				},
@@ -130,7 +131,7 @@ func TestReviewAPI(t *testing.T) {
 				Comments: []diffapi.Comment{
 					{Path: "a.go", File: true, Start: diffapi.Position{Side: diffapi.SideNew}, End: diffapi.Position{Side: diffapi.SideNew}, Body: "Split it."},
 					{
-						Path:  "a.go",
+						Path: "a.go", Author: "Agent",
 						Start: diffapi.Position{Side: diffapi.SideOld, Line: 9}, End: diffapi.Position{Side: diffapi.SideNew, Line: 9},
 						Body: "Why?", Quote: []string{"-a", "+b"}, Outdated: true,
 					},
@@ -146,7 +147,14 @@ func TestReviewAPI(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, tc.review.API("HEAD → working tree", root, tc.rng))
+			got := tc.review.API("HEAD → working tree", root, tc.rng)
+			assert.Equal(t, tc.want, got)
+			for i, c := range got.Comments {
+				if want := tc.review.Comments[i]; !want.File {
+					want.ID = 0
+					assert.Equal(t, want, CommentOf(c), "CommentOf undoes API")
+				}
+			}
 		})
 	}
 }

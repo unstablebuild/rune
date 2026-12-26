@@ -30,7 +30,9 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/diffapi/diffrpc"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"unstable.build/rune/internal/debug"
 )
@@ -38,21 +40,26 @@ import (
 const testTimeout = 5 * time.Second
 
 // fakeReviews is a diffview whose open review is current, and which
-// tells removed of the sinks and the subscriptions that end.
+// tells removed of the actions and the subscriptions that end.
 type fakeReviews struct {
 	mu      sync.Mutex
 	current diffapi.Review
 	ok      bool
 	subs    map[int]func(diffapi.Event)
-	sinks   map[string]diffapi.Sink
+	actions map[string]offered
 	lastID  int
 	removed chan string
+	// added holds the comments AddComments got, which it answers with
+	// errs and err.
+	added []diffapi.Comment
+	errs  []error
+	err   error
 }
 
 func newFakeReviews() *fakeReviews {
 	return &fakeReviews{
 		subs:    map[int]func(diffapi.Event){},
-		sinks:   map[string]diffapi.Sink{},
+		actions: map[string]offered{},
 		removed: make(chan string, 16),
 	}
 }
@@ -87,27 +94,48 @@ func (f *fakeReviews) publish(ev diffapi.Event) {
 	}
 }
 
-func (f *fakeReviews) AddSink(ctx context.Context, label string, s diffapi.Sink) error {
+func (f *fakeReviews) AddComments(
+	_ context.Context, root workspaceapi.URI, head string, cs []diffapi.Comment,
+) ([]error, error) {
 	f.mu.Lock()
-	f.sinks[label] = s
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	if !f.ok || root != f.current.Root || head != f.current.Head {
+		return nil, diffapi.ErrNoReview
+	}
+	f.added = append(f.added, cs...)
+	return f.errs, nil
+}
+
+// offered is an action AddAction offers, as it was offered.
+type offered struct {
+	cfg    diffapi.ActionConfig
+	action diffapi.Action
+}
+
+func (f *fakeReviews) AddAction(ctx context.Context, cfg diffapi.ActionConfig, a diffapi.Action) error {
+	f.mu.Lock()
+	f.actions[cfg.Label] = offered{cfg: cfg, action: a}
 	f.mu.Unlock()
 	go debug.CapturePanicReport(func() {
 		<-ctx.Done()
 		f.mu.Lock()
-		delete(f.sinks, label)
+		delete(f.actions, cfg.Label)
 		f.mu.Unlock()
-		f.removed <- label
+		f.removed <- cfg.Label
 	})
 	return nil
 }
 
-func (f *fakeReviews) sink(t *testing.T, label string) diffapi.Sink {
+func (f *fakeReviews) action(t *testing.T, label string) offered {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	s, ok := f.sinks[label]
+	a, ok := f.actions[label]
 	require.True(t, ok, "%s is offered", label)
-	return s
+	return a
 }
 
 func (f *fakeReviews) waitRemoved(t *testing.T, want string) {
@@ -217,42 +245,95 @@ func TestSubscribe(t *testing.T) {
 	reviews.waitRemoved(t, "subscription")
 }
 
-// testSink answers the reviews submitted to it with res and err, once
-// release is closed when it is set.
-type testSink struct {
+func TestAddComments(t *testing.T) {
+	open := testReview(t, "")
+	comments := []diffapi.Comment{
+		{Path: "a.go", Author: "Agent", File: true, Body: "Split it."},
+		{
+			Path: "x.go", Author: "Agent", Body: "Where?",
+			Start: diffapi.Position{Side: diffapi.SideNew, Line: 1}, End: diffapi.Position{Side: diffapi.SideNew, Line: 1},
+		},
+	}
+	tests := []struct {
+		name     string
+		ok       bool
+		head     string
+		errs     []error
+		err      error
+		wantErrs []error
+		wantErr  error
+		wantCode codes.Code
+	}{
+		{
+			name: "added and refused", ok: true,
+			errs:     []error{nil, errors.New("x.go is not in the review")},
+			wantErrs: []error{nil, errors.New("x.go is not in the review")},
+		},
+		{name: "no review", wantErr: diffapi.ErrNoReview},
+		{name: "another head", ok: true, head: "def456", wantErr: diffapi.ErrNoReview},
+		{name: "the workspace closed", ok: true, err: errors.New("the workspace closed"), wantCode: codes.Unavailable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reviews := newFakeReviews()
+			reviews.current, reviews.ok, reviews.errs, reviews.err = open, tt.ok, tt.errs, tt.err
+			errs, err := serve(t, reviews).AddComments(context.Background(), open.Root, tt.head, comments)
+			if tt.wantCode != codes.OK {
+				assert.Equal(t, tt.wantCode, status.Code(err))
+				return
+			}
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, tt.wantErrs, errs)
+			if tt.wantErr == nil {
+				assert.Equal(t, comments, reviews.added, "the comments arrive as the extension sent them")
+			}
+		})
+	}
+}
+
+// testAction answers its runs with res and err, once release is closed
+// when it is set, even after the run's context ends, so that a run can
+// outlive the stream.
+type testAction struct {
 	res     diffapi.Result
 	err     error
 	got     chan diffapi.Review
 	release chan struct{}
 }
 
-func (s *testSink) Submit(ctx context.Context, r diffapi.Review) (diffapi.Result, error) {
-	s.got <- r
-	if s.release != nil {
-		select {
-		case <-s.release:
-		case <-ctx.Done():
-		}
+func (a *testAction) Run(_ context.Context, r diffapi.Review) (diffapi.Result, error) {
+	a.got <- r
+	if a.release != nil {
+		<-a.release
 	}
-	return s.res, s.err
+	return a.res, a.err
 }
 
-func TestRegisterSink(t *testing.T) {
+func TestRegisterAction(t *testing.T) {
 	tests := []struct {
 		name    string
-		sink    *testSink
+		cfg     diffapi.ActionConfig
+		action  *testAction
 		want    diffapi.Result
 		wantErr string
 	}{
 		{
-			name: "a result",
-			sink: &testSink{res: diffapi.Result{Message: "Draft PR created.", URL: "https://github.com/acme/rune/pull/7"}},
-			want: diffapi.Result{Message: "Draft PR created.", URL: "https://github.com/acme/rune/pull/7"},
+			name:   "a button",
+			cfg:    diffapi.ActionConfig{Label: "Ask agent"},
+			action: &testAction{res: diffapi.Result{Message: "The agent is reviewing it in a new chat."}},
+			want:   diffapi.Result{Message: "The agent is reviewing it in a new chat."},
+		},
+		{
+			name:   "a destination",
+			cfg:    diffapi.ActionConfig{Label: "File a ticket", Submit: true},
+			action: &testAction{res: diffapi.Result{Message: "Ticket filed.", URL: "https://example.com/t/7"}},
+			want:   diffapi.Result{Message: "Ticket filed.", URL: "https://example.com/t/7"},
 		},
 		{
 			name:    "an error",
-			sink:    &testSink{err: errors.New("Open an agent chat to send it the review")},
-			wantErr: "Open an agent chat to send it the review",
+			cfg:     diffapi.ActionConfig{Label: "Ask agent"},
+			action:  &testAction{err: errors.New("review_agent: no agent skill named rev")},
+			wantErr: "review_agent: no agent skill named rev",
 		},
 	}
 	for _, tt := range tests {
@@ -261,42 +342,46 @@ func TestRegisterSink(t *testing.T) {
 			client := serve(t, reviews)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			tt.sink.got = make(chan diffapi.Review, 1)
-			require.NoError(t, client.RegisterSink(ctx, diffapi.SinkConfig{Label: "Send to agent"}, tt.sink))
+			tt.action.got = make(chan diffapi.Review, 1)
+			require.NoError(t, client.RegisterAction(ctx, tt.cfg, tt.action))
 
 			review := testReview(t, "Mostly good")
-			res, err := reviews.sink(t, "Send to agent").Submit(context.Background(), review)
+			host := reviews.action(t, tt.cfg.Label)
+			assert.Equal(t, tt.cfg, host.cfg)
+			res, err := host.action.Run(context.Background(), review)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
 			}
 			assert.Equal(t, tt.want, res)
-			assert.Equal(t, review, <-tt.sink.got, "the extension gets the review as it was submitted")
+			assert.Equal(t, review, <-tt.action.got, "the extension gets the review as it is")
 
 			cancel()
-			reviews.waitRemoved(t, "Send to agent")
+			reviews.waitRemoved(t, tt.cfg.Label)
+			_, err = host.action.Run(context.Background(), review)
+			assert.ErrorIs(t, err, ErrDisconnected, "the action runs no more once its extension is gone")
 		})
 	}
 }
 
-func TestRegisterSinkDisconnectFailsThePendingReviews(t *testing.T) {
+func TestRegisterActionDisconnectFailsThePendingRuns(t *testing.T) {
 	reviews := newFakeReviews()
 	client := serve(t, reviews)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sink := &testSink{got: make(chan diffapi.Review, 1), release: make(chan struct{})}
-	defer close(sink.release)
-	require.NoError(t, client.RegisterSink(ctx, diffapi.SinkConfig{Label: "Send to agent"}, sink))
-	host := reviews.sink(t, "Send to agent")
+	action := &testAction{got: make(chan diffapi.Review, 1), release: make(chan struct{})}
+	defer close(action.release)
+	require.NoError(t, client.RegisterAction(ctx, diffapi.ActionConfig{Label: "Send to agent", Submit: true}, action))
+	host := reviews.action(t, "Send to agent").action
 
 	done := make(chan error, 1)
 	go debug.CapturePanicReport(func() {
-		_, err := host.Submit(context.Background(), testReview(t, ""))
+		_, err := host.Run(context.Background(), testReview(t, ""))
 		done <- err
 	})
 	select {
-	case <-sink.got:
+	case <-action.got:
 	case <-time.After(testTimeout):
 		t.Fatal("the extension did not get the review")
 	}
@@ -305,14 +390,12 @@ func TestRegisterSinkDisconnectFailsThePendingReviews(t *testing.T) {
 	case err := <-done:
 		assert.ErrorIs(t, err, ErrDisconnected)
 	case <-time.After(testTimeout):
-		t.Fatal("the review submitted is still pending")
+		t.Fatal("the run is still pending")
 	}
 	reviews.waitRemoved(t, "Send to agent")
-	_, err := host.Submit(context.Background(), testReview(t, ""))
-	assert.ErrorIs(t, err, ErrDisconnected, "the sink takes no review once its extension is gone")
 }
 
-func TestRegisterSinkWithoutALabel(t *testing.T) {
-	err := serve(t, newFakeReviews()).RegisterSink(context.Background(), diffapi.SinkConfig{}, &testSink{})
-	assert.ErrorContains(t, err, "register a sink with a label first")
+func TestRegisterActionWithoutALabel(t *testing.T) {
+	err := serve(t, newFakeReviews()).RegisterAction(context.Background(), diffapi.ActionConfig{}, &testAction{})
+	assert.ErrorContains(t, err, "register an action with a label first")
 }

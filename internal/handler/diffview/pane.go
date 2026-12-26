@@ -282,8 +282,11 @@ func (p *Pane) commentText(r Row) string {
 		return commentBorder + lines[r.Part-1]
 	}
 	who := "You"
-	if c.Outdated {
+	switch {
+	case c.Outdated:
 		who = "Outdated"
+	case c.Author != "":
+		who = c.Author
 	}
 	return commentBorder + who + " · " + c.Label()
 }

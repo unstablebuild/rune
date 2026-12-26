@@ -38,25 +38,25 @@ const (
 // review open to send once a chat is.
 var errNoChatForReview = errors.New("Open an agent chat to send it the review") //nolint:staticcheck // ST1005: the user reads it as a sentence
 
-// reviewSink sends the code reviews the user submits in the diffview to
-// the agent chat focused last, as an attachment of its next message. A
-// review sent while another is pending replaces it.
+// reviewSink is the action that sends the code reviews the user submits
+// in the diffview to the agent chat focused last, as an attachment of its
+// next message. A review sent while another is pending replaces it.
 type reviewSink struct{ h *aiEditorHandler }
 
-var _ diffapi.Sink = reviewSink{}
+var _ diffapi.Action = reviewSink{}
 
 // registerReviewSink offers s in the diffview's prompts until ctx ends.
 // A workspace without reviews, as the home workspace is, offers none.
 func registerReviewSink(ctx context.Context, svc diffapi.Service, s reviewSink) {
 	go debug.CapturePanicReport(func() {
-		if err := svc.RegisterSink(ctx, diffapi.SinkConfig{Label: reviewSinkLabel}, s); err != nil {
+		if err := svc.RegisterAction(ctx, diffapi.ActionConfig{Label: reviewSinkLabel, Submit: true}, s); err != nil {
 			slog.Info("diffview reviews can't be sent to the agent", "error", err)
 		}
 	})
 }
 
-// Submit satisfies diffapi.Sink.
-func (s reviewSink) Submit(_ context.Context, r diffapi.Review) (diffapi.Result, error) {
+// Run satisfies diffapi.Action.
+func (s reviewSink) Run(_ context.Context, r diffapi.Review) (diffapi.Result, error) {
 	id, _ := s.h.lastChatID.Load().(*string)
 	if id == nil {
 		return diffapi.Result{}, errNoChatForReview

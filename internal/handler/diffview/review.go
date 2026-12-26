@@ -73,6 +73,9 @@ func (s Side) sign() string {
 type Comment struct {
 	// ID identifies the comment in its Session.
 	ID int
+	// Author names who wrote the comment, as "Agent"; empty for the
+	// user.
+	Author string
 	Anchor
 	Body string
 	// Quote is the anchored lines as a unified diff shows them, each
@@ -125,6 +128,7 @@ func (r Review) API(title string, root workspaceapi.URI, rng vctrl.Range) diffap
 	for _, c := range r.Comments {
 		ret.Comments = append(ret.Comments, diffapi.Comment{
 			Path:     c.Path,
+			Author:   c.Author,
 			File:     c.File,
 			Start:    c.Start.api(),
 			End:      c.End.api(),
@@ -142,6 +146,30 @@ func (p Position) api() diffapi.Position {
 		side = diffapi.SideOld
 	}
 	return diffapi.Position{Side: side, Line: p.Line}
+}
+
+// CommentOf returns c as a review holds it, without an ID. A comment on
+// the whole file keeps no lines.
+func CommentOf(c diffapi.Comment) Comment {
+	ret := Comment{
+		Author:   c.Author,
+		Anchor:   Anchor{Path: c.Path, File: c.File},
+		Body:     c.Body,
+		Quote:    slices.Clone(c.Quote),
+		Outdated: c.Outdated,
+	}
+	if !c.File {
+		ret.Start, ret.End = positionOf(c.Start), positionOf(c.End)
+	}
+	return ret
+}
+
+func positionOf(p diffapi.Position) Position {
+	side := SideNew
+	if p.Side == diffapi.SideOld {
+		side = SideOld
+	}
+	return Position{Side: side, Line: p.Line}
 }
 
 // diffLine is a line of a file as a unified diff shows it.

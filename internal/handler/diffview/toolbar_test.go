@@ -37,6 +37,7 @@ func TestToolbarDraw(t *testing.T) {
 		host          string
 		submit        string
 		comments      int
+		extra         []string
 		want          string
 	}{
 		{
@@ -67,6 +68,16 @@ func TestToolbarDraw(t *testing.T) {
 			name: "without a host button", width: 60, host: "-",
 			want: "  main → HEAD             Split   Collapse all   Settings   ",
 		},
+		{
+			name: "extra buttons left of the submit button", width: 90, submit: "Copy review",
+			extra: []string{"Ask agent", "Lint"},
+			want:  "  main → HEAD   Ask agent   Lint   Copy review   Open   Split   Collapse all   Settings   ",
+		},
+		{
+			name: "narrow, dropping the extra buttons first", width: 74, submit: "Copy review",
+			extra: []string{"Ask agent", "Lint"},
+			want:  "  main → H  Lint   Copy review   Open   Split   Collapse all   Settings   ",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -80,6 +91,7 @@ func TestToolbarDraw(t *testing.T) {
 				tb.SetHostLabel(tt.host)
 			}
 			tb.SetSubmit(tt.submit, tt.comments)
+			tb.SetExtra(tt.extra)
 			handlertest.RunHandlerSequence(t, tb, tt.width, 1, []handlertest.SequenceTestCase{
 				{Expected: tt.want},
 			})
@@ -204,10 +216,13 @@ func TestToolbarClicks(t *testing.T) {
 	}
 	tb := NewToolbar("main → HEAD", Styles{}, plainButtons)
 	tb.SetSubmit("Post review", 1)
-	tb.Resize(80, 1)
+	tb.SetExtra([]string{"Ask agent", "Lint"})
+	tb.Resize(100, 1)
 	var clicked []Action
+	var extra []int
 	tb.OnClick = func(a Action) { clicked = append(clicked, a) }
-	for _, a := range []Action{ActionSubmit, ActionHost, ActionView, ActionFold, ActionConfig} {
+	tb.OnExtra = func(i int) { extra = append(extra, i) }
+	for _, a := range []Action{extraAction(1), ActionSubmit, ActionHost, ActionView, ActionFold, ActionConfig, extraAction(0)} {
 		x, w, ok := tb.ButtonPosition(a)
 		require.True(t, ok)
 		tb.Handle(press(x + w - 1))
@@ -222,6 +237,7 @@ func TestToolbarClicks(t *testing.T) {
 	assert.False(t, handled, "keys are left to the editor bindings")
 	assert.Equal(t, []Action{ActionSubmit, ActionHost, ActionView, ActionFold, ActionConfig}, clicked,
 		"a release away from the pressed button clicks nothing")
+	assert.Equal(t, []int{1, 0}, extra, "the extra buttons run OnExtra")
 }
 
 func TestToolbarSubmitStandsOutWithComments(t *testing.T) {

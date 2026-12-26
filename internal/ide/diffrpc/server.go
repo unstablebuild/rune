@@ -28,6 +28,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/diffapi"
 	"github.com/unstablebuild/rune-go-sdk/api/diffapi/diffrpc"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -43,9 +44,12 @@ type Reviews interface {
 	// once fn hears every event that follows. fn runs on the goroutine
 	// of the workspace's UI, so it must not block.
 	Subscribe(ctx context.Context, fn func(diffapi.Event)) error
-	// AddSink offers s, labelled label, in the prompts that submit and
-	// close reviews until ctx ends, and returns once it is offered.
-	AddSink(ctx context.Context, label string, s diffapi.Sink) error
+	// AddComments adds cs to the open review of the repository at root
+	// whose head is head, as diffapi.Service.AddComments does.
+	AddComments(ctx context.Context, root workspaceapi.URI, head string, cs []diffapi.Comment) ([]error, error)
+	// AddAction offers a as cfg describes until ctx ends, and returns
+	// once it is offered.
+	AddAction(ctx context.Context, cfg diffapi.ActionConfig, a diffapi.Action) error
 }
 
 // eventBuffer bounds the events a subscriber has yet to receive. One
@@ -53,7 +57,7 @@ type Reviews interface {
 // the UI or miss an event unknowingly.
 const eventBuffer = 1024
 
-// ErrDisconnected fails the reviews submitted to a sink whose extension
+// ErrDisconnected fails the reviews handed to an action whose extension
 // went away.
 var ErrDisconnected = errors.New("the extension that took the review disconnected")
 
@@ -118,37 +122,54 @@ func (s *server) Subscribe(
 	}
 }
 
-// RegisterSink satisfies DiffServer. The sink is offered until the
-// stream ends, which fails the reviews submitted to it still pending.
-func (s *server) RegisterSink(stream grpc.BidiStreamingServer[diffrpc.SinkClientMessage, diffrpc.SinkServerMessage]) error {
+// AddComments satisfies DiffServer.
+func (s *server) AddComments(ctx context.Context, req *diffrpc.AddCommentsRequest) (*diffrpc.AddCommentsResponse, error) {
+	root, err := workspaceapi.ParseURI(req.GetRoot())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "review root: %v", err)
+	}
+	errs, err := s.r.AddComments(ctx, root, req.GetHead(), diffrpc.FromProtoComments(req.GetComments()))
+	if errors.Is(err, diffapi.ErrNoReview) {
+		return &diffrpc.AddCommentsResponse{NoReview: true}, nil
+	}
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return &diffrpc.AddCommentsResponse{Errors: diffrpc.ToProtoErrors(errs)}, nil
+}
+
+// RegisterAction satisfies DiffServer. The action is offered until the
+// stream ends, which fails the runs still pending.
+func (s *server) RegisterAction(
+	stream grpc.BidiStreamingServer[diffrpc.ActionClientMessage, diffrpc.ActionServerMessage],
+) error {
 	msg, err := stream.Recv()
 	if err != nil {
 		return err
 	}
 	reg := msg.GetRegister()
 	if reg == nil || strings.TrimSpace(reg.GetLabel()) == "" {
-		return status.Error(codes.InvalidArgument, "register a sink with a label first")
+		return status.Error(codes.InvalidArgument, "register an action with a label first")
 	}
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
-	sink := &streamSink{stream: stream, pending: make(map[uint64]chan result)}
-	defer sink.fail()
-	if err := s.r.AddSink(ctx, reg.GetLabel(), sink); err != nil {
+	p := &peer{stream: stream, pending: make(map[uint64]chan result)}
+	defer p.fail()
+	if err := s.r.AddAction(ctx, diffapi.ActionConfig{Label: reg.GetLabel(), Submit: reg.GetSubmit()}, p); err != nil {
 		return toStatus(err)
 	}
-	if err := sink.send(&diffrpc.SinkServerMessage{
-		Message: &diffrpc.SinkServerMessage_Registered{Registered: &diffrpc.Registered{}},
-	}); err != nil {
+	ack := &diffrpc.ActionServerMessage{Message: &diffrpc.ActionServerMessage_Registered{Registered: &diffrpc.Registered{}}}
+	if err := p.send(ack); err != nil {
 		return err
 	}
-	return sink.receive()
+	return p.receive()
 }
 
-// streamSink is the sink of an extension at the other end of stream: it
-// sends the reviews submitted to it, and matches the results that come
-// back to them by their ID.
-type streamSink struct {
-	stream grpc.BidiStreamingServer[diffrpc.SinkClientMessage, diffrpc.SinkServerMessage]
+// peer is the action of the extension at the other end of stream: it
+// sends the reviews it runs on, and matches the results that come back to
+// them by their ID.
+type peer struct {
+	stream grpc.BidiStreamingServer[diffrpc.ActionClientMessage, diffrpc.ActionServerMessage]
 	sendMu sync.Mutex
 
 	mu      sync.Mutex
@@ -162,26 +183,27 @@ type result struct {
 	err error
 }
 
-// Submit satisfies diffapi.Sink.
-func (s *streamSink) Submit(ctx context.Context, r diffapi.Review) (diffapi.Result, error) {
-	s.mu.Lock()
-	if s.gone {
-		s.mu.Unlock()
+// Run satisfies diffapi.Action.
+func (p *peer) Run(ctx context.Context, r diffapi.Review) (diffapi.Result, error) {
+	p.mu.Lock()
+	if p.gone {
+		p.mu.Unlock()
 		return diffapi.Result{}, ErrDisconnected
 	}
-	s.next++
-	id := s.next
+	p.next++
+	id := p.next
 	ch := make(chan result, 1)
-	s.pending[id] = ch
-	s.mu.Unlock()
+	p.pending[id] = ch
+	p.mu.Unlock()
 	defer func() {
-		s.mu.Lock()
-		delete(s.pending, id)
-		s.mu.Unlock()
+		p.mu.Lock()
+		delete(p.pending, id)
+		p.mu.Unlock()
 	}()
-	if err := s.send(&diffrpc.SinkServerMessage{
-		Message: &diffrpc.SinkServerMessage_Submit{Submit: &diffrpc.Submit{Id: id, Review: diffrpc.ToProtoReview(r)}},
-	}); err != nil {
+	run := &diffrpc.ActionServerMessage{Message: &diffrpc.ActionServerMessage_Run{
+		Run: &diffrpc.Run{Id: id, Review: diffrpc.ToProtoReview(r)},
+	}}
+	if err := p.send(run); err != nil {
 		return diffapi.Result{}, ErrDisconnected
 	}
 	select {
@@ -192,17 +214,17 @@ func (s *streamSink) Submit(ctx context.Context, r diffapi.Review) (diffapi.Resu
 	}
 }
 
-func (s *streamSink) send(msg *diffrpc.SinkServerMessage) error {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	return s.stream.Send(msg)
+func (p *peer) send(msg *diffrpc.ActionServerMessage) error {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	return p.stream.Send(msg)
 }
 
-// receive hands the results of the extension to the reviews pending,
-// until the stream ends.
-func (s *streamSink) receive() error {
+// receive hands the results of the extension to the runs pending, until
+// the stream ends.
+func (p *peer) receive() error {
 	for {
-		msg, err := s.stream.Recv()
+		msg, err := p.stream.Recv()
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -214,27 +236,27 @@ func (s *streamSink) receive() error {
 			continue
 		}
 		res, err := diffrpc.FromProtoResult(r)
-		s.mu.Lock()
-		ch, ok := s.pending[r.GetId()]
-		delete(s.pending, r.GetId())
-		s.mu.Unlock()
+		p.mu.Lock()
+		ch, ok := p.pending[r.GetId()]
+		delete(p.pending, r.GetId())
+		p.mu.Unlock()
 		if ok {
 			ch <- result{res: res, err: err}
 		}
 	}
 }
 
-// fail fails the reviews pending, and those submitted from now on.
-func (s *streamSink) fail() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.gone = true
-	for id, ch := range s.pending {
+// fail fails the runs pending, and those asked of it from now on.
+func (p *peer) fail() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gone = true
+	for id, ch := range p.pending {
 		select {
 		case ch <- result{err: ErrDisconnected}:
 		default:
 		}
-		delete(s.pending, id)
+		delete(p.pending, id)
 	}
 }
 

@@ -294,6 +294,21 @@ Comments live as long as the review. Closing a review that has comments
 asks what to do with them first, but closing the workspace with a review
 open discards them.
 
+### Comments from agents
+
+Extensions can comment on the review you have open. Rune Agent does when
+you [ask it for a review](../agent/intro.md#reviewing-changes), in a chat
+or with **Ask agent**. Their comments show under the lines they are about
+like yours, labelled with who wrote them, as *Agent · line 41*. Edit or
+delete them as you do yours. Submitting the review sends them with yours,
+as yours: neither the Markdown nor a posted review names who wrote them.
+The submit prompt counts them apart, as *5 comments on 2 files, 3 from
+Agent*.
+
+A comment on lines that changed since the agent read them moves or turns
+outdated, as yours do. A comment on a review you don't have open is held
+by the agent until you open that review.
+
 ## Submitting a review
 
 When you're done, save the review as you save a file: `write` in a diff
@@ -390,6 +405,12 @@ of its most used actions:
 
 The submit button counts your comments and stands out once there are
 some.
+
+Extensions can add buttons of their own, left of the submit button, which
+are the first to go when the toolbar is too narrow for every button.
+Rune Agent adds **Ask agent**, which asks the agent to review the open
+review in a new chat ([comments from agents](#comments-from-agents)).
+Clicking a button again while its extension is still at work does nothing.
 
 The display settings switch line backgrounds, line numbers and word
 wrap, and choose how changed lines are marked in the gutter: a colored

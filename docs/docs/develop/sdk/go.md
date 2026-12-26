@@ -110,7 +110,7 @@ returns a typed client into the host:
 | `llmapi` | LLM access (models, token counting, messages) | `LLM` |
 | `debugapi` | Debug-adapter control | `Debugger` |
 | `syntaxapi` | Tree-sitter structural search and queries | `Parser` |
-| `diffapi` | The open code review, its events, and destinations for submitted reviews | `Diff` |
+| `diffapi` | The open code review, its events, comments and toolbar buttons, and destinations for submitted reviews | `Diff` |
 | `config` | Merged host configuration | `Config` |
 
 Every accessor is gated on the matching permission declared in `Metadata`.
@@ -145,12 +145,13 @@ If your extension restarts and registers the scheme again, the new
 registration replaces the old one. Rune versions that predate resource
 openers fail the registration with a `codes.Unimplemented` status.
 
-## Read and receive code reviews
+## Read, comment on and receive code reviews
 
 `Workspace.Diff` gives you the reviews the user writes in
-[`diffview`](../../learn/diffview.md). Only the user opens and closes
-them; your extension reads them and can become one of the places a
-review goes. Declare `extensionapi.PermissionDiff` to use it.
+[`diffview`](../../learn/diffview.md). Only the user opens, closes and
+submits them; your extension reads them, comments on them, adds buttons
+to their toolbar or adds places a review can go. Declare
+`extensionapi.PermissionDiff` to use it.
 
 `Current` returns the open review with the summary and comments written so
 far, or `ok` false when no review is open. Reading changes nothing, so
@@ -159,14 +160,65 @@ call it as often as you like. `Subscribe` hands an `EventHandler` an
 comments change, and an `EventClose` when it closes, until its context
 ends. Each event carries the review as it stands.
 
-`RegisterSink` adds a destination to the prompts that submit and close a
-review, after the review's own, until its context ends or your extension
-disconnects:
+`AddComments` adds comments to the open review whose `Root` and `Head`
+are the ones you name, and fails with `diffapi.ErrNoReview` when no such
+review is open. Set each comment's `Author` to the name the review labels
+it with, as *Agent · line 41*; the user edits, deletes and submits it like
+their own, and `Markdown` leaves `Author` out, so a submitted review reads
+as the user's. The errors it returns line up with the comments, a nil one
+meaning that comment was added. It refuses a comment on a file the review
+doesn't show, on lines its destination doesn't take, as GitHub takes only
+lines near a change, or with a blank `Body`. A comment without a `Quote`
+is given one from the review's lines, and one whose `Quote` no longer
+matches them moves or turns outdated, as the user's comments do:
 
 ```go
-type ticketSink struct{}
+errs, err := ws.Diff(ctx).AddComments(ctx, r.Root, r.Head, []diffapi.Comment{{
+	Path:   "main.go",
+	Author: "Linter",
+	Start:  diffapi.Position{Side: diffapi.SideNew, Line: 40},
+	End:    diffapi.Position{Side: diffapi.SideNew, Line: 40},
+	Body:   "This error is dropped.",
+}})
+```
 
-func (ticketSink) Submit(ctx context.Context, r diffapi.Review) (diffapi.Result, error) {
+`RegisterAction` offers your action to the user until its context ends or
+your extension disconnects. By default it is a button on the review's
+toolbar. Clicking it calls your action's `Run` with the review as it
+stands, and the review stays open; a second click while `Run` is at work
+does nothing. Once `Run` returns, Rune shows `Message` and copies or opens
+`URL` the way it does a posted pull request review. An error is shown as a
+warning instead:
+
+```go
+type lintAction struct{ diff diffapi.Service }
+
+func (a lintAction) Run(ctx context.Context, r diffapi.Review) (diffapi.Result, error) {
+	cs, err := lint(ctx, r)
+	if err != nil {
+		return diffapi.Result{}, err
+	}
+	if _, err := a.diff.AddComments(ctx, r.Root, r.Head, cs); err != nil {
+		return diffapi.Result{}, err
+	}
+	return diffapi.Result{Message: fmt.Sprintf("%d findings.", len(cs))}, nil
+}
+
+err := svc.RegisterAction(ctx, diffapi.ActionConfig{Label: "Lint"}, lintAction{diff: svc})
+```
+
+With `Submit` set, the action is a destination of the review instead: the
+prompts that submit and close a review offer your label after the
+review's own destination, and `Run` gets the review with the summary the
+user wrote in the prompt. Rune closes the review once `Run` succeeds. An
+error keeps the review open with its comments, so the user can try again,
+and so does your extension disconnecting while a review is on its way.
+`Review.Markdown` renders the review the way **Copy review** does:
+
+```go
+type ticketAction struct{}
+
+func (ticketAction) Run(ctx context.Context, r diffapi.Review) (diffapi.Result, error) {
 	url, err := fileTicket(ctx, r.Title, r.Markdown(r.Title))
 	if err != nil {
 		return diffapi.Result{}, err
@@ -174,16 +226,8 @@ func (ticketSink) Submit(ctx context.Context, r diffapi.Review) (diffapi.Result,
 	return diffapi.Result{Message: "Ticket filed.", URL: url}, nil
 }
 
-err := ws.Diff(ctx).RegisterSink(ctx, diffapi.SinkConfig{Label: "File a ticket"}, ticketSink{})
+err := svc.RegisterAction(ctx, diffapi.ActionConfig{Label: "File a ticket", Submit: true}, ticketAction{})
 ```
-
-When the user picks your label, Rune closes the review once `Submit`
-returns, shows `Message`, and copies or opens `URL` the way it does a
-posted pull request review. An error is shown instead and keeps the
-review open with its comments, so the user can try again. If your
-extension disconnects while a review is on its way, the submission fails
-the same way. `Review.Markdown` renders the review the way **Copy review**
-does.
 
 ## Reloading configuration
 

@@ -255,9 +255,13 @@ type Diffview struct {
 	// subs hear of the reviews, in the order Subscribe added them.
 	subs   []subscriber
 	lastID int
-	// extra are the destinations AddSink added, which the prompts offer
-	// after the review's own, in the order they were added.
-	extra []*extraSink
+	// submitActions are the actions AddAction added to submit reviews,
+	// which the prompts offer after the review's own destination, in the
+	// order they were added.
+	submitActions []*extraAction
+	// toolbarActions are the actions AddAction added to the toolbar,
+	// which shows them in the order they were added.
+	toolbarActions []*extraAction
 	// waiting counts the key bindings scheduled to run.
 	waiting int
 	// unwatch stops hearing of the windows that close.
@@ -269,10 +273,12 @@ type subscriber struct {
 	fn func(diffapi.Event)
 }
 
-// extraSink is a destination AddSink added.
-type extraSink struct {
-	label string
-	sink  diffapi.Sink
+// extraAction is an action AddAction added.
+type extraAction struct {
+	label  string
+	action diffapi.Action
+	// running means the action of a button runs, so a click does nothing.
+	running bool
 }
 
 // Current returns the open review with what the user has written so far;
@@ -310,16 +316,139 @@ func (d *Diffview) publish(t diffapi.EventType, r *review) {
 	}
 }
 
-// AddSink offers s, labelled label, in the prompts that submit and close
-// reviews, after the review's own destination, until remove is called.
-// It and remove run on the UI goroutine. A review the user sends to s
-// after remove stays open.
-func (d *Diffview) AddSink(label string, s diffapi.Sink) (remove func()) {
-	e := &extraSink{label: label, sink: s}
-	d.extra = append(d.extra, e)
-	return func() {
-		d.extra = slices.DeleteFunc(d.extra, func(o *extraSink) bool { return o == e })
+// AddComments adds cs, which the user can then edit and delete as their
+// own, to the open review of the repository at root whose head is head,
+// and fails with diffapi.ErrNoReview when it is not open. errs is
+// aligned with cs: a nil error means that comment was added. A comment is
+// refused when its path is not one of the review's files, when the sink
+// of the review does not take its lines, or when its body is blank. It
+// runs on the UI goroutine.
+func (d *Diffview) AddComments(root workspaceapi.URI, head string, cs []diffapi.Comment) (errs []error, err error) {
+	r := d.cur
+	if r == nil || r.closing || r.Root().String() != root.String() || r.Range.Head != head {
+		return nil, diffapi.ErrNoReview
 	}
+	checker, _ := r.sink.(Checker)
+	errs = make([]error, len(cs))
+	r.Batch(func() {
+		for k, c := range cs {
+			errs[k] = d.addComment(r, checker, diffview.CommentOf(c))
+		}
+	})
+	return errs, nil
+}
+
+func (d *Diffview) addComment(r *review, checker Checker, c diffview.Comment) error {
+	i, ok := r.FileIndex(c.Path)
+	if !ok {
+		return fmt.Errorf("%s is not in the review", c.Path)
+	}
+	c.Path = r.Files()[i].Change.Path()
+	if !c.File && (c.Start.Line < 0 || c.End.Line < 0) {
+		return errors.New("the comment is on no line")
+	}
+	if checker != nil {
+		if err := checker.Check(c.Anchor); err != nil {
+			return err
+		}
+	}
+	if r.AddCommentBy(c.Author, c.Anchor, c.Body, c.Quote) == 0 {
+		return errors.New("the comment is blank")
+	}
+	return nil
+}
+
+// AddAction offers a, labelled cfg.Label, until remove is called: as a
+// button on the toolbar of the reviews, after those added before, or,
+// when cfg.Submit is set, in the prompts that submit and close reviews,
+// after the review's own destination. Clicking its button runs a off the
+// UI goroutine on the review as it is then, unless it is running already;
+// picking it in a prompt submits the review to it. Either shows what a
+// answers. It and remove run on the UI goroutine. A review the user
+// submits to a after remove stays open, and a run of its button that
+// remove interrupts still shows its result.
+func (d *Diffview) AddAction(cfg diffapi.ActionConfig, a diffapi.Action) (remove func()) {
+	e := &extraAction{label: cfg.Label, action: a}
+	list := &d.toolbarActions
+	if cfg.Submit {
+		list = &d.submitActions
+	}
+	*list = append(*list, e)
+	d.syncButtons()
+	return func() {
+		*list = slices.DeleteFunc(*list, func(o *extraAction) bool { return o == e })
+		d.syncButtons()
+	}
+}
+
+// syncButtons shows the buttons of the actions on the toolbar of the open
+// review.
+func (d *Diffview) syncButtons() {
+	if r := d.cur; r != nil && r.toolbar != nil {
+		r.toolbar.SetExtra(d.buttonLabels())
+	}
+}
+
+func (d *Diffview) buttonLabels() []string {
+	ret := make([]string, len(d.toolbarActions))
+	for i, a := range d.toolbarActions {
+		ret[i] = a.label
+	}
+	return ret
+}
+
+// runButton runs the action of the button at i of the toolbar of r.
+func (d *Diffview) runButton(r *review, i int) {
+	if i < 0 || i >= len(d.toolbarActions) || r.closing {
+		return
+	}
+	a := d.toolbarActions[i]
+	if a.running {
+		return
+	}
+	a.running = true
+	rev := d.api(r)
+	go debug.CapturePanicReport(func() {
+		res, err := a.action.Run(d.ctx, rev)
+		d.host.Sched(func() {
+			a.running = false
+			if err != nil {
+				d.notify(browserapi.LevelWarn, "%s: %v", a.label, err)
+				return
+			}
+			d.showResult(resultOf(a.label, res), browserapi.LevelInfo)
+		})
+	})
+}
+
+// showResult shows res, what an action or the review's own destination
+// answered, telling its message at level.
+func (d *Diffview) showResult(res Result, level browserapi.NotificationLevel) {
+	if res.Message != "" {
+		d.notify(level, "%s", res.Message)
+	}
+	if res.URL != nil {
+		if err := d.link(res.URL); err != nil {
+			d.notify(browserapi.LevelError, "diffview: %s: %v", res.URL, err)
+		}
+	}
+}
+
+// resultOf is res, which the action labelled label answered, as the
+// review's own destination answers. An address that doesn't parse is
+// dropped: the action did what it did, so it is no reason to fail it.
+func resultOf(label string, res diffapi.Result) Result {
+	ret := Result{Message: res.Message}
+	if res.URL == "" {
+		return ret
+	}
+	u, err := url.Parse(res.URL)
+	if err != nil {
+		logrus.Debugf("diffview: %s answered with an invalid address %q: %v", label, res.URL, err)
+		return ret
+	}
+	ret.URL = u
+	return ret
 }
 
 // Checkouts opens the reviews of what the workspace hasn't checked out:
@@ -921,6 +1050,8 @@ func (d *Diffview) newToolbar(r *review) {
 	}
 	r.toolbar.URI = diffview.ToolbarURI(d.base, r.Root(), r.Range, r.uriKey())
 	r.toolbar.OnClick = func(a diffview.Action) { d.act(r, a) }
+	r.toolbar.SetExtra(d.buttonLabels())
+	r.toolbar.OnExtra = func(i int) { d.runButton(r, i) }
 }
 
 // prime starts the tools of the languages of the files r changed, such
@@ -2349,7 +2480,7 @@ func promptMessage(cp Copy, rev diffview.Review) string {
 
 // destinations returns the options that submit a review: that of its
 // own sink, then the label of each of extra.
-func destinations(cp Copy, extra []*extraSink) []string {
+func destinations(cp Copy, extra []*extraAction) []string {
 	ret := []string{cp.Submit}
 	for _, e := range extra {
 		ret = append(ret, e.label)
@@ -2357,8 +2488,8 @@ func destinations(cp Copy, extra []*extraSink) []string {
 	return ret
 }
 
-// submit asks to submit the review of r to its sink or to one AddSink
-// added, with the summary to go with it.
+// submit asks to submit the review of r to its sink or to an action that
+// submits, with the summary to go with it.
 func (d *Diffview) submit(r *review) {
 	d.closeComposer(r)
 	if r.Review().Empty() {
@@ -2371,7 +2502,7 @@ func (d *Diffview) submit(r *review) {
 	r.asking = true
 	d.withCopy(r, func(cp Copy) {
 		rev := r.Review()
-		extra := slices.Clone(d.extra)
+		extra := slices.Clone(d.submitActions)
 		d.prompt(browserapi.PromptConfig{
 			Message: promptMessage(cp, rev),
 			Fields: []browserapi.Field{{
@@ -2416,7 +2547,7 @@ func (d *Diffview) requestClose(r *review, then, keep func()) {
 	r.asking = true
 	d.withCopy(r, func(cp Copy) {
 		answered := false
-		extra := slices.Clone(d.extra)
+		extra := slices.Clone(d.submitActions)
 		d.prompt(browserapi.PromptConfig{
 			Message: promptMessage(cp, r.Review()),
 			Options: append(destinations(cp, extra), cp.Discard, keepReviewing),
@@ -2447,7 +2578,7 @@ func (d *Diffview) requestClose(r *review, then, keep func()) {
 
 // chosen returns the destination of option idx of destinations: nil for
 // the review's own sink.
-func chosen(extra []*extraSink, idx int) *extraSink {
+func chosen(extra []*extraAction, idx int) *extraAction {
 	if idx == 0 {
 		return nil
 	}
@@ -2457,11 +2588,11 @@ func chosen(extra []*extraSink, idx int) *extraSink {
 // deliver submits the review of r to to, or to its own sink when to is
 // nil, then closes r and runs then. A failure, or to no longer being
 // offered, keeps r open and runs keep.
-func (d *Diffview) deliver(r *review, to *extraSink, then, keep func()) {
+func (d *Diffview) deliver(r *review, to *extraAction, then, keep func()) {
 	if r.submitting {
 		return
 	}
-	if to != nil && !slices.Contains(d.extra, to) {
+	if to != nil && !slices.Contains(d.submitActions, to) {
 		d.notify(browserapi.LevelError, "diffview: %s is no longer available", to.label)
 		call(keep)
 		return
@@ -2480,14 +2611,7 @@ func (d *Diffview) deliver(r *review, to *extraSink, then, keep func()) {
 				return
 			}
 			d.closeReview(r, true)
-			if res.Message != "" {
-				d.notify(browserapi.LevelSuccess, "%s", res.Message)
-			}
-			if res.URL != nil {
-				if err := d.link(res.URL); err != nil {
-					d.notify(browserapi.LevelError, "diffview: %s: %v", res.URL, err)
-				}
-			}
+			d.showResult(res, browserapi.LevelSuccess)
 			call(then)
 		})
 	})
@@ -2495,28 +2619,18 @@ func (d *Diffview) deliver(r *review, to *extraSink, then, keep func()) {
 
 // submitter returns what submits the review of r, as it is now, to to,
 // or to the sink of r when to is nil. It runs off the UI goroutine.
-func (d *Diffview) submitter(r *review, to *extraSink) func(context.Context) (Result, error) {
+func (d *Diffview) submitter(r *review, to *extraAction) func(context.Context) (Result, error) {
 	if to == nil {
 		rev, sink := r.Review(), r.sink
 		return func(ctx context.Context) (Result, error) { return sink.Submit(ctx, rev) }
 	}
-	rev, sink := d.api(r), to.sink
+	rev, a := d.api(r), to
 	return func(ctx context.Context) (Result, error) {
-		res, err := sink.Submit(ctx, rev)
+		res, err := a.action.Run(ctx, rev)
 		if err != nil {
 			return Result{}, err
 		}
-		ret := Result{Message: res.Message}
-		if res.URL == "" {
-			return ret, nil
-		}
-		// The review went where the user sent it; an address that doesn't
-		// parse is no reason to keep it open.
-		if ret.URL, err = url.Parse(res.URL); err != nil {
-			logrus.Debugf("diffview: %s answered with an invalid address %q: %v", to.label, res.URL, err)
-			ret.URL = nil
-		}
-		return ret, nil
+		return resultOf(a.label, res), nil
 	}
 }
 

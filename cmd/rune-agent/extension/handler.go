@@ -51,6 +51,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
+	"github.com/unstablebuild/rune-go-sdk/api/diffapi"
 	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/searchapi"
@@ -276,6 +277,9 @@ func newCommandEventHandler(
 
 	ret = new(aiEditorHandler)
 	ret.ctx, ret.cancelCtx = context.WithCancel(context.Background())
+	ret.reviews = w.Diff(ctx)
+	tools = append(tools, agentools.NewReviewComment(ret.ctx, ret.reviews,
+		agentools.NewGitReviewRepo(executor, fs, cwd)))
 	ret.ed = ed
 	ret.config = cfg
 	ret.mcpManager = mcpManager
@@ -406,7 +410,7 @@ func newCommandEventHandler(
 	ret.o = w.ResourceOpener(ctx)
 	ret.wm = w.WindowManager(ctx)
 	ret.planEditor = planEditor{events: ed, o: ret.o, wm: ret.wm}
-	registerReviewSink(ret.ctx, w.Diff(ctx), reviewSink{h: ret})
+	registerReviewSink(ret.ctx, ret.reviews, reviewSink{h: ret})
 	// Wrap Notifications so every Notify call fans out to configured
 	// Notification hooks. The wrapper is purely observational; the
 	// hook return value is ignored.
@@ -498,6 +502,9 @@ func newCommandEventHandler(
 		},
 	})
 	go debug.CapturePanicReport(func() { reminder.Run(ret.ctx) })
+
+	ret.reviewAgent, ret.reviewModel = readReviewConfig(ctx, pconfig, ret.llmSvc, ret.defaultModel, ret.n)
+	registerReviewAction(ret.ctx, ret.reviews, reviewAction{h: ret})
 
 	return ret, nil
 }
@@ -718,6 +725,11 @@ type aiEditorHandler struct {
 	exit         atomic.Uint32
 	llmSvc       llmapi.Service
 	defaultModel string
+	// reviews is the diffview's, which the agent comments on.
+	reviews diffapi.Service
+	// reviewAgent names the agent skill "Ask agent" runs, empty for the
+	// default agent, and reviewModel the model it runs with.
+	reviewAgent, reviewModel string
 	// statusBarMu guards cfg.StatusBar, cfg.InputBox,
 	// cfg.InputBackgroundColor, cfg.Focus and cfg.SendMessageStringConfig,
 	// which a config reload replaces.
@@ -3074,6 +3086,7 @@ func createAgentCompletions(
 			}
 			continue
 		}
+		additionalContext := joinContext(upsRes.AdditionalContext, syncComp.h.reviewNote(req.ctx))
 
 		// Agent-type skills run in a sub-agent, shown like one the
 		// model spawns with the skill tool.
@@ -3093,7 +3106,7 @@ func createAgentCompletions(
 					Message:           req.modelText,
 					DisplayMessage:    req.displayText,
 					Attachments:       req.attachments,
-					AdditionalContext: upsRes.AdditionalContext,
+					AdditionalContext: additionalContext,
 					InitialMessages:   initialMessages,
 				})
 				if skillErr != nil {
@@ -3123,7 +3136,7 @@ func createAgentCompletions(
 		if it == nil {
 			runOpts := []agent.RunOption{
 				agent.WithDisplayMessage(req.displayText),
-				agent.WithAdditionalContext(upsRes.AdditionalContext),
+				agent.WithAdditionalContext(additionalContext),
 			}
 			if req.skillName != "" {
 				runOpts = append(runOpts, agent.WithSkillName(req.skillName))

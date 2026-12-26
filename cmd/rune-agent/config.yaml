@@ -22,6 +22,14 @@ extensions:
       # falls back to `default`, which itself resolves to the latest
       # authenticated provider's flagship model. Point any of them at a
       # specific model with the `models alias` rune shell command.
+      #
+      # The diffview's "Ask agent" button reviews the open review in a new
+      # chat. review_agent names the agent skill (type: agent) that runs
+      # it, empty for the default agent; review_model is the model the
+      # chat runs with, empty for `default`. An agent skill's own model
+      # wins over review_model.
+      #review_agent: reviewer
+      #review_model: anthropic/claude-opus-4-5
       skills:
         - .rune/skills
         - ~/.rune/skills

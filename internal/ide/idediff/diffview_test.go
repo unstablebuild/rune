@@ -1756,7 +1756,7 @@ func TestSavingAWindowOfAReview(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d, host, r := openWithSink(t, &fakeSink{copy: copyCopy()})
 			host.b.Draw(term.NewStringWriter(120, 40))
-			d.AddSink("Send to agent", &apiSink{})
+			d.AddAction(diffapi.ActionConfig{Label: "Send to agent", Submit: true}, &testAction{})
 			if tt.comment {
 				r.AddComment(diffview.Anchor{Path: "b.go", File: true}, "Rename it")
 			}
@@ -2118,33 +2118,11 @@ func TestCloseWithoutCommentsDoesNotPrompt(t *testing.T) {
 	assert.True(t, r.closing)
 }
 
-// apiSink is a destination AddSink adds, which records the reviews
-// submitted to it and fails with err.
-type apiSink struct {
-	result    diffapi.Result
-	err       error
-	mu        sync.Mutex
-	submitted []diffapi.Review
-}
-
-func (s *apiSink) Submit(_ context.Context, r diffapi.Review) (diffapi.Result, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.submitted = append(s.submitted, r)
-	return s.result, s.err
-}
-
-func (s *apiSink) reviews() []diffapi.Review {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.submitted)
-}
-
 func copyCopy() Copy {
 	return Copy{Title: "Copy your review?", Submit: "Copy review", Discard: "Discard", Button: "Copy review"}
 }
 
-func TestPromptsOfferTheAddedSinks(t *testing.T) {
+func TestPromptsOfferTheActionsThatSubmit(t *testing.T) {
 	tests := []struct {
 		name   string
 		labels []string
@@ -2174,8 +2152,9 @@ func TestPromptsOfferTheAddedSinks(t *testing.T) {
 			t.Run(tt.name+"/"+sub, func(t *testing.T) {
 				d, host, r := openWithSink(t, &fakeSink{copy: copyCopy()})
 				for _, label := range tt.labels {
-					d.AddSink(label, &apiSink{})
+					d.AddAction(diffapi.ActionConfig{Label: label, Submit: true}, &testAction{})
 				}
+				d.AddAction(diffapi.ActionConfig{Label: "Ask agent"}, &testAction{})
 				r.AddComment(diffview.Anchor{Path: "a.go", File: true}, "Rename it")
 				subcommand(t, d, sub)
 				host.settle(t, func() bool { return len(host.prompts) == 1 })
@@ -2185,12 +2164,13 @@ func TestPromptsOfferTheAddedSinks(t *testing.T) {
 				}
 				assert.Equal(t, want, host.prompts[0].cfg.Options)
 				assert.Equal(t, "Copy review", r.copy.Button, "the toolbar submits to the review's own sink")
+				assert.Equal(t, []string{"Ask agent"}, d.buttonLabels(), "the toolbar shows the buttons only")
 			})
 		}
 	}
 }
 
-func TestSubmitToAnAddedSink(t *testing.T) {
+func TestSubmitToAnAction(t *testing.T) {
 	root, err := workspaceapi.ParseURI("file:///repo")
 	require.NoError(t, err)
 	review := func(summary string) diffapi.Review {
@@ -2236,11 +2216,11 @@ func TestSubmitToAnAddedSink(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			own := &fakeSink{copy: copyCopy()}
 			d, host, r := openWithSink(t, own)
-			extra := &apiSink{
+			extra := &testAction{
 				result: diffapi.Result{Message: "Review attached to your next message in the agent chat."},
 				err:    tt.err,
 			}
-			remove := d.AddSink("Send to agent", extra)
+			remove := d.AddAction(diffapi.ActionConfig{Label: "Send to agent", Submit: true}, extra)
 			r.AddComment(diffview.Anchor{Path: "a.go", File: true}, "Rename it")
 			subcommand(t, d, tt.via)
 			host.settle(t, func() bool { return len(host.prompts) == 1 })
@@ -2307,6 +2287,245 @@ func TestSubscribeHearsOfTheReviews(t *testing.T) {
 	events = nil
 	openWorkingTree(t, d, host, &fakeSink{copy: copyCopy()})
 	assert.Empty(t, events, "a cancelled subscription hears nothing")
+}
+
+func TestAddComments(t *testing.T) {
+	root, err := workspaceapi.ParseURI("file:///repo")
+	require.NoError(t, err)
+	other, err := workspaceapi.ParseURI("file:///other")
+	require.NoError(t, err)
+	onNew := func(line int, body string, quote ...string) diffapi.Comment {
+		p := diffapi.Position{Side: diffapi.SideNew, Line: line}
+		return diffapi.Comment{Path: "a.go", Author: "Agent", Start: p, End: p, Body: body, Quote: quote}
+	}
+	onOld := func(line int, body string) diffapi.Comment {
+		p := diffapi.Position{Side: diffapi.SideOld, Line: line}
+		return diffapi.Comment{Path: "a.go", Author: "Agent", Start: p, End: p, Body: body}
+	}
+	tests := []struct {
+		name string
+		// closed means no review is open.
+		closed   bool
+		sink     Sink
+		root     workspaceapi.URI
+		head     string
+		comments []diffapi.Comment
+		wantErrs []string
+		wantErr  error
+		// want is the comments of the review once they are added.
+		want []diffapi.Comment
+	}{
+		{
+			name: "added, their quotes taken from the review", root: root,
+			comments: []diffapi.Comment{
+				onNew(1, "Why new?"),
+				{Path: "b.go", Author: "Agent", File: true, Body: "A new file."},
+			},
+			wantErrs: []string{"", ""},
+			want: []diffapi.Comment{
+				onNew(1, "Why new?", "+new"),
+				{
+					Path: "b.go", Author: "Agent", File: true, Body: "A new file.",
+					Start: diffapi.Position{Side: diffapi.SideNew}, End: diffapi.Position{Side: diffapi.SideNew},
+				},
+			},
+		},
+		{
+			name: "a quote that moved follows its lines", root: root,
+			comments: []diffapi.Comment{onNew(0, "Why new?", "+new")},
+			wantErrs: []string{""},
+			want:     []diffapi.Comment{onNew(1, "Why new?", "+new")},
+		},
+		{
+			name: "a quote that is gone is outdated", root: root,
+			comments: []diffapi.Comment{onNew(1, "Why?", "+gone")},
+			wantErrs: []string{""},
+			want: []diffapi.Comment{func() diffapi.Comment {
+				c := onNew(1, "Why?", "+gone")
+				c.Outdated = true
+				return c
+			}()},
+		},
+		{
+			name: "refused", root: root, sink: checkingSink{&fakeSink{copy: agentCopy()}},
+			comments: []diffapi.Comment{
+				{Path: "x.go", Author: "Agent", File: true, Body: "Where?"},
+				onNew(1, "Refused"),
+				onOld(1, " \n"),
+				onOld(1, "Taken"),
+			},
+			wantErrs: []string{
+				"x.go is not in the review", "comments on added lines are refused", "the comment is blank", "",
+			},
+			want: []diffapi.Comment{func() diffapi.Comment {
+				c := onOld(1, "Taken")
+				c.Quote = []string{"-old"}
+				return c
+			}()},
+		},
+		{name: "no review", closed: true, root: root, comments: []diffapi.Comment{onNew(1, "x")}, wantErr: diffapi.ErrNoReview},
+		{name: "another head", root: root, head: "def456", comments: []diffapi.Comment{onNew(1, "x")}, wantErr: diffapi.ErrNoReview},
+		{name: "another root", root: other, comments: []diffapi.Comment{onNew(1, "x")}, wantErr: diffapi.ErrNoReview},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, host := newTestDiffview(t)
+			var events []diffapi.Event
+			d.Subscribe(func(ev diffapi.Event) { events = append(events, ev) })
+			if !tt.closed {
+				sink := tt.sink
+				if sink == nil {
+					sink = &fakeSink{copy: agentCopy()}
+				}
+				openWorkingTree(t, d, host, sink)
+			}
+			events = nil
+			errs, err := d.AddComments(tt.root, tt.head, tt.comments)
+			require.ErrorIs(t, err, tt.wantErr)
+			if tt.wantErr != nil {
+				assert.Empty(t, events)
+				return
+			}
+			var got []string
+			for _, e := range errs {
+				msg := ""
+				if e != nil {
+					msg = e.Error()
+				}
+				got = append(got, msg)
+			}
+			assert.Equal(t, tt.wantErrs, got)
+			cur, ok := d.Current()
+			require.True(t, ok)
+			assert.Equal(t, tt.want, cur.Comments)
+			require.Len(t, events, 1, "one change for all the comments")
+			assert.Equal(t, diffapi.EventChange, events[0].Type)
+			assert.Equal(t, tt.want, events[0].Review.Comments)
+		})
+	}
+}
+
+func TestSubmitPromptCountsTheCommentsOfOthers(t *testing.T) {
+	root, err := workspaceapi.ParseURI("file:///repo")
+	require.NoError(t, err)
+	d, host, r := openWithSink(t, &fakeSink{copy: agentCopy()})
+	r.AddComment(diffview.Anchor{Path: "a.go", File: true}, "Rename it")
+	errs, err := d.AddComments(root, "", []diffapi.Comment{
+		{Path: "a.go", Author: "Agent", File: true, Body: "Split it"},
+		{Path: "b.go", Author: "Agent", File: true, Body: "Document it"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []error{nil, nil}, errs)
+	subcommand(t, d, "submit")
+	host.settle(t, func() bool { return len(host.prompts) == 1 })
+	assert.Equal(t,
+		"**Send your review to the agent?**\n\n3 comments on 2 files, 2 from Agent. They go with your next message.",
+		host.prompts[0].cfg.Message)
+}
+
+// testAction is an action that records the reviews it runs on, waits
+// for release when it is set, and answers with result and err.
+type testAction struct {
+	result  diffapi.Result
+	err     error
+	release chan struct{}
+	mu      sync.Mutex
+	ran     []diffapi.Review
+}
+
+func (a *testAction) Run(_ context.Context, r diffapi.Review) (diffapi.Result, error) {
+	a.mu.Lock()
+	a.ran = append(a.ran, r)
+	a.mu.Unlock()
+	if a.release != nil {
+		<-a.release
+	}
+	return a.result, a.err
+}
+
+func (a *testAction) runs() int {
+	return len(a.reviews())
+}
+
+func (a *testAction) reviews() []diffapi.Review {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.ran)
+}
+
+func TestActionsAddButtonsToTheToolbar(t *testing.T) {
+	clickExtra := func(t *testing.T, r *review) {
+		t.Helper()
+		x, _, ok := r.toolbar.ExtraButtonPosition(0)
+		require.True(t, ok, "the toolbar shows the button")
+		for _, key := range []term.Key{term.MouseLeft, term.MouseRelease} {
+			r.toolbar.Handle(term.Event{Type: term.EventMouse, Key: key, MouseX: x})
+		}
+	}
+	tests := []struct {
+		name   string
+		action *testAction
+		// twice clicks again while the first run waits; remove removes
+		// the action while it runs.
+		twice, remove bool
+		wantRuns      int
+		note          string
+		// copied is the address of the result, which host_link copies.
+		copied []string
+	}{
+		{
+			name:     "a result",
+			action:   &testAction{result: diffapi.Result{Message: "The agent is reviewing it in a new chat."}},
+			wantRuns: 1, note: "The agent is reviewing it in a new chat.",
+		},
+		{
+			name: "a result with an address",
+			action: &testAction{result: diffapi.Result{
+				Message: "Lint started.", URL: "https://ci.example.com/runs/7",
+			}},
+			wantRuns: 1, note: "Lint started.", copied: []string{"https://ci.example.com/runs/7"},
+		},
+		{
+			name:     "an error",
+			action:   &testAction{err: errors.New("review_agent: no agent skill named rev")},
+			wantRuns: 1, note: "Ask agent: review_agent: no agent skill named rev",
+		},
+		{
+			name: "a click while it runs is ignored", twice: true,
+			action:   &testAction{result: diffapi.Result{Message: "Done"}, release: make(chan struct{})},
+			wantRuns: 1, note: "Done",
+		},
+		{
+			name: "removed while it runs", remove: true,
+			action:   &testAction{result: diffapi.Result{Message: "Done"}, release: make(chan struct{})},
+			wantRuns: 1, note: "Done",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, host, r := openWithSink(t, &fakeSink{copy: agentCopy()})
+			remove := d.AddAction(diffapi.ActionConfig{Label: "Ask agent"}, tt.action)
+			r.AddComment(diffview.Anchor{Path: "a.go", File: true}, "Rename it")
+			clickExtra(t, r)
+			if tt.twice {
+				require.Eventually(t, func() bool { return tt.action.runs() == 1 }, 5*time.Second, time.Millisecond)
+				clickExtra(t, r)
+			}
+			if tt.remove {
+				remove()
+				_, _, ok := r.toolbar.ExtraButtonPosition(0)
+				assert.False(t, ok, "the button is gone")
+			}
+			if tt.action.release != nil {
+				close(tt.action.release)
+			}
+			host.settle(t, func() bool { return slices.Contains(host.notes, tt.note) })
+			assert.Equal(t, tt.wantRuns, tt.action.runs())
+			assert.Equal(t, "Rename it", tt.action.reviews()[0].Comments[0].Body, "it runs on the review as it is")
+			assert.Equal(t, tt.copied, host.texts)
+			assert.Same(t, r, d.cur, "the review stays open")
+		})
+	}
 }
 
 func TestOpenWhileAReviewHasComments(t *testing.T) {

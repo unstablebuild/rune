@@ -883,3 +883,50 @@ func TestSessionReviewQuotes(t *testing.T) {
 	}
 	assert.Equal(t, withoutIDs(r.Comments), withoutIDs(restored.Review().Comments), "a review restores")
 }
+
+func TestSessionAddCommentBy(t *testing.T) {
+	tests := []struct {
+		name   string
+		author string
+		anchor Anchor
+		quote  []string
+		want   Comment
+	}{
+		{
+			name: "the author is kept and a missing quote filled", author: "Agent",
+			anchor: lineAnchor(SideNew, 3),
+			want:   Comment{Author: "Agent", Anchor: lineAnchor(SideNew, 3), Body: "nit", Quote: []string{"+D"}},
+		},
+		{
+			name: "the user's", anchor: lineAnchor(SideOld, 3),
+			want: Comment{Anchor: lineAnchor(SideOld, 3), Body: "nit", Quote: []string{"-d"}},
+		},
+		{
+			name: "a quote of lines that moved follows them", author: "Agent",
+			anchor: lineAnchor(SideNew, 1), quote: []string{"+X"},
+			want: Comment{Author: "Agent", Anchor: lineAnchor(SideNew, 6), Body: "nit", Quote: []string{"+X"}},
+		},
+		{
+			name: "a quote of lines that are gone is outdated", author: "Agent",
+			anchor: lineAnchor(SideNew, 3), quote: []string{"+Y"},
+			want: Comment{
+				Author: "Agent", Anchor: lineAnchor(SideNew, 3), Body: "nit", Quote: []string{"+Y"}, Outdated: true,
+			},
+		},
+		{
+			name: "on the file", author: "Agent", anchor: Anchor{Path: "f.go", File: true},
+			want: Comment{Author: "Agent", Anchor: Anchor{Path: "f.go", File: true}, Body: "nit"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newFixtureSession(t, DefaultOptions())
+			id := s.AddCommentBy(tt.author, tt.anchor, "nit\n", tt.quote)
+			require.NotZero(t, id)
+			got, ok := s.Comment(id)
+			require.True(t, ok)
+			got.ID = 0
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

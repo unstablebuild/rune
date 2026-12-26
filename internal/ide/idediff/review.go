@@ -168,13 +168,29 @@ type Refresher interface {
 	Refresh(ctx context.Context) (Sink, error)
 }
 
-// reviewCount counts the comments of r, as "3 comments on 2 files".
+// reviewCount counts the comments of r, as "3 comments on 2 files", and
+// those others wrote, as "5 comments on 2 files, 3 from Agent".
 func reviewCount(r diffview.Review) string {
 	n, files := len(r.Comments), r.Files()
 	if n == 0 {
 		return "A summary without comments"
 	}
-	return fmt.Sprintf("%d %s on %d %s", n, plural(n, "comment"), files, plural(files, "file"))
+	ret := fmt.Sprintf("%d %s on %d %s", n, plural(n, "comment"), files, plural(files, "file"))
+	var authors []string
+	by := map[string]int{}
+	for _, c := range r.Comments {
+		if c.Author == "" {
+			continue
+		}
+		if by[c.Author] == 0 {
+			authors = append(authors, c.Author)
+		}
+		by[c.Author]++
+	}
+	for _, a := range authors {
+		ret += fmt.Sprintf(", %d from %s", by[a], a)
+	}
+	return ret
 }
 
 func plural(n int, word string) string {

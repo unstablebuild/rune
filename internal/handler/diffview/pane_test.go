@@ -713,7 +713,7 @@ func TestPaneDrawsComments(t *testing.T) {
     ⋯ 2 unmodified lines    
   3 c                       
 ▌ 4 d                       
-    ┃ You · line 4          
+    ┃ Agent · line 4        
     ┃ Gone?                 
 ▌ 4 D                       
     ┃ You · lines -4 to +4  
@@ -731,7 +731,7 @@ func TestPaneDrawsComments(t *testing.T) {
     ⋯ 2 unmodified lines    
   3 c                       
 ▌ 4 d                       
-    ┃ You · line 4          
+    ┃ Agent · line 4        
     ┃ Gone?                 
                             
                             
@@ -764,7 +764,7 @@ func TestPaneDrawsComments(t *testing.T) {
 			s := p.Session()
 			s.AddComment(Anchor{Path: "f.go", File: true}, "Split it.")
 			s.AddComment(Anchor{Path: "f.go", Start: Position{SideOld, 3}, End: Position{SideNew, 3}}, "Why?\nReally.")
-			s.AddComment(Anchor{Path: "f.go", Start: Position{SideOld, 3}, End: Position{SideOld, 3}}, "Gone?")
+			s.AddCommentBy("Agent", Anchor{Path: "f.go", Start: Position{SideOld, 3}, End: Position{SideOld, 3}}, "Gone?", nil)
 			s.SetCursor(0, 0)
 			handlertest.RunHandlerSequence(t, p, 28, 13, cases(handlertest.SequenceTestCase{Expected: tc.want}))
 		})

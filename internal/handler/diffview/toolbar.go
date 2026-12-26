@@ -19,6 +19,7 @@ package diffview
 import (
 	"fmt"
 	"image"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
@@ -48,6 +49,20 @@ const (
 	actionNone
 )
 
+// extraAction is the action of the button at i of those SetExtra adds.
+func extraAction(i int) Action {
+	return actionNone + 1 + Action(i)
+}
+
+// extra returns the index of the button SetExtra added that a is the
+// action of; ok is false for any other action.
+func (a Action) extra() (i int, ok bool) {
+	if a <= actionNone {
+		return 0, false
+	}
+	return int(a - actionNone - 1), true
+}
+
 type toolbarButton struct {
 	action Action
 	x      int
@@ -65,6 +80,8 @@ type Toolbar struct {
 	submit  string
 	// comments is the number of comments the submit button counts.
 	comments int
+	// extra are the labels of the buttons SetExtra added.
+	extra []string
 
 	width, height int
 	// overflowTop and overflowBottom are the rows above and below the
@@ -79,6 +96,9 @@ type Toolbar struct {
 	URI workspaceapi.URI
 	// OnClick, when set, runs when a button is clicked.
 	OnClick func(Action)
+	// OnExtra, when set, runs with the index of the button of those
+	// SetExtra added that is clicked.
+	OnExtra func(i int)
 	// OnClose, when set, runs the first time the toolbar closes.
 	OnClose func()
 }
@@ -118,6 +138,17 @@ func (t *Toolbar) SetSubmit(label string, count int) {
 		return
 	}
 	t.submit, t.comments = label, count
+	t.lay()
+}
+
+// SetExtra replaces the buttons left of the submit button with buttons
+// labelled labels, in their order. They are the first to go when the
+// toolbar is too narrow for all of its buttons.
+func (t *Toolbar) SetExtra(labels []string) {
+	if slices.Equal(t.extra, labels) {
+		return
+	}
+	t.extra = slices.Clone(labels)
 	t.lay()
 }
 
@@ -166,6 +197,9 @@ func (t *Toolbar) labels() []toolbarButton {
 		fold = "Expand all"
 	}
 	var ret []toolbarButton
+	for i, l := range t.extra {
+		ret = append(ret, toolbarButton{action: extraAction(i), label: " " + l + " "})
+	}
 	if t.submit != "" {
 		label := " " + t.submit + " "
 		if t.comments > 0 {
@@ -212,6 +246,13 @@ func (t *Toolbar) ButtonPosition(a Action) (x, width int, ok bool) {
 		}
 	}
 	return 0, 0, false
+}
+
+// ExtraButtonPosition returns the column the button at i of those
+// SetExtra added starts at and its width; ok is false when it does not
+// show.
+func (t *Toolbar) ExtraButtonPosition(i int) (x, width int, ok bool) {
+	return t.ButtonPosition(extraAction(i))
 }
 
 func (t *Toolbar) buttonAt(x, y int) Action {
@@ -307,7 +348,14 @@ func (t *Toolbar) Handle(ev term.Event) (exit, handled bool) {
 	case term.MouseRelease:
 		a := t.pressed
 		t.pressed = actionNone
-		if a != actionNone && a == at && t.OnClick != nil {
+		if a == actionNone || a != at {
+			return false, true
+		}
+		if i, ok := a.extra(); ok {
+			if t.OnExtra != nil {
+				t.OnExtra(i)
+			}
+		} else if t.OnClick != nil {
 			t.OnClick(a)
 		}
 		return false, true

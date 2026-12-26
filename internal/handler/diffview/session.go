@@ -1139,12 +1139,21 @@ func trimBody(body string) string {
 // AddComment adds a comment with body on a, unfolding the file it is
 // on, and returns its ID. A blank body adds nothing and returns 0.
 func (s *Session) AddComment(a Anchor, body string) int {
+	return s.AddCommentBy("", a, body, nil)
+}
+
+// AddCommentBy adds a comment as AddComment does, written by author, as
+// "Agent", or by the user when author is empty. quote is the lines the
+// comment was written on, as Comment.Quote holds them: when they moved
+// the comment follows them, and when they are gone it is outdated. A
+// nil quote takes the lines of a.
+func (s *Session) AddCommentBy(author string, a Anchor, body string, quote []string) int {
 	body = trimBody(body)
 	if strings.TrimSpace(body) == "" {
 		return 0
 	}
 	s.commentID++
-	c := &Comment{ID: s.commentID, Anchor: a, Body: body}
+	c := &Comment{ID: s.commentID, Author: author, Anchor: a, Body: body, Quote: slices.Clone(quote)}
 	s.comments = append(s.comments, c)
 	s.recheck(func(int) bool { return true }, c)
 	if i, ok := s.fileOf(a.Path); ok {
@@ -1285,7 +1294,7 @@ func (s *Session) SetReview(r Review) {
 		}
 		s.commentID++
 		s.comments = append(s.comments, &Comment{
-			ID: s.commentID, Anchor: c.Anchor, Body: body,
+			ID: s.commentID, Author: c.Author, Anchor: c.Anchor, Body: body,
 			Quote: slices.Clone(c.Quote), Outdated: c.Outdated,
 		})
 	}

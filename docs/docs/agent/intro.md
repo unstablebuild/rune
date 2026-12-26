@@ -367,6 +367,21 @@ Keep that chat open in a tab while you review. Once it closes, sending fails
 and the review stays open with your comments: focus another chat and send
 again.
 
+The agent can review too. Ask it in a chat to review a diff, a branch or a
+pull request, or click **Ask agent** on the diffview's toolbar, which asks
+it in a new chat that opens in a tab of its own and leaves your windows
+alone; its tab shows how the review is going. The agent posts each finding
+with its `add_review_comment` tool, on the lines it is about, and keeps its
+reply to a summary. Its comments appear in the review labelled **Agent**:
+edit, delete or submit them as you do yours. A submitted review reads as
+yours, wherever it goes.
+
+The agent comments on the review you have open, or on the one it was asked
+about. When that review isn't open, it holds the comments until you open
+it, for as long as the agent runs. `review_agent` and `review_model` choose
+the agent skill and the model **Ask agent** uses; see
+[Configuration](./config.md#behavior).
+
 ## Models
 
 The agent works with configurable model providers, including OpenAI,
