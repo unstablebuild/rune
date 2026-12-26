@@ -20,6 +20,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -256,7 +257,8 @@ func gaugeFill(
 // statuses overlays the status_bar.status block on the shipped
 // palette, so naming one phase does not drop the colours or the
 // animations of the rest. A phase that names only one of the two keeps
-// the shipped value of the other.
+// the shipped value of the other. RECALLING is SENDING's, rather than
+// the shipped one, once the block restyles SENDING.
 func statuses(sub config.Config) map[string]StatusBarStatusConfig {
 	statusSub, err := sub.GetConfig("status")
 	if err != nil {
@@ -266,8 +268,11 @@ func statuses(sub config.Config) map[string]StatusBarStatusConfig {
 		return nil
 	}
 	ret := maps.Clone(DefaultStatuses)
-	statusSub.Iterate(func(k string, _ any) {
+	overlay := func(k string) {
 		entry, err := statusSub.GetConfig(k)
+		if errors.Is(err, config.ErrNotFound) {
+			return
+		}
 		if err != nil {
 			slog.Warn("get 'status_bar.status' entry from extension config",
 				"status", k, "error", err)
@@ -287,7 +292,14 @@ func statuses(sub config.Config) map[string]StatusBarStatusConfig {
 				"status", k, "error", err)
 		}
 		ret[k] = status
-	})
+	}
+	// Recalling memories was part of SENDING before it had a status, so
+	// themes written until then style it by styling SENDING.
+	overlay("SENDING")
+	if !reflect.DeepEqual(ret["SENDING"], DefaultStatuses["SENDING"]) {
+		ret["RECALLING"] = ret["SENDING"]
+	}
+	statusSub.Iterate(func(k string, _ any) { overlay(k) })
 	return ret
 }
 

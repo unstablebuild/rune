@@ -2574,7 +2574,8 @@ of them:
 `COMPACTING` shows while the conversation is compacted, by `/compact` or on
 its own during a turn, and `ERROR` while the provider rate-limits the turn.
 `RECALLING`, white on purple, shows while Rune Agent recalls memories for
-your message, when that takes long enough to notice.
+your message, when that takes long enough to notice. In a theme that restyles
+`SENDING` it looks like `SENDING`, unless the theme styles `RECALLING` too.
 
 Its keys live under `status_bar`:
 

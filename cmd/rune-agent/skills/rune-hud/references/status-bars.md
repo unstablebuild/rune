@@ -257,6 +257,7 @@ one rune is a still icon. `animation.attr` overrides Spinner colours only.
 |---|---|---|
 | `IDLE` | white | silver |
 | `SENDING` | black | teal |
+| `RECALLING` | white | purple |
 | `REASONING` | white | navy |
 | `RECEIVING` | black | fuchsia |
 | `EXECUTING` | default | red |
@@ -266,6 +267,10 @@ one rune is a still icon. `animation.attr` overrides Spinner colours only.
 
 All shipped phase attributes include bold. The IDLE spinner has yellow
 foreground and the ERROR spinner red foreground.
+
+`RECALLING` shows while memories are recalled, before a message is sent. A
+theme that restyles `SENDING` and leaves `RECALLING` out gets `SENDING`'s look
+for both; name `RECALLING` to tell them apart.
 
 Override a phase without changing the others:
 

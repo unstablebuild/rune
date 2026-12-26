@@ -242,6 +242,10 @@ extensions:
         # when empty. `animation.attr` overrides `attr` for the spinner
         # alone, so the icon can carry a color of its own without
         # breaking the block it shares with the status text.
+        #
+        # RECALLING, white on purple while memories are recalled, is left
+        # out because it follows SENDING once a theme restyles that. Name it
+        # to give it a look of its own.
         status:
           IDLE:
             attr:
@@ -259,15 +263,6 @@ extensions:
               flags: bold
             animation:
               ch: "⡘⡌⠆⢃⢡⠰"
-              attr:
-                fg: "default"
-          RECALLING:
-            attr:
-              fg: "white"
-              bg: "purple"
-              flags: bold
-            animation:
-              ch: "⠀⠁⠃⠇⡇⣇⣧⣷⣿⣶⣤⣀"
               attr:
                 fg: "default"
           REASONING:

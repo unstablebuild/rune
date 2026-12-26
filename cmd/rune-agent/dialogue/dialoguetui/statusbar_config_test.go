@@ -121,6 +121,41 @@ func TestStatusBarConfigReadsEveryKey(t *testing.T) {
 	}, got.Layout)
 }
 
+func TestStatusBarConfigDressesRecallingAsARestyledSending(t *testing.T) {
+	sending := map[string]any{
+		"attr":      map[string]any{"fg": "black", "bg": "lime"},
+		"animation": map[string]any{"ch": "abc"},
+	}
+	restyled := StatusBarStatusConfig{
+		Attrs:     term.Attributes{Fg: term.ColorBlack, Bg: term.ColorLime},
+		Animation: StatusBarAnimation{Frames: []string{"a", "b", "c"}},
+	}
+	tests := []struct {
+		name   string
+		status map[string]any
+		want   StatusBarStatusConfig
+	}{
+		{"neither named", map[string]any{"IDLE": sending}, DefaultStatuses["RECALLING"]},
+		{"SENDING restyled", map[string]any{"SENDING": sending}, restyled},
+		{
+			"both named",
+			map[string]any{"SENDING": sending, "RECALLING": map[string]any{"attr": map[string]any{"bg": "navy"}}},
+			StatusBarStatusConfig{
+				Attrs:     term.Attributes{Bg: term.ColorNavy},
+				Animation: restyled.Animation,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := statusBarConfig(config.MapConfig(map[string]any{
+				"status_bar": map[string]any{"status": tt.status},
+			}), noTheme, nopNotifications{})
+			assert.Equal(t, tt.want, got.Statuses["RECALLING"])
+		})
+	}
+}
+
 func TestStatusBarConfigInvalidLayoutFallsBack(t *testing.T) {
 	got := statusBarConfig(config.MapConfig(map[string]any{
 		"status_bar": map[string]any{
@@ -164,6 +199,13 @@ func TestShippedStatusBarConfigParses(t *testing.T) {
 	assert.NotEmpty(t, got.Layout)
 	assert.Equal(t, DefaultStatuses, got.Statuses,
 		"the shipped status palette must match the built-in one")
+	bar, err := config.MapConfig(doc.Extensions.RuneAgent.Config).GetConfig("status_bar")
+	require.NoError(t, err)
+	shipped, err := bar.GetConfig("status")
+	require.NoError(t, err)
+	_, err = shipped.GetConfig("RECALLING")
+	assert.ErrorIs(t, err, config.ErrNotFound,
+		"naming RECALLING here would keep it from following a theme's SENDING")
 	assert.Equal(t, DefaultContextGaugeFill, got.ContextGaugeFill,
 		"the shipped context ramp must match the built-in one")
 	assert.Equal(t, DefaultCacheGaugeFill, got.CacheGaugeFill,
