@@ -1315,6 +1315,155 @@ func TestComponentParallelToolCalls(t *testing.T) {
 	comptest.TestComponent(t, comp, w, tests)
 }
 
+func TestComponentQueuedToolCalls(t *testing.T) {
+	const width, height = 60, 20
+	long, short := time.Now().Add(-90*time.Second), time.Now().Add(-5*time.Second)
+	call := func(parent, id, name, summary string, start time.Time) MessageEvent {
+		return MessageEvent{Type: MessageEventToolCall, ParentToolCallID: parent, ToolCallID: id,
+			ToolName: name, ToolSummary: summary, ToolQueued: start.IsZero(), ToolStartTime: start}
+	}
+	running := func(parent, id string, start time.Time) MessageEvent {
+		return MessageEvent{Type: MessageEventToolRunning, ParentToolCallID: parent, ToolCallID: id, ToolStartTime: start}
+	}
+	result := func(id string, d time.Duration) MessageEvent {
+		return MessageEvent{Type: MessageEventToolResult, ToolCallID: id, ToolDuration: d}
+	}
+	queued := time.Time{}
+	batch := []MessageEvent{
+		call("", "c1", "bash", "go test", long),
+		call("", "c2", "read_file", "a.go", queued),
+		call("", "c3", "ask_user_question", "ok?", queued),
+	}
+	tests := []struct {
+		name     string
+		expanded bool
+		events   []MessageEvent
+		// want is the rows drawn, with every spinner frame as "*".
+		want []string
+	}{
+		{
+			name:   "queued calls are paused and untimed",
+			events: batch,
+			want: []string{
+				"├─ * bash 1m30s go test",
+				"├─ ⏸ read_file a.go",
+				"└─ ⏸ ask_user_question ok?",
+			},
+		},
+		{
+			name:   "a call is timed from its start",
+			events: append(batch[:3:3], result("c1", 90*time.Second), running("", "c2", short)),
+			want: []string{
+				"├─ ✓ bash 1m30s go test",
+				"├─ * read_file 5s a.go",
+				"└─ ⏸ ask_user_question ok?",
+			},
+		},
+		{
+			name:   "a prompt regains its icon when it starts",
+			events: append(batch[:3:3], result("c1", 90*time.Second), result("c2", time.Second), running("", "c3", short)),
+			want: []string{
+				"├─ ✓ bash 1m30s go test",
+				"├─ ✓ read_file 1s a.go",
+				"└─ ? ask_user_question ok?",
+			},
+		},
+		{
+			name:     "expanded",
+			expanded: true,
+			events:   batch,
+			want:     []string{"⚙ bash go test", "⏸ read_file a.go", "⏸ ask_user_question ok?"},
+		},
+		{
+			name:     "expanded after the queued calls start",
+			expanded: true,
+			events:   append(batch[:3:3], running("", "c2", short), running("", "c3", short)),
+			want:     []string{"⚙ bash go test", "⚙ read_file a.go", "? ask_user_question ok?"},
+		},
+		{
+			name:   "the end of the turn cancels queued calls",
+			events: append(batch[:3:3], MessageEvent{Type: MessageEventBreak}),
+			want: []string{
+				"├─ ✗ bash go test",
+				"├─ ✗ read_file a.go",
+				"└─ ✗ ask_user_question ok?",
+			},
+		},
+		{
+			name:     "a start that follows the result changes nothing",
+			expanded: true,
+			events:   append(batch[:2:2], MessageEvent{Type: MessageEventBreak}, running("", "c2", short)),
+			want:     []string{"✗ bash go test", "canceled", "✗ read_file a.go", "canceled"},
+		},
+		{
+			name: "sub-agents that share call IDs",
+			events: []MessageEvent{
+				call("", "p1", "agent", "one", long),
+				call("", "p2", "agent", "two", long),
+				call("p1", "x1", "bash", "ls", long),
+				call("p1", "x2", "read_file", "a.go", queued),
+				call("p2", "x1", "bash", "ls", long),
+				call("p2", "x2", "read_file", "a.go", queued),
+				running("p2", "x2", short),
+			},
+			want: []string{
+				"├─ * agent 1m30s one",
+				"│  ├─ * bash 1m30s ls",
+				"│  └─ ⏸ read_file a.go",
+				"└─ * agent 1m30s two",
+				"   ├─ * bash 1m30s ls",
+				"   └─ * read_file 5s a.go",
+			},
+		},
+		{
+			name: "a start that overtakes the sub-agent's call",
+			events: []MessageEvent{
+				call("p1", "x1", "read_file", "a.go", queued),
+				call("p1", "x2", "read_file", "b.go", queued),
+				running("p1", "x1", short),
+				call("", "p1", "agent", "one", long),
+			},
+			want: []string{
+				"└─ * agent 1m30s one",
+				"   ├─ * read_file 5s a.go",
+				"   └─ ⏸ read_file b.go",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			comp := NewComponent(ComponentConfig{StartCollapsed: !tt.expanded})
+			comp.Resize(width, height)
+			for _, ev := range tt.events {
+				assert.True(t, comp.ApplyEvent(ev))
+			}
+
+			w := term.NewStringWriter(width, height)
+			comp.Draw(w)
+			require.NoError(t, w.Flush())
+			var got []string
+			for line := range strings.SplitSeq(w.String(), "\n") {
+				line = strings.TrimRight(line, " ")
+				if line == "" || line == expandHintText {
+					break
+				}
+				got = append(got, strings.Map(func(r rune) rune {
+					if slices.Contains(spinnerFrames, r) {
+						return '*'
+					}
+					return r
+				}, line))
+			}
+			assert.Equal(t, tt.want, got)
+			for i, cell := range w.Cells() {
+				if cell.Ch == '⏸' {
+					assert.Equal(t, term.Attributes{Fg: term.ColorYellow}, cell.Attributes(), "icon at row %d", i/width)
+				}
+			}
+		})
+	}
+}
+
 func TestComponentReasoningChunks(t *testing.T) {
 	comp := NewComponent(ComponentConfig{})
 	comp.Resize(20, 10)

@@ -125,6 +125,8 @@ func eventTypeName(t agent.EventType) string {
 		return "text"
 	case agent.EventToolCall:
 		return "tool_call"
+	case agent.EventToolRunning:
+		return "tool_running"
 	case agent.EventToolResult:
 		return "tool_result"
 	case agent.EventDone:

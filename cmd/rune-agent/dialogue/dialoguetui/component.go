@@ -1952,6 +1952,15 @@ func (c *Component) parentTurn(id string) *Turn {
 	return nil
 }
 
+// callTurn returns the newest turn holding the tool call id, nested under
+// parentID unless that is empty, or nil.
+func (c *Component) callTurn(parentID, id string) *Turn {
+	if parentID != "" {
+		return c.parentTurn(parentID)
+	}
+	return c.toolTurn(id)
+}
+
 // SetToolStartTime sets the start time for a tool call, used for live
 // elapsed display in collapsed mode.
 func (c *Component) SetToolStartTime(id string, t time.Time) {
@@ -2386,10 +2395,19 @@ func (c *Component) ApplyEvent(ev MessageEvent) bool {
 		if !ev.ToolStartTime.IsZero() {
 			c.SetToolStartTime(ev.ToolCallID, ev.ToolStartTime)
 		}
+		if ev.ToolQueued {
+			if turn := c.callTurn(ev.ParentToolCallID, ev.ToolCallID); turn != nil {
+				turn.QueueToolCall(ev.ParentToolCallID, ev.ToolCallID)
+			}
+		}
 		held := c.heldChildren[ev.ToolCallID]
 		delete(c.heldChildren, ev.ToolCallID)
 		for _, child := range held {
 			c.ApplyEvent(child)
+		}
+	case MessageEventToolRunning:
+		if turn := c.callTurn(ev.ParentToolCallID, ev.ToolCallID); turn != nil {
+			turn.StartToolCall(ev.ParentToolCallID, ev.ToolCallID, ev.ToolStartTime)
 		}
 	case MessageEventToolResult:
 		if IsTaskTool(ev.ToolName) {
@@ -2440,7 +2458,7 @@ func (c *Component) ApplyEvent(ev MessageEvent) bool {
 // turn shows yet, and reports whether it did.
 func (c *Component) holdChild(ev MessageEvent) bool {
 	switch ev.Type {
-	case MessageEventToolCall, MessageEventToolResult, MessageEventChildResult:
+	case MessageEventToolCall, MessageEventToolRunning, MessageEventToolResult, MessageEventChildResult:
 	default:
 		return false
 	}

@@ -69,20 +69,24 @@ const (
 	// MessageEventMemoryRecallProgress signals what memory recall is
 	// doing, in Text, since ToolStartTime.
 	MessageEventMemoryRecallProgress
+	// MessageEventToolRunning signals that a tool call announced with
+	// ToolQueued started executing at ToolStartTime.
+	MessageEventToolRunning
 )
 
 // MessageEvent is a structured event sent through the display channel.
 type MessageEvent struct {
 	Type               MessageEventType
 	Text               string              // MessageEventText: text chunk
-	ToolCallID         string              // MessageEventToolCall / MessageEventToolResult: unique call identifier
-	ToolName           string              // MessageEventToolCall / MessageEventToolResult
+	ToolCallID         string              // MessageEventToolCall / MessageEventToolRunning / MessageEventToolResult: unique call identifier
+	ToolName           string              // MessageEventToolCall / MessageEventToolRunning / MessageEventToolResult
 	ToolArgs           string              // MessageEventToolCall: JSON arguments
 	ToolSummary        string              // MessageEventToolCall / MessageEventToolResult: short human-readable args summary
 	ToolOutput         string              // MessageEventToolResult: execution output
 	ImagePaths         []string            // MessageEventToolResult: image paths, captioned with ToolSummary (or filename when empty)
 	IsError            bool                // MessageEventToolResult: whether the tool errored
-	ToolStartTime      time.Time           // MessageEventToolCall: when the tool call was announced
+	ToolQueued         bool                // MessageEventToolCall: the call waits for the ones before it, until MessageEventToolRunning
+	ToolStartTime      time.Time           // MessageEventToolCall / MessageEventToolRunning: when the tool call started; zero when ToolQueued
 	ToolDuration       time.Duration       // MessageEventToolResult: how long the tool took
 	ParentToolCallID   string              // if set, this is a child event nested under this parent tool call
 	Detached           bool                // MessageEventToolCall without ParentToolCallID: the call runs apart from the chat's turns, whose end does not cancel it

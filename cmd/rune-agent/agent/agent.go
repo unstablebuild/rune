@@ -1244,11 +1244,15 @@ func (a *Agent) run(
 			toolsStart := time.Now()
 			emit(ctx, ch, Event{Type: EventToolsStart})
 
-			// 1. Emit all EventToolCall events and resolve summaries upfront.
+			// 1. Resolve summaries and emit all EventToolCall events upfront.
 			// Clear element slots: toolCallInfo holds a tool.Interface and
 			// argument strings that would otherwise stay reachable past [:0].
 			clear(infos)
 			infos = infos[:0]
+			// A tool in the batch that needs deterministic order makes the
+			// whole batch run sequentially in call order, so file
+			// operations on the same path cannot race (RUNE-AGENT-98).
+			serialize := false
 			for _, call := range assistantMsg.ToolCalls {
 				log.Debug("tool call",
 					"name", call.Function.Name,
@@ -1258,31 +1262,28 @@ func (a *Agent) run(
 				var summary string
 				if found {
 					summary = tool.Summary(call.Function.Arguments)
+					serialize = serialize || tool.NeedsDeterministicOrder()
 				}
 				infos = append(infos, toolCallInfo{call: call, tool: tool, found: found, summary: summary})
-				emit(ctx, ch, Event{
-					Type:          EventToolCall,
-					ToolCallID:    call.ID,
-					ToolName:      call.Function.Name,
-					ToolArgs:      call.Function.Arguments,
-					ToolSummary:   summary,
-					ToolStartTime: time.Now(),
-				})
+			}
+			for i, info := range infos {
+				ev := Event{
+					Type:        EventToolCall,
+					ToolCallID:  info.call.ID,
+					ToolName:    info.call.Function.Name,
+					ToolArgs:    info.call.Function.Arguments,
+					ToolSummary: info.summary,
+					ToolQueued:  serialize && i > 0,
+				}
+				if !ev.ToolQueued {
+					ev.ToolStartTime = time.Now()
+				}
+				emit(ctx, ch, ev)
 			}
 			lastFileCheck := a.lastFileChecks(infos)
 
 			// 2. Fan out: launch all tool executions in parallel,
-			// unless a tool in the batch needs deterministic order, in
-			// which case run them sequentially in call order so file
-			// operations on the same path cannot race (RUNE-AGENT-98).
-			serialize := false
-			for _, info := range infos {
-				if info.found && info.tool.NeedsDeterministicOrder() {
-					serialize = true
-					break
-				}
-			}
-
+			// unless the batch is serialized.
 			results := make(chan executedToolCall, len(infos))
 			toolConversation := messages
 			if serialize {
@@ -1374,7 +1375,15 @@ func (a *Agent) run(
 				// Off this goroutine so the fan-in below reports each result
 				// as its tool finishes, not once the whole batch has run.
 				go debug.CapturePanicReport(func() {
-					for _, run := range ordered {
+					for i, run := range ordered {
+						if i > 0 {
+							emit(ctx, ch, Event{
+								Type:          EventToolRunning,
+								ToolCallID:    infos[i].call.ID,
+								ToolName:      infos[i].call.Function.Name,
+								ToolStartTime: time.Now(),
+							})
+						}
 						run()
 					}
 				})

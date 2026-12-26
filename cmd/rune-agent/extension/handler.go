@@ -2723,8 +2723,8 @@ func toolResultImages(name, output string, isError bool) []string {
 	return nil
 }
 
-// childToolMessage returns the chat event that shows ev, a tool call or
-// tool result of a sub-agent, nested under the tool call parentID.
+// childToolMessage returns the chat event that shows ev, a tool call of a
+// sub-agent, its start or its result, nested under the tool call parentID.
 func childToolMessage(parentID string, ev agent.Event) dialoguetui.MessageEvent {
 	msg := dialoguetui.MessageEvent{
 		Type:             dialoguetui.MessageEventToolCall,
@@ -2732,10 +2732,14 @@ func childToolMessage(parentID string, ev agent.Event) dialoguetui.MessageEvent 
 		ToolName:         ev.ToolName,
 		ToolArgs:         ev.ToolArgs,
 		ToolSummary:      ev.ToolSummary,
+		ToolQueued:       ev.ToolQueued,
 		ToolStartTime:    ev.ToolStartTime,
 		ParentToolCallID: parentID,
 	}
-	if ev.Type == agent.EventToolResult {
+	switch ev.Type {
+	case agent.EventToolRunning:
+		msg.Type = dialoguetui.MessageEventToolRunning
+	case agent.EventToolResult:
 		msg.Type = dialoguetui.MessageEventToolResult
 		msg.ToolOutput = ev.ToolOutput
 		msg.IsError = ev.IsError
@@ -2962,7 +2966,7 @@ func createAgentCompletions(
 						syncComp.tab.childToolCall(cev.ParentToolCallID,
 							cev.Event.ToolName, cev.Event.ToolSummary)
 						msg = childToolMessage(cev.ParentToolCallID, cev.Event)
-					case agent.EventToolResult:
+					case agent.EventToolRunning, agent.EventToolResult:
 						msg = childToolMessage(cev.ParentToolCallID, cev.Event)
 					case agent.EventToolsDropped:
 						msg = dialoguetui.MessageEvent{
@@ -3230,6 +3234,18 @@ func createAgentCompletions(
 						ToolName:      ev.ToolName,
 						ToolArgs:      ev.ToolArgs,
 						ToolSummary:   ev.ToolSummary,
+						ToolQueued:    ev.ToolQueued,
+						ToolStartTime: ev.ToolStartTime,
+					}:
+					case <-ctx.Done():
+						return
+					}
+				case agent.EventToolRunning:
+					select {
+					case tx <- dialoguetui.MessageEvent{
+						Type:          dialoguetui.MessageEventToolRunning,
+						ToolCallID:    ev.ToolCallID,
+						ToolName:      ev.ToolName,
 						ToolStartTime: ev.ToolStartTime,
 					}:
 					case <-ctx.Done():

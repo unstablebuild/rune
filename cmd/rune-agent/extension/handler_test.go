@@ -581,6 +581,75 @@ func TestCreateAgentCompletionsChildImages(t *testing.T) {
 	}
 }
 
+// orderedStubTool is a tool that makes its batch run in call order.
+type orderedStubTool struct{ stubTool }
+
+func (orderedStubTool) NeedsDeterministicOrder() bool { return true }
+
+func TestCreateAgentCompletionsQueuedToolCalls(t *testing.T) {
+	entry := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 128_000}
+	svc := llmtest.New([]llmapi.ModelEntry{entry},
+		toolCallsResponse(toolCall("c1", "ordered", "{}"), toolCall("c2", "plain", "{}")),
+		llmtest.Response{Chunks: []string{"ok"}})
+	skillRegistry := skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil)
+	store := newMemDialogueStore()
+	ag := agent.NewAgent(svc,
+		agent.NewRegistry(orderedStubTool{stubTool{name: "ordered"}}, stubTool{name: "plain"}),
+		skillRegistry, store, agent.NoMemory(),
+		agent.Config{SystemPrompt: "test", Model: entry, SessionKey: "d1"})
+
+	childStart := time.Now()
+	childEvents := make(chan agent.ChildEvent, 2)
+	childEvents <- agent.ChildEvent{ParentToolCallID: "spawn", Event: agent.Event{
+		Type: agent.EventToolCall, ToolCallID: "child", ToolName: "plain", ToolQueued: true,
+	}}
+	childEvents <- agent.ChildEvent{ParentToolCallID: "spawn", Event: agent.Event{
+		Type: agent.EventToolRunning, ToolCallID: "child", ToolName: "plain", ToolStartTime: childStart,
+	}}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	tx := make(chan dialoguetui.MessageEvent, 64)
+	rx := make(chan completionRequest, 1)
+	rx <- completionRequest{displayText: "go", modelText: "go", ctx: ctx}
+	done := make(chan struct{})
+	go debug.CapturePanicReport(func() {
+		defer close(done)
+		createAgentCompletions(ctx, cancel, tx, rx, ag, nopSpawner{},
+			childEvents, skillRegistry, "d1", newStatusBarSyncComponent(), nil, store)
+	})
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	calls := make(map[string][]dialoguetui.MessageEvent)
+	for len(calls["c2"]) < 3 || len(calls["child"]) < 2 {
+		select {
+		case msg := <-tx:
+			if msg.ToolCallID != "" {
+				calls[msg.ToolCallID] = append(calls[msg.ToolCallID], msg)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing tool events, got %v", calls)
+		}
+	}
+
+	require.Len(t, calls["c1"], 2)
+	assert.False(t, calls["c1"][0].ToolQueued, "the first call runs at once")
+	assert.Equal(t, dialoguetui.MessageEventToolCall, calls["c2"][0].Type)
+	assert.True(t, calls["c2"][0].ToolQueued)
+	assert.True(t, calls["c2"][0].ToolStartTime.IsZero())
+	assert.Equal(t, dialoguetui.MessageEventToolRunning, calls["c2"][1].Type)
+	assert.False(t, calls["c2"][1].ToolStartTime.IsZero())
+	assert.Equal(t, dialoguetui.MessageEventToolResult, calls["c2"][2].Type)
+	assert.Equal(t, []dialoguetui.MessageEvent{
+		{Type: dialoguetui.MessageEventToolCall, ParentToolCallID: "spawn", ToolCallID: "child",
+			ToolName: "plain", ToolQueued: true},
+		{Type: dialoguetui.MessageEventToolRunning, ParentToolCallID: "spawn", ToolCallID: "child",
+			ToolName: "plain", ToolStartTime: childStart},
+	}, calls["child"])
+}
+
 type imageGenerationService struct {
 	llmapi.Service
 	available bool

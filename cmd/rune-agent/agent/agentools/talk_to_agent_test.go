@@ -501,6 +501,7 @@ func TestTalkToAgentShowsBothChats(t *testing.T) {
 		{Type: agent.EventInferenceStart},
 		{Type: agent.EventText, Text: "let me look"},
 		{Type: agent.EventToolCall, ToolCallID: "b1", ToolName: "bash"},
+		{Type: agent.EventToolRunning, ToolCallID: "b1", ToolName: "bash"},
 		{Type: agent.EventToolResult, ToolCallID: "b1", ToolName: "bash", ToolOutput: "ok"},
 		{Type: agent.EventInferenceStart},
 		{Type: agent.EventText, Text: "r1"},
@@ -521,6 +522,7 @@ func TestTalkToAgentShowsBothChats(t *testing.T) {
 	assert.Equal(t, []shownRow{
 		{"call-1", agent.EventToolCall, "call-1:turn:1", "rolling-fox", ""},
 		{"call-1:turn:1", agent.EventToolCall, "b1", "bash", ""},
+		{"call-1:turn:1", agent.EventToolRunning, "b1", "bash", ""},
 		{"call-1:turn:1", agent.EventToolResult, "b1", "bash", "ok"},
 		{"call-1", agent.EventToolResult, "call-1:turn:1", "rolling-fox", "r1"},
 		{"call-1", agent.EventToolCall, "call-1:turn:2", "quiet-owl", ""},
@@ -540,6 +542,7 @@ func TestTalkToAgentShowsBothChats(t *testing.T) {
 		{"", agent.EventToolCall, "call-1:peer", agent.TalkToAgentToolName, ""},
 		{"call-1:peer", agent.EventToolCall, "call-1:peer:turn:1", "rolling-fox", ""},
 		{"call-1:peer:turn:1", agent.EventToolCall, "b1", "bash", ""},
+		{"call-1:peer:turn:1", agent.EventToolRunning, "b1", "bash", ""},
 		{"call-1:peer:turn:1", agent.EventToolResult, "b1", "bash", "ok"},
 		{"call-1:peer", agent.EventToolResult, "call-1:peer:turn:1", "rolling-fox", "r1"},
 		{"call-1:peer", agent.EventToolCall, "call-1:peer:turn:2", "quiet-owl", ""},

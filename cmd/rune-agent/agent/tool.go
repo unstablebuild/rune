@@ -449,6 +449,9 @@ const (
 	// Text, since MemoryStart. It is reported only once recall has run
 	// long enough to show, and is always followed by EventMemoryRecall.
 	EventMemoryRecallProgress
+	// EventToolRunning reports that a tool call announced with ToolQueued
+	// started executing at ToolStartTime.
+	EventToolRunning
 )
 
 // Event is emitted by the agent loop to drive the TUI.
@@ -457,13 +460,14 @@ type Event struct {
 	Text               string                // For EventText: the text chunk; for EventCompactFallback: the description; for EventMemoryRecallProgress: what recall is doing; for EventMemoryRecall: how it found the memories
 	Reasoning          string                // For EventReasoning: reasoning chunk
 	FinishReason       llmapi.FinishReason   // For EventDone: why the turn ended
-	ToolCallID         string                // For EventToolCall/EventToolResult: unique call identifier
-	ToolName           string                // For EventToolCall/EventToolResult
+	ToolCallID         string                // For EventToolCall/EventToolRunning/EventToolResult: unique call identifier
+	ToolName           string                // For EventToolCall/EventToolRunning/EventToolResult
 	ToolArgs           string                // For EventToolCall: JSON arguments
 	ToolSummary        string                // For EventToolCall/EventToolResult: short human-readable args summary
 	ToolOutput         string                // For EventToolResult: execution output
 	IsError            bool                  // For EventToolResult: was it an error?
-	ToolStartTime      time.Time             // For EventToolCall: when the tool call was announced
+	ToolQueued         bool                  // For EventToolCall: the call waits for the ones before it, until EventToolRunning
+	ToolStartTime      time.Time             // For EventToolCall/EventToolRunning: when the tool call started; zero when ToolQueued
 	ToolDuration       time.Duration         // For EventToolResult: how long the tool took
 	Error              error                 // For EventError and EventMemoryRecall
 	RateLimit          *llmapi.RateLimitInfo // For EventRateLimitWarning

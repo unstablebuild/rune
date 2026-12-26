@@ -282,7 +282,7 @@ func (c *peerConversation) Show(_ context.Context, cev agent.ChildEvent) {
 	}
 	var msg dialoguetui.MessageEvent
 	switch cev.Event.Type {
-	case agent.EventToolCall, agent.EventToolResult:
+	case agent.EventToolCall, agent.EventToolRunning, agent.EventToolResult:
 		msg = childToolMessage(cev.ParentToolCallID, cev.Event)
 		msg.Detached = cev.ParentToolCallID == "" && cev.Event.Type == agent.EventToolCall
 	case agent.EventToolsDropped:

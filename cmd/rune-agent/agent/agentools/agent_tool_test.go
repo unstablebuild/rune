@@ -294,6 +294,7 @@ func TestAgentTool(t *testing.T) {
 			handle: agent.RunHandle{
 				Events: newMockEventIterator(
 					agent.Event{Type: agent.EventToolCall, ToolCallID: "tc1", ToolName: "read_file"},
+					agent.Event{Type: agent.EventToolRunning, ToolCallID: "tc1"},
 					agent.Event{Type: agent.EventToolResult, ToolCallID: "tc1"},
 					agent.Event{Type: agent.EventText, Text: "done"},
 				),
@@ -314,9 +315,12 @@ func TestAgentTool(t *testing.T) {
 			events = append(events, ev)
 		}
 		assert.NotEmpty(t, events)
+		var types []agent.EventType
 		for _, ev := range events {
 			assert.Equal(t, "parent-42", ev.ParentToolCallID)
+			types = append(types, ev.Event.Type)
 		}
+		assert.Subset(t, types, []agent.EventType{agent.EventToolCall, agent.EventToolRunning, agent.EventToolResult})
 	})
 
 	t.Run("a policy restricts the agent types", func(t *testing.T) {

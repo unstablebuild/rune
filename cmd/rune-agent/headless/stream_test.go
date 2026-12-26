@@ -129,25 +129,27 @@ func TestStreamerEmitsJSONLAndTrajectoryEnvelope(t *testing.T) {
 		Type: agent.EventToolCall, ToolCallID: "c1",
 		ToolName: "bash", ToolArgs: `{"command":"ls"}`}))
 	require.NoError(t, s.event(agent.Event{
+		Type: agent.EventToolRunning, ToolCallID: "c1", ToolName: "bash"}))
+	require.NoError(t, s.event(agent.Event{
 		Type:  agent.EventUsageUpdate,
 		Usage: llmapi.DialogueUsage{TokensSent: 12, TokensReceived: 3}}))
 	traj, err := s.finish()
 	require.NoError(t, err)
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	require.Len(t, lines, 5)
+	require.Len(t, lines, 6)
 
 	var kinds []string
-	for _, l := range lines[:4] {
+	for _, l := range lines[:5] {
 		var rec eventRecord
 		require.NoError(t, json.Unmarshal([]byte(l), &rec))
 		kinds = append(kinds, rec.Type)
 	}
 	assert.Equal(t,
-		[]string{"instructions", "text", "tool_call", "usage_update"}, kinds)
+		[]string{"instructions", "text", "tool_call", "tool_running", "usage_update"}, kinds)
 
 	var env trajectoryRecord
-	require.NoError(t, json.Unmarshal([]byte(lines[4]), &env))
+	require.NoError(t, json.Unmarshal([]byte(lines[5]), &env))
 	assert.Equal(t, "trajectory", env.Type)
 	assert.Equal(t, traj, env.Trajectory)
 	assert.Equal(t, SchemaVersion, env.Trajectory.SchemaVersion)

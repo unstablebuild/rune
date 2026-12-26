@@ -294,7 +294,7 @@ func consumeSubAgent(
 		}
 
 		switch ev.Type {
-		case agent.EventToolCall, agent.EventToolResult, agent.EventText,
+		case agent.EventToolCall, agent.EventToolRunning, agent.EventToolResult, agent.EventText,
 			agent.EventReasoning, agent.EventError, agent.EventToolsDropped,
 			agent.EventCompacted:
 		default:

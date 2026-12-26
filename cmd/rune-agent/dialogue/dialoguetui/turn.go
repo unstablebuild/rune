@@ -91,10 +91,11 @@ type toolNode struct {
 	dropped       bool            // true when the tool result was dropped from history
 	header        *toolCallHeader // non-nil after CompleteToolCall (for dropped-attr updates)
 	prompt        bool            // true for ask_user_question (different icon/no animation)
+	queued        bool            // true until StartToolCall for a call that waits for the ones before it
 	isMemory      bool            // true for memory recall entries (different icon)
 	faded         bool            // true for a memory recall that found nothing
 	isResult      bool            // true for sub-agent result leaf nodes (different icon)
-	startTime     time.Time       // when the tool call was announced (for live elapsed display)
+	startTime     time.Time       // when the tool call started (for live elapsed display); zero while queued
 	duration      time.Duration   // final execution duration (set on completion)
 	childTurn     *Turn           // non-nil for sub-agent tool calls with children
 	detached      bool            // true for a call that outlives the turns that end meanwhile
@@ -675,6 +676,47 @@ func (t *Turn) findTool(id string) (tn *toolNode, ancestors []*toolNode) {
 	return nil, nil
 }
 
+// toolCall returns the tool call id, nested under parentID unless that is
+// empty, or nil if there is none.
+func (t *Turn) toolCall(parentID, id string) *toolNode {
+	if parentID == "" {
+		return t.tools[id]
+	}
+	parent, _ := t.findTool(parentID)
+	if parent == nil || parent.childTurn == nil {
+		return nil
+	}
+	return parent.childTurn.tools[id]
+}
+
+// QueueToolCall shows the tool call id, nested under parentID unless that
+// is empty, as paused and without elapsed time until StartToolCall.
+// Unknown and completed calls are left alone.
+func (t *Turn) QueueToolCall(parentID, id string) {
+	tn := t.toolCall(parentID, id)
+	if tn == nil || tn.done {
+		return
+	}
+	tn.queued = true
+	tn.startTime = time.Time{}
+	tn.header.prefix, tn.header.prefixAttr = queuedPrefix, t.queuedAttr()
+}
+
+// StartToolCall shows a tool call paused by QueueToolCall as running since
+// start. Calls that are not paused are left alone.
+func (t *Turn) StartToolCall(parentID, id string, start time.Time) {
+	tn := t.toolCall(parentID, id)
+	if tn == nil || tn.done || !tn.queued {
+		return
+	}
+	tn.queued = false
+	tn.startTime = start
+	tn.header.prefix, tn.header.prefixAttr = runningPrefix, term.Attributes{}
+	if tn.prompt {
+		tn.header.prefix, tn.header.prefixAttr = promptPrefix, t.promptAttr()
+	}
+}
+
 // SetToolStartTime sets the start time for a tool call, used for live
 // elapsed display in collapsed mode. It searches recursively into child turns.
 func (t *Turn) SetToolStartTime(id string, ts time.Time) {
@@ -892,6 +934,7 @@ var (
 	defaultToolNameAttr  = term.Attributes{Attrs: term.AttrBold, Fg: term.ColorFuchsia}
 	defaultToolArgsAttr  = term.Attributes{Fg: term.ColorGray}
 	defaultPromptAttr    = term.Attributes{Fg: term.ColorAqua}
+	defaultQueuedAttr    = term.Attributes{Fg: term.ColorYellow}
 	defaultDroppedAttr   = term.Attributes{Fg: term.ColorGray}
 	defaultMemoryAttr    = term.Attributes{Fg: term.ColorPurple}
 	defaultResultAttr    = term.Attributes{Fg: term.ColorGreen}
@@ -938,6 +981,13 @@ func (t *Turn) promptAttr() term.Attributes {
 		return t.cfg.CollapsedPromptAttr
 	}
 	return defaultPromptAttr
+}
+
+func (t *Turn) queuedAttr() term.Attributes {
+	if t.cfg.CollapsedQueuedAttr != (term.Attributes{}) {
+		return t.cfg.CollapsedQueuedAttr
+	}
+	return defaultQueuedAttr
 }
 
 func (t *Turn) droppedAttr() term.Attributes {
@@ -1078,6 +1128,9 @@ func (t *Turn) collapsedStatus(tn *toolNode, frame int) (string, term.Attributes
 		return memoryPrefix, t.memoryAttr()
 	}
 	if !tn.done {
+		if tn.queued {
+			return queuedPrefix, t.queuedAttr()
+		}
 		if tn.prompt {
 			return promptPrefix, t.promptAttr()
 		}
@@ -1217,6 +1270,7 @@ const (
 	donePrefix      = "✓ "
 	errorPrefix     = "✗ "
 	promptPrefix    = "? "
+	queuedPrefix    = "⏸ "
 	memoryPrefix    = "󰍛 "
 	resultPrefix    = "󰆈 "
 	resultErrPrefix = "󰅽 "

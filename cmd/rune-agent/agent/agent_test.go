@@ -830,6 +830,70 @@ func TestAgentRun_FSMutatorBatchRunsSequentially(t *testing.T) {
 	})
 }
 
+func TestAgentRun_QueuedToolCalls(t *testing.T) {
+	type step struct {
+		typ    EventType
+		queued bool
+	}
+	call := func(id, name string) llmapi.ToolCall {
+		return llmapi.ToolCall{ID: id, Type: llmapi.ToolTypeFunction,
+			Function: llmapi.FunctionCall{Name: name, Arguments: "{}"}}
+	}
+	ran := []step{{EventToolCall, false}, {EventToolResult, false}}
+	waited := []step{{EventToolCall, true}, {EventToolRunning, false}, {EventToolResult, false}}
+	tests := []struct {
+		name  string
+		calls []llmapi.ToolCall
+		// want holds the steps by call, since the start of a call and the
+		// result of the one before it are reported in either order.
+		want map[string][]step
+	}{
+		{
+			name:  "an ordered batch queues the calls after the first",
+			calls: []llmapi.ToolCall{call("c1", "ordered"), call("c2", "plain"), call("c3", "missing")},
+			want:  map[string][]step{"c1": ran, "c2": waited, "c3": waited},
+		},
+		{
+			name:  "a parallel batch queues nothing",
+			calls: []llmapi.ToolCall{call("c1", "plain"), call("c2", "plain")},
+			want:  map[string][]step{"c1": ran, "c2": ran},
+		},
+		{
+			name:  "a lone ordered call is not queued",
+			calls: []llmapi.ToolCall{call("c1", "ordered")},
+			want:  map[string][]step{"c1": ran},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var orderedEnd time.Time
+			ordered := &mockTool{name: "ordered", needsOrder: true, executeFn: func(context.Context, string) ToolResult {
+				time.Sleep(20 * time.Millisecond)
+				orderedEnd = time.Now()
+				return ToolResult{Content: "ok"}
+			}}
+			plain := &mockTool{name: "plain", result: ToolResult{Content: "ok"}}
+			svc := &mockService{responses: []mockResponse{toolCallsResponse(tt.calls...), stopResponse("done")}}
+			ag := NewAgent(svc, NewRegistry(ordered, plain), noSkills(), newMockStore(), NoMemory(), Config{SystemPrompt: "test"})
+
+			got := make(map[string][]step)
+			for _, ev := range collectEvents(t, ag.Run(context.Background(), "d", "go")) {
+				switch ev.Type {
+				case EventToolCall:
+					assert.Equal(t, ev.ToolQueued, ev.ToolStartTime.IsZero(), "only a queued call has not started")
+				case EventToolRunning:
+					assert.False(t, ev.ToolStartTime.Before(orderedEnd), "a queued call starts after the one before it")
+				case EventToolResult:
+				default:
+					continue
+				}
+				got[ev.ToolCallID] = append(got[ev.ToolCallID], step{ev.Type, ev.ToolQueued})
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestAgentRun_DeleteThenAddSamePathSucceeds(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "foo.txt")

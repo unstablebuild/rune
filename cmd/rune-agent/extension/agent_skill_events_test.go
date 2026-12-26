@@ -54,7 +54,11 @@ func TestAgentSkillEvents(t *testing.T) {
 	}
 	read := agent.Event{
 		Type: agent.EventToolCall, ToolCallID: "c1",
-		ToolName: "read_file", ToolArgs: `{"path":"a.go"}`, ToolSummary: "a.go",
+		ToolName: "read_file", ToolArgs: `{"path":"a.go"}`, ToolSummary: "a.go", ToolQueued: true,
+	}
+	readStart := time.Now()
+	readRunning := agent.Event{
+		Type: agent.EventToolRunning, ToolCallID: "c1", ToolName: "read_file", ToolStartTime: readStart,
 	}
 	readDone := agent.Event{
 		Type: agent.EventToolResult, ToolCallID: "c1",
@@ -62,7 +66,12 @@ func TestAgentSkillEvents(t *testing.T) {
 	}
 	nestedRead := dialoguetui.MessageEvent{
 		Type: dialoguetui.MessageEventToolCall, ToolCallID: "c1",
-		ToolName: "read_file", ToolArgs: `{"path":"a.go"}`, ToolSummary: "a.go", ParentToolCallID: parent,
+		ToolName: "read_file", ToolArgs: `{"path":"a.go"}`, ToolSummary: "a.go", ToolQueued: true,
+		ParentToolCallID: parent,
+	}
+	nestedReadRunning := dialoguetui.MessageEvent{
+		Type: dialoguetui.MessageEventToolRunning, ToolCallID: "c1",
+		ToolName: "read_file", ToolStartTime: readStart, ParentToolCallID: parent,
 	}
 	nestedReadDone := dialoguetui.MessageEvent{
 		Type: dialoguetui.MessageEventToolResult, ToolCallID: "c1",
@@ -95,7 +104,7 @@ func TestAgentSkillEvents(t *testing.T) {
 	}
 	replyEvents := []agent.Event{
 		inference, {Type: agent.EventText, Text: "Let me look."},
-		{Type: agent.EventToolsStart}, read, readDone,
+		{Type: agent.EventToolsStart}, read, readRunning, readDone,
 		{Type: agent.EventUsageUpdate},
 		inference, {Type: agent.EventReasoning, Reasoning: "It is a package."},
 		{Type: agent.EventText, Text: "It declares "}, {Type: agent.EventText, Text: "package a."},
@@ -113,9 +122,10 @@ func TestAgentSkillEvents(t *testing.T) {
 		wantSaved  []llmapi.Message
 	}{
 		{
-			name:       "reply after tool calls",
-			events:     replyEvents,
-			wantNested: []dialoguetui.MessageEvent{nestedRead, nestedReadDone, shown("It declares package a.", false)},
+			name:   "reply after tool calls",
+			events: replyEvents,
+			wantNested: []dialoguetui.MessageEvent{nestedRead, nestedReadRunning, nestedReadDone,
+				shown("It declares package a.", false)},
 			want: started(result("It declares package a.", false),
 				agent.Event{Type: agent.EventText, Text: "It declares package a."}, stop),
 			wantSaved: saved("It declares package a.",
@@ -171,10 +181,11 @@ func TestAgentSkillEvents(t *testing.T) {
 			wantSaved: saved("sub-agent cancelled"),
 		},
 		{
-			name:       "turn not saved",
-			events:     replyEvents,
-			saveErr:    saveErr,
-			wantNested: []dialoguetui.MessageEvent{nestedRead, nestedReadDone, shown("It declares package a.", false)},
+			name:    "turn not saved",
+			events:  replyEvents,
+			saveErr: saveErr,
+			wantNested: []dialoguetui.MessageEvent{nestedRead, nestedReadRunning, nestedReadDone,
+				shown("It declares package a.", false)},
 			want: started(result("It declares package a.", false),
 				agent.Event{Type: agent.EventText, Text: "It declares package a."},
 				agent.Event{Type: agent.EventError, Error: fmt.Errorf("persist messages: %w", saveErr)},

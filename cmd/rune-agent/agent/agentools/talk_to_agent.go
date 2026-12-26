@@ -539,7 +539,7 @@ func relayTurn(
 			if ev.Error != nil {
 				turnErr = ev.Error
 			}
-		case agent.EventToolCall, agent.EventToolResult, agent.EventToolsDropped:
+		case agent.EventToolCall, agent.EventToolRunning, agent.EventToolResult, agent.EventToolsDropped:
 			for _, v := range views {
 				v.chat.Show(ctx, agent.ChildEvent{ParentToolCallID: v.row(n), Event: ev})
 			}

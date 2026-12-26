@@ -116,7 +116,7 @@ func (e *agentSkillEvents) observe(ctx context.Context, ev agent.Event) {
 	case agent.EventToolCall:
 		e.tab.childToolCall(e.call.ToolCallID, ev.ToolName, ev.ToolSummary)
 		e.send(ctx, childToolMessage(e.call.ToolCallID, ev))
-	case agent.EventToolResult:
+	case agent.EventToolRunning, agent.EventToolResult:
 		e.send(ctx, childToolMessage(e.call.ToolCallID, ev))
 	case agent.EventToolsDropped:
 		e.send(ctx, dialoguetui.MessageEvent{

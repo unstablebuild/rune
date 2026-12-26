@@ -168,6 +168,10 @@ type ComponentConfig struct {
 	// CollapsedPromptAttr determines the attributes for the prompt
 	// icon (?) in the collapsed tool view. Defaults to aqua.
 	CollapsedPromptAttr term.Attributes
+	// CollapsedQueuedAttr determines the attributes for the icon (⏸) of a
+	// tool call that waits for the ones before it, in both the collapsed
+	// and the expanded tool view. Defaults to yellow.
+	CollapsedQueuedAttr term.Attributes
 	// CollapsedMemoryAttr determines the attributes for the memory
 	// icon (󰍛) in the collapsed tool view. Defaults to purple.
 	CollapsedMemoryAttr term.Attributes
