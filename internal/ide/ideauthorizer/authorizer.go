@@ -215,6 +215,10 @@ type Config struct {
 	// the IDE's environment for a workspace on this machine and not known
 	// for others.
 	DataDir string
+	// CommandLog, when set, keeps how commands were decided, for the
+	// authorizer log command. The authorizers of every workspace may
+	// share it.
+	CommandLog storageapi.Service
 }
 
 // NewAuthorizer returns an Authorizer that satisfies both the workspace
@@ -254,6 +258,7 @@ func NewAuthorizer(
 		resolver: newExecutableResolver(host, workspaceURI),
 		once:     make(map[string]pluginPermissionOnceDecision),
 		pending:  make(map[string]*pendingPrompt),
+		commands: newCommandLog(config.CommandLog, workspaceURI),
 	}
 	if a.prompter != nil {
 		a.prompter.onWindow = config.OnPromptWindow
@@ -320,6 +325,9 @@ type Authorizer struct {
 	pendingMu         sync.Mutex
 	pending           map[string]*pendingPrompt
 	decisionObservers []func()
+
+	// commands records how the commands of this workspace were decided.
+	commands *commandLog
 }
 
 func (a *Authorizer) onDecisionChange(fn func()) {
@@ -419,6 +427,9 @@ type undecidedCommand struct {
 	// verified reports an extension, not a plugin, of a verified
 	// publisher, which the mode of command authorization covers.
 	verified bool
+	// notJudged tells why the authorizer model was not asked about the
+	// command, when one could have been.
+	notJudged string
 }
 
 // decideCommand returns nil, nil when cmd may run, an error when it may
@@ -446,6 +457,8 @@ func (a *Authorizer) decideCommand(
 		onceKey = pluginPermissionOnceKey(identity, perm, &command)
 	} else {
 		if _, ok := claims.Extra.Permissions[perm]; !ok {
+			a.commands.add(newCommandRecord(claims.Extra, extensionPermissionIdentity(claims.Extra),
+				command, false, commandSourcePermissions))
 			return nil, blueauth.ErrForbidden
 		}
 		identity = extensionPermissionIdentity(claims.Extra)
@@ -454,14 +467,19 @@ func (a *Authorizer) decideCommand(
 	}
 	c, err := a.checkCommand(ctx, prefix, command, cmd.Env)
 	if err != nil {
+		r := newCommandRecord(claims.Extra, identity, command, false, commandSourceError)
+		r.Note = truncateRunes(err.Error(), 120)
+		a.commands.add(r)
 		return nil, err
 	}
 	if c.denied {
+		a.commands.add(newCommandRecord(claims.Extra, identity, command, false, commandSourceSaved))
 		return nil, blueauth.ErrForbidden
 	}
 	unknown := c.unknownExecutables()
 	changed := c.changedExecutables()
 	if c.covered && len(unknown) == 0 && len(changed) == 0 {
+		a.commands.add(newCommandRecord(claims.Extra, identity, command, true, commandSourceSaved))
 		return nil, nil
 	}
 	verified := !claims.Extra.Plugin && a.verified(claims.Extra)
@@ -469,9 +487,11 @@ func (a *Authorizer) decideCommand(
 	// auto-authorizing commands AND the extension is from a verified
 	// publisher; either alone still prompts.
 	if a.config.AutoAuthorizeCommands && verified {
+		a.commands.add(newCommandRecord(claims.Extra, identity, command, true, commandSourceModeOff))
 		return nil, nil
 	}
 	if done, err := a.onceDecided(onceKey); done {
+		a.commands.add(newCommandRecord(claims.Extra, identity, command, err == nil, commandSourceRecent))
 		return nil, err
 	}
 	return &undecidedCommand{
@@ -492,9 +512,10 @@ func (a *Authorizer) decideCommand(
 // askCommand asks the user about u, unless judge, which may be nil,
 // allows it first.
 func (a *Authorizer) askCommand(
-	ctx context.Context, u *undecidedCommand, judge func(context.Context) bool,
+	ctx context.Context, u *undecidedCommand, judge func(context.Context) judgement,
 ) error {
 	if a.prompter == nil {
+		a.commands.add(newCommandRecord(u.ext, u.identity, u.command, false, commandSourceNobody))
 		return blueauth.ErrForbidden
 	}
 	c := u.check
@@ -516,31 +537,67 @@ func (a *Authorizer) askCommand(
 			return a.renewExecutables(ctx, c, u.changed, renewal)
 		}
 	}
-	ask := run
-	if judge != nil {
-		// Waiters reach applyDecision only after the pending prompt is
-		// gone, so a caller arriving in between would judge again
-		// unless the allow is remembered here, and looked up first.
-		ask = func(ctx context.Context) (PermissionDecision, error) {
+	// Only the caller whose ask runs learns who decided; the callers that
+	// share its prompt do not, and ask may outlive its caller.
+	var decided struct {
+		sync.Mutex
+		source    commandSource
+		judgement *judgement
+	}
+	decide := func(source commandSource, j *judgement) {
+		decided.Lock()
+		defer decided.Unlock()
+		decided.source, decided.judgement = source, j
+	}
+	ask := func(ctx context.Context) (PermissionDecision, error) {
+		if judge != nil {
+			// Waiters reach applyDecision only after the pending prompt is
+			// gone, so a caller arriving in between would judge again
+			// unless the allow is remembered here, and looked up first.
 			if decision, ok := a.getOnceDecision(u.onceKey, time.Now()); ok {
+				decide(commandSourceRecent, nil)
 				if decision == pluginPermissionDecisionAllow {
 					return PermissionAllowOnce, nil
 				}
 				return PermissionDenyOnce, nil
 			}
-			if judge(ctx) {
+			j := judge(ctx)
+			a.commands.addJudgement(j)
+			if j.run {
 				a.setOnceDecision(u.onceKey, u.identity, u.perm, &u.command,
 					pluginPermissionDecisionAllow, time.Now())
+				decide(commandSourceModel, &j)
 				return PermissionAllowOnce, nil
 			}
-			return run(ctx)
+			decide(commandSourceUser, &j)
+		} else {
+			decide(commandSourceUser, nil)
 		}
+		return run(ctx)
 	}
 	decision, err := a.coalescedPrompt(ctx, u.onceKey, ask)
-	if err != nil {
-		return err
+	if err == nil {
+		err = a.applyDecision(u.onceKey, u.identity, u.perm, &u.command, decision)
 	}
-	return a.applyDecision(u.onceKey, u.identity, u.perm, &u.command, decision)
+	decided.Lock()
+	r := newCommandRecord(u.ext, u.identity, u.command, err == nil, decided.source)
+	if decided.judgement != nil {
+		j := decided.judgement.logged()
+		r.Judgement = &j
+	}
+	decided.Unlock()
+	switch {
+	case err != nil && ctx.Err() != nil:
+		r.Source = commandSourceCancelled
+	case r.Source != "":
+	default:
+		r.Source = commandSourceShared
+	}
+	if r.Judgement == nil {
+		r.Note = u.notJudged
+	}
+	a.commands.add(r)
+	return err
 }
 
 // approveCommand asks the user whether the command of c may run and, when

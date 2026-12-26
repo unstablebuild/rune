@@ -206,6 +206,7 @@ You can review and undo the answers Rune has remembered from the
 | `authorizer list` | List the permission decisions Rune has persisted, with the commands each covers and the files they run. |
 | `authorizer revoke <decision>` | Forget a decision, by ID or by the commands it covers such as `git commit *`, so you are prompted again next time. |
 | `authorizer executables` | List the files approved commands run, with the SHA-256 they were approved at. |
+| `authorizer log [<count>]` | List how the latest commands of every workspace were decided: by a saved or recent decision, `authorizer.mode`, the model or you, with what each model call cost. |
 
 Revoking a decision is the clean way to reset an extension you granted too
 much, or to re-test a permission prompt.

@@ -10927,6 +10927,19 @@ func (a commandAuthorizerTest) executor(t *testing.T, ext ideauthorizer.Extensio
 	return client
 }
 
+// commandLog returns what authorizer log shows in the workspace.
+func (a commandAuthorizerTest) commandLog(t *testing.T) string {
+	t.Helper()
+	a.m.mu.Lock()
+	authorizer, ok := a.m.focusEx().comp.REPLCommand("authorizer")
+	a.m.mu.Unlock()
+	require.True(t, ok)
+	it, err := authorizer.HandleCommand(context.Background(),
+		repl.Command{Name: "authorizer", Args: []string{"log"}}, repl.NopProgressWriter())
+	require.NoError(t, err)
+	return renderResponsives(t, it)
+}
+
 type claimsServerStream struct {
 	grpc.ServerStream
 	ctx context.Context
@@ -10976,19 +10989,27 @@ func TestBuildExtensionsModelAuthorizerStartsCommands(t *testing.T) {
 		wantPrompt  bool
 		wantStarted bool
 		wantCalls   int
+		// wantLog is in what authorizer log tells of the command.
+		wantLog string
 	}{
 		{name: "the model allows", mode: authorizerModeModel, ext: verified, reply: "run",
-			wantStarted: true, wantCalls: 1},
+			wantStarted: true, wantCalls: 1,
+			wantLog: "allowed by the model (anthropic/claude-haiku-5-5: run in "},
 		{name: "the model asks", mode: authorizerModeModel, ext: verified, reply: "ask",
-			wantPrompt: true, wantCalls: 1},
+			wantPrompt: true, wantCalls: 1,
+			wantLog: "refused by you, after the model (anthropic/claude-haiku-5-5: ask in "},
 		{name: "the model fails", mode: authorizerModeModel, ext: verified, reply: "",
-			wantPrompt: true, wantCalls: 1},
+			wantPrompt: true, wantCalls: 1,
+			wantLog: "refused by you, after the model (anthropic/claude-haiku-5-5: failed: "},
 		{name: "unverified publisher", mode: authorizerModeModel, ext: testCommandExtension(), reply: "run",
-			wantPrompt: true},
-		{name: "prompt mode", mode: authorizerModePrompt, ext: verified, reply: "run", wantPrompt: true},
-		{name: "off mode", mode: authorizerModeOff, ext: verified, reply: "ask", wantStarted: true},
+			wantPrompt: true,
+			wantLog:    "refused by you, without the model: it is not from an extension of a verified publisher"},
+		{name: "prompt mode", mode: authorizerModePrompt, ext: verified, reply: "run", wantPrompt: true,
+			wantLog: "refused by you — bash -c"},
+		{name: "off mode", mode: authorizerModeOff, ext: verified, reply: "ask", wantStarted: true,
+			wantLog: "allowed by authorizer.mode off — bash -c"},
 		{name: "off mode, unverified publisher", mode: authorizerModeOff, ext: testCommandExtension(),
-			reply: "run", wantPrompt: true},
+			reply: "run", wantPrompt: true, wantLog: "refused by you — bash -c"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			llm := llmtest.New(nil, llmtest.Response{Chunks: []string{tt.reply}})
@@ -11023,6 +11044,13 @@ func TestBuildExtensionsModelAuthorizerStartsCommands(t *testing.T) {
 			} else {
 				assert.Empty(t, started)
 			}
+			log := a.commandLog(t)
+			assert.Contains(t, log, tt.wantLog)
+			var idx struct{ N int64 }
+			require.NoError(t, a.m.commandLogStorage.Get(context.Background(), "index", &idx),
+				"the log is kept in the handler's storage, which outlives the workspace")
+			assert.Equal(t, int64(1), idx.N)
+			assert.NotContains(t, log, "secret-token")
 			requests := llm.Requests()
 			require.Len(t, requests, tt.wantCalls)
 			if tt.wantCalls == 0 {

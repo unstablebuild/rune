@@ -19,6 +19,7 @@ package ideauthorizer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -88,7 +89,7 @@ func newModelAuthorizerFixture(t *testing.T, responses ...llmtest.Response) *mod
 	f.llm.SetAlias(testAuthorizerModel.Name, testResolvedModel)
 	a, err := NewAuthorizer(texttest.NopEditor(), f.opener, f.storage, syncScheduleNextTick,
 		&capturingStatus{}, testTrustStore(t), f.host, testWorkspace,
-		Config{AutoAuthorizeVerifiedPublisher: true})
+		Config{AutoAuthorizeVerifiedPublisher: true, CommandLog: storagestub.NewInMemoryService()})
 	require.NoError(t, err)
 	f.authorizer = a
 	f.model = NewModelAuthorizer(a, f.llm, testAuthorizerModel, testWorkspace)
@@ -106,6 +107,10 @@ type fakeAsker struct {
 	undecided undecidedCommand
 	judges    int
 	prompts   int
+	// judgement is the last judge's answer, and notJudged why the last
+	// command had no judge.
+	judgement judgement
+	notJudged string
 }
 
 func newFakeAsker() *fakeAsker {
@@ -119,10 +124,12 @@ func (f *fakeAsker) decideCommand(_ context.Context, cmd workspaceapi.Cmd) (*und
 	return &u, nil
 }
 
-func (f *fakeAsker) askCommand(ctx context.Context, _ *undecidedCommand, judge func(context.Context) bool) error {
+func (f *fakeAsker) askCommand(ctx context.Context, u *undecidedCommand, judge func(context.Context) judgement) error {
+	f.notJudged = u.notJudged
 	if judge != nil {
 		f.judges++
-		if judge(ctx) {
+		f.judgement = judge(ctx)
+		if f.judgement.run {
 			return nil
 		}
 	}
@@ -148,15 +155,31 @@ func TestModelAuthorizerVerdicts(t *testing.T) {
 		setup     func(t *testing.T, m *ModelAuthorizer, llm *llmtest.Service)
 		wantCalls int
 		wantRun   bool
+		// wantVerdict is in the judgement's description.
+		wantVerdict string
 	}{
-		{name: "run", responses: []llmtest.Response{{Chunks: []string{"run"}}}, wantCalls: 1, wantRun: true},
+		{
+			name: "run",
+			responses: []llmtest.Response{{Chunks: []string{"run"},
+				Usage: llmapi.Usage{TokensSent: 312, TokensReceived: 1}}},
+			wantCalls: 1, wantRun: true,
+			wantVerdict: "anthropic/claude-haiku-5-5: run in ",
+		},
 		{
 			name:      "run in other case and spacing",
 			responses: []llmtest.Response{{Chunks: []string{" Run", "\n"}}},
 			wantCalls: 1, wantRun: true,
 		},
-		{name: "ask", responses: []llmtest.Response{{Chunks: []string{"ask"}}}, wantCalls: 1},
-		{name: "completion error", responses: []llmtest.Response{{Err: errors.New("unauthorized")}}, wantCalls: 1},
+		{
+			name:      "ask",
+			responses: []llmtest.Response{{Chunks: []string{"ask"}, Usage: llmapi.Usage{TokensSent: 9}}},
+			wantCalls: 1, wantVerdict: ": ask in ",
+		},
+		{
+			name:      "completion error",
+			responses: []llmtest.Response{{Err: errors.New("unauthorized")}},
+			wantCalls: 1, wantVerdict: ": failed: unauthorized in ",
+		},
 		{
 			name:      "stream error",
 			responses: []llmtest.Response{{Chunks: []string{"run"}, StreamErr: errors.New("connection reset")}},
@@ -194,6 +217,7 @@ func TestModelAuthorizerVerdicts(t *testing.T) {
 				llm.BeforeCompletion = func() { <-release }
 				m.timeout = 20 * time.Millisecond
 			},
+			wantVerdict: "authorizer: failed: no reply in 20ms in 20ms",
 		},
 	}
 	for _, tt := range tests {
@@ -214,6 +238,12 @@ func TestModelAuthorizerVerdicts(t *testing.T) {
 			}
 			assert.Equal(t, 1, asker.judges)
 			assert.Equal(t, tt.wantCalls, llm.CallCount())
+			assert.Equal(t, tt.wantRun, asker.judgement.run)
+			assert.Contains(t, asker.judgement.String(), tt.wantVerdict)
+			if usage := tt.responses[0].Usage; usage.TokensSent > 0 {
+				assert.Equal(t, usage, asker.judgement.usage, "what the call cost is reported")
+				assert.Contains(t, asker.judgement.String(), fmt.Sprintf("%d tokens sent", usage.TokensSent))
+			}
 		})
 	}
 }
@@ -230,20 +260,27 @@ func TestModelAuthorizerJudgesOnlyAgentShellCommands(t *testing.T) {
 		undecided func(u *undecidedCommand)
 		cmd       workspaceapi.Cmd
 		wantJudge bool
+		// wantReason is in why the model is not asked.
+		wantReason string
 	}{
 		{name: "agent shell command", cmd: agentCommand("git status"), wantJudge: true},
 		{name: "sh", cmd: workspaceapi.Cmd{Path: "/bin/sh", Args: []string{"-c", "ls"}}, wantJudge: true},
 		{
-			name:      "not of a verified publisher",
-			undecided: func(u *undecidedCommand) { u.verified = false },
-			cmd:       agentCommand("git status"),
+			name:       "not of a verified publisher",
+			undecided:  func(u *undecidedCommand) { u.verified = false },
+			cmd:        agentCommand("git status"),
+			wantReason: "verified publisher",
 		},
 		{
-			name:      "changed executable",
-			undecided: func(u *undecidedCommand) { u.changed = []int{0} },
-			cmd:       agentCommand("git status"),
+			name:       "changed executable",
+			undecided:  func(u *undecidedCommand) { u.changed = []int{0} },
+			cmd:        agentCommand("git status"),
+			wantReason: "changed since you approved it",
 		},
-		{name: "not a shell script", cmd: workspaceapi.Cmd{Path: "git", Args: []string{"status"}, Dir: "/ws"}},
+		{
+			name: "not a shell script", cmd: workspaceapi.Cmd{Path: "git", Args: []string{"status"}, Dir: "/ws"},
+			wantReason: "not a shell script",
+		},
 		{name: "not a shell", cmd: workspaceapi.Cmd{Path: "python3", Args: []string{"-c", "print(1)"}, Dir: "/ws"}},
 		{name: "login shell", cmd: workspaceapi.Cmd{Path: "bash", Args: []string{"-lc", "git status"}, Dir: "/ws"}},
 		{
@@ -271,8 +308,14 @@ func TestModelAuthorizerJudgesOnlyAgentShellCommands(t *testing.T) {
 				Env: []string{"RUNE_HOOK_EVENT=PostToolUse", "RUNE_DIALOGUE_ID=abc", "RUNE_PROJECT_DIR=/ws"},
 			},
 		},
-		{name: "extra variable", cmd: withEnv(agentCommand("git fetch"), "GIT_SSH_COMMAND=ssh -i /tmp/key")},
-		{name: "script over 16 KiB", cmd: agentCommand("echo " + strings.Repeat("a", maxJudgedScript))},
+		{
+			name: "extra variable", cmd: withEnv(agentCommand("git fetch"), "GIT_SSH_COMMAND=ssh -i /tmp/key"),
+			wantReason: "sets variables the model is not shown",
+		},
+		{
+			name: "script over 16 KiB", cmd: agentCommand("echo " + strings.Repeat("a", maxJudgedScript)),
+			wantReason: "longer than 16 KiB",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -287,10 +330,13 @@ func TestModelAuthorizerJudgesOnlyAgentShellCommands(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, 1, asker.judges)
 				assert.Equal(t, 1, llm.CallCount())
+				assert.Empty(t, asker.notJudged)
 				return
 			}
 			require.ErrorIs(t, err, blueauth.ErrForbidden)
 			assert.Zero(t, asker.judges, "the model must not judge the command")
+			assert.NotEmpty(t, asker.notJudged, "the log tells why the model was not asked")
+			assert.Contains(t, asker.notJudged, tt.wantReason)
 			assert.Zero(t, llm.CallCount())
 			assert.Equal(t, 1, asker.prompts)
 		})
@@ -484,6 +530,63 @@ func TestModelAuthorizerCoalescesConcurrentJudgements(t *testing.T) {
 	}
 	assert.Equal(t, 1, f.llm.CallCount(), "identical concurrent commands share one model call")
 	assert.Zero(t, f.opener.calls)
+
+	records, idx, err := f.authorizer.commands.latest(context.Background(), commandLogSize)
+	require.NoError(t, err)
+	require.Len(t, records, concurrency, "every command is logged")
+	sources := map[commandSource]int{}
+	for _, r := range records {
+		assert.True(t, r.Allowed)
+		sources[r.Source]++
+	}
+	assert.Equal(t, 1, sources[commandSourceModel])
+	assert.Equal(t, concurrency-1, sources[commandSourceShared]+sources[commandSourceRecent],
+		"the others share the decision, or find it once it is made: %v", sources)
+	assert.Equal(t, int64(1), idx.ModelCalls)
+}
+
+func TestModelAuthorizerLogsHowCommandsAreDecided(t *testing.T) {
+	t.Parallel()
+
+	f := newModelAuthorizerFixture(t,
+		llmtest.Response{Chunks: []string{"run"}, Usage: llmapi.Usage{TokensSent: 300, TokensReceived: 1}},
+		llmtest.Response{Chunks: []string{"ask"}, Usage: llmapi.Usage{TokensSent: 320, TokensReceived: 1}})
+	ctx := claimsContext(verifiedExtension())
+
+	require.NoError(t, f.model.AuthorizeCommand(ctx, agentCommand("go test ./...")))
+	require.NoError(t, f.model.AuthorizeCommand(ctx, agentCommand("go test ./...")))
+	f.opener.decision = PermissionDenyOnce
+	require.ErrorIs(t, f.model.AuthorizeCommand(ctx, agentCommand("git push")), blueauth.ErrForbidden)
+	f.opener.decision = PermissionAllowOnce
+	require.NoError(t, f.model.AuthorizeCommand(ctx,
+		workspaceapi.Cmd{Path: "git", Args: []string{"status"}, Dir: "/ws"}))
+	f.opener.decision, f.opener.picks = PermissionAllowAlways, []string{"make *"}
+	require.NoError(t, f.authorizer.AuthorizeCommand(ctx, agentCommand("make test")))
+	require.NoError(t, f.model.AuthorizeCommand(ctx, agentCommand("make lint")))
+	require.ErrorIs(t, f.model.AuthorizeCommand(claimsContext(testRegularExtension(nil)),
+		agentCommand("ls")), blueauth.ErrForbidden)
+
+	lines, err := runAuthorizerREPL(t, authorizerREPLHandler{authorizer: f.authorizer},
+		authorizerREPLCommandLog)
+	require.NoError(t, err)
+	want := []string{
+		"The latest 7 of 7 commands logged, newest first:",
+		"refused as the extension did not declare that it runs commands — bash -c ls in /ws",
+		"allowed by a saved decision — bash -c 'make lint' in /ws (sha256:",
+		"allowed by you — bash -c 'make test' in /ws",
+		"allowed by you, without the model: it is not a shell script — git status in /ws",
+		"refused by you, after the model (anthropic/claude-haiku-5-5: ask in ",
+		"allowed by a recent decision — bash -c 'go test ./...' in /ws",
+		"allowed by the model (anthropic/claude-haiku-5-5: run in ",
+		"The authorizer model was asked 2 times: it allowed 1, left 1 to you and failed 0; " +
+			"620 tokens sent, 2 received.",
+	}
+	require.Len(t, lines, len(want), "%q", lines)
+	for i, line := range lines {
+		assert.Contains(t, line, want[i])
+		assert.NotContains(t, line, testRuneToken, "the log never shows the environment")
+		assert.NotContains(t, line, "the requester's own words")
+	}
 }
 
 func TestModelAuthorizerRequest(t *testing.T) {

@@ -75,7 +75,7 @@ type commandAsker interface {
 	decideCommand(ctx context.Context, cmd workspaceapi.Cmd) (*undecidedCommand, error)
 	// askCommand asks the user about u, unless judge, which may be nil,
 	// allows it first.
-	askCommand(ctx context.Context, u *undecidedCommand, judge func(context.Context) bool) error
+	askCommand(ctx context.Context, u *undecidedCommand, judge func(context.Context) judgement) error
 }
 
 // ModelAuthorizer is a CommandAuthorizer that lets a model allow, once,
@@ -114,32 +114,37 @@ func (m *ModelAuthorizer) AuthorizeCommand(ctx context.Context, cmd workspaceapi
 	if u == nil || err != nil {
 		return err
 	}
-	var judge func(context.Context) bool
-	if script, ok := m.judgedScript(cmd, u); ok {
-		judge = func(ctx context.Context) bool { return m.judge(ctx, u, script) }
+	var judge func(context.Context) judgement
+	script, notJudged := m.judgedScript(cmd, u)
+	if notJudged == "" {
+		judge = func(ctx context.Context) judgement { return m.judge(ctx, u, script) }
 	}
+	u.notJudged = notJudged
 	return m.asker.askCommand(ctx, u, judge)
 }
 
-// judgedScript returns the script of cmd when the model may judge it.
-func (m *ModelAuthorizer) judgedScript(cmd workspaceapi.Cmd, u *undecidedCommand) (string, bool) {
-	if !u.verified || len(u.changed) > 0 {
-		return "", false
+// judgedScript returns the script of cmd when the model may judge it, and
+// otherwise why it may not.
+func (m *ModelAuthorizer) judgedScript(cmd workspaceapi.Cmd, u *undecidedCommand) (script, notJudged string) {
+	if !u.verified {
+		return "", "it is not from an extension of a verified publisher"
+	}
+	if len(u.changed) > 0 {
+		return "", "a file it runs changed since you approved it"
 	}
 	if len(cmd.Args) != 2 || cmd.Args[0] != "-c" || !judgedShells[path.Base(cmd.Path)] {
-		return "", false
+		return "", "it is not a shell script"
 	}
 	for _, kv := range cmd.Env {
 		name, _, _ := strings.Cut(kv, "=")
 		if !judgedEnv[name] {
-			return "", false
+			return "", "it sets variables the model is not shown"
 		}
 	}
-	script := cmd.Args[1]
-	if len(script) > maxJudgedScript {
-		return "", false
+	if len(cmd.Args[1]) > maxJudgedScript {
+		return "", "its script is longer than 16 KiB"
 	}
-	return script, true
+	return cmd.Args[1], ""
 }
 
 type judgedCommand struct {
@@ -192,20 +197,53 @@ func (m *ModelAuthorizer) judgePromptFor(u *undecidedCommand, script string) (st
 	return fmt.Sprintf(judgePrompt, strings.TrimSuffix(b.String(), "\n")), nil
 }
 
+// judgement is the authorizer model's answer about a command.
 type judgement struct {
+	// run reports that the model allows the command. It is false when err
+	// is set.
 	run   bool
 	model llmapi.ModelEntry
 	err   error
+	// duration is how long the answer took, or how long it was waited for.
+	duration time.Duration
+	// usage is what the call cost, as the provider reported it; zero when
+	// the reply did not finish.
+	usage llmapi.Usage
 }
 
-// judge reports whether the model allows u, running script, to run. Any
-// failure is reported as false.
-func (m *ModelAuthorizer) judge(ctx context.Context, u *undecidedCommand, script string) bool {
+// String describes j without the command it judged.
+func (j judgement) String() string { return j.logged().String() }
+
+// logged returns j as the command log keeps it.
+func (j judgement) logged() loggedJudgement {
+	l := loggedJudgement{
+		Model:          modelName(j.model),
+		Run:            j.run,
+		Duration:       j.duration,
+		TokensSent:     j.usage.TokensSent,
+		TokensReceived: j.usage.TokensReceived,
+	}
+	if j.err != nil {
+		l.Run, l.Failure = false, truncateRunes(j.err.Error(), 80)
+	}
+	return l
+}
+
+func truncateRunes(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
+}
+
+// judge returns whether the model allows u, running script, to run. Any
+// failure is a judgement with an error, which does not allow it.
+func (m *ModelAuthorizer) judge(ctx context.Context, u *undecidedCommand, script string) judgement {
 	start := time.Now()
 	prompt, err := m.judgePromptFor(u, script)
 	if err != nil {
 		log.Warnf("authorizer model: build prompt: %v", err)
-		return false
+		return judgement{model: m.model, err: err}
 	}
 	// The anthropic and openai stream iterators retry a call whose deadline
 	// expired as if the network failed, so the call is bounded by a timer
@@ -220,21 +258,17 @@ func (m *ModelAuthorizer) judge(ctx context.Context, u *undecidedCommand, script
 	defer timer.Stop()
 	select {
 	case j := <-result:
-		elapsed := time.Since(start)
+		j.duration = time.Since(start)
 		if j.err != nil {
-			log.Warnf("authorizer model %s: %v after %s", modelName(j.model), j.err, elapsed)
-			return false
+			log.Warnf("authorizer model %s: %v after %s", modelName(j.model), j.err, j.duration)
+			return j
 		}
-		verdict := "ask"
-		if j.run {
-			verdict = "run"
-		}
-		log.Debugf("authorizer model %s: %s in %s", modelName(j.model), verdict, elapsed)
-		return j.run
+		log.Debugf("authorizer model %s", j)
+		return j
 	case <-timer.C:
 		cancel()
 		log.Warnf("authorizer model %s: no reply in %s", modelName(m.model), m.timeout)
-		return false
+		return judgement{model: m.model, err: fmt.Errorf("no reply in %s", m.timeout), duration: m.timeout}
 	}
 }
 
@@ -263,14 +297,14 @@ func (m *ModelAuthorizer) ask(ctx context.Context, prompt string) judgement {
 	if err != nil {
 		return judgement{model: model, err: err}
 	}
-	run, err := readVerdict(ctx, it)
-	return judgement{run: run, model: model, err: err}
+	run, usage, err := readVerdict(ctx, it)
+	return judgement{run: run, model: model, err: err, usage: usage}
 }
 
-// readVerdict drains it and reports whether the model replied run. A
-// reply that did not finish, or is neither run nor ask, is an error. A
-// refusal is an empty reply.
-func readVerdict(ctx context.Context, it iterator.Iterator[llmapi.Event]) (bool, error) {
+// readVerdict drains it and reports whether the model replied run, and
+// what the reply cost when it finished. A reply that did not finish, or is
+// neither run nor ask, is an error. A refusal is an empty reply.
+func readVerdict(ctx context.Context, it iterator.Iterator[llmapi.Event]) (bool, llmapi.Usage, error) {
 	defer it.Close() //nolint:errcheck
 	var done *llmapi.DoneData
 	for {
@@ -284,24 +318,24 @@ func readVerdict(ctx context.Context, it iterator.Iterator[llmapi.Event]) (bool,
 		case llmapi.EventStreamReset:
 			done = nil
 		case llmapi.EventStreamError:
-			return false, cmp.Or(ev.Error, errors.New("the reply failed"))
+			return false, llmapi.Usage{}, cmp.Or(ev.Error, errors.New("the reply failed"))
 		}
 	}
 	if err := it.Err(); err != nil {
-		return false, err
+		return false, llmapi.Usage{}, err
 	}
 	if done == nil {
-		return false, errors.New("the reply did not finish")
+		return false, llmapi.Usage{}, errors.New("the reply did not finish")
 	}
 	if done.FinishReason != llmapi.FinishReasonStop {
-		return false, fmt.Errorf("the reply finished with %q", done.FinishReason)
+		return false, done.Usage, fmt.Errorf("the reply finished with %q", done.FinishReason)
 	}
 	switch reply := strings.TrimSpace(done.Message.Content); {
 	case strings.EqualFold(reply, "run"):
-		return true, nil
+		return true, done.Usage, nil
 	case strings.EqualFold(reply, "ask"):
-		return false, nil
+		return false, done.Usage, nil
 	default:
-		return false, fmt.Errorf("unexpected reply of %d bytes", len(reply))
+		return false, done.Usage, fmt.Errorf("unexpected reply of %d bytes", len(reply))
 	}
 }

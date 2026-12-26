@@ -70,10 +70,11 @@ func TestAuthorizerRegistersRevokeREPLCommand(t *testing.T) {
 
 	require.Equal(t, 1, editor.calls)
 	assert.Equal(t, authorizerREPLCommand, editor.manual.Name)
-	require.Len(t, editor.manual.Commands, 3)
+	require.Len(t, editor.manual.Commands, 4)
 	assert.Equal(t, authorizerREPLCommandList, editor.manual.Commands[0].Name)
 	assert.Equal(t, authorizerREPLCommandRevoke, editor.manual.Commands[1].Name)
 	assert.Equal(t, authorizerREPLCommandExecutables, editor.manual.Commands[2].Name)
+	assert.Equal(t, authorizerREPLCommandLog, editor.manual.Commands[3].Name)
 	assert.NotNil(t, editor.handler)
 }
 
@@ -201,13 +202,50 @@ func TestAuthorizerREPLCompletesSubcommands(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{
 		authorizerREPLCommandList, authorizerREPLCommandRevoke, authorizerREPLCommandExecutables,
+		authorizerREPLCommandLog,
 	}, items)
 
 	it, err = handler.Complete(context.Background(), authorizerREPLCommand, []string{"l"})
 	require.NoError(t, err)
 	items, err = sdkiterator.ToSlice(context.Background(), it)
 	require.NoError(t, err)
-	assert.Equal(t, []string{authorizerREPLCommandList}, items)
+	assert.Equal(t, []string{authorizerREPLCommandList, authorizerREPLCommandLog}, items)
+}
+
+func TestAuthorizerLogREPL(t *testing.T) {
+	t.Parallel()
+
+	newHandler := func(records ...string) authorizerREPLHandler {
+		a := newTestAuthorizerCore(nil, storagestub.NewInMemoryService())
+		a.commands = newCommandLog(storagestub.NewInMemoryService(), testWorkspace)
+		for _, r := range records {
+			a.commands.add(commandRecord{Command: r, Source: commandSourceSaved, Allowed: true})
+		}
+		return authorizerREPLHandler{authorizer: a}
+	}
+	trimmed := func(out []string) []string {
+		for i := range out {
+			out[i] = strings.TrimRight(out[i], " ")
+		}
+		return out
+	}
+
+	out, err := runAuthorizerREPL(t, newHandler(), authorizerREPLCommandLog)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"No commands were logged.", "The authorizer model was never asked."}, trimmed(out))
+
+	out, err = runAuthorizerREPL(t, newHandler("ls", "make", "go vet"), authorizerREPLCommandLog, "2")
+	require.NoError(t, err)
+	out = trimmed(out)
+	require.Len(t, out, 4)
+	assert.Equal(t, "The latest 2 of 3 commands logged, newest first:", out[0])
+	assert.Contains(t, out[1], "allowed by a saved decision — go vet (sha256:")
+	assert.Contains(t, out[2], "— make (sha256:")
+
+	for _, args := range [][]string{{"0"}, {"many"}, {"1", "2"}} {
+		_, err := runAuthorizerREPL(t, newHandler(), append([]string{authorizerREPLCommandLog}, args...)...)
+		assert.Error(t, err, "%q", args)
+	}
 }
 
 func TestAuthorizerRevokeREPLCompletesPersistedDecisions(t *testing.T) {

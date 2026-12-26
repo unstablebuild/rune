@@ -377,6 +377,7 @@ func TestAuthorizerAutoAuthorizeStartCommandGrantsWithoutPrompt(t *testing.T) {
 		syncScheduleNextTick, &capturingStatus{}, testTrustStore(t), newFakeHost(), testWorkspace, Config{
 			AutoAuthorizeCommands:          true,
 			AutoAuthorizeVerifiedPublisher: true,
+			CommandLog:                     storagestub.NewInMemoryService(),
 		})
 	require.NoError(t, err)
 	ext := testRegularExtension(extensionapi.NewPermissions(
@@ -388,6 +389,10 @@ func TestAuthorizerAutoAuthorizeStartCommandGrantsWithoutPrompt(t *testing.T) {
 
 	require.NoError(t, a.AuthorizeCommand(ctx, cmd))
 	assert.Zero(t, opener.calls)
+	records := loggedCommands(t, a.commands)
+	require.Len(t, records, 1)
+	assert.Equal(t, commandSourceModeOff, records[0].Source)
+	assert.True(t, records[0].Allowed)
 
 	// Auto-granted decisions are not persisted, so disabling automatic
 	// command authorization later prompts again.
@@ -2171,6 +2176,54 @@ func TestAuthorizerCoalescesConcurrentPrompts(t *testing.T) {
 	// concurrent Authorize calls; the rest must have coalesced.
 	assert.Equal(t, 1, opener.promptCalls(),
 		"concurrent Authorize calls for the same onceKey must coalesce on a single prompt")
+}
+
+func TestAuthorizerLogsCommandsCancelledBeforeADecision(t *testing.T) {
+	t.Parallel()
+
+	opener := newBlockingPromptOpener(PermissionAllowOnce)
+	a := newTestAuthorizerCore(opener, storagestub.NewInMemoryService())
+	a.commands = newCommandLog(storagestub.NewInMemoryService(), testWorkspace)
+	ctx, cancel := context.WithCancel(blueauth.ContextWithClaims(context.Background(),
+		blueauth.UserClaims[Extension]{Extra: testRegularExtension(
+			extensionapi.NewPermissions(extensionapi.PermissionExecute))}))
+	defer cancel()
+	done := make(chan error, 1)
+	go debug.CapturePanicReport(func() {
+		done <- a.AuthorizeCommand(ctx, workspaceapi.Cmd{Path: "git", Args: []string{"push"}, Dir: "/ws"})
+	})
+	opener.waitReady(t, 5*time.Second)
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("AuthorizeCommand did not return once cancelled")
+	}
+	opener.release()
+
+	records := loggedCommands(t, a.commands)
+	require.Len(t, records, 1)
+	assert.Equal(t, commandSourceCancelled, records[0].Source, "nobody answered the prompt")
+	assert.False(t, records[0].Allowed)
+}
+
+func TestAuthorizerRunsCommandsItCannotLog(t *testing.T) {
+	t.Parallel()
+
+	ext := testRegularExtension(extensionapi.NewPermissions(extensionapi.PermissionExecute))
+	ext.VerifiedPublisher = "D3F9E65DE72888CC03D45CF5064D4ABCFA6D9338"
+	a, err := NewAuthorizer(texttest.NopEditor(), &stubPromptOpener{decision: PermissionDenyOnce},
+		storagestub.NewInMemoryService(), syncScheduleNextTick, &capturingStatus{}, testTrustStore(t),
+		newFakeHost(), testWorkspace, Config{
+			AutoAuthorizeCommands:          true,
+			AutoAuthorizeVerifiedPublisher: true,
+			CommandLog:                     failingStorage{},
+		})
+	require.NoError(t, err)
+	ctx := blueauth.ContextWithClaims(context.Background(), blueauth.UserClaims[Extension]{Extra: ext})
+	require.NoError(t, a.AuthorizeCommand(ctx, workspaceapi.Cmd{Path: "/bin/grep", Args: []string{"foo"}}),
+		"a failure to log a command does not refuse it")
 }
 
 func TestAuthorizerPersistedScopeDoesNotCoverOtherExecutables(t *testing.T) {

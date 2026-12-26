@@ -101,6 +101,25 @@ In `model` mode:
   no command may run without you seeing it first, or if your commands must
   not leave this machine.
 
+To see who decided each command, run `authorizer log` in the
+[console](../learn/console.md), or `authorizer log <count>` for more than
+the latest 100. It lists the commands of every workspace, newest first, with
+the workspace and what let each run or refused it: a saved decision, a recent
+one, `authorizer.mode: off`, the model or you. For the commands the model
+judged, it also shows the model, its answer, how long it took and the tokens
+it spent; for those it did not, it shows why. It ends with the totals of all
+the model calls.
+
+Rune keeps the log in its storage on this machine, across restarts, and
+drops the oldest commands past the latest 100,000. Each entry holds the
+command's first 60 characters and its directory, never its environment. A
+command decided as Rune quits may be left out.
+
+Rune's own log also gets a line for every decision, such as `authorizer:
+command sha256:1f3a9c0e refused by you, after the model (…: ask in 640ms, …)`.
+It never holds the command: the `sha256` fingerprint is also shown by
+`authorizer log`, and ties the two together.
+
 Choosing **Always** in a command prompt lets you pick which
 commands the approval covers, such as `git commit *`. Approvals are bound to
 the files the commands run, so Rune asks you to renew them when one of those

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +41,11 @@ const (
 	authorizerREPLCommandList        = "list"
 	authorizerREPLCommandRevoke      = "revoke"
 	authorizerREPLCommandExecutables = "executables"
+	authorizerREPLCommandLog         = "log"
+
+	// authorizerLogShown is how many commands authorizer log shows unless
+	// told otherwise.
+	authorizerLogShown = 100
 )
 
 // WorkspaceConfigDecision is the user's answer to whether a workspace's
@@ -71,7 +77,7 @@ func registerAuthorizerREPLCommand(
 	return editor.RegisterREPLCommand(textapi.CommandManual{
 		Name:     authorizerREPLCommand,
 		Summary:  "Manage extension permission and workspace config trust decisions.",
-		Synopsis: "(list|revoke|executables) [<decision>]",
+		Synopsis: "(list|revoke|executables|log) [<decision>|<count>]",
 		Commands: []textapi.CommandManual{
 			{
 				Name:    authorizerREPLCommandList,
@@ -85,6 +91,12 @@ func registerAuthorizerREPLCommand(
 			{
 				Name:    authorizerREPLCommandExecutables,
 				Summary: "List the executables approved commands run, with their fingerprints.",
+			},
+			{
+				Name: authorizerREPLCommandLog,
+				Summary: "List how the latest commands of every workspace were decided: by a saved " +
+					"decision, the authorizer model or you, and what the model calls cost.",
+				Synopsis: "[<count>]",
 			},
 		},
 	}, authorizerREPLHandler{authorizer: authorizer})
@@ -107,6 +119,8 @@ func (h authorizerREPLHandler) HandleCommand(
 		return h.handleRevoke(ctx, cmd.Args[1:])
 	case authorizerREPLCommandExecutables:
 		return h.handleExecutables(ctx)
+	case authorizerREPLCommandLog:
+		return h.handleLog(ctx, cmd.Args[1:])
 	default:
 		return nil, fmt.Errorf("unknown authorizer subcommand %q", cmd.Args[0])
 	}
@@ -119,6 +133,7 @@ func (h authorizerREPLHandler) Complete(
 		authorizerREPLCommandList,
 		authorizerREPLCommandRevoke,
 		authorizerREPLCommandExecutables,
+		authorizerREPLCommandLog,
 	}
 	if len(args) == 0 {
 		return iterator.FromSlice(subcommands), nil
@@ -264,6 +279,43 @@ func (h authorizerREPLHandler) handleExecutables(
 	return authorizerREPLLines(lines...), nil
 }
 
+func (h authorizerREPLHandler) handleLog(
+	ctx context.Context, args []string,
+) (iterator.Iterator[component.Responsive], error) {
+	count := authorizerLogShown
+	switch len(args) {
+	case 0:
+	case 1:
+		n, err := strconv.Atoi(args[0])
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("expected a count of commands, got %q", args[0])
+		}
+		count = n
+	default:
+		return nil, errors.New("usage: authorizer log [<count>]")
+	}
+	records, idx, err := h.authorizer.commands.latest(ctx, count)
+	if err != nil {
+		return nil, fmt.Errorf("read the command log: %w", err)
+	}
+	lines := []string{"No commands were logged."}
+	if len(records) > 0 {
+		lines = []string{fmt.Sprintf("The latest %d of %d commands logged, newest first:",
+			len(records), idx.N)}
+		for _, r := range records {
+			lines = append(lines, "- "+r.String())
+		}
+	}
+	if idx.ModelCalls == 0 {
+		return authorizerREPLLines(append(lines, "The authorizer model was never asked.")...), nil
+	}
+	return authorizerREPLLines(append(lines, fmt.Sprintf(
+		"The authorizer model was asked %d times: it allowed %d, left %d to you and failed %d; "+
+			"%d tokens sent, %d received.",
+		idx.ModelCalls, idx.ModelAllowed, idx.ModelCalls-idx.ModelAllowed-idx.ModelFailed,
+		idx.ModelFailed, idx.TokensSent, idx.TokensReceived))...), nil
+}
+
 // workspaceConfigDecisions returns the workspace config decisions sorted
 // for display, or none when the authorizer has no WorkspaceConfigs.
 func (h authorizerREPLHandler) workspaceConfigDecisions(
@@ -336,9 +388,9 @@ func workspaceConfigDecisionDisplay(d WorkspaceConfigDecision) string {
 
 func authorizerREPLHelp() iterator.Iterator[component.Responsive] {
 	return authorizerREPLLines(
-		"Usage: authorizer <list|revoke|executables>",
+		"Usage: authorizer <list|revoke|executables|log>",
 		"Lists or revokes extension permission and workspace config trust decisions, "+
-			"or lists the executables approved commands run.",
+			"lists the executables approved commands run, or how commands were decided.",
 	)
 }
 

@@ -176,6 +176,9 @@ type workspaceManagerHandler struct {
 	notifications      *notisManager
 	storage            storageapi.Service
 	ideStorage         storageapi.Service
+	// commandLogStorage keeps how the commands of every workspace were
+	// authorized, for authorizer log.
+	commandLogStorage storageapi.Service
 	// directories are the search indexes of directories outside the
 	// workspaces, and dirGate answers every workspace's searches of them;
 	// both are nil when they could not open.
@@ -815,6 +818,7 @@ func (h *workspaceManagerHandler) init(
 	}
 	h.storage = storage
 	h.ideStorage = storageapi.WithPartition(h.storage, "ide")
+	h.commandLogStorage = storageapi.WithPartition(h.storage, "authorizer-commands")
 	h.asyncStorage = writeasync.New(storageapi.WithPartition(h.storage, "ide"))
 	h.workspaceTrust = newWorkspaceTrust(
 		storageapi.WithPartition(h.ideStorage, workspaceTrustPartition),
@@ -3381,6 +3385,7 @@ func (h *workspaceManagerHandler) buildExtensions(
 			WorkspaceConfigs:               h.workspaceTrust,
 			Notifications:                  notifications,
 			DataDir:                        installDir,
+			CommandLog:                     h.commandLogStorage,
 		})
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("new command authorizer: %w", err)
@@ -4720,6 +4725,11 @@ func (h *workspaceManagerHandler) Close() (ret error) {
 	}
 	if h.localExecutor != nil {
 		if err := h.localExecutor.Close(); err != nil {
+			ret = multierror.Append(ret, err)
+		}
+	}
+	if h.commandLogStorage != nil {
+		if err := h.commandLogStorage.Close(); err != nil {
 			ret = multierror.Append(ret, err)
 		}
 	}
