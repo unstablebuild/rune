@@ -355,7 +355,7 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "How about owl?", drainTurn(t, events))
 			copyID := conv.Dialogue()
-			assert.Equal(t, peerToID+"-fork", copyID)
+			assert.Equal(t, peerToID+"-with-"+peerFromID, copyID)
 			events, err = conv.Send(t.Context(), "Owl it is.")
 			require.NoError(t, err)
 			assert.Equal(t, "Glad we agree.", drainTurn(t, events))
@@ -476,8 +476,8 @@ func TestPeerConversationShowsRowInRunningChat(t *testing.T) {
 
 func TestPeerHostInvite(t *testing.T) {
 	tests := []struct {
-		name      string
-		model     string
+		name  string
+		model string
 		// noDataDir leaves the workspace host without a data directory.
 		noDataDir bool
 		wantModel string

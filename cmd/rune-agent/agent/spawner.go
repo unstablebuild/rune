@@ -67,8 +67,9 @@ type RunRequest struct {
 	// InitialMessages and ForkOf are then ignored.
 	DialogueID string
 	// ForkOf, when set, makes the child dialogue a copy of the dialogue
-	// it names, seeded with InitialMessages: it is named after it (see
-	// dialoguemanager.NextForkID), keeps its agent, workspace, sub-agent
+	// it names, seeded with InitialMessages: it is named after it and Peer
+	// (see dialoguemanager.NextPeerCopyID), or after it alone without a
+	// Peer (see dialoguemanager.NextForkID), keeps its agent, workspace, sub-agent
 	// flag, approved plan and turn state, and records ForkOf and Peer. An
 	// original not stored yet, as a live agent's before its first tool
 	// calls end, is taken to be of the spawner's workspace and agent, and a

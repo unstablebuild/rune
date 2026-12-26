@@ -99,3 +99,42 @@ func TestNextForkID(t *testing.T) {
 		})
 	}
 }
+
+func TestNextPeerCopyID(t *testing.T) {
+	tests := []struct {
+		name     string
+		existing []string
+		id, peer string
+		want     string
+	}{
+		{name: "first copy", id: "rolling-fox", peer: "quiet-owl", want: "rolling-fox-with-quiet-owl"},
+		{
+			name: "the mirrored copy", existing: []string{"rolling-fox-with-quiet-owl"},
+			id: "quiet-owl", peer: "rolling-fox", want: "quiet-owl-with-rolling-fox",
+		},
+		{
+			name: "next copy", existing: []string{"rolling-fox-with-quiet-owl"},
+			id: "rolling-fox", peer: "quiet-owl", want: "rolling-fox-with-quiet-owl-2",
+		},
+		{
+			name:     "after a gap",
+			existing: []string{"rolling-fox-with-quiet-owl", "rolling-fox-with-quiet-owl-2"},
+			id:       "rolling-fox", peer: "quiet-owl", want: "rolling-fox-with-quiet-owl-3",
+		},
+		{
+			name: "a copy of a copy", existing: []string{"rolling-fox-fork"},
+			id: "rolling-fox-fork", peer: "quiet-owl", want: "rolling-fox-fork-with-quiet-owl",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			for _, id := range tt.existing {
+				require.NoError(t, store.Create(t.Context(), Dialogue{ID: id}))
+			}
+			got, err := NextPeerCopyID(t.Context(), store, tt.id, tt.peer)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

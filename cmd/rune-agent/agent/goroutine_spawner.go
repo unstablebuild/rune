@@ -284,7 +284,11 @@ func (s *GoroutineSpawner) Run(
 		case err != nil:
 			return RunHandle{}, fmt.Errorf("get dialogue %s: %w", req.ForkOf, err)
 		}
-		dialogueID, err = dialoguemanager.NextForkID(ctx, s.store, req.ForkOf)
+		if req.Peer != "" {
+			dialogueID, err = dialoguemanager.NextPeerCopyID(ctx, s.store, req.ForkOf, req.Peer)
+		} else {
+			dialogueID, err = dialoguemanager.NextForkID(ctx, s.store, req.ForkOf)
+		}
 		if err != nil {
 			return RunHandle{}, fmt.Errorf("name the copy of %s: %w", req.ForkOf, err)
 		}

@@ -349,9 +349,10 @@ model if that one is no longer available.
   and the web, and it is not given this workspace's `AGENTS.md`. Your
   chat's copy is told to do any work itself.
 
-The copies are dialogues of their own, named as `/fork` names copies:
-`rolling-fox-fork`, then `rolling-fox-fork-2`, and `quiet-owl-fork` for
-your chat's copy. Each copy records the dialogue it was copied from and
+The copies are dialogues of their own, each named after the chat it
+speaks for and the chat it talks with: `rolling-fox-with-quiet-owl` for
+the other chat's copy, and `quiet-owl-with-rolling-fox` for your chat's,
+then `-2`, `-3` and so on. Each copy records the dialogue it was copied from and
 the one on the other side of its conversation. The history of neither
 chat changes: the chat that started the conversation keeps only the
 summary, and the other chat nothing. Only messages cross between the
@@ -362,7 +363,7 @@ list copies of chats after the chats themselves. Open one with
 **Talking to the same chat again** continues the copy made for your chat,
 which remembers the earlier conversations, instead of copying the chat
 again. That copy does not see what the chat did after it was made. Naming
-a copy, as in `@rolling-fox-fork`, continues it when it was made for your
+a copy, as in `@rolling-fox-with-quiet-owl`, continues it when it was made for your
 chat. Otherwise the copy itself is copied.
 
 When the other chat is open in this workspace, its tab shows the

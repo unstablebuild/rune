@@ -61,7 +61,21 @@ func GenerateUniqueID(ctx context.Context, store Store, prefix string) string {
 // "-fork-3" and so on. A copy of a copy named "<id>-fork" counts as a
 // copy of id, so its suffix is not repeated.
 func NextForkID(ctx context.Context, store Store, id string) (string, error) {
-	base := strings.TrimSuffix(id, "-fork") + "-fork"
+	return nextFreeID(ctx, store, strings.TrimSuffix(id, "-fork")+"-fork")
+}
+
+// NextPeerCopyID returns the ID for a new copy of the dialogue id that
+// talks with the dialogue peer, which no dialogue of store has:
+// "<id>-with-<peer>", then "<id>-with-<peer>-2" and so on. The name tells
+// the copy, which speaks for id, from a conversation the user had with
+// peer.
+func NextPeerCopyID(ctx context.Context, store Store, id, peer string) (string, error) {
+	return nextFreeID(ctx, store, id+"-with-"+peer)
+}
+
+// nextFreeID returns base, or else base with the suffix "-2", "-3" and so
+// on, whichever no dialogue of store has first.
+func nextFreeID(ctx context.Context, store Store, base string) (string, error) {
 	for i := 1; ; i++ {
 		candidate := base
 		if i > 1 {
