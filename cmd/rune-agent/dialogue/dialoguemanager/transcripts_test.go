@@ -18,6 +18,7 @@ package dialoguemanager
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 type backfillFixture struct {
@@ -61,7 +63,8 @@ func TestBackfillTranscripts(t *testing.T) {
 	old, err := os.ReadFile(f.transcript("old"))
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(f.transcript("old"),
-		[]byte(strings.Replace(string(old), "transcript: 1", "transcript: 0", 1)), 0o600))
+		[]byte(strings.Replace(string(old),
+			fmt.Sprintf("transcript: %d", llmconversation.TranscriptVersion), "transcript: 0", 1)), 0o600))
 	require.NoError(t, os.WriteFile(f.s.messagesPathForID("corrupt"), []byte(`[{"Role":`), 0o600))
 	require.NoError(t, os.Remove(f.transcript("corrupt")))
 	orphan := filepath.Join(TranscriptsDir(f.sessions), TranscriptName("deleted"))

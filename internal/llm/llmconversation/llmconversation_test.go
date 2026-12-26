@@ -106,10 +106,78 @@ func TestToolLines(t *testing.T) {
 		{"blank skipped", `{"path":"  ","url":"https://x"}`, "→ list https://x"},
 		{"newlines folded", `{"command":"go test\n  ./..."}`, "→ list go test ./..."},
 		{"long cut", `{"path":"` + long + `"}`, "→ list " + strings.Repeat("x", 119) + "…"},
+		{"command only", `{"cmd":"git status","shell":null,"tty":false,"workdir":"/w"}`, "→ list git status"},
+		{"list of strings", `{"command":["exec","edit main.go"]}`, "→ list exec edit main.go"},
+		{"list of others", `{"command":[1,2],"path":[]}`, "→ list"},
+		{"unknown keys as written", `{"taskId":"7","n":3,"status":"done","note":"x"}`, "→ list 7 done"},
+		{"known key wins", `{"description":"d","path":"p"}`, "→ list p"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, toolLine("list", tc.args))
+		})
+	}
+}
+
+func TestAttachmentsDoNotRepeatTheMessage(t *testing.T) {
+	const header = `Rune attachment v1: {"id":"attachment-1","name":"a.png"}`
+	tests := []struct {
+		name, content string
+		parts         []string
+		want          string
+	}{
+		{"same text", "look at this", []string{"look at this", header}, "look at this\n" + header},
+		{
+			"placeholders for names", "why does scroll.go flicker in ui.go?",
+			[]string{"why does <attachment-1> flicker in <attachment-2>?", header},
+			"why does scroll.go flicker in ui.go?\n" + header,
+		},
+		{"only an attachment", "a.png", []string{"<attachment-1>", header}, "a.png\n" + header},
+		{"another text", "/review", []string{"Review the changes.", header}, "/review\nReview the changes.\n" + header},
+		{"text around it differs", "see a.go", []string{"see <attachment-1> now"}, "see a.go\nsee <attachment-1> now"},
+		{"no content", "", []string{"look", "<attachment-1>"}, "look\n<attachment-1>"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := llmapi.Message{Role: llmapi.RoleUser, Content: tc.content}
+			for _, p := range tc.parts {
+				m.MultiContent = append(m.MultiContent, llmapi.ContentPart{Type: llmapi.ContentPartTypeText, Text: p})
+			}
+			assert.Equal(t, tc.want, FromLLM([]llmapi.Message{m})[0].Text)
+		})
+	}
+}
+
+func TestCommandOutputIsWrittenAsLines(t *testing.T) {
+	tests := []struct {
+		name, content, want string
+	}{
+		{
+			"exited", `{"exit_code":1,"output":"a \"b\"\n\tc \u003cd\u003e\n","wall_time_seconds":0.5}`,
+			`{"exit_code":1,"wall_time_seconds":0.5}` + "\na \"b\"\n\tc <d>",
+		},
+		{
+			"still running", `{"session_id":3,"output":"one\r\ntwo","wall_time_seconds":2}`,
+			`{"session_id":3,"wall_time_seconds":2}` + "\none\ntwo",
+		},
+		{"no output", `{"output":"","wall_time_seconds":2}`, `{"wall_time_seconds":2}`},
+		{
+			"shortened inside an escape",
+			`{"exit_code":0,"output":"one\ntwo\` + "\n…[bytes 9-90 omitted]…\n" + `nthree\nfour","wall_time_seconds":1}` +
+				"\n[shortened from 99 tokens]",
+			`{"exit_code":0,"wall_time_seconds":1}` + "\none\ntwo\\\n…[bytes 9-90 omitted]…\nnthree\nfour\n[shortened from 99 tokens]",
+		},
+		{
+			"control characters stay escaped", `{"exit_code":0,"output":"\u001b[1mx\u0000","wall_time_seconds":1}`,
+			`{"exit_code":0,"wall_time_seconds":1}` + "\n" + `\u001b[1mx\u0000`,
+		},
+		{"cut short", `{"exit_code":0,"output":"one\ntwo`, `{"exit_code":0,"output":"one\ntwo`},
+		{"other JSON", `{"task":{"output":"a\nb"}}`, `{"task":{"output":"a\nb"}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := FromLLM([]llmapi.Message{{Role: llmapi.RoleTool, Name: "exec_command", Content: tc.content}})
+			assert.Equal(t, tc.want, msgs[0].Output)
 		})
 	}
 }

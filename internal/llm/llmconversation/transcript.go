@@ -32,7 +32,7 @@ import (
 
 // TranscriptVersion changes whenever WriteTranscript's output changes, so
 // that the backfill rewrites transcripts written the old way.
-const TranscriptVersion = 1
+const TranscriptVersion = 2
 
 // SearchFormat is the searchapi.Directory Format of a directory of
 // transcripts. Its results locate exchanges by line: Segment is "lines", and

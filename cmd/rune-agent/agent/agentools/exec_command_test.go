@@ -23,8 +23,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/configedit"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 func newTestExecCommand(t *testing.T) (*execCommandTool, *SessionManager) {
@@ -48,6 +50,21 @@ func TestExecCommand_success(t *testing.T) {
 	assert.Equal(t, 0, *out.ExitCode)
 	assert.Equal(t, 0, out.SessionID) // 0 means exited
 	assert.Greater(t, out.WallTimeSeconds, 0.0)
+}
+
+func TestExecCommandOutputReadsAsLinesInTranscripts(t *testing.T) {
+	exited := 0
+	for name, out := range map[string]execCommandOutput{
+		"exited":  {ExitCode: &exited, Output: "one\ntwo\n", WallTimeSeconds: 1.5},
+		"running": {SessionID: 3, Output: "one\ntwo\n", WallTimeSeconds: 1.5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := json.Marshal(out)
+			require.NoError(t, err)
+			msgs := llmconversation.FromLLM([]llmapi.Message{{Role: llmapi.RoleTool, Content: string(result)}})
+			assert.Contains(t, msgs[0].Output, "}\none\ntwo")
+		})
+	}
 }
 
 func TestExecCommand_nonzero_exit(t *testing.T) {

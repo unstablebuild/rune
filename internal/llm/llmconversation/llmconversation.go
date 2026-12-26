@@ -26,6 +26,9 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -53,20 +56,31 @@ const (
 )
 
 // toolArgKeys are the tool call arguments worth showing, in the order they
-// are shown.
-var toolArgKeys = []string{"path", "file_path", "pattern", "query", "symbol", "command", "url"}
+// are shown. A call with none of them shows its first arguments instead.
+var toolArgKeys = []string{"path", "file_path", "pattern", "query", "symbol", "command", "cmd", "url"}
+
+// attachmentPlaceholder is what stands for an attachment's name in the text
+// Rune Agent sends to the model.
+var attachmentPlaceholder = regexp.MustCompile(`<attachment-\d+>`)
+
+// commandResult and commandResultEnd surround the output in the result of
+// Rune Agent's exec_command and write_stdin, which a test there keeps equal.
+var commandResult = regexp.MustCompile(`^\{(?:"session_id":\d+,)?(?:"exit_code":-?\d+,)?"output":"`)
+
+const commandResultEnd = `","wall_time_seconds":`
 
 // Message is a stored message reduced to what is worth reading back.
 type Message struct {
 	Role string
-	// Text is the message's own text (Content plus text parts); empty for
-	// tool results.
+	// Text is the message's own text (Content plus the text parts that do
+	// not repeat it); empty for tool results.
 	Text string
 	// Tools are the message's tool calls, one line each: "→ read_file a/b.go".
 	Tools []string
 	// Tool and Output are a tool result's tool name and content, cut to
-	// OutputLimit runes with a marker; empty for other messages. Only
-	// transcripts write Output; Render leaves it out.
+	// OutputLimit runes with a marker; empty for other messages. What a
+	// command printed is on lines of its own, after the rest of its result.
+	// Only transcripts write Output; Render leaves it out.
 	Tool, Output string
 }
 
@@ -169,7 +183,7 @@ func reduce(
 		if out.Tool == "" {
 			out.Tool = name
 		}
-		out.Output = Cut(joinText(content, parts), OutputLimit)
+		out.Output = Cut(commandLines(joinText(content, parts)), OutputLimit)
 		return out
 	}
 	out.Text = joinText(content, parts)
@@ -182,36 +196,149 @@ func reduce(
 
 func joinText(content string, parts []storedPart) string {
 	texts := make([]string, 0, len(parts)+1)
-	if strings.TrimSpace(content) != "" {
+	hasContent := strings.TrimSpace(content) != ""
+	if hasContent {
 		texts = append(texts, content)
 	}
 	for _, p := range parts {
-		if p.Type == llmapi.ContentPartTypeText && strings.TrimSpace(p.Text) != "" {
-			texts = append(texts, p.Text)
+		if p.Type != llmapi.ContentPartTypeText || strings.TrimSpace(p.Text) == "" {
+			continue
 		}
+		if hasContent && repeats(p.Text, content) {
+			continue
+		}
+		texts = append(texts, p.Text)
 	}
 	return strings.Join(texts, "\n")
 }
 
-// toolLine is "→ name arg arg", with at most two arguments worth showing.
-func toolLine(name, arguments string) string {
-	line := "→ " + name
-	var args map[string]any
-	if json.Unmarshal([]byte(arguments), &args) != nil {
-		return line
+// repeats reports whether part is content again, as a message with
+// attachments stores it: the same text, or with a placeholder where content
+// has an attachment's name.
+func repeats(part, content string) bool {
+	pieces := attachmentPlaceholder.Split(part, -1)
+	last := len(pieces) - 1
+	if last == 0 {
+		return part == content
 	}
-	shown := 0
-	for _, k := range toolArgKeys {
-		s, ok := args[k].(string)
-		if !ok || strings.TrimSpace(s) == "" {
-			continue
+	rest, ok := strings.CutPrefix(content, pieces[0])
+	for _, p := range pieces[1:last] {
+		if !ok {
+			return false
 		}
-		line += " " + clip(strings.Join(strings.Fields(s), " "), argLimit)
-		if shown++; shown == 2 {
+		_, rest, ok = strings.Cut(rest, p)
+	}
+	return ok && strings.HasSuffix(rest, pieces[last])
+}
+
+// commandLines returns the result of a command as its other fields and then
+// what it printed, line by line, since its JSON holds all of it on one line.
+// Control characters stay escaped. Any other result is returned as it is.
+//
+// A result that was shortened is no longer valid JSON, so the output is
+// found by what surrounds it.
+func commandLines(result string) string {
+	start := commandResult.FindStringIndex(result)
+	if start == nil {
+		return result
+	}
+	output, tail, ok := strings.Cut(result[start[1]:], commandResultEnd)
+	if !ok {
+		return result
+	}
+	head := strings.TrimSuffix(result[:start[1]], `"output":"`)
+	wallTime, footer, _ := strings.Cut(tail, "\n")
+	texts := []string{
+		head + commandResultEnd[len(`",`):] + wallTime,
+		strings.TrimRight(unescapeOutput(output), "\n"),
+		footer,
+	}
+	return strings.Join(slices.DeleteFunc(texts, func(s string) bool { return s == "" }), "\n")
+}
+
+// unescapeOutput undoes the JSON escaping of a command's output. An escape
+// that shortening the output cut in half is kept as it is.
+func unescapeOutput(s string) string {
+	var b strings.Builder
+	for len(s) > 0 {
+		i := strings.IndexByte(s, '\\')
+		if i < 0 {
+			b.WriteString(s)
 			break
 		}
+		b.WriteString(s[:i])
+		s = s[i:]
+		r, _, tail, err := strconv.UnquoteChar(s, '"')
+		switch {
+		case err != nil:
+			b.WriteByte('\\')
+			tail = s[1:]
+		case r < ' ' && r != '\n' && r != '\t' && r != '\r':
+			b.WriteString(s[:len(s)-len(tail)])
+		default:
+			b.WriteRune(r)
+		}
+		s = tail
+	}
+	return strings.ReplaceAll(b.String(), "\r\n", "\n")
+}
+
+// toolLine is "→ name arg arg", with at most two arguments worth showing.
+func toolLine(name, arguments string) string {
+	args := toolArgs(arguments)
+	var shown []string
+	for _, k := range toolArgKeys {
+		for _, a := range args {
+			if a.key == k {
+				shown = append(shown, a.value)
+			}
+		}
+	}
+	if len(shown) == 0 {
+		for _, a := range args {
+			shown = append(shown, a.value)
+		}
+	}
+	line := "→ " + name
+	for _, v := range shown[:min(2, len(shown))] {
+		line += " " + clip(v, argLimit)
 	}
 	return line
+}
+
+// toolArg is an argument of a tool call, folded to one line.
+type toolArg struct{ key, value string }
+
+// toolArgs returns the arguments that hold text, or a list of texts, in the
+// order the model wrote them; none when arguments is not a JSON object.
+func toolArgs(arguments string) []toolArg {
+	if !json.Valid([]byte(arguments)) {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(arguments))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	var out []toolArg
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return out
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return out
+		}
+		var text string
+		var list []string
+		if json.Unmarshal(raw, &text) != nil && json.Unmarshal(raw, &list) == nil {
+			text = strings.Join(list, " ")
+		}
+		if text = strings.Join(strings.Fields(text), " "); text != "" {
+			out = append(out, toolArg{key: fmt.Sprint(key), value: text})
+		}
+	}
+	return out
 }
 
 // clip cuts s to at most n runes, ending with "…" when it was cut.

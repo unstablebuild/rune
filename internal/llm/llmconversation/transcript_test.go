@@ -44,7 +44,7 @@ func TestWriteTranscript(t *testing.T) {
 conversation: brave-otter
 workspace: file:///home/u/src/rune
 updated: 2026-11-27T10:00:00Z
-transcript: 1
+transcript: 2
 ---
 # Fix the scrollbar flicker
 
@@ -142,9 +142,9 @@ func TestReadTranscriptErrors(t *testing.T) {
 	for name, in := range map[string]string{
 		"empty":             "",
 		"no front matter":   "# title\n",
-		"unterminated":      "---\nconversation: a\ntranscript: 1\n",
+		"unterminated":      "---\nconversation: a\ntranscript: 2\n",
 		"bad time":          strings.Replace(valid, "2026-11-27T10:00:00Z", "yesterday", 1),
-		"bad version":       strings.Replace(valid, "transcript: 1", "transcript: one", 1),
+		"bad version":       strings.Replace(valid, "transcript: 2", "transcript: one", 1),
 		"no title":          strings.Replace(valid, "# brave-otter", "brave-otter", 1),
 		"no conversation":   strings.Replace(valid, "conversation: brave-otter", "conversation:", 1),
 		"not a transcript ": "hello\nworld\n",
