@@ -91,6 +91,37 @@ func TestWriteTranscriptEscapesHeadingsAndCutsOutput(t *testing.T) {
 	assert.Equal(t, TranscriptMessage{N: 2, Role: "tool", Tool: "run_shell_command", First: 14, Last: 17}, read[1])
 }
 
+func TestTitle(t *testing.T) {
+	const command = "<command-message>issue-implement</command-message>\n<command-name>/issue-implement</command-name>"
+	const hint = "\n<command-hint>Call the skill tool with name=\"issue-implement\" to load and run this skill.</command-hint>"
+	tests := []struct {
+		name string
+		text []string
+		want string
+	}{
+		{"first line of the first message", []string{"fix the flicker\nit is on Linux", "thanks"}, "fix the flicker"},
+		{"long line cut", []string{strings.Repeat("x", 200)}, strings.Repeat("x", 119) + "…"},
+		{"heading", []string{"## Fix the flicker\nit is on Linux"}, "Fix the flicker"},
+		{"issue number", []string{"#254 is back"}, "#254 is back"},
+		{"command", []string{command + hint, "proceed"}, "/issue-implement"},
+		{"command with arguments", []string{command + "\nRUNE-441" + hint}, "/issue-implement RUNE-441"},
+		{"command with lines of arguments", []string{command + "\nthe chat\nhangs" + hint}, "/issue-implement the chat hangs"},
+		{"after a compaction", []string{CompactSummaryPrefix + "summary", CompactStepsNote, "add a test"}, "add a test"},
+		{"after a plan", []string{PlanApprovedPrefix + "/p.md\n\n# Plan", CompactResumePrefix + "state", "ship it"}, "ship it"},
+		{"nothing the user wrote", []string{CompactSummaryPrefix + "summary"}, ""},
+		{"no messages", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msgs := []Message{{Role: "system", Text: "be nice"}}
+			for _, text := range tt.text {
+				msgs = append(msgs, Message{Role: "user", Text: text}, Message{Role: "assistant", Text: "ok"})
+			}
+			assert.Equal(t, tt.want, Title(msgs))
+		})
+	}
+}
+
 func TestReadTranscript(t *testing.T) {
 	msgs := decodeFile(t, "session.json")
 	h, read, err := ReadTranscript(strings.NewReader(writeTranscript(t, transcriptHeader, msgs)))

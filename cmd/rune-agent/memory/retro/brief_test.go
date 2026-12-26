@@ -38,6 +38,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/memory"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 type osFS struct{}
@@ -213,16 +214,7 @@ func TestBrief(t *testing.T) {
 
 ## Memories
 
-2 added, 1 changed and 1 removed.
-
-### bug-fix (2)
-
-- [bug-a] (new) close iterators
-- [bug-b] (changed, certain) lock the map
-
-### go-idiom (1)
-
-- [idiom-a] (new) use table tests
+2 added, 1 changed and 1 removed. Added or changed: 2 bug-fix, 1 go-idiom.
 
 ### Removed
 
@@ -262,14 +254,189 @@ old-tip
 		assert.Empty(t, exec.ran("git rev-list"))
 	})
 
+	t.Run("the first retrospective goes back to the oldest conversation it learned from", func(t *testing.T) {
+		learnedFrom := func(typ, id string) string {
+			return fmt.Sprintf("func (%s) FetchConversation(ctx context.Context) (Conversation, error) {\n"+
+				"\treturn FetchDialogue(ctx, %q)\n}", typ, id)
+		}
+		day := func(month time.Month, d int) time.Time { return time.Date(2026, month, d, 9, 0, 0, 0, time.UTC) }
+		store := &listStore{dialogues: []dialoguemanager.Dialogue{
+			chat("january", day(time.January, 5), "nothing learned"),
+			chat("february-archived", day(time.February, 3), "an archived copy"),
+			chat("march", day(time.March, 9), "fix the iterator"),
+			chat("april", day(time.April, 2), "write the docs"),
+			chat("today", briefNow.Add(-time.Hour), "fix the flaky test"),
+		}}
+		tests := []struct {
+			name  string
+			last  State
+			from  map[string]string // the conversation each new memory came from
+			since string
+			count int
+		}{
+			{
+				name: "months of conversations", from: map[string]string{"bug-a": "april", "bug-b": "march", "bug-c": "gone"},
+				since: "2026-03-09", count: 3,
+			},
+			{
+				name: "an archived copy", from: map[string]string{"bug-a": "february-archived"},
+				since: "2026-02-03", count: 3,
+			},
+			{name: "conversations of the last days", from: map[string]string{"bug-a": "today"}, since: "2026-05-01", count: 1},
+			{
+				name: "a later retrospective", last: State{LastAt: day(time.April, 1), LastCommit: "last1"},
+				from: map[string]string{"bug-a": "march"}, since: "2026-04-01", count: 2,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				dir := t.TempDir()
+				var status strings.Builder
+				for id, conversation := range tt.from {
+					typ := "Bug" + strings.ToUpper(id[len(id)-1:])
+					writeMemory(t, dir, typ, id, "content", learnedFrom(typ, conversation))
+					fmt.Fprintf(&status, "A\t%s.go\n", strings.ReplaceAll(id, "-", "_"))
+				}
+				exec := &scriptedExec{out: map[string][]string{
+					"git rev-list -1 --before=" + weekAgo + " HEAD":  {"base1\n"},
+					"git diff --name-status --no-renames base1 HEAD": {status.String()},
+					"git diff --name-status --no-renames last1 HEAD": {status.String()},
+				}}
+
+				brief, err := Brief(ctx, BriefDeps{
+					FS: osFS{}, Exec: exec, Store: store, DataPath: dir,
+					Now: func() time.Time { return briefNow },
+				}, tt.last)
+				require.NoError(t, err)
+				assert.Contains(t, brief, "# Retrospective, "+tt.since+" to 2026-05-08\n")
+				assert.Contains(t, brief, fmt.Sprintf("%d conversations since %s", tt.count, tt.since))
+			})
+		}
+	})
+
+	t.Run("says when recall was only logged for part of the period", func(t *testing.T) {
+		log := recallLog(t, memory.RecallEntry{DialogueID: "d", At: briefNow.Add(-24 * time.Hour), Memories: []string{"gone"}})
+
+		brief, err := Brief(ctx, BriefDeps{
+			FS: osFS{}, Exec: &scriptedExec{}, Store: &listStore{}, Log: log, DataPath: t.TempDir(),
+			Now: func() time.Time { return briefNow },
+		}, State{LastAt: briefNow.Add(-60 * 24 * time.Hour), LastCommit: "last1"})
+		require.NoError(t, err)
+		assert.Contains(t, brief, "## Most recalled\n\nLogged since 2026-05-07.\n\n- [gone] once: (no longer exists)\n")
+	})
+
+	t.Run("titles compacted conversations by what the user first asked", func(t *testing.T) {
+		const summary = llmconversation.CompactSummaryPrefix + "what happened"
+		fork := chat("fork", briefNow.Add(-3*time.Hour), summary)
+		fork.ForkOf = "compacted"
+		orphan := chat("orphan", briefNow.Add(-4*time.Hour), summary)
+		orphan.Messages = append(orphan.Messages, llmapi.Message{Role: llmapi.RoleUser, Content: "add a test"})
+		store := &listStore{dialogues: []dialoguemanager.Dialogue{
+			chat("compacted", briefNow.Add(-time.Hour), summary),
+			chat("compacted-archived", briefNow.Add(-5*time.Hour), "fix the iterator leak"),
+			chat("compacted-archived-2", briefNow.Add(-2*time.Hour), summary),
+			chat("planned", briefNow.Add(-2*time.Hour), llmconversation.PlanApprovedPrefix+"/plan.md"),
+			chat("planned-archived", briefNow.Add(-6*time.Hour), "write the docs"),
+			fork,
+			chat("compacted-fork-2", briefNow.Add(-3*time.Hour-time.Minute), summary),
+			orphan,
+			chat("bare", briefNow.Add(-5*time.Hour), summary),
+		}}
+
+		brief, err := Brief(ctx, BriefDeps{
+			FS: osFS{}, Exec: &scriptedExec{}, Store: store, DataPath: t.TempDir(),
+			Now: func() time.Time { return briefNow },
+		}, State{LastAt: briefNow.Add(-24 * time.Hour), LastCommit: "last1"})
+		require.NoError(t, err)
+		assert.Contains(t, brief, `, the latest:
+
+- fix the iterator leak (compacted)
+- write the docs (planned)
+- fix the iterator leak (fork)
+- fix the iterator leak (compacted-fork-2)
+- add a test (orphan)
+- bare (bare)
+
+`)
+	})
+
+	t.Run("lists the preferences only the user can confirm, those that matter most first", func(t *testing.T) {
+		dir := t.TempDir()
+		from := func(typ, id string) string {
+			return fmt.Sprintf("func (%s) FetchConversation() (Conversation, error) { return FetchDialogue(ctx, %q) }", typ, id)
+		}
+		writeMemory(t, dir, "Alpha", "alpha", "oldest", "func (Alpha) userPreference() {}", from("Alpha", "old"))
+		writeMemory(t, dir, "Beta", "beta", "newest", "func (Beta) userPreference() {}", from("Beta", "new"))
+		writeMemory(t, dir, "Gamma", "gamma", "recalled",
+			"func (Gamma) goIdiom() {}", "func (Gamma) userPreference() {}", from("Gamma", "old"))
+		writeMemory(t, dir, "Delta", "delta", "unknown source", "func (Delta) userPreference() {}")
+		writeMemory(t, dir, "Known", "known", "confirmed by the user", "func (Known) userPreference() {}",
+			"func (Known) Confidence() Confidence { return Certain }")
+		writeMemory(t, dir, "Always", "always", "always included", "func (Always) userPreference() {}",
+			"func (Always) Pinned() bool { return true }")
+		writeMemory(t, dir, "Former", "former", "no longer true", "func (Former) userPreference() {}")
+		writeMemory(t, dir, "Bug", "bug", "not a preference", "func (Bug) bugFix() {}",
+			`func (Bug) Supersedes() []string { return []string{"former"} }`)
+		exec := &scriptedExec{out: map[string][]string{
+			"git diff --name-status --no-renames last1 HEAD": {"A\talpha.go\nA\talways.go\nA\tbeta.go\nA\tbug.go\n" +
+				"M\tdelta.go\nM\tformer.go\nM\tgamma.go\nA\tknown.go\n"},
+		}}
+		log := recallLog(t,
+			memory.RecallEntry{DialogueID: "new", At: briefNow.Add(-time.Hour), Memories: []string{"gamma", "former"}})
+
+		brief, err := Brief(ctx, BriefDeps{
+			FS: osFS{}, Exec: exec, Log: log, DataPath: dir,
+			Store: &listStore{dialogues: []dialoguemanager.Dialogue{
+				chat("old", briefNow.Add(-20*time.Hour), "a"), chat("new", briefNow.Add(-time.Hour), "b"),
+			}},
+			Now: func() time.Time { return briefNow },
+		}, State{LastAt: briefNow.Add(-24 * time.Hour), LastCommit: "last1"})
+		require.NoError(t, err)
+		assert.Contains(t, brief, `## Unconfirmed preferences
+
+- [gamma] recalled
+- [beta] newest
+- [alpha] oldest
+- [delta] unknown source
+
+## Most recalled
+
+Logged since 2026-05-08.
+
+- [gamma] once: recalled
+
+`)
+	})
+
+	t.Run("shortens memories to one line", func(t *testing.T) {
+		dir := t.TempDir()
+		long := "Close iterators.\n\n" + strings.Repeat("word ", 200)
+		writeMemory(t, dir, "Long", "long", long, "func (Long) bugFix() {}", "func (Long) Pinned() bool { return true }")
+		writeMemory(t, dir, "Wish", "wish", long, "func (Wish) userPreference() {}")
+		exec := &scriptedExec{out: map[string][]string{
+			"git diff --name-status --no-renames last1 HEAD": {"A\tlong.go\nA\twish.go\n"},
+		}}
+		log := recallLog(t, memory.RecallEntry{DialogueID: "d", At: briefNow.Add(-time.Hour), Memories: []string{"long"}})
+
+		brief, err := Brief(ctx, BriefDeps{
+			FS: osFS{}, Exec: exec, Store: &listStore{}, Log: log, DataPath: dir,
+			Now: func() time.Time { return briefNow },
+		}, State{LastAt: briefNow.Add(-24 * time.Hour), LastCommit: "last1"})
+		require.NoError(t, err)
+		short := "Close iterators. " + strings.TrimSpace(strings.Repeat("word ", 28)) + "…\n"
+		assert.Contains(t, brief, "- [wish] "+short)
+		assert.Contains(t, brief, "- [long] once: "+short)
+		assert.Contains(t, brief, "## Pinned\n\n- [long] "+short)
+	})
+
 	t.Run("caps the lists", func(t *testing.T) {
 		dir := t.TempDir()
 		var status strings.Builder
 		var dialogues []dialoguemanager.Dialogue
 		for i := range 17 {
-			id := fmt.Sprintf("bug-%02d", i)
-			writeMemory(t, dir, fmt.Sprintf("Bug%02d", i), id, "bug "+id, fmt.Sprintf("func (Bug%02d) bugFix() {}", i))
-			fmt.Fprintf(&status, "A\tbug_%02d.go\n", i)
+			id := fmt.Sprintf("wish-%02d", i)
+			writeMemory(t, dir, fmt.Sprintf("Wish%02d", i), id, "wish "+id, fmt.Sprintf("func (Wish%02d) userPreference() {}", i))
+			fmt.Fprintf(&status, "A\twish_%02d.go\n", i)
 			dialogues = append(dialogues, chat(fmt.Sprintf("chat-%02d", i), briefNow.Add(-time.Duration(i)*time.Hour), "question"))
 		}
 		exec := &scriptedExec{out: map[string][]string{
@@ -282,8 +449,9 @@ old-tip
 		}, State{LastAt: briefNow.Add(-24 * time.Hour), LastCommit: "last1"})
 		require.NoError(t, err)
 		assert.Equal(t, 10, strings.Count(brief, "- question (chat-"))
-		assert.Contains(t, brief, "- [bug-14] (new) bug bug-14\n- +2 more\n")
-		assert.NotContains(t, brief, "bug-15")
+		assert.Contains(t, brief, "Added or changed: 17 user-preference.")
+		assert.Contains(t, brief, "- [wish-04] wish wish-04\n")
+		assert.NotContains(t, brief, "wish-05")
 	})
 
 	t.Run("a module without history leaves out what changed", func(t *testing.T) {
@@ -309,10 +477,13 @@ The memory module has no history to tell what changed.
 	})
 }
 
-func TestIsArchivedCopy(t *testing.T) {
-	for id, want := range map[string]bool{
-		"d1-archived": true, "d1-archived-2": true, "d1": false, "d1-archived-x": false, "archived-notes": false,
+func TestCopyOf(t *testing.T) {
+	for id, want := range map[string]string{
+		"d1-archived": "d1", "d1-archived-2": "d1", "d1-fork-archived": "d1-fork",
+		"d1": "", "d1-archived-x": "", "d1-archived-": "", "archived-notes": "",
 	} {
-		assert.Equal(t, want, isArchivedCopy(id), id)
+		got, ok := copyOf(id, "-archived")
+		assert.Equal(t, want, got, id)
+		assert.Equal(t, want != "", ok, id)
 	}
 }

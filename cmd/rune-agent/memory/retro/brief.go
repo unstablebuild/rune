@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/agentools"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/memory"
@@ -37,16 +39,23 @@ import (
 	"unstable.build/rune/internal/llm/llmmemory"
 )
 
+// BriefPrefix starts every brief.
+const BriefPrefix = "# Retrospective, "
+
 const (
-	// firstPeriod is how far back the first retrospective looks.
+	// firstPeriod is how far back the first retrospective looks for changed
+	// memories.
 	firstPeriod = 7 * 24 * time.Hour
-	// maxTitles, maxPerCategory, maxRemoved and maxRecalled bound the
-	// lists of the brief.
+	// maxTitles, maxPreferences, maxRemoved and maxRecalled bound the
+	// lists of the brief, and maxContent the runes of each memory in them.
+	maxContent     = 160
 	maxTitles      = 10
-	maxPerCategory = 15
+	maxPreferences = 5
 	maxRemoved     = 15
 	maxRecalled    = 10
 	uncategorized  = "uncategorized"
+	userPreference = "user-preference"
+	certain        = "certain"
 	dateLayout     = "2006-01-02"
 )
 
@@ -68,12 +77,16 @@ type memoryFile struct {
 	llmmemory.Memory
 }
 
-// Brief writes the first message of a retrospective: what Rune Agent did
-// and learned since last, or in the last seven days for the first one. It
-// covers the conversations of the period, the memories added, changed and
-// removed, by category, the memories recall added most often, and the
-// pinned memories. A memory module without git history only leaves out
-// what changed.
+// Brief writes the first message of a retrospective, in markdown: what Rune
+// Agent did and learned since last. The first one covers the memories of the
+// last seven days and goes back to the oldest conversation they came from,
+// which can be months old when no dream had read it before. It covers the
+// conversations of the period, how many memories were added, changed and
+// removed, and the few worth the user's time: preferences the user never
+// confirmed, the memories recall added most often, and the pinned ones.
+// Memories are shortened to one line, and those another memory replaces are
+// left out, as recall does. A memory module without git history only leaves
+// out what changed.
 func Brief(ctx context.Context, deps BriefDeps, last State) (string, error) {
 	now := time.Now()
 	if deps.Now != nil {
@@ -88,37 +101,75 @@ func Brief(ctx context.Context, deps BriefDeps, last State) (string, error) {
 		return "", err
 	}
 
+	headers, err := conversations(ctx, deps.Store)
+	if err != nil {
+		return "", err
+	}
+	changes, changesErr := memoryChanges(ctx, deps, last.LastCommit, since)
+	if last.LastAt.IsZero() {
+		since = learnedSince(since, changes.added, headers)
+	}
+	since = since.In(now.Location())
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Retrospective, %s to %s\n\n", since.Format(dateLayout), now.Format(dateLayout))
-	if err := writeConversations(ctx, &b, deps.Store, since); err != nil {
+	fmt.Fprintf(&b, "%s%s to %s\n\n", BriefPrefix, since.Format(dateLayout), now.Format(dateLayout))
+	recalls, err := recallsSince(ctx, deps.Log, since)
+	if err != nil {
 		return "", err
 	}
-	if err := writeChanges(ctx, &b, deps, last.LastCommit, since); err != nil {
-		return "", err
-	}
-	if deps.Log != nil {
-		if err := writeRecalled(ctx, &b, deps.Log, since, all); err != nil {
-			return "", err
+	replaced := map[string]bool{}
+	for _, m := range all {
+		for _, id := range m.Supersedes {
+			replaced[id] = true
 		}
 	}
+	maps.DeleteFunc(recalls.counts, func(id string, _ int) bool { return replaced[id] })
+	writeConversations(ctx, &b, deps.Store, headers, since)
+	writeChanges(&b, changes, changesErr)
+	writePreferences(&b, changes, replaced, recalls, headers)
+	writeRecalled(&b, recalls, since, all)
 	writePinned(&b, all)
 	return strings.TrimRight(b.String(), "\n") + "\n", nil
 }
 
-// writeConversations lists the conversations changed since, newest first:
-// sub-agents' and archived copies are left out.
-func writeConversations(ctx context.Context, b *strings.Builder, store dialoguemanager.Store, since time.Time) error {
+func conversations(ctx context.Context, store dialoguemanager.Store) ([]dialoguemanager.DialogueHeader, error) {
 	it, err := store.List(ctx)
 	if err != nil {
-		return fmt.Errorf("list conversations: %w", err)
+		return nil, fmt.Errorf("list conversations: %w", err)
 	}
 	headers, err := iterator.ToSlice(ctx, it)
 	_ = it.Close()
 	if err != nil {
-		return fmt.Errorf("list conversations: %w", err)
+		return nil, fmt.Errorf("list conversations: %w", err)
 	}
+	return headers, nil
+}
+
+// learnedSince returns when the oldest of the conversations the memories
+// added came from was last updated, or since when that is earlier or none of
+// them is stored.
+func learnedSince(since time.Time, added []memoryFile, headers []dialoguemanager.DialogueHeader) time.Time {
+	sources := make(map[string]bool, len(added))
+	for _, m := range added {
+		sources[m.Source] = true
+	}
+	for _, h := range headers {
+		if sources[h.ID] && !h.UpdatedAt.IsZero() && h.UpdatedAt.Before(since) {
+			since = h.UpdatedAt
+		}
+	}
+	return since
+}
+
+// writeConversations lists the conversations of headers changed since,
+// newest first: sub-agents' and archived copies are left out.
+func writeConversations(
+	ctx context.Context, b *strings.Builder, store dialoguemanager.Store,
+	headers []dialoguemanager.DialogueHeader, since time.Time,
+) {
 	headers = slices.DeleteFunc(headers, func(h dialoguemanager.DialogueHeader) bool {
-		return h.SubAgent || h.UpdatedAt.Before(since) || isArchivedCopy(h.ID)
+		_, archived := copyOf(h.ID, "-archived")
+		return h.SubAgent || h.UpdatedAt.Before(since) || archived
 	})
 	slices.SortFunc(headers, func(a, b dialoguemanager.DialogueHeader) int {
 		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.ID, b.ID))
@@ -126,83 +177,97 @@ func writeConversations(ctx context.Context, b *strings.Builder, store dialoguem
 	fmt.Fprintf(b, "## Conversations\n\n%d conversations since %s", len(headers), since.Format(dateLayout))
 	if len(headers) == 0 {
 		b.WriteString(".\n\n")
-		return nil
+		return
 	}
 	b.WriteString(", the latest:\n\n")
 	for _, h := range headers[:min(len(headers), maxTitles)] {
-		title := h.ID
-		if d, err := store.Get(ctx, h.ID); err == nil {
-			title = cmp.Or(llmconversation.Title(llmconversation.FromLLM(d.Messages)), h.ID)
-		}
-		fmt.Fprintf(b, "- %s (%s)\n", title, h.ID)
+		fmt.Fprintf(b, "- %s (%s)\n", conversationTitle(ctx, store, h.ID), h.ID)
 	}
 	b.WriteString("\n")
-	return nil
 }
 
-// isArchivedCopy reports whether id is that of a copy compaction archived:
-// "<id>-archived" or "<id>-archived-N".
-func isArchivedCopy(id string) bool {
-	i := strings.LastIndex(id, "-archived")
-	if i < 0 {
-		return false
+// conversationTitle is what the user first asked in the conversation id. A
+// compacted conversation starts with a summary or a plan instead: the first
+// copy it archived has the question, or its parent's when it was forked
+// after that. Without either, it is what the user asked next, or id.
+func conversationTitle(ctx context.Context, store dialoguemanager.Store, id string) string {
+	title := ""
+	for next, seen := id, map[string]bool{}; next != "" && !seen[next]; {
+		seen[next] = true
+		d, err := store.Get(ctx, next)
+		if err != nil {
+			break
+		}
+		own, whole := titleOf(d)
+		title = cmp.Or(title, own)
+		if whole {
+			return cmp.Or(own, id)
+		}
+		if first, err := store.Get(ctx, agent.ArchivedID(next)); err == nil {
+			if t, whole := titleOf(first); whole && t != "" {
+				return t
+			}
+		}
+		parent, _ := copyOf(next, "-fork")
+		next = cmp.Or(d.ForkOf, parent)
 	}
-	rest := id[i+len("-archived"):]
-	digits, ok := strings.CutPrefix(rest, "-")
-	return rest == "" || ok && digits != "" && strings.Trim(digits, "0123456789") == ""
+	return cmp.Or(title, id)
 }
 
-// writeChanges lists the memories added and changed since commit, or since
-// the last commit before since when commit is empty, by category, largest
-// first, and the memories removed.
-func writeChanges(ctx context.Context, b *strings.Builder, deps BriefDeps, commit string, since time.Time) error {
-	added, changed, removed, err := memoryChanges(ctx, deps, commit, since)
+// titleOf returns d's title and whether d still has its first question,
+// which compacting it replaces.
+func titleOf(d dialoguemanager.Dialogue) (title string, whole bool) {
+	msgs := llmconversation.FromLLM(d.Messages)
+	ex := llmconversation.Exchanges(msgs)
+	return llmconversation.Title(msgs), len(ex) == 0 || !llmconversation.Context(msgs, ex[0])
+}
+
+// copyOf returns the ID that the copy id is named after, "<id><suffix>" or
+// "<id><suffix>-N", and whether id is named like one.
+func copyOf(id, suffix string) (string, bool) {
+	i := strings.LastIndex(id, suffix)
+	if i < 0 {
+		return "", false
+	}
+	rest := id[i+len(suffix):]
+	digits, ok := strings.CutPrefix(rest, "-")
+	if rest != "" && (!ok || digits == "" || strings.Trim(digits, "0123456789") != "") {
+		return "", false
+	}
+	return id[:i], true
+}
+
+// changedMemories are the memories that changed between two commits.
+type changedMemories struct{ added, changed, removed []memoryFile }
+
+// writeChanges counts the memories c added and changed, by category, largest
+// first, and lists those it removed, or says that err left them unknown.
+func writeChanges(b *strings.Builder, c changedMemories, err error) {
 	if err != nil {
 		slog.Warn("retrospective: memory changes", "error", err)
 		b.WriteString("## Memories\n\nThe memory module has no history to tell what changed.\n\n")
-		return nil
+		return
 	}
-	fmt.Fprintf(b, "## Memories\n\n%d added, %d changed and %d removed.\n\n", len(added), len(changed), len(removed))
+	fmt.Fprintf(b, "## Memories\n\n%d added, %d changed and %d removed.",
+		len(c.added), len(c.changed), len(c.removed))
 
-	type entry struct {
-		m   memoryFile
-		new bool
+	counts := map[string]int{}
+	for _, m := range slices.Concat(c.added, c.changed) {
+		counts[category(m.Memory)]++
 	}
-	byCategory := map[string][]entry{}
-	for _, m := range added {
-		byCategory[category(m.Memory)] = append(byCategory[category(m.Memory)], entry{m, true})
-	}
-	for _, m := range changed {
-		byCategory[category(m.Memory)] = append(byCategory[category(m.Memory)], entry{m, false})
-	}
-	names := make([]string, 0, len(byCategory))
-	for name := range byCategory {
-		names = append(names, name)
-	}
-	slices.SortFunc(names, func(x, y string) int {
-		return cmp.Or(cmp.Compare(len(byCategory[y]), len(byCategory[x])), cmp.Compare(x, y))
-	})
-	for _, name := range names {
-		entries := byCategory[name]
-		fmt.Fprintf(b, "### %s (%d)\n\n", name, len(entries))
-		for _, e := range entries[:min(len(entries), maxPerCategory)] {
-			state := "changed"
-			if e.new {
-				state = "new"
-			}
-			if e.m.Confidence != "" {
-				state += ", " + e.m.Confidence
-			}
-			fmt.Fprintf(b, "- [%s] (%s) %s\n", e.m.ID, state, e.m.Content)
+	if len(counts) > 0 {
+		names := slices.SortedFunc(maps.Keys(counts), func(x, y string) int {
+			return cmp.Or(cmp.Compare(counts[y], counts[x]), cmp.Compare(x, y))
+		})
+		for i, name := range names {
+			names[i] = fmt.Sprintf("%d %s", counts[name], name)
 		}
-		if n := len(entries) - maxPerCategory; n > 0 {
-			fmt.Fprintf(b, "- +%d more\n", n)
-		}
-		b.WriteString("\n")
+		fmt.Fprintf(b, " Added or changed: %s.", strings.Join(names, ", "))
 	}
-	if len(removed) > 0 {
-		ids := make([]string, len(removed))
-		for i, m := range removed {
+	b.WriteString("\n\n")
+	if len(c.removed) > 0 {
+		ids := make([]string, len(c.removed))
+		for i, m := range c.removed {
 			ids[i] = m.ID
 		}
 		fmt.Fprintf(b, "### Removed\n\n%s", strings.Join(ids[:min(len(ids), maxRemoved)], ", "))
@@ -211,25 +276,57 @@ func writeChanges(ctx context.Context, b *strings.Builder, deps BriefDeps, commi
 		}
 		b.WriteString("\n\n")
 	}
-	return nil
+}
+
+// writePreferences lists the user's preferences c added and changed that the
+// user never confirmed: those recalled most, then those learned from the
+// conversations of headers updated last. Pinned and replaced ones are left
+// out.
+func writePreferences(
+	b *strings.Builder, c changedMemories, replaced map[string]bool,
+	r recalls, headers []dialoguemanager.DialogueHeader,
+) {
+	prefs := slices.DeleteFunc(slices.Concat(c.added, c.changed), func(m memoryFile) bool {
+		return !slices.Contains(m.Categories, userPreference) || m.Confidence == certain || m.Pinned || replaced[m.ID]
+	})
+	if len(prefs) == 0 {
+		return
+	}
+	updated := make(map[string]time.Time, len(headers))
+	for _, h := range headers {
+		updated[h.ID] = h.UpdatedAt
+	}
+	slices.SortFunc(prefs, func(x, y memoryFile) int {
+		return cmp.Or(
+			cmp.Compare(r.counts[y.ID], r.counts[x.ID]),
+			updated[y.Source].Compare(updated[x.Source]),
+			cmp.Compare(x.ID, y.ID),
+		)
+	})
+	b.WriteString("## Unconfirmed preferences\n\n")
+	for _, m := range prefs[:min(len(prefs), maxPreferences)] {
+		fmt.Fprintf(b, "- [%s] %s\n", m.ID, shorten(m.Content))
+	}
+	b.WriteString("\n")
 }
 
 // memoryChanges returns the memories added, changed and removed between
 // commit, or the last commit before since when commit is empty, and HEAD.
 func memoryChanges(
 	ctx context.Context, deps BriefDeps, commit string, since time.Time,
-) (added, changed, removed []memoryFile, err error) {
+) (changedMemories, error) {
+	var c changedMemories
 	base := commit
 	if base == "" {
 		out, err := git(ctx, deps.Exec, deps.DataPath, "rev-list", "-1", "--before="+since.Format(time.RFC3339), "HEAD")
 		if err != nil {
-			return nil, nil, nil, err
+			return changedMemories{}, err
 		}
 		base = cmp.Or(strings.TrimSpace(out), emptyTree)
 	}
 	out, err := git(ctx, deps.Exec, deps.DataPath, "diff", "--name-status", "--no-renames", base, "HEAD")
 	if err != nil {
-		return nil, nil, nil, err
+		return changedMemories{}, err
 	}
 	dir := agentools.DirFS(deps.FS, deps.DataPath)
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
@@ -241,14 +338,14 @@ func memoryChanges(
 		if status == "D" {
 			show, err := git(ctx, deps.Exec, deps.DataPath, "show", base+":"+name)
 			if err != nil {
-				return nil, nil, nil, err
+				return changedMemories{}, err
 			}
 			src = []byte(show)
 		} else if src, err = fs.ReadFile(dir, name); errors.Is(err, fs.ErrNotExist) {
 			// Removed since HEAD: what the next commit holds is not known.
 			continue
 		} else if err != nil {
-			return nil, nil, nil, fmt.Errorf("read memory %s: %w", name, err)
+			return changedMemories{}, fmt.Errorf("read memory %s: %w", name, err)
 		}
 		m, err := llmmemory.Parse(name, src)
 		if err != nil {
@@ -256,32 +353,53 @@ func memoryChanges(
 		}
 		switch status {
 		case "A":
-			added = append(added, memoryFile{name, m})
+			c.added = append(c.added, memoryFile{name, m})
 		case "M":
-			changed = append(changed, memoryFile{name, m})
+			c.changed = append(c.changed, memoryFile{name, m})
 		case "D":
-			removed = append(removed, memoryFile{name, m})
+			c.removed = append(c.removed, memoryFile{name, m})
 		}
 	}
-	return added, changed, removed, nil
+	return c, nil
 }
 
-// writeRecalled lists the memories recall added most often since.
-func writeRecalled(
-	ctx context.Context, b *strings.Builder, log *memory.RecallLog, since time.Time, all []memoryFile,
-) error {
-	entries, err := log.Since(ctx, since)
-	if err != nil {
-		return err
+// recalls is how often recall added each memory, by ID, and when it was
+// first logged to: dream drops old entries.
+type recalls struct {
+	counts map[string]int
+	logged time.Time
+}
+
+// recallsSince counts the recalls of log, which may be nil, since.
+func recallsSince(ctx context.Context, log *memory.RecallLog, since time.Time) (recalls, error) {
+	r := recalls{counts: map[string]int{}, logged: since}
+	if log == nil {
+		return r, nil
 	}
-	counts := map[string]int{}
+	entries, err := log.Since(ctx, time.Unix(0, 0))
+	if err != nil {
+		return recalls{}, err
+	}
+	if len(entries) > 0 && entries[0].At.After(since) {
+		r.logged = entries[0].At.In(since.Location())
+	}
 	for _, e := range entries {
+		if e.At.Before(since) {
+			continue
+		}
 		for _, id := range e.Memories {
-			counts[id]++
+			r.counts[id]++
 		}
 	}
+	return r, nil
+}
+
+// writeRecalled lists the memories recall added most often since, and says
+// from when they were logged if that is later.
+func writeRecalled(b *strings.Builder, r recalls, since time.Time, all []memoryFile) {
+	counts := r.counts
 	if len(counts) == 0 {
-		return nil
+		return
 	}
 	ids := make([]string, 0, len(counts))
 	for id := range counts {
@@ -290,14 +408,30 @@ func writeRecalled(
 	slices.SortFunc(ids, func(x, y string) int { return cmp.Or(cmp.Compare(counts[y], counts[x]), cmp.Compare(x, y)) })
 	content := map[string]string{}
 	for _, m := range all {
-		content[m.ID] = m.Content
+		content[m.ID] = shorten(m.Content)
 	}
 	b.WriteString("## Most recalled\n\n")
+	if from := r.logged.Format(dateLayout); from != since.Format(dateLayout) {
+		fmt.Fprintf(b, "Logged since %s.\n\n", from)
+	}
 	for _, id := range ids[:min(len(ids), maxRecalled)] {
 		fmt.Fprintf(b, "- [%s] %s: %s\n", id, times(counts[id]), cmp.Or(content[id], "(no longer exists)"))
 	}
 	b.WriteString("\n")
-	return nil
+}
+
+// shorten returns content on one line, cut between words to maxContent runes.
+func shorten(content string) string {
+	content = strings.Join(strings.Fields(content), " ")
+	r := []rune(content)
+	if len(r) <= maxContent {
+		return content
+	}
+	cut := string(r[:maxContent])
+	if i := strings.LastIndexByte(cut, ' '); i > 0 {
+		cut = cut[:i]
+	}
+	return cut + "…"
 }
 
 func times(n int) string {
@@ -320,7 +454,7 @@ func writePinned(b *strings.Builder, all []memoryFile) {
 	}
 	b.WriteString("## Pinned\n\n")
 	for _, m := range pinned {
-		fmt.Fprintf(b, "- [%s] %s\n", m.ID, m.Content)
+		fmt.Fprintf(b, "- [%s] %s\n", m.ID, shorten(m.Content))
 	}
 	b.WriteString("\n")
 }

@@ -59,14 +59,24 @@ type TranscriptHeader struct {
 	Version int
 }
 
-// Title is the default title of a conversation: its first user message's
-// first line, cut to 120 runes; empty when no user message has text.
+// Title is the default title of a conversation: the first line of the first
+// message the user wrote, without its heading marks, or the whole command
+// line of a slash command, cut to 120 runes. The messages Rune Agent writes
+// in the user's name when it compacts a conversation or starts a plan are
+// left out. It is empty when no other user message has text.
 func Title(msgs []Message) string {
 	for _, m := range msgs {
-		if opens(m) {
-			line, _, _ := strings.Cut(strings.TrimSpace(m.Text), "\n")
-			return clip(strings.TrimSpace(line), titleLimit)
+		if !opens(m) || restates(m.Text) || m.Text == CompactStepsNote {
+			continue
 		}
+		line, ok := CommandLine(m.Text)
+		if !ok {
+			line, _, _ = strings.Cut(strings.TrimSpace(m.Text), "\n")
+		}
+		if heading := strings.TrimLeft(line, "#"); strings.HasPrefix(heading, " ") {
+			line = heading
+		}
+		return clip(oneLine(line), titleLimit)
 	}
 	return ""
 }

@@ -46,6 +46,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/taskstore"
 	"unstable.build/rune/cmd/rune-agent/agentsearch"
 	"unstable.build/rune/cmd/rune-agent/configedit"
+	"unstable.build/rune/internal/llm/llmconversation"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
@@ -2625,6 +2626,15 @@ func replayMessages(d dialoguemanager.Dialogue) []llmapi.Message {
 	return msgs
 }
 
+// writtenByAgent reports whether text, sent as a user message, is markdown
+// Rune Agent wrote: the summary of a compacted chat, an approved plan or the
+// brief of a retrospective.
+func writtenByAgent(text string) bool {
+	return strings.HasPrefix(text, agent.CompactSummaryPrefix) ||
+		strings.HasPrefix(text, "Plan approved. Saved to ") ||
+		strings.HasPrefix(text, retro.BriefPrefix)
+}
+
 func addMessage(c *dialoguetui.Component, msg llmapi.Message, pendingTools map[string]llmapi.ToolCall) {
 	switch msg.Role {
 	case llmapi.RoleAssistant:
@@ -2653,10 +2663,9 @@ func addMessage(c *dialoguetui.Component, msg llmapi.Message, pendingTools map[s
 		}) {
 			return
 		}
-		if replayed, ok := parseStoredCommandMessage(msg.Content); ok {
+		if replayed, ok := llmconversation.CommandLine(msg.Content); ok {
 			c.AddSendMessage(replayed)
-		} else if strings.HasPrefix(msg.Content, agent.CompactSummaryPrefix) ||
-			strings.HasPrefix(msg.Content, "Plan approved. Saved to ") {
+		} else if writtenByAgent(msg.Content) {
 			c.AddSendMessageMarkdown(msg.Content)
 		} else {
 			c.AddSendMessageAttachments(msg.Content, attachments)

@@ -2447,7 +2447,11 @@ func (c *Component) ApplyEvent(ev MessageEvent) bool {
 	case MessageEventAttachment:
 		c.AddAttachment(ev.Attachment)
 	case MessageEventUserMessage:
-		c.AddSendMessageAttachments(ev.Text, ev.Attachments)
+		if ev.Markdown {
+			c.AddSendMessageMarkdown(ev.Text)
+		} else {
+			c.AddSendMessageAttachments(ev.Text, ev.Attachments)
+		}
 	default:
 		return false
 	}

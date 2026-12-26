@@ -956,6 +956,16 @@ func TestComponentApplyEvent(t *testing.T) {
 		{name: "text", ev: MessageEvent{Type: MessageEventText, Text: "streamed"}, applied: true, shown: "streamed"},
 		{name: "warning", ev: MessageEvent{Type: MessageEventWarning, Text: "careful"}, applied: true, shown: "careful"},
 		{name: "user message", ev: MessageEvent{Type: MessageEventUserMessage, Text: "asked"}, applied: true, shown: "asked"},
+		{
+			name:    "user message as typed",
+			ev:      MessageEvent{Type: MessageEventUserMessage, Text: "is **this** it"},
+			applied: true, shown: "is **this** it",
+		},
+		{
+			name:    "user message in markdown",
+			ev:      MessageEvent{Type: MessageEventUserMessage, Text: "is **this** it", Markdown: true},
+			applied: true, shown: "is this it",
+		},
 		{name: "detached tool call", ev: MessageEvent{
 			Type: MessageEventToolCall, ToolCallID: "c1", ToolName: "talk_to_agent", Detached: true,
 		}, applied: true, shown: "talk_to_agent"},

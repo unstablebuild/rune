@@ -41,6 +41,7 @@ import (
 	"unstable.build/rune/internal/llm/anthropic"
 	"unstable.build/rune/internal/llm/codex"
 	"unstable.build/rune/internal/llm/gemini"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 // floatingWindowManager records the floating windows commands open.
@@ -482,7 +483,7 @@ func TestParseStoredCommandMessageRoundTripsWithHint(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			msg := formatSkillMessage(tc.skill, tc.args)
-			got, ok := parseStoredCommandMessage(msg)
+			got, ok := llmconversation.CommandLine(msg)
 			require.True(t, ok, "parse should succeed for %q", msg)
 			assert.Equal(t, tc.expected, got)
 		})

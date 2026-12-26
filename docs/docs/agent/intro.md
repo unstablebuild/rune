@@ -126,19 +126,26 @@ day, even with several workspaces open. To stop the reminders, set
 
 Run `agent retro` to review what Rune Agent learned. It first makes memories
 from your new conversations, as `agent dream` does, then opens a chat that
-starts with a summary of the period since your last retrospective, or of the
-last seven days for the first one: the conversations you had, the memories
-added, changed and removed in each category, the memories recalled most
-often, and the ones always included.
+starts with a summary of the period since your last retrospective: the
+conversations you had, how many memories were added, changed and removed,
+preferences it inferred that you never confirmed, the memories recalled most
+often, and the ones always included. The first retrospective covers the
+memories of the last seven days, and goes back to the oldest conversation
+they came from. When you never ran `agent dream` before, that can be months.
 
 Rune Agent then asks you, one question at a time, what went well, what
 didn't, and what it should remember, and turns your answers into memories.
-It goes through the categories with you and applies what you tell it: it
-corrects or deletes wrong memories, limits others to the workspaces,
-languages or paths they apply to, always includes the ones you choose, and
-marks which memories replace others. It only changes the memories you
-discuss. When you're done, it checks the memory module and commits your
-changes, so `git log` in the `memory` folder shows each retrospective.
+It then asks at most five questions about how you want it to work, such as
+whether something you once asked for applies everywhere. Each says where it
+got the idea, so you don't need to know what is in its memory. If you skip a
+question or aren't sure, nothing changes.
+
+Rune Agent applies what you tell it: it corrects or deletes wrong memories,
+limits others to the workspaces, languages or paths they apply to, always
+includes the ones you choose, and marks which memories replace others. It
+only changes the memories you discuss. When you're done, it checks the
+memory module and commits your changes, so `git log` in the `memory` folder
+shows each retrospective.
 
 ### Recall
 

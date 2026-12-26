@@ -55,6 +55,11 @@ const (
 	PlanApprovedPrefix = "Plan approved. Saved to "
 )
 
+// CompactStepsNote is the user message that follows the steps a compaction
+// kept. It is a copy of Rune Agent's, which a test there keeps equal.
+const CompactStepsNote = "The tool calls above were kept from before the compaction; " +
+	"a masked output can be read back with the read_output tool. Continue the task."
+
 // toolArgKeys are the tool call arguments worth showing, in the order they
 // are shown. A call with none of them shows its first arguments instead.
 var toolArgKeys = []string{"path", "file_path", "pattern", "query", "symbol", "command", "cmd", "url"}
@@ -443,8 +448,72 @@ func Context(msgs []Message, ex Exchange) bool {
 	if ex.First < 1 || ex.First > len(msgs) {
 		return false
 	}
-	text := msgs[ex.First-1].Text
+	return restates(msgs[ex.First-1].Text)
+}
+
+func restates(text string) bool {
 	return strings.HasPrefix(text, CompactSummaryPrefix) ||
 		strings.HasPrefix(text, CompactResumePrefix) ||
 		strings.HasPrefix(text, PlanApprovedPrefix)
+}
+
+// CommandLine returns the command line of a message a slash command sent, as
+// the user typed it: "/name", then its arguments. It reports false for any
+// other message.
+func CommandLine(content string) (string, bool) {
+	const (
+		messageOpen  = "<command-message>"
+		messageClose = "</command-message>"
+		nameOpen     = "<command-name>"
+		nameClose    = "</command-name>"
+		hintOpen     = "<command-hint>"
+		hintClose    = "</command-hint>"
+	)
+
+	if !strings.HasPrefix(content, messageOpen) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(content, messageOpen)
+	messageEnd := strings.Index(rest, messageClose)
+	if messageEnd < 0 {
+		return "", false
+	}
+	messageName := rest[:messageEnd]
+	rest = rest[messageEnd+len(messageClose):]
+	if !strings.HasPrefix(rest, "\n"+nameOpen) {
+		return "", false
+	}
+	rest = strings.TrimPrefix(rest, "\n"+nameOpen)
+	nameEnd := strings.Index(rest, nameClose)
+	if nameEnd < 0 {
+		return "", false
+	}
+	commandName := rest[:nameEnd]
+	rest = rest[nameEnd+len(nameClose):]
+
+	if messageName == "" || commandName == "" || !strings.HasPrefix(commandName, "/") {
+		return "", false
+	}
+	if strings.TrimPrefix(commandName, "/") != messageName {
+		return "", false
+	}
+	if hintIdx := strings.LastIndex(rest, "\n"+hintOpen); hintIdx >= 0 {
+		if strings.HasSuffix(rest, hintClose) {
+			rest = rest[:hintIdx]
+		}
+	}
+	if rest == "" {
+		return commandName, true
+	}
+	if !strings.HasPrefix(rest, "\n") {
+		return "", false
+	}
+	args := strings.TrimPrefix(rest, "\n")
+	if args == "" {
+		return commandName, true
+	}
+	if strings.Contains(args, "\n") {
+		return commandName + "\n" + args, true
+	}
+	return commandName + " " + args, true
 }

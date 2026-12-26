@@ -52,6 +52,7 @@ import (
 
 func TestConversationReadersShareContextPrefixes(t *testing.T) {
 	assert.Equal(t, CompactSummaryPrefix, llmconversation.CompactSummaryPrefix)
+	assert.Equal(t, CompactStepsNote, llmconversation.CompactStepsNote)
 	assert.Equal(t, CompactResumePrefix, llmconversation.CompactResumePrefix)
 	plan := approvedPlanMessages(&dialoguemanager.ApprovedPlan{Path: "/tmp/p.md", Body: "body"})
 	require.Len(t, plan, 1)

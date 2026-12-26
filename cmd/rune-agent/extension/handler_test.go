@@ -1591,7 +1591,7 @@ func TestAgentCommandCompactFallsBackToTheChatModel(t *testing.T) {
 				),
 			}
 			svc.SetAlias(agent.CompactModelAlias, compactModel)
-			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			store := newDiskDialogueStore(t)
 			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 				ID: id, Model: model.Name, Messages: []llmapi.Message{
 					{Role: llmapi.RoleSystem, Content: "system"},
@@ -1711,7 +1711,7 @@ func TestAgentCommandCompactMasksToFit(t *testing.T) {
 				llmtest.Response{Chunks: []string{summary}}, llmtest.Response{Chunks: []string{answer}},
 			)}
 			svc.SetAlias(agent.CompactModelAlias, compactModel)
-			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			store := newDiskDialogueStore(t)
 			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 				ID: id, Model: model.Name, Messages: toolHistory(masksToFitSteps...),
 			}))
@@ -1789,7 +1789,7 @@ func TestAgentCommandCompactRefitAsksThePolicy(t *testing.T) {
 				llmtest.Response{Chunks: []string{"Summary."}}, llmtest.Response{Chunks: []string{"Done."}},
 			)}
 			svc.SetAlias(agent.CompactModelAlias, model)
-			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			store := newDiskDialogueStore(t)
 			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 				ID: id, Model: model.Name, Messages: toolHistory(tc.steps...),
 				TurnState: dialoguemanager.TurnState{Policy: &dialoguemanager.PolicyRecord{
@@ -1835,7 +1835,7 @@ func TestAgentCommandPolicySeesCompactFallbacks(t *testing.T) {
 		),
 	}
 	svc.SetAlias(agent.CompactModelAlias, compactModel)
-	store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+	store := newDiskDialogueStore(t)
 	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 		ID: id, Model: model.Name, Messages: []llmapi.Message{
 			{Role: llmapi.RoleSystem, Content: "system"},
@@ -6064,7 +6064,8 @@ func TestOpenRetrospective(t *testing.T) {
 	h.systemPrompt = "the default system prompt"
 	ctx := context.Background()
 
-	require.NoError(t, h.openRetrospective(ctx, "# Retrospective, 2026-05-01 to 2026-05-08", ""))
+	const brief = retro.BriefPrefix + "2026-05-01 to 2026-05-08\n\n- **one** memory"
+	require.NoError(t, h.openRetrospective(ctx, brief, ""))
 	t.Cleanup(func() { _ = wm.gotHandler.Close() })
 
 	id := wm.gotName
@@ -6079,7 +6080,7 @@ func TestOpenRetrospective(t *testing.T) {
 	assert.NotContains(t, req.Messages[0].Content, "the default system prompt")
 	last := req.Messages[len(req.Messages)-1]
 	assert.Equal(t, llmapi.RoleUser, last.Role)
-	assert.Equal(t, "# Retrospective, 2026-05-01 to 2026-05-08", last.Content)
+	assert.Equal(t, brief, last.Content)
 	var tools []string
 	for _, tool := range req.Tools {
 		tools = append(tools, tool.Function.Name)
@@ -6087,6 +6088,13 @@ func TestOpenRetrospective(t *testing.T) {
 	for _, name := range []string{"read_file", "remember", "remember_deeply", "recall_conversation", "finish_retrospective"} {
 		assert.Contains(t, tools, name)
 	}
+
+	const width, height = 60, 20
+	sent := &chat{content: wm.gotHandler}
+	sent.content.Resize(width, height)
+	awaitScreen(t, sent, width, height, "• one memory", "What went well?")
+	reopened := openChat(t, h, id, width, height)
+	awaitScreen(t, reopened, width, height, "• one memory", "What went well?")
 
 	d, err := store.Get(ctx, id)
 	require.NoError(t, err)

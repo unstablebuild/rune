@@ -33,6 +33,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/cmd/rune-agent/hooks"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/llm/llmconversation"
 )
 
 // Reasons the SessionEnd hook reports a chat session ended for.
@@ -305,6 +306,7 @@ func (s *chatSession) startLocked(msg dialoguetui.SubmitMessage) {
 		Type:        dialoguetui.MessageEventUserMessage,
 		Text:        submittedText(msg),
 		Attachments: msg.Attachments,
+		Markdown:    writtenByAgent(msg.Text),
 	}))
 	s.submits <- msg
 }
@@ -313,7 +315,7 @@ func (s *chatSession) startLocked(msg dialoguetui.SubmitMessage) {
 // reads as its command line, as when its turn is replayed.
 func submittedText(msg dialoguetui.SubmitMessage) string {
 	if msg.SkillName != "" {
-		if line, ok := parseStoredCommandMessage(msg.Text); ok {
+		if line, ok := llmconversation.CommandLine(msg.Text); ok {
 			return line
 		}
 	}

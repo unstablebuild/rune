@@ -116,6 +116,10 @@ type MessageEvent struct {
 
 	// Attachments field (MessageEventUserMessage): files sent with Text.
 	Attachments []Attachment
+
+	// Markdown field (MessageEventUserMessage): Text is markdown Rune Agent
+	// wrote rather than what the user typed, and has no Attachments.
+	Markdown bool
 }
 
 // MemoryRecallEntry represents a single memory in a recall event.

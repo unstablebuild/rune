@@ -255,64 +255,6 @@ func formatSkillMessage(skill skills.Skill, args string) string {
 	return b.String()
 }
 
-func parseStoredCommandMessage(content string) (string, bool) {
-	const (
-		messageOpen  = "<command-message>"
-		messageClose = "</command-message>"
-		nameOpen     = "<command-name>"
-		nameClose    = "</command-name>"
-		hintOpen     = "<command-hint>"
-		hintClose    = "</command-hint>"
-	)
-
-	if !strings.HasPrefix(content, messageOpen) {
-		return "", false
-	}
-	rest := strings.TrimPrefix(content, messageOpen)
-	messageEnd := strings.Index(rest, messageClose)
-	if messageEnd < 0 {
-		return "", false
-	}
-	messageName := rest[:messageEnd]
-	rest = rest[messageEnd+len(messageClose):]
-	if !strings.HasPrefix(rest, "\n"+nameOpen) {
-		return "", false
-	}
-	rest = strings.TrimPrefix(rest, "\n"+nameOpen)
-	nameEnd := strings.Index(rest, nameClose)
-	if nameEnd < 0 {
-		return "", false
-	}
-	commandName := rest[:nameEnd]
-	rest = rest[nameEnd+len(nameClose):]
-
-	if messageName == "" || commandName == "" || !strings.HasPrefix(commandName, "/") {
-		return "", false
-	}
-	if strings.TrimPrefix(commandName, "/") != messageName {
-		return "", false
-	}
-	if hintIdx := strings.LastIndex(rest, "\n"+hintOpen); hintIdx >= 0 {
-		if strings.HasSuffix(rest, hintClose) {
-			rest = rest[:hintIdx]
-		}
-	}
-	if rest == "" {
-		return commandName, true
-	}
-	if !strings.HasPrefix(rest, "\n") {
-		return "", false
-	}
-	args := strings.TrimPrefix(rest, "\n")
-	if args == "" {
-		return commandName, true
-	}
-	if strings.Contains(args, "\n") {
-		return commandName + "\n" + args, true
-	}
-	return commandName + " " + args, true
-}
-
 // handleModel shows the current model or switches to a new one.
 func (a *commandAdapter) handleModel(
 	ctx context.Context, args []string,
