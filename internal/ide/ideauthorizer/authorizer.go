@@ -424,9 +424,6 @@ type undecidedCommand struct {
 	check       *commandCheck
 	changed     []int
 	renew       bool // covered, and only changed executables need the user
-	// verified reports an extension, not a plugin, of a verified
-	// publisher, which the mode of command authorization covers.
-	verified bool
 	// notJudged tells why the authorizer model was not asked about the
 	// command, when one could have been.
 	notJudged string
@@ -482,11 +479,10 @@ func (a *Authorizer) decideCommand(
 		a.commands.add(newCommandRecord(claims.Extra, identity, command, true, commandSourceSaved))
 		return nil, nil
 	}
-	verified := !claims.Extra.Plugin && a.verified(claims.Extra)
 	// Commands run silently only when the operator opted into
 	// auto-authorizing commands AND the extension is from a verified
 	// publisher; either alone still prompts.
-	if a.config.AutoAuthorizeCommands && verified {
+	if a.config.AutoAuthorizeCommands && !claims.Extra.Plugin && a.verified(claims.Extra) {
 		a.commands.add(newCommandRecord(claims.Extra, identity, command, true, commandSourceModeOff))
 		return nil, nil
 	}
@@ -505,7 +501,6 @@ func (a *Authorizer) decideCommand(
 		check:       c,
 		changed:     changed,
 		renew:       c.covered && len(unknown) == 0,
-		verified:    verified,
 	}, nil
 }
 
@@ -595,6 +590,9 @@ func (a *Authorizer) askCommand(
 	}
 	if r.Judgement == nil {
 		r.Note = u.notJudged
+	}
+	for _, i := range u.changed {
+		r.Changed = append(r.Changed, c.executables[i].Path)
 	}
 	a.commands.add(r)
 	return err

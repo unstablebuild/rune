@@ -291,6 +291,8 @@ type fakeHost struct {
 	pathList []string
 	files    map[string]hostFile
 	missing  map[string]bool
+	// links are where the files that are links for Readlink point.
+	links map[string]string
 	// dirs are the Dirs the host was asked which file runs in.
 	dirs []string
 }
@@ -367,6 +369,15 @@ func (h *fakeHost) Stat(p string) (fs.FileInfo, error) {
 // says so and that leads nowhere.
 func (h *fakeHost) Lstat(p string) (fs.FileInfo, error) {
 	return h.Stat(p)
+}
+
+func (h *fakeHost) Readlink(p string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if target, ok := h.links[p]; ok {
+		return target, nil
+	}
+	return "", &fs.PathError{Op: "readlink", Path: p, Err: fs.ErrInvalid}
 }
 
 func (h *fakeHost) Open(p string) (workspaceapi.File, error) {

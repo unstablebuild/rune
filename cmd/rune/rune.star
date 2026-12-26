@@ -982,11 +982,11 @@ config = {
         # Automatically grant non-command permission requests from extensions
         # and plugins. Persisted decisions still apply.
         "auto_authorize_extensions": True,
-        # Who decides the workspace commands of extensions of verified
-        # publishers that no saved decision covers: "model" lets the
-        # authorizer model allow a shell command of Rune Agent once and asks
-        # the user otherwise, "prompt" asks the user, and "off" runs them
-        # without asking. Plugins and other extensions always ask.
+        # Who decides the workspace commands of extensions that no saved
+        # decision covers: "model" lets the authorizer model allow a shell
+        # command once and asks the user otherwise, "prompt" asks the user,
+        # and "off" runs those of verified publishers without asking.
+        # Plugins always ask.
         "mode": "model",
     },
     "updates": {

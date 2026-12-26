@@ -172,9 +172,12 @@ workspace. Rune records each file's SHA-256, and when a file changes, for
 example after an upgrade or a rebuild, the next command that runs it asks you
 to renew the approvals of that file: **Renew** approves the new file for every
 approval that runs it, **Once** lets the command run this time, and **No**
-denies it. A script is fingerprinted, not the interpreter its `#!` line names,
-and runners like `uv run` or `npx` only bind the runner, not the program they
-install. A program Rune cannot find when it checks the command, such as one
+denies it. With `authorizer.mode: model`, the default, the model judges the
+change of a file that an extension's shell commands run first, and Rune only
+asks you when the model does not let the command run. A script is
+fingerprinted, not the interpreter its `#!` line names, and runners like
+`uv run` or `npx` only bind the runner, not the program they install. A
+program Rune cannot find when it checks the command, such as one
 an earlier step of the script builds or one relative to a directory the
 script changes to, or a script names with `~` or a variable, has no file to
 bind to, so Rune asks every time it runs.
@@ -189,13 +192,15 @@ Command approvals saved by Rune versions before this check covered every
 program with the same name. Rune forgets them and tells you so, and asks
 again the next time an extension runs one of those commands.
 
-`authorizer.mode` decides who answers for a command of a verified publisher's
-extension that no saved decision covers: the `authorizer` model and then you,
-with `model`, the default; you, with `prompt`; or nobody, with `off`, and the
-command runs. The model can only let a command run once, never saves a
-decision, and only judges the shell commands of Rune Agent; Rune asks you
-whenever it does not allow one. A **Never** you saved is refused and an
-**Always** runs in every mode, and a changed file is always yours to renew.
+`authorizer.mode` decides who answers for a command of an extension that no
+saved decision covers: the `authorizer` model and then you, with `model`, the
+default; you, with `prompt`; or nobody, with `off`, and the command runs when
+the extension is from a [verified publisher](#verified-publishers). The model
+can only let a command run once, never saves a decision, and only judges
+shell commands; Rune asks you whenever it does not allow one. A **Never** you
+saved is refused and an **Always** runs in every mode. When a file it runs
+changed, the model can let the command run once, but only you can renew the
+approval.
 See [Too many permission prompts?](../agent/config.md#too-many-permission-prompts).
 
 You can review and undo the answers Rune has remembered from the
@@ -231,15 +236,13 @@ authorizer:
 - `auto_authorize_verified` (default `true`) grants an extension's
   non-command permissions automatically when it comes from a verified
   publisher, instead of prompting you.
-- Command execution is held to a stricter rule. A workspace command runs
-  without prompting you **only when** `mode` is `model` or `off`,
-  `auto_authorize_verified` is on and the extension is from a verified
-  publisher. With `model`, the `authorizer` model must also allow the
-  command, once. A verified publisher on its own never silences command
-  prompts, and `mode` applies only to verified publishers: plugins and
-  unverified extensions always prompt before they run a command. This keeps
-  command execution, the most sensitive capability, gated on provenance you
-  can trust.
+- Command execution is held to a stricter rule: a verified publisher on its
+  own never silences command prompts. With `mode: off`, the workspace
+  commands of a verified publisher's extension run without prompting you
+  while `auto_authorize_verified` is on, and those of other extensions
+  prompt. With `mode: model`, the `authorizer` model decides for every
+  extension, verified or not. Plugins always prompt before they run a
+  command.
 
 Set `auto_authorize_verified` to `false` if you want Rune to prompt for
 verified publishers too.

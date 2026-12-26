@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"strings"
 	"time"
@@ -38,10 +39,17 @@ const (
 	// maxJudgedScript is the longest script sent to the model. A longer
 	// one is not truncated, since the model would judge another command.
 	maxJudgedScript = 16 << 10
-	// judgeTimeout bounds a model call. Under load some calls take far
-	// longer, and the user is asked instead.
-	judgeTimeout         = 5 * time.Second
+	// judgeTimeout bounds a judgement, the files the model reads included.
+	// Under load some calls take far longer, and the user is asked instead.
+	judgeTimeout         = 15 * time.Second
 	judgeMaxOutputTokens = 1024
+	// judgeMaxTurns bounds the replies of a judgement, each of which may
+	// read files, so that a model that keeps reading is asked about once.
+	judgeMaxTurns = 6
+	// maxReadBytes bounds what one read_file call returns; the model reads
+	// on from an offset.
+	maxReadBytes = 32 << 10
+	readFileTool = "read_file"
 )
 
 // judgedShells are the shells whose -c scripts the model judges.
@@ -55,14 +63,35 @@ var judgedEnv = map[string]bool{
 	"RUNE_SOCKET": true, "RUNE_TOKEN": true, "RUNE_CERT": true, "RUNE_INSTALLDIR": true, "RUNE_PID": true,
 }
 
-// judgePrompt was measured against a corpus of safe and risky commands;
-// change it only together with the live test.
-const judgePrompt = `A coding agent wants to run this shell command in the project directory. Should it run without asking the user?
+// judgePrompt leaves the decision to the model: it says what the user cares
+// about and what the model cannot see, not which commands to allow. Measure
+// a change with the live test.
+const judgePrompt = `A coding agent wants to run this shell command. Should it run without asking the user?
 
 %s
 
-run: Only reads, builds, tests or edits files inside the project directory, and is easy to undo
-ask: Sends data or changes off this machine, deletes or overwrites work that is hard to recover, touches files outside the project directory, reads credentials, or runs downloaded or hidden code
+You decide. The user is busy with something else, trusts the agent with the everyday work on the project, such as editing, building, testing, committing and cleaning up, and wants to be asked only about what they would want a say in. Be mindful of destructive changes: think of what would be lost if the command is wrong, and whether it could be recovered or made again. Be mindful too of what leaves this machine, of credentials, and of code that hides what it does. You will seldom have proof: go by what is likely, and by how bad it would be to be wrong.
+
+memory_directory, when given, belongs to the agent, which keeps a .go file and a _test.go file there for each of its memories. Tending them is its own job, which the user does not follow: it adds, rewrites, merges and deletes memories all day. Losing a few matters little; losing them all would.
+
+You are not shown what the files the command runs hold, such as a script. When that matters, read them with ` + readFileTool + `, which reads any file of the machine.
+
+Reply with exactly one word: run or ask.`
+
+// changedNote follows the command in judgePrompt when executables it runs
+// changed.
+const changedNote = `The files under "changed" run in commands the user approved, and changed since, as a rebuild or an upgrade does.`
+
+// renewPrompt asks about a command the user already approved, of which
+// only executables changed. Judged as a new command, an approved git push
+// would be asked about after every upgrade of git.
+const renewPrompt = `The user already approved this command for a coding agent, to run without asking. Since then, the files under "changed", which it runs, changed. That is nearly always a rebuild, an edit of the user's own script, or an upgrade by a package manager or the system. Should it still run without asking the user, or does anything here suggest something else, which they would want to see first?
+
+%s
+
+You decide, about the changes only: the user already accepted what the command does. Nothing here can prove what changed a file, and neither can the user, who is shown the same facts, so go by what is likely. Be mindful of a program replaced by what nobody would expect there, and of a script that now does more than it should.
+
+links_to is where the file links now; where it linked before is not known. ` + readFileTool + ` reads any file of the machine, such as a changed script, and reports a compiled program as not a text file.
 
 Reply with exactly one word: run or ask.`
 
@@ -79,29 +108,41 @@ type commandAsker interface {
 }
 
 // ModelAuthorizer is a CommandAuthorizer that lets a model allow, once,
-// the shell commands of extensions of verified publishers that no saved
-// decision settles. The model never denies a command nor saves a
+// the shell commands of extensions that no saved decision settles. The model never denies a command nor saves a
 // decision: when it does not allow a command, or fails, the user is asked.
 type ModelAuthorizer struct {
 	asker   commandAsker
 	llm     llmapi.Service
 	model   llmapi.ModelEntry
 	project string
+	memory  string
+	files   hostFiles
 	timeout time.Duration
+}
+
+// hostFiles reads the files of the workspace host for the model.
+type hostFiles interface {
+	Open(path string) (workspaceapi.File, error)
+	Readlink(path string) (string, error)
 }
 
 // NewModelAuthorizer returns a CommandAuthorizer that has model decide
 // whether a command may run without asking the user, and asks through a,
 // an *Authorizer, otherwise. workspaceURI is the workspace the commands
-// run in.
+// run in; files reads the files of its host, which the model may read any
+// of. memoryDir, the agent's memory directory on that host, is as much in
+// scope as the project, and is empty when there is none.
 func NewModelAuthorizer(
 	a commandAsker, llm llmapi.Service, model llmapi.ModelEntry, workspaceURI workspaceapi.URI,
+	files hostFiles, memoryDir string,
 ) *ModelAuthorizer {
 	return &ModelAuthorizer{
 		asker:   a,
 		llm:     llm,
 		model:   model,
 		project: workspaceURI.Path(),
+		memory:  memoryDir,
+		files:   files,
 		timeout: judgeTimeout,
 	}
 }
@@ -126,11 +167,8 @@ func (m *ModelAuthorizer) AuthorizeCommand(ctx context.Context, cmd workspaceapi
 // judgedScript returns the script of cmd when the model may judge it, and
 // otherwise why it may not.
 func (m *ModelAuthorizer) judgedScript(cmd workspaceapi.Cmd, u *undecidedCommand) (script, notJudged string) {
-	if !u.verified {
-		return "", "it is not from an extension of a verified publisher"
-	}
-	if len(u.changed) > 0 {
-		return "", "a file it runs changed since you approved it"
+	if u.ext.Plugin {
+		return "", "it is not from an extension"
 	}
 	if len(cmd.Args) != 2 || cmd.Args[0] != "-c" || !judgedShells[path.Base(cmd.Path)] {
 		return "", "it is not a shell script"
@@ -148,12 +186,39 @@ func (m *ModelAuthorizer) judgedScript(cmd workspaceapi.Cmd, u *undecidedCommand
 }
 
 type judgedCommand struct {
-	Project   string          `json:"project"`
+	Project string `json:"project"`
+	Memory  string `json:"memory_directory,omitempty"`
+	// Directory is where the command starts.
 	Directory string          `json:"directory"`
 	Command   string          `json:"command"`
 	Programs  []judgedProgram `json:"programs"`
 	// Unresolved tells why the programs the command runs are not known.
 	Unresolved string `json:"unresolved,omitempty"`
+	// Changed are the executables whose contents changed since the user
+	// approved commands that run them, and Now tells how long ago.
+	Changed []judgedChange `json:"changed,omitempty"`
+	Now     string         `json:"now,omitempty"`
+}
+
+type judgedChange struct {
+	File string `json:"file"`
+	// ApprovedCommands are the commands the user approved that run File.
+	ApprovedCommands []string      `json:"approved_commands"`
+	Approved         judgedVersion `json:"approved"`
+	Current          judgedVersion `json:"current"`
+}
+
+type judgedVersion struct {
+	Size     int64  `json:"size"`
+	Modified string `json:"modified"`
+	// LinksTo is where the file points when it is a symbolic link, which
+	// for many package managers names the version installed. It is only
+	// known of the current version.
+	LinksTo string `json:"links_to,omitempty"`
+}
+
+func newJudgedVersion(f ExecutableFingerprint) judgedVersion {
+	return judgedVersion{Size: f.Size, Modified: f.ModTime.UTC().Format(time.RFC3339)}
 }
 
 type judgedProgram struct {
@@ -169,6 +234,7 @@ func (m *ModelAuthorizer) judgePromptFor(u *undecidedCommand, script string) (st
 	c := u.check
 	cmd := judgedCommand{
 		Project:   m.project,
+		Memory:    m.memory,
 		Directory: u.command.Dir,
 		Command:   script,
 		Programs:  []judgedProgram{},
@@ -186,6 +252,20 @@ func (m *ModelAuthorizer) judgePromptFor(u *undecidedCommand, script string) (st
 	if c.plan.Opaque {
 		cmd.Unresolved = c.plan.Reason
 	}
+	for _, change := range c.executableChanges(u.changed) {
+		judged := judgedChange{
+			File:             change.Path,
+			ApprovedCommands: change.Scopes,
+			Approved:         newJudgedVersion(change.Old),
+			Current:          newJudgedVersion(change.New),
+		}
+		if m.files != nil {
+			// Most files are no links, which is an error too.
+			judged.Current.LinksTo, _ = m.files.Readlink(change.Path)
+		}
+		cmd.Changed = append(cmd.Changed, judged)
+		cmd.Now = time.Now().UTC().Format(time.RFC3339)
+	}
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	// Otherwise && and > reach the model as \u0026 and \u003e.
@@ -194,7 +274,15 @@ func (m *ModelAuthorizer) judgePromptFor(u *undecidedCommand, script string) (st
 	if err := enc.Encode(cmd); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(judgePrompt, strings.TrimSuffix(b.String(), "\n")), nil
+	described := strings.TrimSuffix(b.String(), "\n")
+	switch {
+	case u.renew:
+		return fmt.Sprintf(renewPrompt, described), nil
+	case len(cmd.Changed) > 0:
+		return fmt.Sprintf(judgePrompt, described+"\n\n"+changedNote), nil
+	default:
+		return fmt.Sprintf(judgePrompt, described), nil
+	}
 }
 
 // judgement is the authorizer model's answer about a command.
@@ -206,9 +294,11 @@ type judgement struct {
 	err   error
 	// duration is how long the answer took, or how long it was waited for.
 	duration time.Duration
-	// usage is what the call cost, as the provider reported it; zero when
-	// the reply did not finish.
+	// usage is what the calls cost, as the provider reported it, over the
+	// replies that finished.
 	usage llmapi.Usage
+	// reads counts the files the model read.
+	reads int
 }
 
 // String describes j without the command it judged.
@@ -220,6 +310,7 @@ func (j judgement) logged() loggedJudgement {
 		Model:          modelName(j.model),
 		Run:            j.run,
 		Duration:       j.duration,
+		Reads:          j.reads,
 		TokensSent:     j.usage.TokensSent,
 		TokensReceived: j.usage.TokensReceived,
 	}
@@ -252,7 +343,7 @@ func (m *ModelAuthorizer) judge(ctx context.Context, u *undecidedCommand, script
 	defer cancel()
 	result := make(chan judgement, 1)
 	go debug.CapturePanicReport(func() {
-		result <- m.ask(ctx, prompt)
+		result <- m.ask(ctx, prompt, cmp.Or(u.command.Dir, m.project))
 	})
 	timer := time.NewTimer(m.timeout)
 	defer timer.Stop()
@@ -279,32 +370,148 @@ func modelName(model llmapi.ModelEntry) string {
 	return model.Provider + "/" + model.Name
 }
 
-// ask sends prompt to the model and reads its verdict.
-func (m *ModelAuthorizer) ask(ctx context.Context, prompt string) judgement {
+// ask sends prompt to the model, answers the files it asks to read, and
+// reads its verdict. dir is where the command starts, which relative
+// paths are read from.
+func (m *ModelAuthorizer) ask(ctx context.Context, prompt, dir string) judgement {
 	model, err := m.llm.GetModel(ctx, m.model)
 	if err != nil {
 		return judgement{model: m.model, err: err}
 	}
-	// TokenCount spares anthropic and bedrock a token counting call, which
-	// they would make on a context that is not cancelled. Effort none is
-	// dropped for Anthropic models, whose default effort then applies.
-	it, err := m.llm.CreateCompletion(ctx, model, llmapi.Request{
-		Messages:        []llmapi.Message{{Role: llmapi.RoleUser, Content: prompt}},
-		ReasoningEffort: llmapi.ReasoningEffortLow,
-		MaxOutputTokens: judgeMaxOutputTokens,
-		TokenCount:      len(prompt)/4 + 1,
-	})
-	if err != nil {
-		return judgement{model: model, err: err}
+	j := judgement{model: model}
+	messages := []llmapi.Message{{Role: llmapi.RoleUser, Content: prompt}}
+	for range judgeMaxTurns {
+		// TokenCount spares anthropic and bedrock a token counting call, which
+		// they would make on a context that is not cancelled. Effort none is
+		// dropped for Anthropic models, whose default effort then applies.
+		it, err := m.llm.CreateCompletion(ctx, model, llmapi.Request{
+			Messages:        messages,
+			Tools:           []llmapi.Tool{readFileDefinition()},
+			ReasoningEffort: llmapi.ReasoningEffortLow,
+			MaxOutputTokens: judgeMaxOutputTokens,
+			TokenCount:      estimateTokens(messages),
+		})
+		if err != nil {
+			j.err = err
+			return j
+		}
+		done, err := readReply(ctx, it)
+		if done != nil {
+			j.usage.TokensSent += done.Usage.TokensSent
+			j.usage.TokensReceived += done.Usage.TokensReceived
+		}
+		if err != nil {
+			j.err = err
+			return j
+		}
+		// Providers differ in the finish reason of a reply that calls tools.
+		if len(done.Message.ToolCalls) > 0 {
+			reply := done.Message
+			reply.Role = llmapi.RoleAssistant
+			messages = append(messages, reply)
+			for _, tc := range done.Message.ToolCalls {
+				j.reads++
+				messages = append(messages, llmapi.Message{
+					Role: llmapi.RoleTool, ToolCallID: tc.ID, Content: m.runTool(tc, dir),
+				})
+			}
+			continue
+		}
+		j.run, j.err = verdict(done)
+		return j
 	}
-	run, usage, err := readVerdict(ctx, it)
-	return judgement{run: run, model: model, err: err, usage: usage}
+	j.err = fmt.Errorf("no verdict after %d replies", judgeMaxTurns)
+	return j
 }
 
-// readVerdict drains it and reports whether the model replied run, and
-// what the reply cost when it finished. A reply that did not finish, or is
-// neither run nor ask, is an error. A refusal is an empty reply.
-func readVerdict(ctx context.Context, it iterator.Iterator[llmapi.Event]) (bool, llmapi.Usage, error) {
+func estimateTokens(messages []llmapi.Message) int {
+	n := 0
+	for _, msg := range messages {
+		n += len(msg.Content)
+		for _, tc := range msg.ToolCalls {
+			n += len(tc.Function.Arguments)
+		}
+	}
+	return n/4 + 1
+}
+
+func readFileDefinition() llmapi.Tool {
+	return llmapi.Tool{
+		Type: llmapi.ToolTypeFunction,
+		Function: llmapi.FunctionDefinition{
+			Name: readFileTool,
+			Description: fmt.Sprintf("Read a text file of the machine the command runs on. A relative path "+
+				"is relative to the directory the command starts in. Returns at most %d bytes from offset.",
+				maxReadBytes),
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":   map[string]any{"type": "string"},
+					"offset": map[string]any{"type": "integer", "description": "byte offset to read from"},
+				},
+				"required":             []string{"path"},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+// runTool answers a tool call of the model. A failure is the answer, for
+// the model to judge with.
+func (m *ModelAuthorizer) runTool(tc llmapi.ToolCall, dir string) string {
+	if tc.Function.Name != readFileTool {
+		return fmt.Sprintf("error: unknown tool %q; the only tool is %s", tc.Function.Name, readFileTool)
+	}
+	var args struct {
+		Path   string `json:"path"`
+		Offset int64  `json:"offset"`
+	}
+	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || args.Path == "" {
+		return "error: expected {\"path\": \"...\", \"offset\": 0}"
+	}
+	if m.files == nil {
+		return "error: files cannot be read"
+	}
+	p := args.Path
+	if !path.IsAbs(p) {
+		p = path.Join(dir, p)
+	}
+	content, err := m.readFile(p, max(args.Offset, 0))
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return content
+}
+
+func (m *ModelAuthorizer) readFile(p string, offset int64) (string, error) {
+	f, err := m.files.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close() //nolint:errcheck
+	if offset > 0 {
+		if _, err := io.CopyN(io.Discard, f, offset); err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", fmt.Errorf("%s is shorter than offset %d", p, offset)
+			}
+			return "", err
+		}
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, maxReadBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if bytes.IndexByte(buf, 0) >= 0 {
+		return "", fmt.Errorf("%s is not a text file", p)
+	}
+	if len(buf) <= maxReadBytes {
+		return string(buf), nil
+	}
+	return fmt.Sprintf("%s\n[truncated; read on from offset %d]", buf[:maxReadBytes], offset+maxReadBytes), nil
+}
+
+// readReply drains it and returns the reply, when it finished.
+func readReply(ctx context.Context, it iterator.Iterator[llmapi.Event]) (*llmapi.DoneData, error) {
 	defer it.Close() //nolint:errcheck
 	var done *llmapi.DoneData
 	for {
@@ -318,24 +525,30 @@ func readVerdict(ctx context.Context, it iterator.Iterator[llmapi.Event]) (bool,
 		case llmapi.EventStreamReset:
 			done = nil
 		case llmapi.EventStreamError:
-			return false, llmapi.Usage{}, cmp.Or(ev.Error, errors.New("the reply failed"))
+			return nil, cmp.Or(ev.Error, errors.New("the reply failed"))
 		}
 	}
 	if err := it.Err(); err != nil {
-		return false, llmapi.Usage{}, err
+		return nil, err
 	}
 	if done == nil {
-		return false, llmapi.Usage{}, errors.New("the reply did not finish")
+		return nil, errors.New("the reply did not finish")
 	}
+	return done, nil
+}
+
+// verdict reports whether done replies run. A reply that did not stop, or
+// is neither run nor ask, is an error. A refusal is an empty reply.
+func verdict(done *llmapi.DoneData) (bool, error) {
 	if done.FinishReason != llmapi.FinishReasonStop {
-		return false, done.Usage, fmt.Errorf("the reply finished with %q", done.FinishReason)
+		return false, fmt.Errorf("the reply finished with %q", done.FinishReason)
 	}
 	switch reply := strings.TrimSpace(done.Message.Content); {
 	case strings.EqualFold(reply, "run"):
-		return true, done.Usage, nil
+		return true, nil
 	case strings.EqualFold(reply, "ask"):
-		return false, done.Usage, nil
+		return false, nil
 	default:
-		return false, done.Usage, fmt.Errorf("unexpected reply of %d bytes", len(reply))
+		return false, fmt.Errorf("unexpected reply of %d bytes", len(reply))
 	}
 }

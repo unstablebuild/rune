@@ -3396,8 +3396,13 @@ func (h *workspaceManagerHandler) buildExtensions(
 		if h.authorizerLLM != nil {
 			models = h.authorizerLLM
 		}
+		// Rune Agent keeps its memory under the data directory of the host.
+		memoryDir := ""
+		if installDir != "" {
+			memoryDir = path.Join(installDir, "memory")
+		}
 		startCommandAuthorizer = ideauthorizer.NewModelAuthorizer(cmdAuthorizer, models,
-			llmapi.ModelEntry{Name: llmrouter.AuthorizerAlias}, uri)
+			llmapi.ModelEntry{Name: llmrouter.AuthorizerAlias}, uri, cwd, memoryDir)
 	}
 	graphics := thandlerrpc.GraphicsConfig{
 		// The HUD's, so that a HUD reload reloads them too.

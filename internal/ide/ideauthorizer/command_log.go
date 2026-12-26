@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +101,9 @@ type commandRecord struct {
 	Judgement *loggedJudgement
 	// Note tells why the model was not asked, or what failed.
 	Note string
+	// Changed are the executables of the command whose contents changed
+	// since the user approved commands that run them.
+	Changed []string
 }
 
 func newCommandRecord(
@@ -131,8 +135,12 @@ func commandFingerprint(command pluginPermissionCommandDetail) string {
 
 // String describes how r was decided, in one line.
 func (r commandRecord) String() string {
-	return fmt.Sprintf("%s %s — %s (sha256:%s), for %s, workspace %s", r.Time.Local().Format(time.DateTime),
-		r.decision(), r.Command, r.Fingerprint, r.Requester, r.Workspace)
+	changed := ""
+	if len(r.Changed) > 0 {
+		changed = ", changed since approved: " + strings.Join(r.Changed, " ")
+	}
+	return fmt.Sprintf("%s %s — %s (sha256:%s)%s, for %s, workspace %s", r.Time.Local().Format(time.DateTime),
+		r.decision(), r.Command, r.Fingerprint, changed, r.Requester, r.Workspace)
 }
 
 // logLine describes r for Rune's log, which must not hold the command.
@@ -178,8 +186,10 @@ type loggedJudgement struct {
 	Model string
 	Run   bool
 	// Failure tells why the call failed, and is empty when it did not.
-	Failure        string
-	Duration       time.Duration
+	Failure  string
+	Duration time.Duration
+	// Reads counts the files the model read.
+	Reads          int
 	TokensSent     int
 	TokensReceived int
 }
@@ -193,8 +203,12 @@ func (j loggedJudgement) String() string {
 	case j.Run:
 		verdict = "run"
 	}
-	return fmt.Sprintf("%s: %s in %s, %d tokens sent, %d received", j.Model, verdict,
-		j.Duration.Round(10*time.Millisecond), j.TokensSent, j.TokensReceived)
+	read := ""
+	if j.Reads > 0 {
+		read = fmt.Sprintf(", %d files read", j.Reads)
+	}
+	return fmt.Sprintf("%s: %s in %s%s, %d tokens sent, %d received", j.Model, verdict,
+		j.Duration.Round(10*time.Millisecond), read, j.TokensSent, j.TokensReceived)
 }
 
 // commandLogIndex orders the records of a log and adds up its model calls.

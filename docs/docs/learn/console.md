@@ -250,7 +250,8 @@ The `authorizer` command lets you review and undo those decisions:
 | `authorizer log [<count>]` | List how the latest commands of every workspace were decided: by a saved or recent decision, `authorizer.mode`, the model or you, with what each model call cost. See [Too many permission prompts?](../agent/config.md#too-many-permission-prompts). |
 
 A command approval is bound to the files the command runs: when one of them
-changes, Rune asks you to renew the approval. See
+changes, the authorizer model or you decide whether the approval still
+holds, and only you can renew it. See
 [Command approvals](../develop/extensions.md#command-approvals).
 
 Workspace config decisions are listed as `persisted` when you chose **trust**,

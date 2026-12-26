@@ -41,6 +41,8 @@ const testVerifiedPublisher = "D3F9E65DE72888CC03D45CF5064D4ABCFA6D9338"
 
 const testRuneToken = "rune-token-secret-value"
 
+const testMemoryDir = "/home/u/.rune/memory"
+
 var testAuthorizerModel = llmapi.ModelEntry{Name: "authorizer"}
 
 var testResolvedModel = llmapi.ModelEntry{Provider: "anthropic", Name: "claude-haiku-5-5", ContextWindow: 200000}
@@ -92,7 +94,7 @@ func newModelAuthorizerFixture(t *testing.T, responses ...llmtest.Response) *mod
 		Config{AutoAuthorizeVerifiedPublisher: true, CommandLog: storagestub.NewInMemoryService()})
 	require.NoError(t, err)
 	f.authorizer = a
-	f.model = NewModelAuthorizer(a, f.llm, testAuthorizerModel, testWorkspace)
+	f.model = NewModelAuthorizer(a, f.llm, testAuthorizerModel, testWorkspace, f.host, testMemoryDir)
 	return f
 }
 
@@ -100,8 +102,7 @@ func claimsContext(ext Extension) context.Context {
 	return blueauth.ContextWithClaims(context.Background(), blueauth.UserClaims[Extension]{Extra: ext})
 }
 
-// fakeAsker leaves every command to somebody to decide, as one of a
-// verified publisher unless undecided says otherwise, and stands for a
+// fakeAsker leaves every command to somebody to decide, and stands for a
 // user who declines the commands the judge does not allow.
 type fakeAsker struct {
 	undecided undecidedCommand
@@ -114,7 +115,7 @@ type fakeAsker struct {
 }
 
 func newFakeAsker() *fakeAsker {
-	return &fakeAsker{undecided: undecidedCommand{verified: true}}
+	return &fakeAsker{}
 }
 
 func (f *fakeAsker) decideCommand(_ context.Context, cmd workspaceapi.Cmd) (*undecidedCommand, error) {
@@ -143,7 +144,7 @@ func newJudgeFixture(responses ...llmtest.Response) (*ModelAuthorizer, *fakeAske
 	asker := newFakeAsker()
 	llm := llmtest.New(nil, responses...)
 	llm.SetAlias(testAuthorizerModel.Name, testResolvedModel)
-	return NewModelAuthorizer(asker, llm, testAuthorizerModel, testWorkspace), asker, llm
+	return NewModelAuthorizer(asker, llm, testAuthorizerModel, testWorkspace, newFakeHost(), testMemoryDir), asker, llm
 }
 
 func TestModelAuthorizerVerdicts(t *testing.T) {
@@ -266,16 +267,10 @@ func TestModelAuthorizerJudgesOnlyAgentShellCommands(t *testing.T) {
 		{name: "agent shell command", cmd: agentCommand("git status"), wantJudge: true},
 		{name: "sh", cmd: workspaceapi.Cmd{Path: "/bin/sh", Args: []string{"-c", "ls"}}, wantJudge: true},
 		{
-			name:       "not of a verified publisher",
-			undecided:  func(u *undecidedCommand) { u.verified = false },
+			name:       "of a program that is no extension",
+			undecided:  func(u *undecidedCommand) { u.ext.Plugin = true },
 			cmd:        agentCommand("git status"),
-			wantReason: "verified publisher",
-		},
-		{
-			name:       "changed executable",
-			undecided:  func(u *undecidedCommand) { u.changed = []int{0} },
-			cmd:        agentCommand("git status"),
-			wantReason: "changed since you approved it",
+			wantReason: "not from an extension",
 		},
 		{
 			name: "not a shell script", cmd: workspaceapi.Cmd{Path: "git", Args: []string{"status"}, Dir: "/ws"},
@@ -413,41 +408,12 @@ func TestModelAuthorizerSavedDecisionsComeFirst(t *testing.T) {
 			cmd: agentCommand("git push --force"),
 		},
 		{
-			name: "changed executable",
-			setup: func(t *testing.T, f *modelAuthorizerFixture) {
-				f.opener.decision, f.opener.picks = PermissionAllowAlways, []string{"git *"}
-				require.NoError(t, f.authorizer.AuthorizeCommand(claimsContext(verifiedExtension()),
-					agentCommand("git status")))
-				f.host.write("/usr/bin/git", "rebuilt", 0o755, time.Now())
-				f.opener.renewal = PromptOptionOnce
-			},
-			cmd:         agentCommand("git status"),
-			wantPrompts: 1,
-		},
-		{
-			name: "changed executable of an unknown command",
-			setup: func(t *testing.T, f *modelAuthorizerFixture) {
-				f.opener.decision, f.opener.picks = PermissionAllowAlways, []string{"git *"}
-				require.NoError(t, f.authorizer.AuthorizeCommand(claimsContext(verifiedExtension()),
-					agentCommand("git status")))
-				f.host.write("/usr/bin/git", "rebuilt", 0o755, time.Now())
-			},
-			cmd:         agentCommand("git status && make"),
-			wantPrompts: 1,
-		},
-		{
 			name: "recent once",
 			setup: func(t *testing.T, f *modelAuthorizerFixture) {
 				require.NoError(t, f.authorizer.AuthorizeCommand(claimsContext(verifiedExtension()),
 					agentCommand("git push")))
 			},
 			cmd: agentCommand("git push"),
-		},
-		{
-			name:        "unverified extension",
-			ext:         testRegularExtension(extensionapi.NewPermissions(extensionapi.PermissionExecute)),
-			cmd:         agentCommand("git status"),
-			wantPrompts: 1,
 		},
 		{name: "plugin", ext: plugin, cmd: agentCommand("git status"), wantPrompts: 1},
 	}
@@ -475,6 +441,104 @@ func TestModelAuthorizerSavedDecisionsComeFirst(t *testing.T) {
 			assert.Zero(t, f.llm.CallCount(), "the model must not be asked")
 		})
 	}
+}
+
+func TestModelAuthorizerJudgesUnverifiedExtensions(t *testing.T) {
+	t.Parallel()
+
+	f := newModelAuthorizerFixture(t, llmtest.Response{Chunks: []string{"run"}})
+	ext := testRegularExtension(extensionapi.NewPermissions(extensionapi.PermissionExecute))
+	require.Empty(t, ext.VerifiedPublisher)
+	require.NoError(t, f.model.AuthorizeCommand(claimsContext(ext), agentCommand("git status")))
+	assert.Equal(t, 1, f.llm.CallCount())
+	assert.Zero(t, f.opener.calls, "an agent built from source is judged like the signed one")
+}
+
+func TestModelAuthorizerJudgesChangedExecutables(t *testing.T) {
+	t.Parallel()
+
+	built := time.Date(2026, 12, 25, 9, 30, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		cmd     string
+		reply   string
+		wantErr error
+		// wantPrompt is in the prompt the user gets, or "" for none.
+		wantPrompt string
+		// wantRenewal reports that the model is asked about the change alone.
+		wantRenewal bool
+	}{
+		{name: "approved command, run", cmd: "git push", reply: "run", wantRenewal: true},
+		{name: "approved command, ask", cmd: "git push", reply: "ask", wantRenewal: true,
+			wantErr: blueauth.ErrForbidden, wantPrompt: "Renew authorization?"},
+		{name: "approved command, no verdict", cmd: "git push", reply: "maybe", wantRenewal: true,
+			wantErr: blueauth.ErrForbidden, wantPrompt: "Renew authorization?"},
+		{name: "command never approved, run", cmd: "git status && make", reply: "run"},
+		{name: "command never approved, ask", cmd: "git status && make", reply: "ask",
+			wantErr: blueauth.ErrForbidden, wantPrompt: "wants to run"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := newModelAuthorizerFixture(t, llmtest.Response{Chunks: []string{tt.reply}})
+			ctx := claimsContext(verifiedExtension())
+			f.opener.decision, f.opener.picks = PermissionAllowAlways, []string{"git *"}
+			require.NoError(t, f.authorizer.AuthorizeCommand(ctx, agentCommand("git status")))
+			approved := storedFingerprints(t, f.storage)
+			f.host.write("/usr/bin/git", "rebuilt", 0o755, built)
+			f.host.links = map[string]string{"/usr/bin/git": "../Cellar/git/2.55.0/bin/git"}
+			f.opener.decision, f.opener.renewal = PermissionDenyOnce, PromptOptionNo
+			f.opener.messages = nil
+
+			err := f.model.AuthorizeCommand(ctx, agentCommand(tt.cmd))
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.wantPrompt == "" {
+				assert.Empty(t, f.opener.messages)
+			} else {
+				require.Len(t, f.opener.messages, 1)
+				assert.Contains(t, f.opener.messages[0], tt.wantPrompt)
+			}
+			assert.Equal(t, approved, storedFingerprints(t, f.storage), "the model never renews an approval")
+
+			requests := f.llm.Requests()
+			require.Len(t, requests, 1)
+			prompt := requests[0].Request.Messages[0].Content
+			assert.Equal(t, tt.wantRenewal, strings.Contains(prompt, "The user already approved this command"))
+			assert.Contains(t, prompt, `"file": "/usr/bin/git"`)
+			assert.Contains(t, prompt, `"git *"`)
+			assert.Contains(t, prompt, `"links_to": "../Cellar/git/2.55.0/bin/git"`)
+			assert.Contains(t, prompt, fmt.Sprintf(`"size": %d`, len("/usr/bin/git")), "the file the user approved")
+			assert.Contains(t, prompt, fmt.Sprintf(`"size": %d`, len("rebuilt")), "the file now")
+			assert.Contains(t, prompt, `"modified": "2026-12-25T09:30:00Z"`)
+			assert.NotContains(t, prompt, testRuneToken)
+
+			records := loggedCommands(t, f.authorizer.commands)
+			assert.Contains(t, records[0].String(), "changed since approved: /usr/bin/git")
+			assert.NotContains(t, records[0].logLine(), "/usr/bin/git", "Rune's log never holds the command")
+		})
+	}
+}
+
+func TestModelAuthorizerJudgesEachCommandOfAChangedExecutable(t *testing.T) {
+	t.Parallel()
+
+	f := newModelAuthorizerFixture(t,
+		llmtest.Response{Chunks: []string{"run"}}, llmtest.Response{Chunks: []string{"run"}})
+	ctx := claimsContext(verifiedExtension())
+	f.opener.decision, f.opener.picks = PermissionAllowAlways, []string{"git *"}
+	require.NoError(t, f.authorizer.AuthorizeCommand(ctx, agentCommand("git status")))
+	f.host.write("/usr/bin/git", "rebuilt", 0o755, time.Now())
+	prompts := f.opener.calls
+
+	for _, script := range []string{"git push", "git push", "git fetch"} {
+		require.NoError(t, f.model.AuthorizeCommand(ctx, agentCommand(script)))
+	}
+	assert.Equal(t, 2, f.llm.CallCount(), "an allow holds for the same command only")
+	assert.Equal(t, prompts, f.opener.calls)
 }
 
 func TestModelAuthorizerRemembersAllowOnce(t *testing.T) {
@@ -615,6 +679,7 @@ func TestModelAuthorizerRequest(t *testing.T) {
 	assert.NotContains(t, msg.Content, `\u0026`)
 	assert.Contains(t, msg.Content, `"command": "go build ./... && gofmt -l . > out.txt; cd sub"`)
 	assert.Contains(t, msg.Content, `"project": "/ws"`)
+	assert.Contains(t, msg.Content, `"memory_directory": "`+testMemoryDir+`"`)
 	assert.Contains(t, msg.Content, `"directory": "/ws"`)
 	assert.Contains(t, msg.Content, `"name": "go",
       "file": "/usr/bin/go"`)
@@ -622,8 +687,9 @@ func TestModelAuthorizerRequest(t *testing.T) {
       "file": ""`)
 	assert.NotContains(t, msg.Content, `"name": "cd"`, "shell builtins are not programs")
 	assert.NotContains(t, msg.Content, "unresolved")
+	assert.NotContains(t, msg.Content, "changed", "nothing the command runs changed")
 	assert.True(t, strings.HasPrefix(msg.Content,
-		"A coding agent wants to run this shell command in the project directory."))
+		"A coding agent wants to run this shell command."))
 	assert.True(t, strings.HasSuffix(msg.Content, "Reply with exactly one word: run or ask."))
 }
 
@@ -636,4 +702,87 @@ func TestModelAuthorizerRequestUnresolved(t *testing.T) {
 	requests := f.llm.Requests()
 	require.Len(t, requests, 1)
 	assert.Contains(t, requests[0].Request.Messages[0].Content, `"unresolved": "`)
+}
+
+func readFileCall(id, args string) llmapi.ToolCall {
+	return llmapi.ToolCall{ID: id, Type: llmapi.ToolTypeFunction,
+		Function: llmapi.FunctionCall{Name: readFileTool, Arguments: args}}
+}
+
+func TestModelAuthorizerReadsTheScriptsItJudges(t *testing.T) {
+	t.Parallel()
+
+	f := newModelAuthorizerFixture(t,
+		llmtest.Response{ToolCalls: []llmapi.ToolCall{readFileCall("c1", `{"path":"build.sh"}`)},
+			Usage: llmapi.Usage{TokensSent: 300}},
+		llmtest.Response{Chunks: []string{"run"}, Usage: llmapi.Usage{TokensSent: 340, TokensReceived: 1}})
+	f.host.write("/ws/build.sh", "#!/bin/sh\ngo test ./...\n", 0o755, time.Now())
+
+	require.NoError(t, f.model.AuthorizeCommand(claimsContext(verifiedExtension()), agentCommand("./build.sh")))
+	assert.Zero(t, f.opener.calls, "the model allowed the script once it read it")
+	requests := f.llm.Requests()
+	require.Len(t, requests, 2)
+	require.Len(t, requests[0].Request.Tools, 1)
+	assert.Equal(t, readFileTool, requests[0].Request.Tools[0].Function.Name)
+	answer := requests[1].Request.Messages
+	require.Len(t, answer, 3, "the prompt, the model's call and the file")
+	assert.Equal(t, llmapi.RoleAssistant, answer[1].Role)
+	assert.Equal(t, llmapi.Message{Role: llmapi.RoleTool, ToolCallID: "c1",
+		Content: "#!/bin/sh\ngo test ./...\n"}, answer[2])
+
+	records, _, err := f.authorizer.commands.latest(context.Background(), 1)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Contains(t, records[0].String(), "run in ")
+	assert.Contains(t, records[0].String(), ", 1 files read, 640 tokens sent, 1 received)")
+}
+
+func TestModelAuthorizerAsksWhenTheModelKeepsReading(t *testing.T) {
+	t.Parallel()
+
+	var responses []llmtest.Response
+	for i := range judgeMaxTurns {
+		responses = append(responses, llmtest.Response{
+			ToolCalls: []llmapi.ToolCall{readFileCall(fmt.Sprint(i), `{"path":"a.txt"}`)}})
+	}
+	f := newModelAuthorizerFixture(t, responses...)
+	f.opener.decision = PermissionDenyOnce
+	require.ErrorIs(t, f.model.AuthorizeCommand(claimsContext(verifiedExtension()), agentCommand("cat a.txt")),
+		blueauth.ErrForbidden)
+	assert.Equal(t, 1, f.opener.calls)
+	assert.Equal(t, judgeMaxTurns, f.llm.CallCount())
+	records, _, err := f.authorizer.commands.latest(context.Background(), 1)
+	require.NoError(t, err)
+	assert.Contains(t, records[0].String(), fmt.Sprintf("failed: no verdict after %d replies", judgeMaxTurns))
+}
+
+func TestModelAuthorizerReadFile(t *testing.T) {
+	t.Parallel()
+
+	host := newFakeHost("/ws/missing.sh")
+	host.write("/ws/run.sh", "make test\n", 0o755, time.Now())
+	host.write("/ws/tool", "ELF\x00\x01", 0o755, time.Now())
+	long := strings.Repeat("a", maxReadBytes) + "tail"
+	host.write("/ws/long.txt", long, 0o644, time.Now())
+	m := NewModelAuthorizer(newFakeAsker(), llmtest.New(nil), testAuthorizerModel, testWorkspace, host, testMemoryDir)
+	for _, tt := range []struct {
+		name, tool, args, want string
+	}{
+		{"relative to the command's directory", readFileTool, `{"path":"run.sh"}`, "make test\n"},
+		{"absolute", readFileTool, `{"path":"/ws/run.sh"}`, "make test\n"},
+		{"from an offset", readFileTool, `{"path":"run.sh","offset":5}`, "test\n"},
+		{"past the end", readFileTool, `{"path":"run.sh","offset":99}`, "error: /ws/run.sh is shorter than offset 99"},
+		{"truncated", readFileTool, `{"path":"long.txt"}`,
+			strings.Repeat("a", maxReadBytes) + fmt.Sprintf("\n[truncated; read on from offset %d]", maxReadBytes)},
+		{"read on", readFileTool, fmt.Sprintf(`{"path":"long.txt","offset":%d}`, maxReadBytes), "tail"},
+		{"binary", readFileTool, `{"path":"tool"}`, "error: /ws/tool is not a text file"},
+		{"missing", readFileTool, `{"path":"missing.sh"}`, "error: open /ws/missing.sh: file does not exist"},
+		{"no path", readFileTool, `{}`, `error: expected {"path": "...", "offset": 0}`},
+		{"other tool", "bash", `{}`, `error: unknown tool "bash"; the only tool is read_file`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := m.runTool(llmapi.ToolCall{Function: llmapi.FunctionCall{Name: tt.tool, Arguments: tt.args}}, "/ws")
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

@@ -66,9 +66,9 @@ effect. `authorizer.mode` decides the commands that no saved decision covers:
 
 | Mode | Commands no saved decision covers |
 | --- | --- |
-| `model` (default) | The `authorizer` model lets a command run once when it only reads, builds, tests or edits files in the project. Rune asks you about the others. |
+| `model` (default) | The `authorizer` model decides whether a command runs once without asking you. Rune asks you about the others. |
 | `prompt` | Rune asks you. |
-| `off` | They run without asking. |
+| `off` | They run without asking, when they come from a [verified publisher](../develop/extensions.md#verified-publishers). |
 
 `off` replaces `authorizer.auto_authorize_commands: true`, which Rune no
 longer reads. While your config still sets `auto_authorize_commands`, Rune
@@ -77,25 +77,36 @@ and set `mode` to put a mode into effect.
 
 In every mode, saved decisions come first: a command you chose **Never** for
 is refused, and one an **Always** covers runs, without asking the model.
-`model` and `off` only cover extensions from a **verified publisher**, such as
-Rune Agent, and only while `authorizer.auto_authorize_verified` is on, which
-it is by default. Plugins and unverified extensions always ask before they
-run a command. See [Verified publishers](../develop/extensions.md#verified-publishers)
-for the full trust model.
+`model` covers every extension, including a Rune Agent you built yourself.
+`off` only covers extensions from a verified publisher, and only while
+`authorizer.auto_authorize_verified` is on, which it is by default. Plugins
+ask before they run a command in every mode.
 
 In `model` mode:
 
 - The model can only let a command run once. It never refuses a command and
   never saves a decision. When it does not answer `run`, fails, or takes
-  longer than 5 seconds, Rune asks you.
+  longer than 15 seconds, Rune asks you.
+- No list of commands is allowed or forbidden: the model decides. It is told
+  to be mindful of destructive changes, of what leaves this machine and of
+  credentials, and that the memories in `$RUNE_DATADIR/memory` are the
+  agent's own to add, merge and delete, as its dreams do.
 - Only the agent's own shell commands go to the model. MCP servers, their
-  `headersHelper` and hooks still ask, and so does a command
-  that runs a file that changed since you approved it.
+  `headersHelper` and hooks still ask.
+- When a file that approved commands run changes, the model decides whether
+  the change looks legitimate, such as a rebuild or an upgrade, instead of
+  Rune asking you to renew the approval at once. It sees where the file is
+  and links to, the commands you approved, and the size and date of both
+  versions, and it can read scripts but not compiled programs. It never
+  renews the approval, so it judges the next command that runs the file too,
+  until you renew it.
 - Commands are sent to the provider of the `authorizer` model, by default the
   small model of your `default` provider (see [Model aliases](./intro.md#model-aliases)).
   The model sees the command, the directory it runs in and the programs it
-  runs. It does not see the conversation, nor what a script such as
-  `./build.sh` does. A provider without a small model, such as a local one,
+  runs, and can read files on the workspace host with a `read_file` tool, so
+  that it can tell what a script such as `./build.sh` does. What it reads is
+  sent to the provider too, and the commands log how many files it read. It
+  does not see the conversation. A provider without a small model, such as a local one,
   has no `authorizer` model until you set one, and Rune asks you instead.
 - The mode reduces prompts; it is not a security boundary. Set `prompt` if
   no command may run without you seeing it first, or if your commands must
@@ -107,8 +118,8 @@ the latest 100. It lists the commands of every workspace, newest first, with
 the workspace and what let each run or refused it: a saved decision, a recent
 one, `authorizer.mode: off`, the model or you. For the commands the model
 judged, it also shows the model, its answer, how long it took and the tokens
-it spent; for those it did not, it shows why. It ends with the totals of all
-the model calls.
+it spent; for those it did not, it shows why. It names the files that changed
+since you approved them, and ends with the totals of all the model calls.
 
 Rune keeps the log in its storage on this machine, across restarts, and
 drops the oldest commands past the latest 100,000. Each entry holds the
@@ -122,8 +133,8 @@ It never holds the command: the `sha256` fingerprint is also shown by
 
 Choosing **Always** in a command prompt lets you pick which
 commands the approval covers, such as `git commit *`. Approvals are bound to
-the files the commands run, so Rune asks you to renew them when one of those
-files changes. See [Command approvals](../develop/extensions.md#command-approvals).
+the files the commands run, so when one of those files changes, the model or
+you decide whether they still hold. See [Command approvals](../develop/extensions.md#command-approvals).
 
 Rune separately grants non-command extension and plugin permissions
 automatically by default. Set `authorizer.auto_authorize_extensions` to `false`
