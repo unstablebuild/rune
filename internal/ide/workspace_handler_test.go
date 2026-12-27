@@ -84,6 +84,7 @@ import (
 	"unstable.build/rune/internal/browser/browsertest"
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/ansiart"
 	"unstable.build/rune/internal/component/asciiart"
 	"unstable.build/rune/internal/component/fileexplorer/fileexplorertest"
 	"unstable.build/rune/internal/component/imageuri"
@@ -14955,6 +14956,47 @@ func TestStatusInboxSidebarIntegration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWallpaperScriptRunsOncePerScript(t *testing.T) {
+	var runs atomic.Int32
+	cfg := defaultConfigWithWrap(false)
+	cfg.cfg["workspace"].(map[string]any)["wallpaper_script"] = "art"
+	cfg.wallpaperScripts = ansiart.NewScripts(func(_ context.Context, script string) ([]byte, error) {
+		runs.Add(1)
+		return []byte(script), nil
+	}, nil, nil)
+	m := newTestWorkspaceManagerHandlerWithDir(t, cfg, t.TempDir(), nopShutdownShaderConfig())
+	t.Cleanup(func() { _ = m.Close() })
+	for _, name := range []string{"one", "two", "three"} {
+		uri, err := workspaceapi.ParseURI("memory:///" + name)
+		require.NoError(t, err)
+		m.locked(func() { require.NoError(t, m.addWorkspace(uri, false, false, -1)) })
+		m.waitForWorkspace(t, uri)
+	}
+	h := newSafeHandler(m)
+	h.Resize(40, 8)
+	w := asciiart.NewStringWriter(40, 8, asciiart.DefaultConfig())
+	drawsArt := func() bool {
+		require.NoError(t, w.Clear(term.Attributes{}))
+		h.Draw(w)
+		require.NoError(t, w.Flush())
+		return strings.Contains(w.String(), "art")
+	}
+	require.Eventually(t, drawsArt, 10*time.Second, time.Millisecond)
+	assert.Equal(t, int32(1), runs.Load(), "every workspace shares one run")
+
+	hud, err := m.loadHUD(context.Background(), nil)
+	require.NoError(t, err)
+	m.locked(func() { m.applyHUD(hud) })
+	assert.True(t, drawsArt(), "a HUD reload keeps the art")
+	assert.Equal(t, int32(1), runs.Load(), "a HUD reload does not run the script again")
+
+	m.locked(func() { require.NoError(t, m.commandReloadWorkspace()) })
+	require.Eventually(t, func() bool { return runs.Load() == 2 }, 10*time.Second, time.Millisecond,
+		"workspacereload runs the script again")
+	require.Eventually(t, drawsArt, 10*time.Second, time.Millisecond)
+	assert.Equal(t, int32(2), runs.Load())
 }
 
 func TestNotificationGraphicsIntegration(t *testing.T) {

@@ -19,6 +19,7 @@ package ide
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -2840,7 +2841,7 @@ func TestConfigWallpaperScript(t *testing.T) {
 			// The fake script prints itself.
 			scripts := ansiart.NewScripts(func(_ context.Context, script string) ([]byte, error) {
 				return []byte(script), nil
-			}, nil)
+			}, nil, nil)
 			cfg := ideConfig{
 				cfg:              map[string]any{"workspace": tc.workspace},
 				errors:           map[string]error{},
@@ -2861,7 +2862,7 @@ func TestConfigWallpaperScript(t *testing.T) {
 func TestConfigWallpaperScriptBackground(t *testing.T) {
 	scripts := ansiart.NewScripts(func(context.Context, string) ([]byte, error) {
 		return []byte("\x1b[41mx\x1b[0my"), nil
-	}, nil)
+	}, nil, nil)
 	cfg := ideConfig{
 		cfg: map[string]any{"workspace": map[string]any{
 			"wallpaper_script":          "art",
@@ -2882,6 +2883,22 @@ func TestConfigWallpaperScriptBackground(t *testing.T) {
 		assert.Equal(c, []rune{'x', 'y'}, []rune{row[0].Ch, row[1].Ch})
 		assert.Equal(c, []term.Color{term.ColorMaroon, term.ColorNavy}, []term.Color{row[0].Bg, row[1].Bg})
 	}, 5*time.Second, time.Millisecond)
+}
+
+func TestConfigWallpaperScriptReportsFailure(t *testing.T) {
+	scripts := ansiart.NewScripts(func(context.Context, string) ([]byte, error) {
+		return nil, errors.New("bash: exit status 127: figlett: command not found")
+	}, nil, nil)
+	scripts.Component("art", term.Attributes{})
+	require.Eventually(t, func() bool { return scripts.Err("art") != nil }, 5*time.Second, time.Millisecond)
+	cfg := ideConfig{
+		cfg:              map[string]any{"workspace": map[string]any{"wallpaper_script": "art"}},
+		errors:           map[string]error{},
+		wallpaperScripts: scripts,
+	}
+	cfg.wallpaper()
+	assert.EqualError(t, cfg.errors["workspace.wallpaper_script"],
+		"bash: exit status 127: figlett: command not found")
 }
 
 func TestConfigWallpaperScriptWithoutScripts(t *testing.T) {

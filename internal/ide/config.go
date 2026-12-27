@@ -448,9 +448,9 @@ type ideConfig struct {
 	// images holds the images of the HUD, shared across workspaces. Nil
 	// draws none, as in validation paths and tests that draw none.
 	images *imageuri.Cache
-	// wallpaperScripts runs the scripts of workspace.wallpaper_script. Each
-	// config read gets its own, so reading the config again runs them
-	// again. Nil draws none, as in validation paths and tests.
+	// wallpaperScripts runs the scripts of workspace.wallpaper_script and
+	// keeps what they print, shared across workspaces and config reads.
+	// Nil draws none, as in validation paths and tests that draw none.
 	wallpaperScripts *ansiart.Scripts
 	// goos overrides runtime.GOOS for the gui.meta_key options; see hostOS.
 	goos string
@@ -5678,7 +5678,8 @@ func (c ideConfig) resolveWallpaperKeys(content, style string, focused bool) (br
 
 // wallpaperScript returns the art that workspace.wallpaper_script, named
 // with prefix before it, prints: a bash script whose output is drawn as a
-// terminal draws it, on background. A blank script turns it off.
+// terminal draws it, on background. A blank script turns it off. It
+// reports the last run of the script failing as an error of the key.
 func (c ideConfig) wallpaperScript(
 	cfg config.Config, prefix string, background term.Attributes,
 ) (browser.Wallpaper, bool) {
@@ -5694,6 +5695,13 @@ func (c ideConfig) wallpaperScript(
 		return browser.Wallpaper{}, false
 	}
 	scripts := c.wallpaperScripts
+	if scripts != nil {
+		// A failure is also reported as it happens, but a workspace that
+		// opens later, or out of focus, would not show that.
+		if err := scripts.Err(script); err != nil {
+			c.errors["workspace."+key] = err
+		}
+	}
 	return browser.Wallpaper{
 		NewComponent: func() browser.ComponentCloser {
 			if scripts == nil {

@@ -19,27 +19,48 @@ package ansiart
 
 import (
 	"bytes"
+	"fmt"
+	"regexp"
+	"strconv"
 
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/term/vte"
 )
 
-// MaxSize bounds each side, in cells, of the art Render returns.
-const MaxSize = 512
+// MaxSize bounds each side, in cells, of the art Render returns. Art
+// larger than a window is clipped anyway.
+const MaxSize = 256
+
+// MaxOutput bounds, in bytes, the output Render replays.
+const MaxOutput = 64 << 10
 
 // Render replays data, the output of a program written for a terminal, on
 // a terminal screen and returns the cells it drew, trimmed to the blank
 // rows and columns around them. A space keeps its row or column when it
 // has a background colour or an attribute. A row ends at the last cell
 // data draws in it, so it may be shorter than the art is wide, or empty.
-// Render returns nil when data draws nothing. The screen is [MaxSize]
-// cells on each side and does not wrap lines: the end of a longer line
-// is lost, and so are the first lines of longer output.
+// Render returns nil when data draws nothing, and fails when data is
+// longer than [MaxOutput]. The screen is [MaxSize] columns wide and has a
+// row for every line of data, or up to the lowest row data moves the
+// cursor to, up to [MaxSize]. It does not wrap lines: the end of a longer
+// line is lost, and so are the first lines of longer output.
 func Render(data []byte) ([][]term.Cell, error) {
+	if len(data) > MaxOutput {
+		return nil, fmt.Errorf("the output is longer than %d KiB", MaxOutput>>10)
+	}
 	// A pipe, unlike a terminal, leaves the carriage return out of the
 	// line feeds a program prints.
 	data = bytes.ReplaceAll(bytes.ReplaceAll(data, crlf, lf), lf, crlf)
-	buf, _, err := vte.Replay(MaxSize, MaxSize, append([]byte(noAutoWrap), data...))
+	// Every glyph written costs as much as the screen has rows, so the
+	// screen is no taller than the output.
+	rows := bytes.Count(data, lf) + 1
+	for _, m := range cursorRow.FindAllSubmatch(data, -1) {
+		if row, err := strconv.Atoi(string(m[1])); err == nil {
+			rows = max(rows, row)
+		}
+	}
+	rows = min(MaxSize, rows)
+	buf, _, err := vte.Replay(MaxSize, rows, append([]byte(noAutoWrap), data...))
 	if err != nil {
 		return nil, err
 	}
@@ -47,6 +68,10 @@ func Render(data []byte) ([][]term.Cell, error) {
 }
 
 const noAutoWrap = "\x1b[?7l"
+
+// cursorRow matches the sequences that move the cursor to a row: CUP, HVP
+// and VPA.
+var cursorRow = regexp.MustCompile(`\x1b\[(\d+)(?:;\d*)?[Hfd]`)
 
 var (
 	lf   = []byte("\n")

@@ -146,8 +146,7 @@ GUI. In a terminal it is drawn in `#D34728` on a `#1e1e1e` background.
 
 `wallpaper_ascii` draws every character in the same colors. To color the art
 character by character, choose `workspace.wallpaper_script`: a bash script
-whose output Rune draws as a terminal would, escape sequences included. Many
-tools that turn text into banners print colored output you can use as is:
+whose output Rune draws as a terminal would, escape sequences included:
 
 ```yaml tab
 workspace:
@@ -174,23 +173,33 @@ workspace:
 config["workspace"]["wallpaper_script"] = "bash ~/.rune/wallpaper.sh"
 ```
 
-Rune runs the script with `bash -c` each time it loads your configuration,
-once however many windows show it, and draws the art once the script ends.
-Keep in mind that:
+Rune runs the script with `bash -c` the first time a window shows it, draws
+the art once the script ends, and keeps it. Every window of every workspace
+shares that one run, and so does every later read of your configuration,
+until you run `workspacereload`: it runs the script again, and the windows
+keep showing the previous art until the new run ends. Changing the script
+itself in your configuration runs the new one. Keep in mind that:
 
 - The script runs on your machine, in the directory Rune was started from,
   with no input. `bash` must be on your `PATH`. On a remote workspace, the
   script still runs on your machine.
+- Its environment is that of a terminal of 256 columns and 256 rows:
+  `TERM` is `xterm-256color`, `COLORTERM` is `truecolor`, and `COLUMNS` and
+  `LINES` are `256`, so `tput` works. Its output is a pipe, though, not a
+  terminal, so a tool that colors only what it prints to a terminal needs to
+  be told to color anyway, as with `lolcat -f`, `ls --color=always` or
+  `grep --color=always`.
 - Rune trims the blank rows and columns around the art and centers it as one
   block. A space with a background color counts as art.
-- Lines are not wrapped. Rune keeps up to 512 columns and 512 rows, and cuts
+- Lines are not wrapped. Rune keeps up to 256 columns and 256 rows, and cuts
   off whatever does not fit in the window at the right and bottom edges.
 - The art keeps the background colors the script gives it, and takes the
   `bg` of `wallpaper_background_attr` where it gives none.
   `wallpaper_attr` has no effect on it.
 - A script that runs longer than 5 seconds, exits with an error, prints more
-  than 1 MiB, or prints nothing leaves the window empty. Rune writes why to
-  its log, with the start of what the script printed to stderr.
+  than 64 KiB, or prints nothing leaves the window empty, and so does a
+  missing `bash`. Rune shows why in a notification, with the start of what
+  the script printed to stderr.
 - After editing a script in a file, run `workspacereload` to run it again.
 
 :::caution

@@ -1441,8 +1441,9 @@ config = {
             "fit":    "contain", # or "cover" or "fill".
         },
         # wallpaper_script is a bash script. Rune runs it on this machine
-        # when it reads the config, and draws what it prints as a terminal
-        # would, colors included, trimmed and centered. It may run for 5s.
+        # once, and again on workspacereload, and draws what it prints as a
+        # terminal would, colors included, trimmed and centered. It may run
+        # for 5s and print up to 64 KiB.
         "wallpaper_script":             "",
         "wallpaper_image_ascii":        "",
         "wallpaper_ascii":              "",

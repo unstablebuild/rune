@@ -40,14 +40,19 @@ func TestScriptsRunsEachScriptOnce(t *testing.T) {
 		runs[script]++
 		mu.Unlock()
 		return []byte(script), nil
-	}, func(func()) bool {
+	}, nil, func(func()) bool {
 		ready <- struct{}{}
 		return true
 	})
-	for range 3 {
-		s.Component("a", term.Attributes{})
-		s.Component("b", term.Attributes{})
+	// As windows of many workspaces opening at once.
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() {
+			s.Component("a", term.Attributes{})
+			s.Component("b", term.Attributes{})
+		})
 	}
+	wg.Wait()
 	<-ready
 	<-ready
 	mu.Lock()
@@ -61,7 +66,7 @@ func TestScriptsDrawsArtOnceReady(t *testing.T) {
 	s := NewScripts(func(context.Context, string) ([]byte, error) {
 		<-release
 		return []byte("ab\ncd"), nil
-	}, func(func()) bool {
+	}, nil, func(func()) bool {
 		close(ready)
 		return true
 	})
@@ -77,22 +82,32 @@ func TestScriptsDrawsArtOnceReady(t *testing.T) {
 	assert.Equal(t, []string{" ab ", " cd "}, text(draw(c, 4, 2)))
 }
 
-func TestScriptsDrawNothingWhenScriptFails(t *testing.T) {
+func TestScriptsReportFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		run  func(context.Context) ([]byte, error)
+		want string
 	}{
 		{
 			name: "error",
 			run: func(context.Context) ([]byte, error) {
-				return []byte("art"), errors.New("exit status 1")
+				return []byte("art"), errors.New("bash: exit status 1: oops")
 			},
+			want: "bash: exit status 1: oops",
 		},
 		{
 			name: "no art",
 			run: func(context.Context) ([]byte, error) {
 				return []byte(" \n\x1b[31m\n"), nil
 			},
+			want: "the script printed no art",
+		},
+		{
+			name: "too long",
+			run: func(context.Context) ([]byte, error) {
+				return bytes.Repeat([]byte("x"), MaxOutput+1), nil
+			},
+			want: "the output is longer than 64 KiB",
 		},
 		{
 			name: "timeout",
@@ -103,38 +118,105 @@ func TestScriptsDrawNothingWhenScriptFails(t *testing.T) {
 				<-ctx.Done()
 				return nil, ctx.Err()
 			},
+			want: context.DeadlineExceeded.Error(),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			done := make(chan struct{})
+			reported := make(chan error, 1)
 			var scheduled atomic.Bool
 			s := NewScripts(func(ctx context.Context, _ string) ([]byte, error) {
-				defer close(done)
 				return tc.run(ctx)
+			}, func(err error) {
+				reported <- err
 			}, func(func()) bool {
 				scheduled.Store(true)
 				return true
 			})
 			s.timeout = 10 * time.Millisecond
 			c := s.Component("art", term.Attributes{Bg: term.ColorNavy})
-			<-done
-			assert.Never(t, scheduled.Load, 50*time.Millisecond, time.Millisecond)
+			select {
+			case err := <-reported:
+				assert.EqualError(t, err, tc.want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the failure was not reported")
+			}
+			assert.False(t, scheduled.Load())
 			cells := draw(c, 2, 1)
 			assert.Equal(t, []string{"  "}, text(cells))
 			assert.Equal(t, term.ColorNavy, cells[0][0].Bg)
+			// A failed script is not run again for the next window.
+			s.Component("art", term.Attributes{})
+			assert.Never(t, func() bool { return len(reported) > 0 }, 50*time.Millisecond, time.Millisecond)
 		})
 	}
 }
 
-func TestScriptsWithoutSchedule(t *testing.T) {
+func TestScriptsRefresh(t *testing.T) {
+	outs := make(chan string, 3)
+	errs := make(chan error, 3)
+	runs := make(chan struct{}, 3)
+	ready := make(chan struct{}, 3)
+	reported := make(chan error, 3)
+	s := NewScripts(func(context.Context, string) ([]byte, error) {
+		runs <- struct{}{}
+		return []byte(<-outs), <-errs
+	}, func(err error) {
+		reported <- err
+	}, func(func()) bool {
+		ready <- struct{}{}
+		return true
+	})
+	outs <- "a"
+	errs <- nil
+	c := s.Component("art", term.Attributes{})
+	<-runs
+	<-ready
+	assert.Equal(t, []string{"a"}, text(draw(c, 1, 1)))
+
+	s.Component("art", term.Attributes{})
+	assert.Len(t, runs, 0, "a script runs again only after Refresh")
+
+	s.Refresh()
+	c = s.Component("art", term.Attributes{})
+	<-runs
+	assert.Equal(t, []string{"a"}, text(draw(c, 1, 1)), "the last art shows while the script runs again")
+	outs <- "b"
+	errs <- nil
+	<-ready
+	assert.Equal(t, []string{"b"}, text(draw(c, 1, 1)))
+
+	s.Refresh()
+	c = s.Component("art", term.Attributes{})
+	<-runs
+	outs <- ""
+	errs <- errors.New("exit status 1")
+	assert.EqualError(t, <-reported, "exit status 1")
+	assert.Equal(t, []string{"b"}, text(draw(c, 1, 1)), "a failed run keeps the last art")
+	assert.EqualError(t, s.Err("art"), "exit status 1")
+
+	s.Refresh()
+	assert.NoError(t, s.Err("art"), "a script to run again has no failure yet")
+	s.Component("art", term.Attributes{})
+	<-runs
+	outs <- "c"
+	errs <- nil
+	<-ready
+	assert.NoError(t, s.Err("art"))
+}
+
+func TestScriptsWithoutReportOrSchedule(t *testing.T) {
 	s := NewScripts(func(context.Context, string) ([]byte, error) {
 		return []byte("x"), nil
-	}, nil)
+	}, nil, nil)
 	c := s.Component("art", term.Attributes{})
 	require.Eventually(t, func() bool {
 		w, _ := c.Dimensions()
 		return w == 1
 	}, 5*time.Second, time.Millisecond)
+	s = NewScripts(func(context.Context, string) ([]byte, error) {
+		return nil, errors.New("exit status 1")
+	}, nil, nil)
+	s.Component("art", term.Attributes{})
 }
 
 func TestLimitedBuffer(t *testing.T) {

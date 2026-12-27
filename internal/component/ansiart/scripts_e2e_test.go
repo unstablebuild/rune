@@ -44,13 +44,35 @@ func TestRunBashFails(t *testing.T) {
 		want   string
 	}{
 		{name: "exit status", script: "echo oops >&2; exit 3", want: "bash: exit status 3: oops"},
-		{name: "too much output", script: "head -c 2000000 /dev/zero", want: "bash: the script printed more than 1 MiB"},
+		{name: "too much output", script: "head -c 70000 /dev/zero", want: "bash: the script printed more than 64 KiB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := RunBash(context.Background(), tc.script)
 			assert.EqualError(t, err, tc.want)
 		})
 	}
+}
+
+func TestRunBashLooksLikeATerminal(t *testing.T) {
+	t.Setenv("TERM", "dumb")
+	t.Setenv("COLORTERM", "")
+	out, err := RunBash(context.Background(), `printf '%s %s %s %s' "$TERM" "$COLORTERM" "$COLUMNS" "$LINES"`)
+	require.NoError(t, err)
+	assert.Equal(t, "xterm-256color truecolor 256 256", string(out))
+
+	out, err = RunBash(context.Background(), "tput setaf 1; printf x")
+	require.NoError(t, err)
+	art, err := Render(out)
+	require.NoError(t, err)
+	require.Equal(t, []string{"x"}, text(art))
+	assert.Equal(t, term.ColorMaroon, art[0][0].Fg)
+}
+
+func TestRunBashWithoutBash(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	_, err := RunBash(context.Background(), "printf x")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "executable file not found")
 }
 
 func TestRunBashStopsWithContext(t *testing.T) {

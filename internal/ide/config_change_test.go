@@ -515,8 +515,8 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 	})
 	require.NoError(t, err)
 	scripts := ansiart.NewScripts(func(context.Context, string) ([]byte, error) {
-		return nil, nil
-	}, nil)
+		return []byte("art"), nil
+	}, nil, nil)
 	style := func(t *testing.T, cfg map[string]any) drawnHUDStyle {
 		c := ideConfig{cfg: cfg, errors: map[string]error{}, wallpaperScripts: scripts}
 		s := drawHUDStyle(c.hudStyle())

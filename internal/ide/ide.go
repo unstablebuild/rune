@@ -665,7 +665,9 @@ func (i *IDE) init(
 	if i.ideConfig.images == nil {
 		i.ideConfig.images = NewImageCache(i.storage)
 	}
-	i.ideConfig.wallpaperScripts = ansiart.NewScripts(ansiart.RunBash, op.scheduleFn)
+	i.ideConfig.wallpaperScripts = ansiart.NewScripts(ansiart.RunBash, func(err error) {
+		i.notifyError(fmt.Errorf("load %q: %w", "workspace.wallpaper_script", err))
+	}, op.scheduleFn)
 	// Loaded while the rest of the IDE and its window are made, so the
 	// first frame draws them.
 	startupImages := i.ideConfig.hudImages(i.ideConfig.hudStyle())
@@ -816,7 +818,7 @@ func (i *IDE) init(
 			cfg.applySounds(i.soundRegistry, dataDir)
 			cfg.storage = i.ideConfig.storage
 			cfg.images = i.ideConfig.images
-			cfg.wallpaperScripts = ansiart.NewScripts(ansiart.RunBash, op.scheduleFn)
+			cfg.wallpaperScripts = i.ideConfig.wallpaperScripts
 			cfg.cellPixelSize = op.cellPixelSize
 			cfg.clip = op.clip
 			cfg.systemOpenURL = op.systemOpenURL

@@ -35,7 +35,7 @@ func readyComponent(t *testing.T, out string, background term.Attributes) compon
 	ready := make(chan struct{})
 	s := NewScripts(func(context.Context, string) ([]byte, error) {
 		return []byte(out), nil
-	}, func(func()) bool {
+	}, nil, func(func()) bool {
 		close(ready)
 		return true
 	})
