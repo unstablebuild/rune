@@ -122,6 +122,21 @@ After any edits:
 3. Only report success when both pass.`,
 		Description: "Moved the engine to engine.go and kept categories and recall tuning in module-owned files",
 	},
+	6: {
+		From: 5, To: 6,
+		FixPrompt: `You are a code migration agent. engine.go now applies a memory scoped to a
+workspace in every directory RecallInput.Workspaces lists and in any directory
+inside one of them, so a memory learned in one checkout of a repository applies
+in all its checkouts, including worktrees removed since. RecallInput also gained
+Repos, the names the turn's repositories go by, for adjust in recall.go to apply
+Scope.Repos with. No memory file needs changes — just verify everything compiles.
+
+After checking:
+1. Run: run_command go build ./...
+2. Run: run_command go test ./...
+3. Only report success when both pass.`,
+		Description: "Applied workspace-scoped memories in every checkout of their repository and named its repos",
+	},
 }
 
 func init() {

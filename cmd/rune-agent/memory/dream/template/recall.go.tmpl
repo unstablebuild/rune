@@ -1,5 +1,7 @@
 package main
 
+import "strings"
+
 // adjust has the last word on a memory's score for one turn: it receives
 // the score the engine computed from triggers, search candidates and
 // decay, and returns the score recall ranks by. A memory whose adjusted
@@ -7,5 +9,37 @@ package main
 // this function from evidence of how recalled memories were used, and
 // Rune upgrades never overwrite this file.
 func adjust(m Memory, in RecallInput, score float64) float64 {
+	if !inRepos(m, in) {
+		return 0
+	}
 	return score
+}
+
+// inRepos applies Scope.Repos, which the engine leaves to adjust: a memory
+// that lists repositories is left out of a turn whose repositories are
+// known and are none of them. When memories still use a name a repository
+// went by before, map it to a name the repository goes by in repoName.
+func inRepos(m Memory, in RecallInput) bool {
+	scoped, ok := m.(ScopedMemory)
+	if !ok || len(in.Repos) == 0 {
+		return true
+	}
+	declared := scoped.Scope().Repos
+	if len(declared) == 0 {
+		return true
+	}
+	for _, d := range declared {
+		if contains(in.Repos, repoName(d)) {
+			return true
+		}
+	}
+	return false
+}
+
+// repoName writes a Scope.Repos entry, a name or an origin such as
+// github.com/unstablebuild/rune.git, as RecallInput.Repos names
+// repositories.
+func repoName(s string) string {
+	s = strings.TrimSuffix(strings.TrimRight(strings.ToLower(strings.TrimSpace(s)), "/"), ".git")
+	return s[strings.LastIndexAny(s, "/:")+1:]
 }

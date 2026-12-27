@@ -175,6 +175,21 @@ func (DependentStreaming) FetchConversation(context.Context) (Dialogue, error) {
 }
 
 func init() { Register(DependentStreaming{}) }
+
+// --- Memory scoped to one repository, named by its origin ---
+
+type ShaderNoiseCache struct{}
+
+func (ShaderNoiseCache) ID() string      { return "shader-noise-cache" }
+func (ShaderNoiseCache) Content() string { return "Cache the noise texture of a shader across frames." }
+func (ShaderNoiseCache) Scope() Scope {
+	return Scope{Repos: []string{"git@github.com:unstablebuild/Ox.git"}}
+}
+func (ShaderNoiseCache) FetchConversation(context.Context) (Dialogue, error) {
+	return Dialogue{}, nil
+}
+
+func init() { Register(ShaderNoiseCache{}) }
 `
 
 func TestQueryEngine(t *testing.T) {
@@ -305,6 +320,30 @@ func TestQueryEngine(t *testing.T) {
 		out := runEngine(t, binary, "--task", task, "--candidates", "semantic-table-tests=0.8")
 		if !strings.Contains(out, "[semantic-table-tests]") {
 			t.Fatalf("expected semantic-table-tests from its candidate weight, got:\n%s", out)
+		}
+	})
+
+	t.Run("a memory scoped to repositories stays in them", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			repos []string
+			want  bool
+		}{
+			{"in the repository", []string{"ox"}, true},
+			{"in a repository that goes by several names", []string{"rune", "ox"}, true},
+			{"in another repository", []string{"rune", "go-tui"}, false},
+			{"in no known repository", nil, true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				args := []string{"--task", "the shader noise cache"}
+				if tt.repos != nil {
+					args = append(args, "--repos", strings.Join(tt.repos, ","))
+				}
+				if got := strings.Contains(runEngine(t, binary, args...), "[shader-noise-cache]"); got != tt.want {
+					t.Fatalf("recalled = %v, want %v", got, tt.want)
+				}
+			})
 		}
 	})
 

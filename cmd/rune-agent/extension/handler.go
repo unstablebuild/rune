@@ -340,6 +340,11 @@ func newCommandEventHandler(
 	} else {
 		ret.transcriptsDir = dir
 	}
+	if dir, err := workspaceDataDir(ctx, w, "worktrees"); err != nil {
+		slog.Warn("memory recall cannot reach removed worktrees", "error", err)
+	} else {
+		ret.worktreesDir = dir
+	}
 	ret.memoryPath = memoryPath
 	ret.sessionTranscriptsDir = transcriptsDir
 	ret.searcher = searcher
@@ -786,6 +791,9 @@ type aiEditorHandler struct {
 	lsp            semanticapi.LSP
 	parser         syntaxapi.Parser
 	memoryPath     string
+	// worktreesDir is where Rune adds the worktrees of every repository on
+	// the workspace host, "" when unknown.
+	worktreesDir string
 	// sessionTranscriptsDir holds the Markdown transcripts of the stored
 	// conversations, which the memory and conversation tools search.
 	sessionTranscriptsDir string
@@ -2052,7 +2060,7 @@ func (h *aiEditorHandler) startChat(
 	memRecaller := agent.NoMemory()
 	if !settings.noMemory {
 		memRecaller = memory.NewGuardedRecaller(
-			memory.NewRecaller(h.fs, h.executor, h.memoryPath, h.searcher, h.recallLog), h.config,
+			memory.NewRecaller(h.fs, h.executor, h.memoryPath, h.worktreesDir, h.searcher, h.recallLog), h.config,
 		)
 	}
 	spawner := agent.NewGoroutineSpawner(

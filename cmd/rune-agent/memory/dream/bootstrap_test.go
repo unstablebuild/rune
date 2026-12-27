@@ -98,7 +98,7 @@ func TestBootstrap(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, string(engine), string(readTestFile(t, dir, "engine.go")))
 		assert.NoFileExists(t, filepath.Join(dir, "main.go"))
-		assert.Equal(t, "5\n", string(readTestFile(t, dir, "version")))
+		assert.Equal(t, "6\n", string(readTestFile(t, dir, "version")))
 	})
 
 	t.Run("an upgrade rewrites Rune's files and keeps the module's", func(t *testing.T) {

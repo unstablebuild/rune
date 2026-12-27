@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -42,6 +44,9 @@ import (
 const (
 	recallTimeout = 30 * time.Second
 	maxCandidates = 30
+	// reposVersion is the first memory module version whose engine reads
+	// -repos: an older one fails on the flag until dream upgrades it.
+	reposVersion = 6
 )
 
 // Available reports whether the memory workspace at dataPath is
@@ -55,11 +60,12 @@ func Available(fs workspaceapi.FileSystem, dataPath string) bool {
 // memory query engine. It checks Available on each call so it
 // picks up a newly bootstrapped workspace without restart.
 type Recaller struct {
-	fs       workspaceapi.FileSystem
-	exec     workspaceapi.Executor
-	dataPath string
-	search   searchapi.Searcher
-	log      *RecallLog
+	fs        workspaceapi.FileSystem
+	exec      workspaceapi.Executor
+	dataPath  string
+	worktrees string
+	search    searchapi.Searcher
+	log       *RecallLog
 }
 
 // Directory is the memory module in dataPath as the searcher indexes it.
@@ -72,30 +78,47 @@ func Directory(dataPath string) searchapi.Directory {
 }
 
 // NewRecaller creates a Recaller for the memory workspace at dataPath.
-// With a search, recall also matches memories by their content; with a
-// log, it records the memories it injects. Either may be nil.
+// worktrees is the directory Rune adds the worktrees of every repository
+// in on the workspace host, or "" when it is unknown. With a search,
+// recall also matches memories by their content; with a log, it records
+// the memories it injects. Either may be nil.
 func NewRecaller(
 	fs workspaceapi.FileSystem, exec workspaceapi.Executor, dataPath string,
-	search searchapi.Searcher, log *RecallLog,
+	worktrees string, search searchapi.Searcher, log *RecallLog,
 ) *Recaller {
-	return &Recaller{fs: fs, exec: exec, dataPath: dataPath, search: search, log: log}
+	return &Recaller{fs: fs, exec: exec, dataPath: dataPath, worktrees: worktrees, search: search, log: log}
 }
 
 // Recall returns relevant memories for the given context, or an error
 // if the workspace is not bootstrapped or the query engine fails. A
-// failed search of memory contents only loses its candidates.
+// failed search of memory contents only loses its candidates. A memory
+// scoped to the checkout it was learned in applies in every checkout of
+// the same repository: work moves between worktrees, which come and go,
+// even once they are all removed. Recall also names the workspace's
+// repository, so the memory module can apply Scope.Repos.
 func (r *Recaller) Recall(
 	ctx context.Context, files []string, task string, workspaceRoot string,
 ) ([]agent.Memory, error) {
 	if !Available(r.fs, r.dataPath) {
 		return nil, errors.New("memory module not available")
 	}
-	raw, err := Recall(ctx, r.exec, r.dataPath, RecallInput{
+	in := RecallInput{
 		Files:         files,
 		Task:          task,
 		WorkspaceRoot: workspaceRoot,
 		Candidates:    r.candidates(ctx, files, task),
-	})
+	}
+	repo := r.repositoryOf(workspaceRoot)
+	if r.moduleVersion() >= reposVersion {
+		in.Repos = repo.names
+	}
+	// The workspace goes first: the engine reads a file's path relative to
+	// the first workspace holding it, and a worktree may sit inside another
+	// checkout.
+	if len(repo.checkouts) > 0 {
+		in.Workspaces = append([]string{workspaceRoot}, repo.checkouts...)
+	}
+	raw, err := Recall(ctx, r.exec, r.dataPath, in)
 	if err != nil {
 		return nil, err
 	}
@@ -179,16 +202,172 @@ func (r *Recaller) candidates(ctx context.Context, files []string, task string) 
 }
 
 func (r *Recaller) parse(rel string) (llmmemory.Memory, error) {
-	f, err := r.fs.OpenFile(filepath.Join(r.dataPath, rel), os.O_RDONLY, 0)
-	if err != nil {
-		return llmmemory.Memory{}, err
-	}
-	defer func() { _ = f.Close() }()
-	src, err := io.ReadAll(f)
+	src, err := r.read(filepath.Join(r.dataPath, rel))
 	if err != nil {
 		return llmmemory.Memory{}, err
 	}
 	return llmmemory.Parse(filepath.Base(rel), src)
+}
+
+// moduleVersion returns the version of the memory module, or 0 when it
+// has none.
+func (r *Recaller) moduleVersion() int {
+	b, err := r.read(filepath.Join(r.dataPath, "version"))
+	if err != nil {
+		return 0
+	}
+	v, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return v
+}
+
+// repository is what recall knows of the repository a workspace is a
+// checkout of.
+type repository struct {
+	// checkouts are the directories that hold its other checkouts.
+	checkouts []string
+	// names are the names it goes by, as repoName writes them.
+	names []string
+}
+
+// repositoryOf describes the repository root is the top of a checkout
+// of, or returns no repository when root is not. Its other checkouts are
+// its main working tree, the directory Rune adds its worktrees in, which
+// also held those removed since, and its linked worktrees outside that
+// directory. Its names are those of its directory and of the repository
+// each of its remotes points at, so a renamed repository keeps its former
+// names while a remote still uses them.
+func (r *Recaller) repositoryOf(root string) repository {
+	common := r.commonDir(root)
+	if common == "" {
+		return repository{}
+	}
+	root = filepath.Clean(root)
+	var repo repository
+	add := func(dir string) {
+		for _, d := range append([]string{root}, repo.checkouts...) {
+			if within(d, dir) {
+				return
+			}
+		}
+		repo.checkouts = append(repo.checkouts, dir)
+	}
+	// A bare repository has no main working tree.
+	if filepath.Base(common) == ".git" {
+		add(filepath.Dir(common))
+	}
+	if r.worktrees != "" {
+		// Rune's worktreenew alias adds the worktrees of the repository
+		// whose git directory is common in <data dir>/worktrees/<name>-<hash>,
+		// as reviewcheckout.WorktreeDir does.
+		base := filepath.Dir(common)
+		sum := sha256.Sum256([]byte(base))
+		add(filepath.Join(r.worktrees, filepath.Base(base)+"-"+hex.EncodeToString(sum[:])[:4]))
+	}
+	entries, _ := r.fs.ReadDir(filepath.Join(common, "worktrees"))
+	for _, e := range entries {
+		dir := filepath.Join(common, "worktrees", e.Name())
+		if gitFile, err := r.read(filepath.Join(dir, "gitdir")); err == nil {
+			add(filepath.Dir(resolvePath(dir, string(gitFile))))
+		}
+	}
+
+	dir := common
+	if filepath.Base(common) == ".git" {
+		dir = filepath.Dir(common)
+	}
+	config, _ := r.read(filepath.Join(common, "config"))
+	for _, name := range append([]string{repoName(dir)}, remoteRepos(string(config))...) {
+		if name != "" && !slices.Contains(repo.names, name) {
+			repo.names = append(repo.names, name)
+		}
+	}
+	return repo
+}
+
+// remoteRepos returns the name of the repository each remote of a git
+// config file points at.
+func remoteRepos(config string) []string {
+	var names []string
+	inRemote := false
+	for _, line := range strings.Split(config, "\n") {
+		line = strings.TrimSpace(line)
+		if section, ok := strings.CutPrefix(line, "["); ok {
+			section, _, _ = strings.Cut(section, " ")
+			inRemote = strings.EqualFold(section, "remote")
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if inRemote && ok && strings.EqualFold(strings.TrimSpace(key), "url") {
+			names = append(names, repoName(value))
+		}
+	}
+	return names
+}
+
+// repoName returns the name of the repository a remote URL or a directory
+// names: its last element, lower-cased and without a .git suffix.
+func repoName(s string) string {
+	s = strings.TrimRight(strings.Trim(strings.TrimSpace(s), `"`), `/\`)
+	s = strings.TrimSuffix(s, ".git")
+	return strings.ToLower(s[strings.LastIndexAny(s, `/\:`)+1:])
+}
+
+// within reports whether p is dir or lies inside it.
+func within(dir, p string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// commonDir returns the git directory the checkouts of root's repository
+// share, or "" when root is not the top of a checkout. A checkout whose
+// own git directory names no common one, such as a submodule, shares its
+// own.
+func (r *Recaller) commonDir(root string) string {
+	if root == "" {
+		return ""
+	}
+	dotGit := filepath.Join(root, ".git")
+	if fi, err := r.fs.Stat(dotGit); err != nil {
+		return ""
+	} else if fi.IsDir() {
+		return filepath.Clean(dotGit)
+	}
+	gitFile, err := r.read(dotGit)
+	if err != nil {
+		return ""
+	}
+	gitDir, ok := strings.CutPrefix(string(gitFile), "gitdir:")
+	if !ok {
+		return ""
+	}
+	gitDir = resolvePath(root, gitDir)
+	common, err := r.read(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		// A worktree whose git directory is gone is no checkout.
+		if _, err := r.fs.Stat(gitDir); err != nil {
+			return ""
+		}
+		return gitDir
+	}
+	return resolvePath(gitDir, string(common))
+}
+
+func (r *Recaller) read(path string) ([]byte, error) {
+	f, err := r.fs.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
+}
+
+// resolvePath resolves p, as git writes it in a .git or commondir file,
+// against the directory dir that file is relative to.
+func resolvePath(dir, p string) string {
+	if p = strings.TrimSpace(p); !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	return filepath.Clean(p)
 }
 
 // parseMemories parses the output of the memory recall engine into
@@ -229,6 +408,9 @@ type RecallInput struct {
 	Budget        int // 0 uses default (10).
 	WorkspaceRoot string
 	Workspaces    []string
+	// Repos are the names the workspace's repository goes by, as repoName
+	// writes them.
+	Repos []string
 	// Candidates are memories found by searching their contents, each
 	// with a weight in (0,1].
 	Candidates map[string]float64
@@ -265,6 +447,9 @@ func Recall(
 	}
 	if len(input.Workspaces) > 0 {
 		args = append(args, "-workspaces", strings.Join(input.Workspaces, ","))
+	}
+	if len(input.Repos) > 0 {
+		args = append(args, "-repos", strings.Join(input.Repos, ","))
 	}
 	if len(input.Candidates) > 0 {
 		args = append(args, "-candidates", formatCandidates(input.Candidates))

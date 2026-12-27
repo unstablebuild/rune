@@ -33,7 +33,7 @@ import (
 //go:embed template
 var templateFS embed.FS
 
-const templateVersion = 5
+const templateVersion = 6
 
 // moduleOwned are the template files that belong to the memory module once
 // written: dream edits them, so upgrades only write those that are missing.

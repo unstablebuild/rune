@@ -307,7 +307,7 @@ func TestDream(t *testing.T) {
 
 		require.GreaterOrEqual(t, len(commits), 2)
 		assert.Equal(t, []string{
-			"memory module before upgrade to v5 (main.go: true)",
+			"memory module before upgrade to v6 (main.go: true)",
 			"bootstrap/upgrade memory module (main.go: false)",
 		}, commits[:2])
 	})

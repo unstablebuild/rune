@@ -76,10 +76,12 @@ type Confident interface {
 
 // Scope declares where a memory applies. An empty field means
 // "applies anywhere along that dimension". Recall leaves out a scoped
-// memory when the turn is in none of its Workspaces, when none of the
-// turn's files is in one of its Languages, or when none of the turn's
-// files matches one of its PathGlobs. Languages and PathGlobs pass when
-// the turn names no files. Recall does not check Repos.
+// memory when none of its Workspaces is or lies in a directory the turn
+// can reach, when none of the turn's files is in one of its Languages, or
+// when none of the turn's files matches one of its PathGlobs. Languages
+// and PathGlobs pass when the turn names no files. Recall does not check
+// Repos: adjust compares them with RecallInput.Repos, since only the
+// memory module knows the names a repository went by before.
 type Scope struct {
 	Workspaces []string // workspace roots this memory applies to
 	Repos      []string // repo names or origins
@@ -122,7 +124,8 @@ type RecallInput struct {
 	Files      []string           // files the turn touches
 	Errors     []string           // error messages the turn shows
 	Task       string             // what the user asked for
-	Workspaces []string           // roots of the workspaces the turn can reach
+	Workspaces []string           // directories the turn can reach: its workspace roots and the other checkouts of their repositories
+	Repos      []string           // names the turn's repositories go by, from their directories and remotes: lower-case, without host, owner or .git suffix
 	Candidates map[string]float64 // memory ID → weight in (0,1] from a search of memory contents
 }
 
@@ -166,6 +169,7 @@ func main() {
 		listCategories bool
 		workspaceRoot  string
 		workspaces     string
+		repos          string
 		candidates     string
 	)
 
@@ -176,6 +180,7 @@ func main() {
 	flag.BoolVar(&listCategories, "list-categories", false, "list all memories with their categories")
 	flag.StringVar(&workspaceRoot, "workspace-root", "", "absolute path of the current workspace root")
 	flag.StringVar(&workspaces, "workspaces", "", "comma-separated list of reachable workspace roots")
+	flag.StringVar(&repos, "repos", "", "comma-separated names of the repositories the turn's workspaces belong to")
 	flag.StringVar(&candidates, "candidates", "", "comma-separated id=weight pairs, weights in (0,1], from a search of memory contents")
 	flag.Parse()
 
@@ -196,6 +201,7 @@ func main() {
 		Errors:     splitCSV(errs),
 		Task:       task,
 		Workspaces: splitCSV(workspaces),
+		Repos:      splitCSV(repos),
 		Candidates: cands,
 	}
 	if workspaceRoot != "" && !contains(in.Workspaces, workspaceRoot) {
@@ -416,11 +422,19 @@ func inWorkspaces(declared, workspaces []string) bool {
 		return true
 	}
 	for _, d := range declared {
-		if contains(workspaces, d) {
-			return true
+		for _, w := range workspaces {
+			if within(w, d) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// within reports whether p is dir or lies inside it.
+func within(dir, p string) bool {
+	dir, p = filepath.Clean(dir), filepath.Clean(p)
+	return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, string(filepath.Separator))+string(filepath.Separator))
 }
 
 // languages maps file extensions to the language names a Scope uses.

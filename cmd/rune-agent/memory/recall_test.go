@@ -17,6 +17,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -37,6 +38,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	sdkiterator "github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/ide/reviewcheckout"
 	"unstable.build/rune/internal/llm/llmmemory"
 )
 
@@ -56,7 +58,7 @@ func (s *stubFileSystem) URI(string) (workspaceapi.URI, error) {
 	return workspaceapi.URI{}, nil
 }
 func (s *stubFileSystem) OpenFile(string, int, os.FileMode) (workspaceapi.File, error) {
-	return nil, nil
+	return nil, os.ErrNotExist
 }
 func (s *stubFileSystem) Remove(string) error                   { return nil }
 func (s *stubFileSystem) ReadDir(string) ([]os.DirEntry, error) { return nil, nil }
@@ -273,7 +275,7 @@ func TestRecallerReportsWhatItDoes(t *testing.T) {
 			}
 			reports := &recallReports{}
 
-			memories, err := NewRecaller(&dirFileSystem{}, exec, memoryDir(t), search, nil).
+			memories, err := NewRecaller(&dirFileSystem{}, exec, memoryDir(t), "", search, nil).
 				Recall(reports.context(), nil, "fix the deadlock", "")
 			require.NoError(t, err)
 			assert.Len(t, memories, 1)
@@ -323,7 +325,7 @@ func TestRecaller_NotAvailable(t *testing.T) {
 		},
 	}
 
-	r := NewRecaller(fs, exec, "/data/memory", nil, nil)
+	r := NewRecaller(fs, exec, "/data/memory", "", nil, nil)
 	_, err := r.Recall(context.Background(), nil, "fix the bug", "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not available")
@@ -341,7 +343,7 @@ func TestRecaller_Available(t *testing.T) {
 		},
 	}
 
-	r := NewRecaller(fs, exec, "/data/memory", nil, nil)
+	r := NewRecaller(fs, exec, "/data/memory", "", nil, nil)
 	memories, err := r.Recall(context.Background(), nil, "fix the bug", "")
 	require.NoError(t, err)
 	require.Len(t, memories, 1)
@@ -438,7 +440,7 @@ func TestRecallerCandidates(t *testing.T) {
 				},
 			}
 
-			r := NewRecaller(&dirFileSystem{}, exec, dir, tt.search, nil)
+			r := NewRecaller(&dirFileSystem{}, exec, dir, "", tt.search, nil)
 			memories, err := r.Recall(context.Background(), []string{"/repo/internal/iterator.go"}, "fix the deadlock", "/repo")
 			require.NoError(t, err)
 			assert.Len(t, memories, 1, "recall runs whatever the search did")
@@ -472,7 +474,7 @@ func TestRecallerLogsInjectedMemories(t *testing.T) {
 			return 0, nil
 		},
 	}
-	r := NewRecaller(&dirFileSystem{}, exec, memoryDir(t), nil, log)
+	r := NewRecaller(&dirFileSystem{}, exec, memoryDir(t), "", nil, log)
 	ctx := agent.WithDialogueID(context.Background(), "d1")
 	before := time.Now()
 
@@ -488,6 +490,101 @@ func TestRecallerLogsInjectedMemories(t *testing.T) {
 	assert.Equal(t, "fix the bug", entries[0].Task)
 	assert.Equal(t, []string{"mem-2", "mem-1"}, entries[0].Memories)
 	assert.False(t, entries[0].At.Before(before))
+}
+
+func TestRecallerReachesEveryCheckoutOfTheRepository(t *testing.T) {
+	tmp := t.TempDir()
+	worktrees := filepath.Join(tmp, "data", "worktrees")
+	checkout := filepath.Join(tmp, "src", "rune")
+	// Worktrees go where Rune's worktreenew alias puts them; one sits
+	// elsewhere, as a worktree added by hand would.
+	worktree := reviewcheckout.WorktreeDir(filepath.Dir(worktrees), filepath.Join(checkout, ".git"), "RUNE-1")
+	runeWorktrees := filepath.Dir(worktree)
+	elsewhere := filepath.Join(tmp, "elsewhere", "RUNE-2")
+	gone := filepath.Join(runeWorktrees, "gone")
+	// ox has no worktree left, but memories may be scoped to those removed.
+	ox := filepath.Join(tmp, "src", "ox")
+	oxWorktrees := filepath.Dir(reviewcheckout.WorktreeDir(filepath.Dir(worktrees), filepath.Join(ox, ".git"), "OX-1"))
+	bare := filepath.Join(tmp, "src", "bare.git")
+	feature := reviewcheckout.WorktreeDir(filepath.Dir(worktrees), bare, "feature")
+	submodule := filepath.Join(tmp, "src", "super", "lib")
+	submoduleWorktrees := filepath.Dir(reviewcheckout.WorktreeDir(filepath.Dir(worktrees), filepath.Join(tmp, "src", "super", ".git", "modules", "lib"), "x"))
+	rel := func(p string) string { return strings.TrimPrefix(p, tmp+string(filepath.Separator)) }
+	for name, content := range map[string]string{
+		"src/rune/.git/HEAD": "ref: refs/heads/main\n",
+		"src/rune/.git/config": "[core]\n\tbare = false\n" +
+			"[remote \"origin\"]\n\turl = git@github.com:unstablebuild/rune.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n" +
+			"[remote \"backup\"]\n\turl = git@code-2.unstable.build:go-tui\n" +
+			"[Remote \"fork\"]\n\tURL = https://github.com/someone/Rune/\n" +
+			"[branch \"main\"]\n\tremote = origin\n\turl = not-a-remote\n",
+		"src/rune/.git/worktrees/RUNE-1/commondir": "../..\n",
+		"src/rune/.git/worktrees/RUNE-1/gitdir":    filepath.Join(worktree, ".git") + "\n",
+		"src/rune/.git/worktrees/RUNE-2/commondir": "../..\n",
+		"src/rune/.git/worktrees/RUNE-2/gitdir":    filepath.Join(elsewhere, ".git") + "\n",
+		rel(worktree) + "/.git":                    "gitdir: " + filepath.Join(checkout, ".git", "worktrees", "RUNE-1") + "\n",
+		rel(elsewhere) + "/.git":                   "gitdir: ../../src/rune/.git/worktrees/RUNE-2\n",
+		rel(gone) + "/.git":                        "gitdir: " + filepath.Join(checkout, ".git", "worktrees", "gone") + "\n",
+		"src/ox/.git/HEAD":                         "ref: refs/heads/main\n",
+		"src/bare.git/HEAD":                        "ref: refs/heads/main\n",
+		"src/bare.git/worktrees/feature/commondir": "../..\n",
+		"src/bare.git/worktrees/feature/gitdir":    filepath.Join(feature, ".git") + "\n",
+		rel(feature) + "/.git":                     "gitdir: " + filepath.Join(bare, "worktrees", "feature") + "\n",
+		"src/super/.git/modules/lib/HEAD":          "ref: refs/heads/main\n",
+		"src/super/lib/.git":                       "gitdir: ../.git/modules/lib\n",
+		"src/plain/README.md":                      "not a repository\n",
+	} {
+		p := filepath.Join(tmp, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+	}
+
+	tests := []struct {
+		name      string
+		root      string
+		worktrees string   // where Rune adds worktrees, "" when unknown
+		version   string   // of the memory module, "6" when empty
+		want      []string // the -workspaces value, nil for none
+		repos     []string // the -repos value, nil for none
+	}{
+		{"worktree", worktree, worktrees, "", []string{worktree, checkout, runeWorktrees, elsewhere}, []string{"rune", "go-tui"}},
+		{"worktree elsewhere with a relative gitdir", elsewhere, worktrees, "", []string{elsewhere, checkout, runeWorktrees}, []string{"rune", "go-tui"}},
+		{"main checkout", checkout, worktrees, "", []string{checkout, runeWorktrees, elsewhere}, []string{"rune", "go-tui"}},
+		{"main checkout whose worktrees are all removed", ox, worktrees, "", []string{ox, oxWorktrees}, []string{"ox"}},
+		{"main checkout, not knowing where Rune adds worktrees", checkout, "", "", []string{checkout, worktree, elsewhere}, []string{"rune", "go-tui"}},
+		{"memory module whose engine reads no repos", checkout, worktrees, "5", []string{checkout, runeWorktrees, elsewhere}, nil},
+		{"worktree of a bare repository", feature, worktrees, "", []string{feature, filepath.Dir(feature)}, []string{"bare"}},
+		{"submodule", submodule, worktrees, "", []string{submodule, submoduleWorktrees}, []string{"lib"}},
+		{"worktree whose git directory is gone", gone, worktrees, "", nil, nil},
+		{"not a repository", filepath.Join(tmp, "src", "plain"), worktrees, "", nil, nil},
+		{"no workspace", "", worktrees, "", nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var args []string
+			exec := &mockExecutor{
+				startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+					args = cmd.Args
+					cmd.Watcher.WatchProcess() <- nil
+					return 0, nil
+				},
+			}
+			dir := memoryDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "version"), []byte(cmp.Or(tt.version, "6")+"\n"), 0o644))
+			_, err := NewRecaller(&dirFileSystem{}, exec, dir, tt.worktrees, nil, nil).
+				Recall(context.Background(), nil, "fix the deadlock", tt.root)
+			require.NoError(t, err)
+
+			for flag, want := range map[string][]string{"-workspaces": tt.want, "-repos": tt.repos} {
+				i := slices.Index(args, flag)
+				if want == nil {
+					assert.Equal(t, -1, i, "%s in %v", flag, args)
+					continue
+				}
+				require.Greater(t, i, 0, "%s in %v", flag, args)
+				assert.Equal(t, want, strings.Split(args[i+1], ","), flag)
+			}
+		})
+	}
 }
 
 // fakeMemorySearch answers SearchDirectory with paths, or err.
@@ -523,6 +620,7 @@ func (*dirFileSystem) Stat(path string) (os.FileInfo, error) { return os.Stat(pa
 func (*dirFileSystem) OpenFile(path string, flag int, mode os.FileMode) (workspaceapi.File, error) {
 	return os.OpenFile(path, flag, mode)
 }
+func (*dirFileSystem) ReadDir(path string) ([]os.DirEntry, error) { return os.ReadDir(path) }
 
 // memoryDir returns a memory module with the memories alpha-one and
 // beta-two.
