@@ -267,6 +267,20 @@ func TestGrepFiles_index(t *testing.T) {
 			wantError: true,
 			want:      "error: index is broken",
 		},
+		{
+			name:      "existing path without matches",
+			args:      `{"pattern":"hello","path":"sub"}`,
+			searcher:  fakeSearcher{},
+			wantRoots: []string{"sub"},
+			want:      "No matches found.",
+		},
+		{
+			name:      "missing path is an error",
+			args:      `{"pattern":"hello","path":"does/not/exist"}`,
+			searcher:  fakeSearcher{},
+			wantError: true,
+			want:      "error: path does not exist: does/not/exist (relative to $DIR)",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -276,7 +290,8 @@ func TestGrepFiles_index(t *testing.T) {
 			require.NoError(t, os.Chtimes(old, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)))
 			out := t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(out, "outside.txt"), []byte("elsewhere\n"), 0o644))
-			args := strings.NewReplacer("$DIR", dir, "$OUT", out).Replace(tt.args)
+			vars := strings.NewReplacer("$DIR", dir, "$OUT", out)
+			args := vars.Replace(tt.args)
 
 			searcher := tt.searcher
 			tracker := NewFileTracker()
@@ -285,7 +300,7 @@ func TestGrepFiles_index(t *testing.T) {
 
 			assert.Equal(t, tt.wantError, result.IsError, result.Content)
 			if tt.wantRoots == nil {
-				assert.Contains(t, result.Content, tt.want)
+				assert.Contains(t, result.Content, vars.Replace(tt.want))
 				assert.Empty(t, searcher.reqs)
 				return
 			}
@@ -301,7 +316,7 @@ func TestGrepFiles_index(t *testing.T) {
 				Include:    tt.wantInclude,
 				MaxPerFile: 1,
 			}, searcher.reqs[0])
-			if !tt.wantError {
+			if !tt.wantError && len(tt.searcher.results) > 0 {
 				first, _, _ := strings.Cut(result.Content, "\n")
 				assert.Equal(t, []string{"grep_1"}, tracker.ConsumeDiscoveries(filepath.Join(dir, first)))
 			}

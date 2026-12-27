@@ -148,6 +148,9 @@ func (t *grepFilesTool) Execute(ctx context.Context, arguments string) agent.Too
 	root := t.cwd.Path()
 	if args.Path != "" {
 		root = resolvePath(t.cwd, args.Path)
+		if res, missing := missingRoot(t.fs, t.cwd, args.Path, root); missing {
+			return res
+		}
 	}
 
 	var (

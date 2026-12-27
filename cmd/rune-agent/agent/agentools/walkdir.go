@@ -18,11 +18,15 @@ package agentools
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/unstablebuild/blue/iterator"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/internal/workspace/walkdir"
 )
 
@@ -55,6 +59,25 @@ func listToolFiles(
 		return iterator.Empty[string](), nil
 	}
 	return iterator.FromSlice([]string{rel}), nil
+}
+
+// missingRoot returns the error to report when root, which the caller
+// resolved from path, does not exist. The index skips missing roots and
+// walkdir.ListFiles walks the nearest parent instead, so either would
+// answer a mistyped path as if it named a real tree.
+func missingRoot(fs workspaceapi.FileSystem, cwd workspaceapi.URI, path, root string) (agent.ToolResult, bool) {
+	if _, err := fs.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		return agent.ToolResult{}, false
+	}
+	shown := root
+	if within(cwd.Path(), root) {
+		shown, _ = filepath.Rel(cwd.Path(), root)
+	}
+	msg := "error: path does not exist: " + shown
+	if !filepath.IsAbs(path) {
+		msg += " (relative to " + cwd.Path() + ")"
+	}
+	return agent.ToolResult{Content: msg, IsError: true}, true
 }
 
 // walkIterErr classifies an error surfaced by a walkdir iterator.

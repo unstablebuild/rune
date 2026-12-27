@@ -1286,13 +1286,44 @@ func TestSearch_index(t *testing.T) {
 			wantRoots: []string{"."},
 			want:      []string{"no matches found"},
 		},
+		{
+			name:      "existing path without matches",
+			args:      `{"pattern":"hello","path":"sub","include":null}`,
+			searcher:  fakeSearcher{},
+			wantRoots: []string{"sub"},
+			want:      []string{"no matches found"},
+		},
+		{
+			name:      "missing relative path is an error",
+			args:      `{"pattern":"hello","path":"does/not/exist","include":null}`,
+			searcher:  fakeSearcher{},
+			wantError: true,
+			want:      []string{"path does not exist: does/not/exist", "relative to $DIR"},
+			notWant:   []string{"no matches found"},
+		},
+		{
+			name:      "missing absolute path is an error",
+			args:      `{"pattern":"hello","path":"$DIR/does/not/exist","include":null}`,
+			searcher:  fakeSearcher{},
+			wantError: true,
+			want:      []string{"path does not exist: does/not/exist"},
+			notWant:   []string{"no matches found", "relative to"},
+		},
+		{
+			name:      "missing path outside the workspace is an error",
+			args:      `{"pattern":"hello","path":"$OUT/missing","include":null}`,
+			searcher:  fakeSearcher{},
+			wantError: true,
+			want:      []string{"path does not exist: $OUT/missing"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := setupWorkspace(t)
 			out := t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(out, "outside.txt"), []byte("elsewhere\n"), 0o644))
-			args := strings.NewReplacer("$DIR", dir, "$OUT", out).Replace(tt.args)
+			vars := strings.NewReplacer("$DIR", dir, "$OUT", out)
+			args := vars.Replace(tt.args)
 
 			searcher := tt.searcher
 			tracker := NewFileTracker()
@@ -1302,7 +1333,7 @@ func TestSearch_index(t *testing.T) {
 
 			assert.Equal(t, tt.wantError, result.IsError, result.Content)
 			for _, want := range tt.want {
-				assert.Contains(t, result.Content, want)
+				assert.Contains(t, result.Content, vars.Replace(want))
 			}
 			for _, notWant := range tt.notWant {
 				assert.NotContains(t, result.Content, notWant)
@@ -1405,6 +1436,22 @@ func TestFindFiles(t *testing.T) {
 			assertFn: func(t *testing.T, result agent.ToolResult) {
 				assert.False(t, result.IsError)
 				assert.Contains(t, result.Content, "no files found")
+			},
+		},
+		{
+			name: "missing path returns error",
+			args: `{"pattern": ".*", "path": "does/not/exist"}`,
+			assertFn: func(t *testing.T, result agent.ToolResult) {
+				assert.True(t, result.IsError)
+				assert.Contains(t, result.Content, "path does not exist: does/not/exist")
+			},
+		},
+		{
+			name: "missing path returns error without recursion",
+			args: `{"pattern": ".*", "path": "does/not/exist", "recursive": false}`,
+			assertFn: func(t *testing.T, result agent.ToolResult) {
+				assert.True(t, result.IsError)
+				assert.Contains(t, result.Content, "path does not exist: does/not/exist")
 			},
 		},
 		{
