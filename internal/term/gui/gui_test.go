@@ -669,13 +669,11 @@ func TestScreenshot(t *testing.T) {
 	t.Run("saves before the user function returns", func(t *testing.T) {
 		draws := 0
 		dir := filepath.Join(t.TempDir(), "screenshots")
-		g, err := New(&mockHandler{
+		g, _ := newTestGUI(t, &mockHandler{
 			assertDraw:  func(term.Writer) { draws++ },
 			assertEvent: func(term.Event) (bool, bool) { return false, true },
 		}, WithScreenshotDir(dir), WithSize(160, 120))
-		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, g.Close()) })
-		g.input.input = &mockInputManager{}
 		require.NoError(t, g.Update())
 		called := false
 		require.True(t, g.PublishEvent(term.Event{
@@ -1491,8 +1489,8 @@ func TestCloseRequest(t *testing.T) {
 
 // newTestGUI returns a GUI that is due a frame whenever it asks, however
 // close together the test has it draw.
-func newTestGUI(t testing.TB, mock *mockHandler) (*GUI, *mockInputManager) {
-	gui, err := New(mock)
+func newTestGUI(t testing.TB, mock *mockHandler, options ...Option) (*GUI, *mockInputManager) {
+	gui, err := New(mock, options...)
 	require.NoError(t, err)
 	var now time.Time
 	gui.frames.now = func() time.Time {
