@@ -74,9 +74,6 @@ type Config struct {
 	// KeyBindings bind keys pressed in a pane or in the tree to
 	// subcommands of diffview. They take the keys before the editor does.
 	KeyBindings []KeyBinding
-	// HostLink is what the code host button does with the address of the
-	// comparison on the code host.
-	HostLink HostLink
 	// Modal is whether the editor of the panes and the tree has modes, as
 	// vi and Helix do: KeyBindings then only take a key while the editor
 	// is ready for a command, so the keys its own commands wait for, such
@@ -93,17 +90,6 @@ type Config struct {
 	// and the composers of reviews; zero is diffview.BaseURI.
 	BaseURI workspaceapi.URI
 }
-
-// HostLink is what the code host button does with the address of the
-// comparison on the code host.
-type HostLink uint8
-
-const (
-	// HostLinkCopy copies it to the clipboard.
-	HostLinkCopy HostLink = iota
-	// HostLinkOpen opens it as Host.OpenURL opens links.
-	HostLinkOpen
-)
 
 // KeyBinding binds a sequence of keys to a subcommand of diffview, such
 // as "next hunk".
@@ -347,9 +333,6 @@ func parseConfig(root config.Config) (ret Config, errs map[string]error) {
 		fail("clone_dir", err)
 	} else if dir != "" {
 		ret.CloneDir = dir
-	}
-	if i, ok := choice("host_link", "copy", "open"); ok {
-		ret.HostLink = HostLink(i)
 	}
 	for key, dst := range map[string]*term.Attributes{
 		"text_attr":             &ret.Styles.Text,

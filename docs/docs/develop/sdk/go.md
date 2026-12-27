@@ -186,9 +186,9 @@ errs, err := ws.Diff(ctx).AddComments(ctx, r.Root, r.Head, []diffapi.Comment{{
 your extension disconnects. By default it is a button on the review's
 toolbar. Clicking it calls your action's `Run` with the review as it
 stands, and the review stays open; a second click while `Run` is at work
-does nothing. Once `Run` returns, Rune shows `Message` and copies or opens
-`URL` the way it does a posted pull request review. An error is shown as a
-warning instead:
+does nothing. Once `Run` returns, Rune shows `Message` and opens `URL` the
+way the user opens links, as it does a posted pull request review. An error
+is shown as a warning instead:
 
 ```go
 type lintAction struct{ diff diffapi.Service }

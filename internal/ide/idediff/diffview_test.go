@@ -660,7 +660,7 @@ func TestToolbarGetsTheRowsItAsksFor(t *testing.T) {
 			assert.Equal(t, tt.height, host.win(r.tbWin).Height(), "the window is no taller")
 			screen := w.String()
 			assert.Contains(t, screen, r.title)
-			assert.Contains(t, screen, " Copy link ")
+			assert.Contains(t, screen, " Open ")
 			assert.Contains(t, screen, " Settings ")
 		})
 	}
@@ -1190,42 +1190,27 @@ func (remoteRevisions) ShortRef(context.Context, workspaceapi.URI) (string, erro
 	return "feature", nil
 }
 
-func TestHostButtonCopiesOrOpensTheComparison(t *testing.T) {
+func TestHostButtonOpensTheComparison(t *testing.T) {
 	const link = "https://github.com/acme/rune/compare/abc123...feature"
-	tests := []struct {
-		name                string
-		link                HostLink
-		label               string
-		wantCopied, wantURL []string
-	}{
-		{name: "copy", link: HostLinkCopy, label: " Copy link ", wantCopied: []string{link}},
-		{name: "open", link: HostLinkOpen, label: " Open ", wantURL: []string{link}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := DefaultConfig()
-			cfg.HostLink = tt.link
-			host := newTestHost(cfg)
-			host.b.Resize(120, 40)
-			root, err := workspaceapi.ParseURI("file:///repo")
-			require.NoError(t, err)
-			d, err := New(host, root, remoteRevisions{Revisions: newFakeRevisions()})
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = d.Close() })
-			require.NoError(t, d.HandleCommand(context.Background(), textapi.Command{Name: commandName}))
-			host.settle(t, func() bool { return !d.opening && d.cur != nil })
+	host := newTestHost(DefaultConfig())
+	host.b.Resize(120, 40)
+	root, err := workspaceapi.ParseURI("file:///repo")
+	require.NoError(t, err)
+	d, err := New(host, root, remoteRevisions{Revisions: newFakeRevisions()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = d.Close() })
+	require.NoError(t, d.HandleCommand(context.Background(), textapi.Command{Name: commandName}))
+	host.settle(t, func() bool { return !d.opening && d.cur != nil })
 
-			x, w, ok := d.cur.toolbar.ButtonPosition(diffview.ActionHost)
-			require.True(t, ok)
-			assert.Equal(t, len(tt.label), w, "labelled %q", tt.label)
-			for _, key := range []term.Key{term.MouseLeft, term.MouseRelease} {
-				d.cur.toolbar.Handle(term.Event{Type: term.EventMouse, Key: key, MouseX: x})
-			}
-			host.settle(t, func() bool { return len(host.texts)+len(host.shown) > 0 })
-			assert.Equal(t, tt.wantCopied, host.texts)
-			assert.Equal(t, tt.wantURL, host.shown)
-		})
+	x, w, ok := d.cur.toolbar.ButtonPosition(diffview.ActionHost)
+	require.True(t, ok)
+	assert.Equal(t, len(" Open "), w, "labelled Open")
+	for _, key := range []term.Key{term.MouseLeft, term.MouseRelease} {
+		d.cur.toolbar.Handle(term.Event{Type: term.EventMouse, Key: key, MouseX: x})
 	}
+	host.settle(t, func() bool { return len(host.texts)+len(host.shown) > 0 })
+	assert.Equal(t, []string{link}, host.shown, "the workspace's link opener opens it")
+	assert.Empty(t, host.texts, "the review copies nothing itself")
 }
 
 func TestConfigPanelFloatsUnderTheToolbar(t *testing.T) {
@@ -2043,7 +2028,8 @@ func TestSubmitSuccessClosesAndNotifies(t *testing.T) {
 	host.settle(t, func() bool { return d.cur == nil })
 	assert.True(t, r.closing)
 	assert.Contains(t, host.notes, "Review posted on #7.")
-	assert.Equal(t, []string{posted.String()}, host.texts, "the review's address is copied as host_link says")
+	assert.Equal(t, []string{posted.String()}, host.shown, "the workspace's link opener opens the review")
+	assert.Empty(t, host.texts)
 	assert.Equal(t, []string{"Submitting your review…"}, host.progress)
 	assert.Equal(t, 1, host.progressDone, "the progress ends with the submission")
 }
@@ -2470,8 +2456,9 @@ func TestActionsAddButtonsToTheToolbar(t *testing.T) {
 		twice, remove bool
 		wantRuns      int
 		note          string
-		// copied is the address of the result, which host_link copies.
-		copied []string
+		// shown is the address of the result, which the workspace's link
+		// opener opens.
+		shown []string
 	}{
 		{
 			name:     "a result",
@@ -2483,7 +2470,7 @@ func TestActionsAddButtonsToTheToolbar(t *testing.T) {
 			action: &testAction{result: diffapi.Result{
 				Message: "Lint started.", URL: "https://ci.example.com/runs/7",
 			}},
-			wantRuns: 1, note: "Lint started.", copied: []string{"https://ci.example.com/runs/7"},
+			wantRuns: 1, note: "Lint started.", shown: []string{"https://ci.example.com/runs/7"},
 		},
 		{
 			name:     "an error",
@@ -2522,7 +2509,8 @@ func TestActionsAddButtonsToTheToolbar(t *testing.T) {
 			host.settle(t, func() bool { return slices.Contains(host.notes, tt.note) })
 			assert.Equal(t, tt.wantRuns, tt.action.runs())
 			assert.Equal(t, "Rename it", tt.action.reviews()[0].Comments[0].Body, "it runs on the review as it is")
-			assert.Equal(t, tt.copied, host.texts)
+			assert.Equal(t, tt.shown, host.shown)
+			assert.Empty(t, host.texts)
 			assert.Same(t, r, d.cur, "the review stays open")
 		})
 	}

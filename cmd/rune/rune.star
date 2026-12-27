@@ -899,9 +899,6 @@ config = {
         # Where pull requests of repositories that no workspace holds are
         # cloned, as host/owner/repo under it.
         "clone_dir":           "$RUNE_DATADIR/repos",
-        # What the code host button does with the address of the
-        # comparison: copy | open. open follows meta_open_url.
-        "host_link":           "copy",
         # Reload a review of the working tree when a file is saved.
         "auto_refresh":        True,
         # Keys pressed in a diff pane or in the tree, bound to diffview

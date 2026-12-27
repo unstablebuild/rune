@@ -49,8 +49,8 @@ func TestToolbarDraw(t *testing.T) {
 			want: "  main → HEAD      Open   Unified   Expand all   Settings   ",
 		},
 		{
-			name: "a host button that copies", width: 62, host: "Copy link",
-			want: "  main → HEAD   Copy link   Split   Collapse all   Settings   ",
+			name: "a host button with another label", width: 59, host: "Browse",
+			want: "  main → HEAD   Browse   Split   Collapse all   Settings   ",
 		},
 		{
 			name: "narrow, dropping the buttons that do not fit", width: 32,

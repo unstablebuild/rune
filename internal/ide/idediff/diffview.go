@@ -788,16 +788,9 @@ func (d *Diffview) prompt(cfg browserapi.PromptConfig, h handler.PromptHandler) 
 	}
 }
 
-// link opens u, or copies it as Config.HostLink says.
+// link opens u with the workspace's link opener, which may copy it
+// instead, as the user configured links to open.
 func (d *Diffview) link(u *url.URL) error {
-	if d.host.Config().HostLink == HostLinkCopy {
-		s := u.String()
-		if err := copyText(d.host, s); err != nil {
-			return fmt.Errorf("copy URL to clipboard: %w", err)
-		}
-		d.notify(browserapi.LevelSuccess, "copied URL %s to clipboard", s)
-		return nil
-	}
 	uri, err := workspaceapi.ParseURI(u.String())
 	if err != nil {
 		return err
@@ -1042,11 +1035,8 @@ func (d *Diffview) newTree(r *review) error {
 func (d *Diffview) newToolbar(r *review) {
 	cfg := d.host.Config()
 	r.toolbar = diffview.NewToolbar(r.title, cfg.Styles, d.buttons)
-	switch _, linked := r.src.(Linker); {
-	case !linked:
+	if _, linked := r.src.(Linker); !linked {
 		r.toolbar.SetHostLabel("")
-	case cfg.HostLink == HostLinkCopy:
-		r.toolbar.SetHostLabel("Copy link")
 	}
 	r.toolbar.URI = diffview.ToolbarURI(d.base, r.Root(), r.Range, r.uriKey())
 	r.toolbar.OnClick = func(a diffview.Action) { d.act(r, a) }

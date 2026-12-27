@@ -5577,7 +5577,7 @@ func TestDiffviewConfig(t *testing.T) {
     "tree_width": 40, "view": "split", "context_lines": 0, "backgrounds": False,
     "line_numbers": False, "word_wrap": True, "indicator": "signs",
     "collapse_threshold": 10, "max_file_bytes": 100, "max_highlight_bytes": 0,
-    "remote": "upstream", "auto_refresh": False, "host_link": "open", "clone_dir": "~/src",
+    "remote": "upstream", "auto_refresh": False, "clone_dir": "~/src",
     "add_attr": {"bg": "green"}, "header_attr": {"fg": "red", "flags": "underline"},
     "comment_attr": {"bg": "navy"}, "comment_border_attr": {"fg": "aqua"},
     "comment_header_attr": {"fg": "aqua", "flags": "bold"}, "comment_outdated_attr": {"fg": "gray"},
@@ -5597,7 +5597,6 @@ func TestDiffviewConfig(t *testing.T) {
 				c.Remote = "upstream"
 				c.CloneDir = "~/src"
 				c.AutoRefresh = false
-				c.HostLink = idediff.HostLinkOpen
 				c.Styles.AddLine = term.Attributes{Bg: term.ColorGreen}
 				c.Styles.Header = term.Attributes{Fg: term.ColorRed, Attrs: term.AttrUnderline}
 				c.Styles.Comment = term.Attributes{Bg: term.ColorNavy}
@@ -5622,12 +5621,12 @@ func TestDiffviewConfig(t *testing.T) {
 			name: "invalid settings keep their defaults",
 			src: `config = {"diffview": {
     "tree_width": 0, "view": "sideways", "context_lines": -1, "indicator": 3,
-    "word_wrap": "yes", "gap_attr": "blue", "host_link": "browser", "comment_attr": 1,
+    "word_wrap": "yes", "gap_attr": "blue", "comment_attr": 1,
     "clone_dir": 2,
 }}`,
 			wantErrors: []string{
 				"diffview.tree_width", "diffview.view", "diffview.context_lines",
-				"diffview.indicator", "diffview.word_wrap", "diffview.gap_attr", "diffview.host_link",
+				"diffview.indicator", "diffview.word_wrap", "diffview.gap_attr",
 				"diffview.comment_attr", "diffview.clone_dir",
 			},
 		},

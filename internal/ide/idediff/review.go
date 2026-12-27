@@ -122,8 +122,8 @@ func (c Copy) withDefaults() Copy {
 type Result struct {
 	// Message is the notice of the delivery.
 	Message string
-	// URL, when set, is where the review now is, which the review opens
-	// or copies as Config.HostLink says.
+	// URL, when set, is where the review now is, which the workspace's
+	// link opener opens.
 	URL *url.URL
 }
 

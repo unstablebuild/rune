@@ -11,7 +11,7 @@ back when you're done.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
-│ main → working tree    Copy review · 1   Copy link   Split   Settings    │
+│ main → working tree         Copy review · 1   Open   Split   Settings    │
 ├──────────────┬───────────────────────────────────────────────────────────┤
 │ ▾ internal/… │ ▾ M internal/text/cmdenv/argv.go                  -1 +15  │
 │     argv.go  │   ⋯ 30 unmodified lines                                   │
@@ -388,7 +388,8 @@ When no pull request matches, the CLI is missing or signed out, or the
 code host is slow to answer, the prompt says why and offers to copy the
 review as Markdown instead. Reviews of repositories on Bitbucket, Gitea
 or other hosts are copied as Markdown. Once a review is posted, Rune
-copies its address, or opens it when `host_link` is `open`.
+opens its address the way it opens every link
+([`meta_open_url`](../config.md#links)).
 
 ## The toolbar
 
@@ -398,7 +399,7 @@ of its most used actions:
 | Button | Does |
 | --- | --- |
 | **Post to GitHub · 3**, **Copy review** | Submits the review ([submitting](#submitting-a-review)) |
-| **Copy link** / **Open** | Copies the address of the same comparison on your code host, or opens it |
+| **Open** | Opens the same comparison on your code host |
 | **Split** / **Unified** | Switches the layout of the diff |
 | **Collapse all** / **Expand all** | Collapses every file, or expands them all |
 | **Settings** | Opens the display settings |
@@ -455,14 +456,13 @@ Language intelligence only knows the files on disk, so:
 
 ## Opening it on your code host
 
-**Copy link**, or `diffview host`, copies the address of the comparison
-on GitHub, GitLab, Bitbucket or Gitea, wherever the `origin` remote
-points, ready to paste into your browser or a message. Set
-`diffview.host_link` to `open` to open it instead, the way Rune opens
-every link ([`meta_open_url`](../config.md#links)); the button then
-reads **Open**. A review of your working tree compares against your
-current branch, so push it first to see the same changes there. Set
-`diffview.remote` to use another remote.
+**Open**, or `diffview host`, opens the comparison on GitHub, GitLab,
+Bitbucket or Gitea, wherever the `origin` remote points, the way Rune
+opens every link ([`meta_open_url`](../config.md#links)): in your system
+browser by default, with the command you set, or copied to the clipboard
+when `meta_open_url` is `clipboard`. A review of your working tree
+compares against your current branch, so push it first to see the same
+changes there. Set `diffview.remote` to use another remote.
 
 ## Staying up to date
 
@@ -496,7 +496,7 @@ a key:
 | `diffview comment delete` | Deletes the comment under the cursor |
 | `diffview summary` | Writes the summary of the review |
 | `diffview submit` | Submits the review where it goes |
-| `diffview host` | Copies or opens the comparison on your code host, as `host_link` says |
+| `diffview host` | Opens the comparison on your code host, as `meta_open_url` says |
 | `diffview config` | Opens the display settings |
 | `diffview refresh` | Reloads the review, fetching a pull request's new commits |
 
@@ -519,7 +519,6 @@ diffview:
   max_highlight_bytes: 524288
   remote: origin           # the remote of #12 and !7
   clone_dir: $RUNE_DATADIR/repos
-  host_link: copy          # or open
   auto_refresh: true
   key_bindings:
     "]c": next hunk
@@ -556,7 +555,6 @@ diffview:
     "max_highlight_bytes": 524288,
     "remote":              "origin",
     "clone_dir":           "$RUNE_DATADIR/repos",
-    "host_link":           "copy",
     "auto_refresh":        True,
     "key_bindings": {
         "]c": "next hunk",
