@@ -81,7 +81,7 @@ type memoryFile struct {
 // Agent did and learned since last. The first one covers the memories of the
 // last seven days and goes back to the oldest conversation they came from,
 // which can be months old when no dream had read it before. It covers the
-// conversations of the period, how many memories were added, changed and
+// non-private conversations of the period, how many memories were added, changed and
 // removed, and the few worth the user's time: preferences the user never
 // confirmed, the memories recall added most often, and the pinned ones.
 // Memories are shortened to one line, and those another memory replaces are
@@ -101,7 +101,8 @@ func Brief(ctx context.Context, deps BriefDeps, last State) (string, error) {
 		return "", err
 	}
 
-	headers, err := conversations(ctx, deps.Store)
+	shared := dialoguemanager.SharedStore(deps.Store)
+	headers, err := conversations(ctx, shared)
 	if err != nil {
 		return "", err
 	}
@@ -124,7 +125,7 @@ func Brief(ctx context.Context, deps BriefDeps, last State) (string, error) {
 		}
 	}
 	maps.DeleteFunc(recalls.counts, func(id string, _ int) bool { return replaced[id] })
-	writeConversations(ctx, &b, deps.Store, headers, since)
+	writeConversations(ctx, &b, shared, headers, since)
 	writeChanges(&b, changes, changesErr)
 	writePreferences(&b, changes, replaced, recalls, headers)
 	writeRecalled(&b, recalls, since, all)

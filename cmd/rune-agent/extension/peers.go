@@ -74,6 +74,8 @@ type peerHost struct {
 // neither archived nor from.
 func peerTargetError(d dialoguemanager.DialogueHeader, from string) error {
 	switch {
+	case d.Private:
+		return fmt.Errorf("there is no dialogue %s", d.ID)
 	case baseDialogueID(d.ID) != d.ID:
 		return fmt.Errorf("%s is an archived dialogue", d.ID)
 	case d.ID == from:
@@ -87,7 +89,8 @@ func peerTargetError(d dialoguemanager.DialogueHeader, from string) error {
 // such a copy. A sub-agent naming no stored dialogue is pointed to the
 // peers it can consult.
 func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerConversation, error) {
-	d, err := p.h.dialogueStore.Get(ctx, to)
+	shared := dialoguemanager.SharedStore(p.h.dialogueStore)
+	d, err := shared.Get(ctx, to)
 	if errors.Is(err, storageapi.ErrNotFound) {
 		if parent, _ := p.spawner.Siblings(from); parent != "" {
 			return nil, fmt.Errorf("there is no dialogue %s; call %s for the IDs of your peers "+
@@ -110,7 +113,7 @@ func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerCon
 		}
 		if c.copyID == "" {
 			c.system, c.history = agentools.ForkConversation(d.Messages)
-		} else if d, err = p.h.dialogueStore.Get(ctx, c.copyID); err != nil {
+		} else if d, err = shared.Get(ctx, c.copyID); err != nil {
 			return nil, fmt.Errorf("get dialogue %s: %w", c.copyID, err)
 		}
 	}

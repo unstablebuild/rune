@@ -266,6 +266,9 @@ func TestReflectionBrief(t *testing.T) {
 		{ID: "child", WorkspaceURI: cwd.String(), SubAgent: true, Messages: []llmapi.Message{
 			{Role: llmapi.RoleUser, Content: "sub-agent work"},
 		}},
+		{ID: "secret", WorkspaceURI: cwd.String(), Private: true, Messages: []llmapi.Message{
+			{Role: llmapi.RoleUser, Content: "private work"},
+		}},
 	} {
 		require.NoError(t, store.Create(ctx, d))
 	}
@@ -286,6 +289,7 @@ func TestReflectionBrief(t *testing.T) {
 	assert.Contains(t, digest, "choose_effort failed 1 times")
 	assert.NotContains(t, digest, "foreign")
 	assert.NotContains(t, digest, "child")
+	assert.NotContains(t, digest, "secret")
 
 	_, _, err = reflectionBrief(ctx, store, nil, mustURI(t, "file:///work/empty"), reflectDialogues)
 	assert.ErrorContains(t, err, "no chats")

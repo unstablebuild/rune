@@ -596,3 +596,21 @@ func TestFormatAgentMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestForkDialogueKeepsPrivate(t *testing.T) {
+	for _, private := range []bool{false, true} {
+		t.Run(fmt.Sprintf("private %t", private), func(t *testing.T) {
+			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
+			d := dialoguemanager.Dialogue{ID: "fox", Private: private, Messages: []llmapi.Message{
+				{Role: llmapi.RoleUser, Content: "hi"}, {Role: llmapi.RoleAssistant, Content: "hello"},
+			}}
+			require.NoError(t, store.Create(t.Context(), d))
+			id, err := (&shell{store: store}).forkDialogue(t.Context(), d, 0)
+			require.NoError(t, err)
+			forked, err := store.Get(t.Context(), id)
+			require.NoError(t, err)
+			assert.Equal(t, private, forked.Private)
+			assert.Len(t, forked.Messages, 1)
+		})
+	}
+}

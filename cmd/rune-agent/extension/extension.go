@@ -63,8 +63,10 @@ var (
 				"If no model is provided, the default model configured via extension " +
 				"configuration is used. A conversation that is still running keeps " +
 				"its model, and shows the tab that shows it already; --new opens " +
-				"another tab that shows it too.",
-			Synopsis: "[--new] [<dialogue_id> [<model>]]",
+				"another tab that shows it too. --private starts a conversation that " +
+				"recalls nothing from earlier ones and that later ones never learn " +
+				"from, even after it is reopened, forked or compacted.",
+			Synopsis: "[--new] [--private] [<dialogue_id> [<model>]]",
 		},
 		{
 			Name: commandModel,

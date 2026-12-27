@@ -44,6 +44,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/audit"
 	"unstable.build/rune/cmd/rune-agent/agent/geminitools"
 	"unstable.build/rune/cmd/rune-agent/agent/taskstore"
+	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/agentsearch"
 	"unstable.build/rune/cmd/rune-agent/configedit"
 	"unstable.build/rune/internal/llm/llmconversation"
@@ -94,6 +95,8 @@ const (
 	// newViewFlag makes the chat command open another view of a chat a
 	// tab shows already, rather than show that tab.
 	newViewFlag = "--new"
+	// privateFlag makes the chat command start a private chat.
+	privateFlag = "--private"
 
 	commandEffort    = "chateffort"
 	commandSpeed     = "chatspeed"
@@ -1537,6 +1540,7 @@ func (h *aiEditorHandler) Complete(ctx context.Context, name string, args []stri
 	// to the completer.
 	filtered, showAll := withoutFlag(args, "--all")
 	filtered, _ = withoutFlag(filtered, newViewFlag)
+	filtered, _ = withoutFlag(filtered, privateFlag)
 
 	switch name {
 	case agentsearch.ConversationsName, agentsearch.MemoriesName:
@@ -1645,8 +1649,14 @@ func (h *aiEditorHandler) newAgentShell() textapi.REPLHandler {
 }
 
 func (h *aiEditorHandler) handleChat(cmd textapi.Command) error {
-	var another bool
+	var another, private bool
 	cmd.Args, another = withoutFlag(cmd.Args, newViewFlag)
+	cmd.Args, private = withoutFlag(cmd.Args, privateFlag)
+	if private {
+		if err := h.createPrivateChat(&cmd); err != nil {
+			return err
+		}
+	}
 	if s, ok := h.runningChat(parseDialogueID(cmd)); ok && !another && !s.detached() {
 		return h.focusChat(cmd.Window, s)
 	}
@@ -1655,6 +1665,35 @@ func (h *aiEditorHandler) handleChat(cmd textapi.Command) error {
 		return err
 	}
 	return h.showChat(cmd.Window, c)
+}
+
+// createPrivateChat stores the chat cmd names, or a new one, which cmd then
+// names, so that it is private from the start whenever it is next opened. It
+// fails when the chat exists and is not private: what was said in it could
+// have been learned from already.
+func (h *aiEditorHandler) createPrivateChat(cmd *textapi.Command) error {
+	cmd.Args = filterAllFlag(cmd.Args)
+	d, err := h.getDialogue(h.ctx, h.dialogueStore, *cmd)
+	if err != nil {
+		return err
+	}
+	switch {
+	case d.Private:
+		return nil
+	case d.Version > 0:
+		return fmt.Errorf("agent chat %q is not private; start a new one with %s %s", d.ID, commandChat, privateFlag)
+	}
+	err = dialoguemanager.PrivateStore(h.dialogueStore).Create(h.ctx, dialoguemanager.Dialogue{
+		ID: d.ID, AgentID: "default", WorkspaceURI: h.cwd.String(),
+		Messages: []llmapi.Message{{Role: llmapi.RoleSystem, Content: h.systemPrompt}},
+	})
+	if err != nil {
+		return fmt.Errorf("create private chat: %w", err)
+	}
+	if len(cmd.Args) == 0 {
+		cmd.Args = []string{d.ID}
+	}
+	return nil
 }
 
 // focusChat shows in win the tab of s last focused.
@@ -1928,6 +1967,18 @@ func (h *aiEditorHandler) startChat(
 	s := newChatSession(h, d.ID, uri)
 	syncComp := syncComponent{h: h, tab: s.tab, session: s}
 
+	store, label := h.dialogueStore, d.ID
+	var policy toolpolicy.Policy
+	if d.Private {
+		s.private = true
+		store, label = dialoguemanager.PrivateStore(store), d.ID+" (private)"
+		settings.noMemory = true
+		denied := slices.Concat(agentools.HistoryTools, []string{agent.TalkToAgentToolName, agentools.ListPeersToolName})
+		if policy, err = toolpolicy.Parse(nil, denied); err != nil {
+			return nil, fmt.Errorf("private chat: %w", err)
+		}
+	}
+
 	// Create per-session spawner for sub-agent support.
 	sessionKey := d.ID
 	agentID := chatAgentID
@@ -1942,6 +1993,10 @@ func (h *aiEditorHandler) startChat(
 	if baseTools == nil {
 		baseTools = h.tools()
 	}
+	workspaceTools := baseTools
+	baseTools = slices.DeleteFunc(slices.Clone(baseTools), func(t agent.Tool) bool {
+		return !policy.AllowsTool(t.Definition().Function.Name)
+	})
 	cmdRegistry := agent.NewRegistry(baseTools...)
 	// The chat's /compact runs through cmdShell, so its summary budget must
 	// follow the chat's /max_tokens override. chatAgent is assigned below,
@@ -1959,7 +2014,7 @@ func (h *aiEditorHandler) startChat(
 	cmdShell := agentshell.New(
 		h.wm, backendService,
 		model,
-		h.dialogueStore, cmdRegistry, h.agentsConfig,
+		store, cmdRegistry, h.agentsConfig,
 		h.config,
 		h.skillRegistry, h.cwd, h.fs,
 		h.db, h.exec, h.lsp, h.parser, h.n,
@@ -1972,7 +2027,7 @@ func (h *aiEditorHandler) startChat(
 		handler:       cmdShell,
 		dialogueID:    d.ID,
 		wm:            h.wm,
-		store:         h.dialogueStore,
+		store:         store,
 		llmSvc:        h.llmSvc,
 		config:        h.config,
 		ctx:           h.ctx,
@@ -2001,7 +2056,7 @@ func (h *aiEditorHandler) startChat(
 		)
 	}
 	spawner := agent.NewGoroutineSpawner(
-		h.dialogueStore, serviceFactory,
+		store, serviceFactory,
 		h.agentsConfig,
 		h.skillRegistry,
 		memRecaller,
@@ -2013,7 +2068,6 @@ func (h *aiEditorHandler) startChat(
 	childEvents := make(chan agent.ChildEvent, 64)
 	sessionTools := agentools.SessionTools(spawner, spawner.ListAgents(), childEvents, h.skillRegistry)
 	skillTool := agentools.NewSkillTool(h.skillRegistry, spawner, childEvents)
-	talkToAgent := agentools.NewTalkToAgent(spawner, childEvents, &peerHost{h: h, spawner: spawner})
 	taskStore := taskstore.New()
 	progressUpdater := newTUIProgressUpdater(s.tx, s.tab)
 	taskTools := agentools.NewTaskTools(taskStore, progressUpdater)
@@ -2024,7 +2078,10 @@ func (h *aiEditorHandler) startChat(
 	allTools = append(allTools, requestSkill)
 	allTools = append(allTools, exitPlan)
 	allTools = append(allTools, skillTool) // overrides nil-spawner skill tool from baseTools
-	allTools = append(allTools, talkToAgent)
+	// Peer invitations write a transcript and conversations create shared copies.
+	if !d.Private {
+		allTools = append(allTools, agentools.NewTalkToAgent(spawner, childEvents, &peerHost{h: h, spawner: spawner}))
+	}
 	allTools = append(allTools, taskTools...)
 	s.webBrowser = h.webBrowser(d.ID)
 	if s.webBrowser != nil {
@@ -2066,7 +2123,7 @@ func (h *aiEditorHandler) startChat(
 
 	chatAgent = agent.NewAgent(
 		backendService, chatRegistry, h.skillRegistry,
-		h.dialogueStore, memRecaller, agent.Config{
+		store, memRecaller, agent.Config{
 			MaxToolOutputBytes:  h.maxToolOutputBytes,
 			AutoCompactRatio:    h.autoCompactRatio,
 			SystemPrompt:        settings.systemPrompt + agent.ProviderToolAddendum(chatEntry.Provider),
@@ -2083,6 +2140,7 @@ func (h *aiEditorHandler) startChat(
 			Policy:              h.policies.starting(),
 			Rules:               h.policies.rules(),
 			PolicyAuthor:        h.policies.author(),
+			Tools:               policy,
 		},
 	)
 	if effort := h.getDefaultEffort(); effort != "" {
@@ -2094,7 +2152,7 @@ func (h *aiEditorHandler) startChat(
 	adapter.agent = chatAgent
 	s.agent = chatAgent
 	syncComp.setStatusBarState(func(s *dialoguetui.StatusBarState) {
-		s.Conversation = d.ID
+		s.Conversation = label
 	})
 	adapter.syncStatusBarModel()
 	// Token counting walks the whole replayed history, so keep it off
@@ -2104,7 +2162,7 @@ func (h *aiEditorHandler) startChat(
 		_ = h.p.Interrupt(s.ctx)
 	})
 	if settings.tools == nil {
-		h.subscribeTools(d.ID, baseTools, chatRegistry, cmdRegistry)
+		h.subscribeTools(d.ID, workspaceTools, chatRegistry, cmdRegistry)
 	}
 	s.run()
 	h.warnUnavailableMCPServers(s.tx)
@@ -2112,8 +2170,8 @@ func (h *aiEditorHandler) startChat(
 	go debug.CapturePanicReport(func() {
 		createAgentCompletions(s.ctx, s.cancel, s.tx, s.requests, chatAgent, spawner, childEvents,
 			h.skillRegistry, d.ID, syncComp,
-			makeOnCompacted(h.dialogueStore, adapter.compactFn),
-			h.dialogueStore)
+			makeOnCompacted(store, adapter.compactFn),
+			store)
 	})
 	return s, nil
 }

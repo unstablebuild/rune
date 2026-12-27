@@ -156,10 +156,14 @@ func TestPeerHostOpen(t *testing.T) {
 	for _, d := range []dialoguemanager.Dialogue{
 		{ID: "sub-agent-default-1", WorkspaceURI: h.cwd.String(), SubAgent: true},
 		{ID: "far-chat", WorkspaceURI: dirURI("/elsewhere").String()},
+		{ID: "private-chat", Private: true},
 		{ID: peerToID + "-archived", WorkspaceURI: h.cwd.String()},
 	} {
 		require.NoError(t, h.dialogueStore.Create(t.Context(), d))
 	}
+	chats, err := (&conversationCompleter{h: h, id: peerFromID}).chats(t.Context())
+	require.NoError(t, err)
+	assert.NotContains(t, chats, "private-chat")
 	tests := []struct {
 		name string
 		to   string
@@ -173,6 +177,7 @@ func TestPeerHostOpen(t *testing.T) {
 		{name: "a sub-agent", to: "sub-agent-default-1"},
 		{name: "itself", to: peerFromID, wantErr: "quiet-owl is your own dialogue"},
 		{name: "archived", to: peerToID + "-archived", wantErr: "rolling-fox-archived is an archived dialogue"},
+		{name: "private", to: "private-chat", wantErr: "there is no dialogue private-chat"},
 		{name: "unknown", to: "no-such-chat", wantErr: "there is no dialogue no-such-chat"},
 		{
 			name: "unknown to a sub-agent", to: "no-such-chat", parent: "some-chat",
@@ -210,6 +215,11 @@ func TestPeerHostOpenResumes(t *testing.T) {
 		want string
 	}{
 		{name: "no copy yet", to: peerToID},
+		{
+			name:     "a private copy is never resumed",
+			existing: []dialoguemanager.Dialogue{{ID: "private-copy", Private: true, ForkOf: peerToID, Peer: peerFromID}},
+			to:       peerToID,
+		},
 		{
 			name:     "a copy made for the caller",
 			existing: []dialoguemanager.Dialogue{copyOf(peerToID+"-fork", peerToID, peerFromID, 0)},

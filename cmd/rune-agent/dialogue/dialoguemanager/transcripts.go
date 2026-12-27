@@ -78,7 +78,8 @@ type backfillLease struct {
 
 // BackfillTranscripts writes the transcript of every stored dialogue whose
 // transcript is missing, older than its session file, or written by an
-// older TranscriptVersion, and deletes transcripts whose dialogue is gone.
+// older TranscriptVersion, and deletes transcripts whose dialogue is gone or
+// private.
 // It is idempotent and resumable: an interrupted run leaves only whole
 // transcripts. Only one process backfills a store at a time; the others get
 // ErrBackfillBusy.
@@ -190,6 +191,9 @@ func (s store) backfill(ctx context.Context, opts BackfillOptions) (BackfillStat
 	known := make(map[string]bool, len(headers))
 	var pending []DialogueHeader
 	for _, h := range headers {
+		if h.Private {
+			continue
+		}
 		known[h.ID] = true
 		if opts.Rewrite || s.transcriptStale(h) {
 			pending = append(pending, h)

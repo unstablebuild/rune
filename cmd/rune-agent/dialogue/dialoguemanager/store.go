@@ -95,7 +95,8 @@ type PolicyRecord struct {
 
 // NewStore allocates storage for a new Store using the given backend for
 // dialogue metadata and the given directory for dialogue message bodies.
-// Every dialogue also gets a Markdown transcript in TranscriptsDir(messagesDir).
+// Every dialogue that is not private also gets a Markdown transcript in
+// TranscriptsDir(messagesDir).
 func NewStore(backend storageapi.Service, messagesDir string) Store {
 	return store{backend: backend, messagesDir: messagesDir}
 }
@@ -119,7 +120,10 @@ type Dialogue struct {
 	ForkOf string
 	// Peer is the dialogue on the other side of the conversation a copy
 	// was made for, or "" when it was made for none.
-	Peer         string
+	Peer string
+	// Private keeps the dialogue out of everything later work learns from: it
+	// has no transcript, and SharedStore hides it. It is never cleared.
+	Private      bool
 	Version      int64
 	MessageCount int
 	MessagesPath string
@@ -138,6 +142,7 @@ type storedDialogue struct {
 	SubAgent          bool
 	ForkOf            string `json:",omitempty"`
 	Peer              string `json:",omitempty"`
+	Private           bool   `json:",omitempty"`
 	Version           int64
 	MessageCount      int
 	MessagesPath      string
@@ -158,6 +163,7 @@ type DialogueHeader struct {
 	SubAgent        bool
 	ForkOf          string `json:",omitempty"`
 	Peer            string `json:",omitempty"`
+	Private         bool   `json:",omitempty"`
 	Version         int64
 	MessageCount    int
 	Usage           llmapi.DialogueUsage
@@ -217,6 +223,7 @@ func (d Dialogue) Header() DialogueHeader {
 		SubAgent:        d.SubAgent,
 		ForkOf:          d.ForkOf,
 		Peer:            d.Peer,
+		Private:         d.Private,
 		Version:         d.Version,
 		MessageCount:    messageCount,
 		Usage:           d.Usage,
@@ -235,6 +242,7 @@ func storedDialogueFromDialogue(d Dialogue) storedDialogue {
 		SubAgent:          d.SubAgent,
 		ForkOf:            d.ForkOf,
 		Peer:              d.Peer,
+		Private:           d.Private,
 		Version:           d.Version,
 		MessageCount:      d.MessageCount,
 		MessagesPath:      d.MessagesPath,
@@ -259,6 +267,7 @@ func dialogueFromStoredDialogue(d storedDialogue) Dialogue {
 		SubAgent:     d.SubAgent,
 		ForkOf:       d.ForkOf,
 		Peer:         d.Peer,
+		Private:      d.Private,
 		Version:      d.Version,
 		MessageCount: d.MessageCount,
 		MessagesPath: d.MessagesPath,
@@ -361,7 +370,7 @@ func (s store) writeMessages(d Dialogue) error {
 
 func (s store) writeTranscript(h DialogueHeader, msgs []llmconversation.Message) error {
 	path := s.transcriptPath(h.ID)
-	if path == "" {
+	if path == "" || h.Private {
 		return nil
 	}
 	return writeFileAtomic(path, func(w io.Writer) error {
@@ -651,6 +660,11 @@ func (s store) Create(ctx context.Context, d Dialogue) error {
 }
 
 func (s store) ArchiveAndReplace(ctx context.Context, p ArchiveAndReplaceParams) error {
+	stored, err := s.getStoredDialogue(ctx, p.Dialogue.ID)
+	if err != nil && !errors.Is(err, storageapi.ErrNotFound) {
+		return fmt.Errorf("archive-and-replace: %w", err)
+	}
+	p.Dialogue.Private = p.Dialogue.Private || stored.Private
 	archived := p.Dialogue
 	archived.ID = p.ArchivedDialogueID
 	replaced := p.Dialogue
@@ -673,7 +687,7 @@ func (s store) ArchiveAndReplace(ctx context.Context, p ArchiveAndReplaceParams)
 		return fmt.Errorf("archive-and-replace archive write: %w", err)
 	}
 	storedArchived := storedDialogueFromDialogue(archived)
-	err := s.backend.Create(ctx, archived.ID, &storedArchived)
+	err = s.backend.Create(ctx, archived.ID, &storedArchived)
 	if err != nil {
 		_ = os.Remove(archived.MessagesPath)
 		s.removeTranscript(archived.ID)

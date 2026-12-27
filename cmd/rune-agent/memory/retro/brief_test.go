@@ -191,6 +191,7 @@ func TestBrief(t *testing.T) {
 			chat("today", briefNow.Add(-time.Hour), "fix the flaky test\nit fails on CI"),
 			chat("today-archived", briefNow.Add(-2*time.Hour), "fix the flaky test"),
 			{ID: "sub", SubAgent: true, UpdatedAt: briefNow.Add(-time.Hour)},
+			{ID: "secret", Private: true, UpdatedAt: briefNow.Add(-time.Hour)},
 		}}
 		log := recallLog(t,
 			memory.RecallEntry{DialogueID: "old", At: briefNow.Add(-10 * 24 * time.Hour), Memories: []string{"idiom-a"}},

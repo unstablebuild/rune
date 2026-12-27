@@ -92,10 +92,14 @@ func newChatView(s *chatSession, uri workspaceapi.URI, preview bool) *chatView {
 		answered: make(map[int]bool),
 	}
 	v.comp = dialoguetui.NewComponent(h.dialogueConfig(&v.mu))
+	var peers dialoguetui.ContextCompleter
+	if !s.private {
+		peers = &conversationCompleter{h: h, id: s.id}
+	}
 	v.handler, v.tx, v.rx = dialoguetui.Handler(ctx, &v.mu, v.comp, h.p,
 		dialoguetui.WithCommands(s.commands),
 		dialoguetui.WithContextCompleter(newContextCompleter(h.fs, h.parser)),
-		dialoguetui.WithConversationCompleter(&conversationCompleter{h: h, id: s.id}),
+		dialoguetui.WithConversationCompleter(peers),
 		dialoguetui.WithAttachmentOpener(attachmentPreviewer{h}),
 		dialoguetui.WithToolCallOpener(newToolCallPreviewer(h)),
 		dialoguetui.WithCloseFunc(func() { s.end(sessionEndChatClose) }),

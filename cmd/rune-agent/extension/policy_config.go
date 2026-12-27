@@ -300,11 +300,12 @@ const reflectDialogues = 10
 // reflectionBrief describes the latest k chats of the workspace cwd for a
 // policy author: their tasks, and how their turns went according to the
 // stored turn state and the audited policy decisions. auditStore may be
-// nil, which leaves the decisions out.
+// nil, which leaves the decisions out. Private chats are left out too.
 func reflectionBrief(
 	ctx context.Context, store dialoguemanager.Store, auditStore *audit.Store,
 	cwd workspaceapi.URI, k int,
 ) (tasks, digest string, err error) {
+	store = dialoguemanager.SharedStore(store)
 	it, err := store.List(ctx)
 	if err != nil {
 		return "", "", err

@@ -441,6 +441,7 @@ func TestBacklog(t *testing.T) {
 		{ID: "grown", Version: 2},
 		{ID: "new", Version: 1},
 		{ID: "sub", Version: 1, SubAgent: true},
+		{ID: "secret", Version: 1, Private: true},
 		{ID: "active", Version: 1, UpdatedAt: time.Now().Add(-time.Minute)},
 		{ID: "dreamed-before-records", Version: 3},
 		{ID: "grown-before-records", Version: 4},

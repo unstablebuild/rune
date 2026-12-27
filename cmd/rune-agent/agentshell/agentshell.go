@@ -2072,6 +2072,7 @@ func (s *shell) forkDialogue(ctx context.Context, d dialoguemanager.Dialogue, me
 		Model:        d.Model,
 		WorkspaceURI: d.WorkspaceURI,
 		SubAgent:     d.SubAgent,
+		Private:      d.Private,
 		Messages:     slices.Clone(d.Messages[:end]),
 	}
 	if err := s.store.Create(ctx, forked); err != nil {

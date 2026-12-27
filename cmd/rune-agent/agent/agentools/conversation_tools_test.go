@@ -271,11 +271,21 @@ func TestSearchConversations_Summary(t *testing.T) {
 
 func TestConversationTools(t *testing.T) {
 	t.Parallel()
-	tools := ConversationTools(newStubStore(), localFS{}, &fakeDirSearcher{}, t.TempDir())
+	store := newStubStore(
+		dialoguemanager.DialogueHeader{ID: "shared"}, dialoguemanager.DialogueHeader{ID: "secret", Private: true})
+	tools := ConversationTools(store, localFS{}, &fakeDirSearcher{}, t.TempDir())
+	listed := tools[0].Execute(t.Context(), "{}")
+	assert.Contains(t, listed.Content, "shared")
+	assert.NotContains(t, listed.Content, "secret")
 
 	var names []string
 	for _, tool := range tools {
 		names = append(names, tool.Definition().Function.Name)
 	}
 	assert.Equal(t, []string{"list_conversations", "remember_deeply", "search_conversations"}, names)
+
+	for _, tool := range MemoryTools(localFS{}, &fakeDirSearcher{}, store, t.TempDir(), t.TempDir()) {
+		names = append(names, tool.Definition().Function.Name)
+	}
+	assert.ElementsMatch(t, HistoryTools, names)
 }

@@ -239,7 +239,8 @@ func runAgentPhase(ctx context.Context, ch chan<- Progress, deps Deps, name, sys
 	return nil
 }
 
-// Dream processes unprocessed dialogues and extracts durable memories.
+// Dream processes unprocessed dialogues, but for the private ones, and
+// extracts durable memories.
 // It returns an iterator that yields Progress events. Errors terminate
 // the iterator: Next returns false and Err returns the error.
 // Per-dialogue agent failures are non-fatal: the dialogue is skipped
@@ -249,6 +250,7 @@ func Dream(ctx context.Context, deps Deps) (iterator.Iterator[Progress], error) 
 		return nil, err
 	}
 
+	deps.Store = dialoguemanager.SharedStore(deps.Store)
 	ch := make(chan Progress, 1)
 	runCtx, cancel := context.WithCancel(ctx)
 	it := &progressIterator{
@@ -534,8 +536,8 @@ func seedExchanges(ctx context.Context, ch chan<- Progress, deps Deps, state *Dr
 }
 
 // Backlog counts the conversations dream has yet to read, as the next dream
-// finds them: sub-agents' conversations and those changed in the last ten
-// minutes are left out. It reads the conversations' headers only.
+// finds them: private and sub-agents' conversations and those changed in the
+// last ten minutes are left out. It reads the conversations' headers only.
 func Backlog(ctx context.Context, store dialoguemanager.Store, storage storageapi.Service) (int, error) {
 	exchanges, err := newExchangeStore(storage)
 	if err != nil {
@@ -549,7 +551,7 @@ func Backlog(ctx context.Context, store dialoguemanager.Store, storage storageap
 	if err != nil {
 		return 0, err
 	}
-	headers, err := collectNewHeaders(ctx, store, records, time.Now())
+	headers, err := collectNewHeaders(ctx, dialoguemanager.SharedStore(store), records, time.Now())
 	if err != nil {
 		return 0, fmt.Errorf("list dialogues: %w", err)
 	}

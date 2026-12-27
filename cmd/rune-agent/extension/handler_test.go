@@ -1074,6 +1074,158 @@ func TestOpenChatBeside(t *testing.T) {
 	}
 }
 
+// historyCalls returns a model's attempt to use every tool that reads what
+// earlier work left.
+func historyCalls(t *testing.T) []llmapi.ToolCall {
+	t.Helper()
+	args := mustJSON(t, map[string]any{"query": "canary", "pattern": "canary", "memory_id": "lesson"})
+	var calls []llmapi.ToolCall
+	for _, name := range agentools.HistoryTools {
+		calls = append(calls, llmapi.ToolCall{ID: name, Type: llmapi.ToolTypeFunction,
+			Function: llmapi.FunctionCall{Name: name, Arguments: args}})
+	}
+	return calls
+}
+
+// lessonExec runs a memory engine that recalls lesson for every message.
+type lessonExec struct {
+	testLocalExec
+	lesson string
+}
+
+func (e lessonExec) Start(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+	_, err := fmt.Fprintf(cmd.Stdout, "[lesson] (bug-fix) %s\n", e.lesson)
+	cmd.Watcher.WatchProcess() <- nil
+	return 1, err
+}
+
+func callsTools(calls ...llmapi.ToolCall) llmtest.Response {
+	return llmtest.Response{ToolCalls: calls, FinishReason: llmapi.FinishReasonToolCall}
+}
+
+func TestPrivateChatSharesNothingWithOtherWork(t *testing.T) {
+	const id, width, height = "quiet-fox", 100, 40
+	const lesson, canary = "KNOWN-LESSON", "PRIVATE-CANARY"
+	ctx := t.Context()
+	backend, sessions := storagestub.NewInMemoryService(), filepath.Join(t.TempDir(), "sessions")
+	transcripts := dialoguemanager.TranscriptsDir(sessions)
+	store := &settledStore{Store: dialoguemanager.NewStore(backend, sessions)}
+	t.Cleanup(store.settle)
+	require.NoError(t, store.Create(ctx, dialoguemanager.Dialogue{ID: "earlier", Messages: []llmapi.Message{
+		{Role: llmapi.RoleUser, Content: lesson},
+	}}))
+	memories := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(memories, "go.mod"), []byte("module memory\n"), 0o600))
+	start := func(svc llmapi.Service) (*aiEditorHandler, *recordingWindowManager) {
+		h, wm := newChatTestHandler(t, svc, store)
+		h.fs, h.memoryPath, h.executor = testLocalFS{root: memories}, memories, lessonExec{lesson: lesson}
+		h.baseTools = append(
+			agentools.MemoryTools(h.fs, agentools.NoIndex(), store, memories, transcripts),
+			agentools.ConversationTools(store, h.fs, agentools.NoIndex(), transcripts)...)
+		return h, wm
+	}
+	refused := func(t *testing.T, req llmapi.Request) {
+		t.Helper()
+		for _, tool := range req.Tools {
+			assert.NotContains(t, agentools.HistoryTools, tool.Function.Name)
+			assert.NotEqual(t, agent.TalkToAgentToolName, tool.Function.Name)
+		}
+		assert.NotContains(t, fmt.Sprintf("%+v", req.Messages), lesson)
+		for _, name := range agentools.HistoryTools {
+			if got, ok := findToolResult(req.Messages, name); ok {
+				assert.Contains(t, got, "unknown tool")
+			}
+		}
+	}
+
+	delegate := llmapi.ToolCall{ID: "delegate", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{
+		Name: "agent", Arguments: mustJSON(t, map[string]any{
+			"description": "look", "prompt": canary, "subagent_type": "default", "cleanup": "keep",
+		}),
+	}}
+	svc := llmtest.New(sessionTestModels,
+		callsTools(historyCalls(t)...),
+		callsTools(delegate),
+		callsTools(historyCalls(t)...), // the sub-agent
+		llmtest.Response{Chunks: []string{"The sub-agent saw " + canary}},
+		llmtest.Response{Chunks: []string{"All done."}},
+	)
+	h, wm := start(svc)
+	require.NoError(t, h.handleChat(textapi.Command{Args: []string{privateFlag, id}}))
+	c := &chat{content: wm.gotHandler}
+	c.content.Resize(width, height)
+	typeInto(t, c, "Remember "+canary+"<enter>")
+	awaitScreen(t, c, width, height, "All done.")
+	requests := svc.Requests()
+	require.Len(t, requests, 5)
+	for _, req := range requests {
+		refused(t, req.Request)
+	}
+	s, ok := h.runningChat(id)
+	require.True(t, ok)
+	require.NoError(t, c.content.Close())
+	awaitClosed(t, s)
+
+	// The chat stays private after a restart, without the flag.
+	svc = llmtest.New(sessionTestModels,
+		callsTools(historyCalls(t)...), llmtest.Response{Chunks: []string{"Back again."}})
+	h, wm = start(svc)
+	c = runAgentCommand(t, h, wm, id, width, height)
+	typeInto(t, c, "Go on<enter>")
+	awaitScreen(t, c, width, height, canary, "Back again.")
+	for _, req := range svc.Requests() {
+		refused(t, req.Request)
+	}
+
+	// An ordinary chat may read history, which has nothing of the private one.
+	svc = llmtest.New(sessionTestModels,
+		callsTools(historyCalls(t)...), llmtest.Response{Chunks: []string{"Looked."}})
+	h, wm = start(svc)
+	c = runAgentCommand(t, h, wm, "later", width, height)
+	typeInto(t, c, "What happened before?<enter>")
+	awaitScreen(t, c, width, height, "Looked.")
+	requests = svc.Requests()
+	require.Len(t, requests, 2)
+	listed, ok := findToolResult(requests[1].Request.Messages, "list_conversations")
+	require.True(t, ok)
+	assert.Contains(t, listed, "earlier")
+	assert.NotContains(t, listed, id)
+	assert.NotContains(t, listed, "sub-agent")
+	said := fmt.Sprintf("%+v", requests[1].Request.Messages)
+	assert.Contains(t, said, lesson, "it recalls what the private chat could not")
+	assert.NotContains(t, said, canary)
+	entries, err := os.ReadDir(transcripts)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(transcripts, entry.Name()))
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), canary, entry.Name())
+	}
+}
+
+func TestHandleChatPrivate(t *testing.T) {
+	svc := llmtest.New(sessionTestModels)
+	store := newDiskDialogueStore(t)
+	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{ID: "shared"}))
+	h, wm := newChatTestHandler(t, svc, store)
+
+	err := h.handleChat(textapi.Command{Args: []string{privateFlag, "shared"}})
+	require.ErrorContains(t, err, `agent chat "shared" is not private`)
+	assert.Nil(t, wm.gotHandler)
+
+	require.NoError(t, h.handleChat(textapi.Command{Args: []string{privateFlag}}))
+	require.NotNil(t, wm.gotHandler)
+	t.Cleanup(func() { require.NoError(t, wm.gotHandler.Close()) })
+	d, err := store.Get(t.Context(), wm.gotName)
+	require.NoError(t, err, "it is private before the first message")
+	assert.True(t, d.Private)
+
+	require.NoError(t, h.handleChat(textapi.Command{Args: []string{privateFlag, wm.gotName}}))
+	s, ok := h.runningChat(d.ID)
+	require.True(t, ok)
+	assert.Len(t, s.shownIn(), 1, "a private chat that runs is shown")
+}
+
 func TestHandleChatTracksTabURIForActivity(t *testing.T) {
 	const dialogueID = "rolling-fox"
 	svc := llmtest.New([]llmapi.ModelEntry{{Provider: "test", Name: "test-model"}})

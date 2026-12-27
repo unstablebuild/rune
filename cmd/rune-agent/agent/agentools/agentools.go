@@ -107,7 +107,7 @@ func MemoryTools(
 ) []agent.Tool {
 	return []agent.Tool{
 		NewRemember(searcher, fs, memoryPath),
-		NewRecallConversation(fs, store, memoryPath, transcriptsDir),
+		NewRecallConversation(fs, dialoguemanager.SharedStore(store), memoryPath, transcriptsDir),
 	}
 }
 
@@ -124,13 +124,20 @@ func TurnTools(author agent.PolicyAuthor) []agent.Tool {
 	return tools
 }
 
+// HistoryTools names the tools that read what earlier work left: the ones
+// MemoryTools and ConversationTools return.
+var HistoryTools = []string{
+	"remember", "recall_conversation", "list_conversations", "remember_deeply", "search_conversations",
+}
+
 // ConversationTools returns list_conversations, remember_deeply and
 // search_conversations, over the transcripts the store writes in
 // transcriptsDir. Always registered; tools fail gracefully if the store is
-// empty.
+// empty. Private conversations are left out.
 func ConversationTools(
 	store dialoguemanager.Store, fs workspaceapi.FileSystem, searcher searchapi.Searcher, transcriptsDir string,
 ) []agent.Tool {
+	store = dialoguemanager.SharedStore(store)
 	return []agent.Tool{
 		&listConversationsTool{store: store, transcriptsDir: transcriptsDir},
 		&rememberDeeplyTool{searcher: searcher, store: store, fs: fs, transcriptsDir: transcriptsDir},

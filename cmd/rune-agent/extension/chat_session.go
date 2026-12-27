@@ -59,8 +59,9 @@ var errChatShownNowhere = errors.New("no tab shows the agent chat")
 // one working, listed in the status inbox, until it is idle again. /exit
 // and chatclose end it in every view.
 type chatSession struct {
-	h  *aiEditorHandler
-	id string
+	h       *aiEditorHandler
+	id      string
+	private bool
 	// uri is the URI the chat goes by when no tab shows it.
 	uri    workspaceapi.URI
 	ctx    context.Context
