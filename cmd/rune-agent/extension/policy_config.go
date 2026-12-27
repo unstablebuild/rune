@@ -59,10 +59,10 @@ type policyConfig struct {
 
 // readPolicyConfig reads the turn policy configuration. Invalid entries
 // are reported through noti and left out: an unknown author falls back to
-// the tool author, and a rule that does not compile, or that the default
-// policy with ratio breaks, is dropped.
+// agent.PolicyAuthorOff, the default, and a rule that does not compile, or
+// that the default policy with ratio breaks, is dropped.
 func readPolicyConfig(pconfig config.Config, ratio float64, noti browserapi.Notifications) policyConfig {
-	cfg := policyConfig{author: agent.PolicyAuthorTool, dirs: defaultPolicyDirs}
+	cfg := policyConfig{author: agent.PolicyAuthorOff, dirs: defaultPolicyDirs}
 	if dirs, err := pconfig.GetSlice("policies"); err == nil {
 		cfg.dirs = nil
 		for _, d := range dirs {
@@ -167,7 +167,7 @@ func (p *policies) rules() []turnpolicy.Rule {
 // author returns who writes the chats' turn policies.
 func (p *policies) author() agent.PolicyAuthor {
 	if p == nil {
-		return agent.PolicyAuthorTool
+		return agent.PolicyAuthorOff
 	}
 	return p.cfg.author
 }

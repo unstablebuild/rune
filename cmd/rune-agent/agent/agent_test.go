@@ -2297,7 +2297,8 @@ func TestAgentCompact(t *testing.T) {
 		assert.Equal(t, llmapi.RoleSystem, postMsgs[0].Role)
 		assert.Equal(t, "test system prompt", postMsgs[0].Content)
 		assert.Equal(t, llmapi.RoleUser, postMsgs[1].Role)
-		assert.Equal(t, CompactSummaryPrefix+"Summary of work so far", postMsgs[1].Content)
+		assert.Equal(t, CompactSummaryPrefix+"Conversation index, oldest first:\n"+
+			"- `d-archived`: The user asked: do stuff\n\nSummary of work so far", postMsgs[1].Content)
 
 		// Archived dialogue exists with old messages
 		archived, ok := store.getDialogue("d-archived")
@@ -5332,7 +5333,8 @@ func TestAutoCompactOnContextWindowError(t *testing.T) {
 			d, ok := store.getDialogue("d")
 			require.True(t, ok)
 			require.Len(t, d.Messages, 3)
-			assert.Equal(t, CompactSummaryPrefix+"lookup complete", d.Messages[1].Content)
+			assert.Equal(t, CompactSummaryPrefix+"Conversation index, oldest first:\n"+
+				"- `d-archived`: The user asked: look it up\n\nlookup complete", d.Messages[1].Content)
 			assert.Equal(t, "answer", d.Messages[2].Content)
 		})
 	}
@@ -5814,7 +5816,7 @@ func TestSummarizeEmptySummaryReturnsError(t *testing.T) {
 				{Role: llmapi.RoleUser, Content: "hello"},
 				{Role: llmapi.RoleAssistant, Content: "hi there"},
 			}
-			_, err := Summarize(context.Background(), svc, llmapi.ModelEntry{}, msgs, 0, "", 0)
+			_, _, err := Summarize(context.Background(), svc, llmapi.ModelEntry{}, msgs, 0, "", 0)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "empty summary")
 		})
@@ -5865,7 +5867,7 @@ func TestSummarizeTruncatedSummaryError(t *testing.T) {
 				{Role: llmapi.RoleUser, Content: "hello"},
 				{Role: llmapi.RoleAssistant, Content: "hi there"},
 			}
-			_, err := Summarize(context.Background(), svc, tt.model, msgs, tt.budget, "", 0)
+			_, _, err := Summarize(context.Background(), svc, tt.model, msgs, tt.budget, "", 0)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.want)
 			if tt.wantRaise {
@@ -5912,7 +5914,8 @@ func TestCompactDialogueNormalizesMessagesBeforeSummarizing(t *testing.T) {
 
 	assert.Equal(t, []llmapi.Message{
 		{Role: llmapi.RoleSystem, Content: "sys"},
-		{Role: llmapi.RoleUser, Content: CompactSummaryPrefix + "Summary of work so far"},
+		{Role: llmapi.RoleUser, Content: CompactSummaryPrefix + "Conversation index, oldest first:\n" +
+			"- `d-archived`: The user asked: hello\n\n" + recoveryTip + "\n\nSummary of work so far"},
 	}, compacted)
 
 	archived, ok := store.getDialogue(archivedID)
@@ -6851,7 +6854,8 @@ func TestCompactDialogueStepActions(t *testing.T) {
 			}
 			assert.Equal(t, tc.wantSummarize, summarized)
 			require.GreaterOrEqual(t, len(msgs), 2)
-			assert.Equal(t, CompactSummaryPrefix+"summary", msgs[1].Content)
+			assert.Equal(t, CompactSummaryPrefix+"Conversation index, oldest first:\n"+
+				"- `d-archived`: The user asked: task\n\n"+recoveryTip+"\n\nsummary", msgs[1].Content)
 			if tc.wantCarried == nil {
 				assert.Empty(t, msgs[2:])
 			} else {
@@ -6950,35 +6954,75 @@ def output_action(o, s):
 
 func TestTurnPolicyStoredReload(t *testing.T) {
 	low := "def choose_effort(s):\n    return LOW\n"
+	policyTool := []Tool{&mockTool{name: policyToolName}}
 	for _, tc := range []struct {
 		name         string
+		author       PolicyAuthor
+		tools        []Tool
 		stored       *dialoguemanager.PolicyRecord
 		configured   string
 		wantEffort   llmapi.ReasoningEffort
 		wantFallback bool
+		wantVersion  int
 	}{
 		{
-			name:       "the stored version decides",
-			stored:     &dialoguemanager.PolicyRecord{Version: 3, Source: low, Hash: turnpolicy.Hash(low), Origin: "tool"},
-			wantEffort: llmapi.ReasoningEffortLow,
+			name:        "the stored version decides",
+			author:      PolicyAuthorTool,
+			tools:       policyTool,
+			stored:      &dialoguemanager.PolicyRecord{Version: 3, Source: low, Hash: turnpolicy.Hash(low), Origin: "tool"},
+			wantEffort:  llmapi.ReasoningEffortLow,
+			wantVersion: 3,
 		},
 		{
-			name:       "the stored version wins over the configured policy",
+			name:        "the stored version wins over the configured policy",
+			tools:       policyTool,
+			stored:      &dialoguemanager.PolicyRecord{Version: 3, Source: low, Origin: "tool"},
+			configured:  "def choose_effort(s):\n    return MINIMAL\n",
+			wantEffort:  llmapi.ReasoningEffortLow,
+			wantVersion: 3,
+		},
+		{
+			name:        "a version the policy model wrote decides for the side author",
+			author:      PolicyAuthorSide,
+			stored:      &dialoguemanager.PolicyRecord{Version: 3, Source: low, Origin: "side"},
+			wantEffort:  llmapi.ReasoningEffortLow,
+			wantVersion: 3,
+		},
+		{
+			name:       "without an author, the agent's version is dropped",
+			author:     PolicyAuthorOff,
 			stored:     &dialoguemanager.PolicyRecord{Version: 3, Source: low, Origin: "tool"},
-			configured: "def choose_effort(s):\n    return MINIMAL\n",
-			wantEffort: llmapi.ReasoningEffortLow,
-		},
-		{
-			name:       "a stored default version ignores the configured policy",
-			stored:     &dialoguemanager.PolicyRecord{Version: 2, Origin: "user"},
-			configured: low,
 			wantEffort: llmapi.ReasoningEffortHigh,
 		},
 		{
+			name:        "without an author, the policy model's version gives way to the configured policy",
+			author:      PolicyAuthorOff,
+			stored:      &dialoguemanager.PolicyRecord{Version: 3, Source: low, Origin: "side"},
+			configured:  "def choose_effort(s):\n    return MINIMAL\n",
+			wantEffort:  llmapi.ReasoningEffortMinimal,
+			wantVersion: 1,
+		},
+		{
+			name:        "without an author, the version the user loaded decides",
+			author:      PolicyAuthorOff,
+			stored:      &dialoguemanager.PolicyRecord{Version: 2, Source: low, Origin: "user"},
+			wantEffort:  llmapi.ReasoningEffortLow,
+			wantVersion: 2,
+		},
+		{
+			name:        "a stored default version ignores the configured policy",
+			stored:      &dialoguemanager.PolicyRecord{Version: 2, Origin: "user"},
+			configured:  low,
+			wantEffort:  llmapi.ReasoningEffortHigh,
+			wantVersion: 2,
+		},
+		{
 			name:         "a stored version that no longer compiles falls back",
+			tools:        policyTool,
 			stored:       &dialoguemanager.PolicyRecord{Version: 4, Source: "def choose_effort(s):\n    for", Origin: "tool"},
 			wantEffort:   llmapi.ReasoningEffortHigh,
 			wantFallback: true,
+			wantVersion:  4,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -6989,12 +7033,15 @@ func TestTurnPolicyStoredReload(t *testing.T) {
 				Messages:  []llmapi.Message{{Role: llmapi.RoleSystem, Content: "sys"}},
 				TurnState: dialoguemanager.TurnState{Policy: tc.stored},
 			}))
-			cfg := Config{SystemPrompt: "sys"}
+			cfg := Config{SystemPrompt: "sys", PolicyAuthor: tc.author}
 			if tc.configured != "" {
 				cfg.Policy = mustTurnPolicy(t, tc.configured)
 			}
-			ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), cfg)
+			ag := NewAgent(svc, NewRegistry(tc.tools...), noSkills(), store, NoMemory(), cfg)
 			ag.SetEffort(llmapi.ReasoningEffortHigh)
+			shown, err := ag.ShowPolicy(t.Context(), "d")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantVersion, shown.Version)
 			events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
 			require.Len(t, svc.requests, 1)
 			assert.Equal(t, tc.wantEffort, svc.requests[0].ReasoningEffort)

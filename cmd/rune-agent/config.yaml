@@ -48,9 +48,10 @@ extensions:
       # is checked against the built-in invariants and your rules before it
       # loads.
       #
-      # author: who writes a chat's policy. `tool` lets the agent write it
-      # with its policy tool, `side` has the `policy` model write it
-      # outside the conversation, and `off` keeps the configured one.
+      # author: who writes a chat's policy. `off`, the default, keeps the
+      # configured one, `tool` lets the agent write it with its policy
+      # tool, and `side` has the `policy` model write it outside the
+      # conversation.
       # file: the policy chats start with, a name from `policies` or a
       # path. Unset, chats start with the default policy.
       # rules: properties every policy must have. expr is a Starlark

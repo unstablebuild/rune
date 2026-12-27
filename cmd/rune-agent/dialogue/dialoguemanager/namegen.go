@@ -68,9 +68,10 @@ func NextForkID(ctx context.Context, store Store, id string) (string, error) {
 // talks with the dialogue peer, which no dialogue of store has:
 // "<id>-with-<peer>", then "<id>-with-<peer>-2" and so on. The name tells
 // the copy, which speaks for id, from a conversation the user had with
-// peer.
+// peer. An archived dialogue goes by "<id>-earlier" in it, as "-archived"
+// would make the copy read as an archive itself.
 func NextPeerCopyID(ctx context.Context, store Store, id, peer string) (string, error) {
-	return nextFreeID(ctx, store, id+"-with-"+peer)
+	return nextFreeID(ctx, store, strings.ReplaceAll(id+"-with-"+peer, "-archived", "-earlier"))
 }
 
 // nextFreeID returns base, or else base with the suffix "-2", "-3" and so

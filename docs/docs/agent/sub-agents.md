@@ -371,8 +371,23 @@ conversation's rows too, under "Conversation with quiet-owl". The other
 chat runs no part of it, so neither interrupting nor closing it affects
 the conversation.
 
-Any chat, copy or sub-agent's dialogue can be consulted, but not archived
-dialogues or the chats of [ACP agents](../learn/acp.md).
+Any chat, copy or sub-agent's dialogue can be consulted, but not the chats
+of [ACP agents](../learn/acp.md).
+
+### Asking about compacted conversations
+
+Compacting a chat archives its conversation, as `rolling-fox-archived`, then
+`rolling-fox-archived-2` and so on, and continues from a summary. Every
+summary starts with an index of the conversations compacted into it, each
+with its name and a one-line recap. When the summary misses a detail, the
+agent can call `talk_to_agent` with a name from the index and ask. A copy of
+that earlier agent answers, with its whole conversation, though nothing of
+it was running.
+
+The `@` completion does not list archived conversations, but you can name one
+yourself. Its copy is named `rolling-fox-earlier-2-with-rolling-fox`. The
+agent of a [private chat](./intro.md#private-chats) cannot talk with other
+agents, so its summaries have the index alone.
 
 ### Talking to a model
 

@@ -39,8 +39,9 @@ type conversationCompleter struct {
 
 // Candidates lists the agents, then the models. The agents are those of
 // the chats that talk_to_agent accepts from the chat c.id, sub-agents'
-// dialogues aside: running ones first, then those of this workspace, then
-// the rest, originals before copies, each lot most recently updated first.
+// and archived dialogues aside: running ones first, then those of this
+// workspace, then the rest, originals before copies, each lot most recently
+// updated first.
 // The models are those of the catalog, in its order. They are listed on
 // the first Next, off the event loop.
 func (c *conversationCompleter) Candidates(
@@ -110,7 +111,7 @@ func (c *conversationCompleter) chats(ctx context.Context) ([]string, error) {
 	}
 	headers := all[:0]
 	for _, d := range all {
-		if d.ID != "" && !d.SubAgent && peerTargetError(d, c.id) == nil {
+		if d.ID != "" && !d.SubAgent && !archivedDialogue(d.ID) && peerTargetError(d, c.id) == nil {
 			headers = append(headers, d)
 		}
 	}

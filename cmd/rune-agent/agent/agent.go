@@ -115,13 +115,14 @@ type PolicyAuthor string
 
 const (
 	// PolicyAuthorTool lets the acting model write the policy with the
-	// policy tool. It is the default.
+	// policy tool, when it is registered. An empty PolicyAuthor does too.
 	PolicyAuthorTool PolicyAuthor = "tool"
 	// PolicyAuthorSide has a separate model, the PolicyModelAlias, write
 	// the policy outside the acting transcript.
 	PolicyAuthorSide PolicyAuthor = "side"
 	// PolicyAuthorOff leaves the policy to the operator's configuration
-	// and /policy.
+	// and /policy. A dialogue stored with a policy that a model wrote is
+	// back on the configured one.
 	PolicyAuthorOff PolicyAuthor = "off"
 )
 
@@ -2103,6 +2104,7 @@ func (a *Agent) compact(
 		return dialoguemanager.Dialogue{}, fmt.Errorf("compact: %w", err)
 	}
 	chat := a.ModelEntry()
+	_, canTalk := a.registry.Get(TalkToAgentToolName, a.provider())
 	summarize := func(
 		model llmapi.ModelEntry, actions map[string]turnpolicy.Action, tokenCount int, note string,
 	) (dialoguemanager.Dialogue, error) {
@@ -2111,7 +2113,8 @@ func (a *Agent) compact(
 			WithCompactInstructions(instructions),
 			WithStepActions(actions),
 			WithTokenCount(tokenCount),
-			WithCompactNote(note))
+			WithCompactNote(note),
+			WithRecoveryTip(canTalk))
 		if err != nil {
 			return dialoguemanager.Dialogue{}, err
 		}
@@ -2633,7 +2636,7 @@ func (a *Agent) ShowPolicy(ctx context.Context, dialogueID string) (dialoguemana
 	}
 	d, err := a.store.Get(ctx, dialogueID)
 	switch {
-	case err == nil && d.TurnState.Policy != nil:
+	case err == nil && a.keepsPolicy(d.TurnState.Policy):
 		return *d.TurnState.Policy, nil
 	case err != nil && !errors.Is(err, storageapi.ErrNotFound):
 		return dialoguemanager.PolicyRecord{}, err
@@ -2652,12 +2655,35 @@ func (a *Agent) ShowPolicy(ctx context.Context, dialogueID string) (dialoguemana
 func (a *Agent) startingPolicy(
 	dialogueID string, stored *dialoguemanager.PolicyRecord, t *turnTracker,
 ) *dialoguemanager.PolicyRecord {
+	if !a.keepsPolicy(stored) {
+		stored = nil
+	}
 	v, ok := a.pendingPolicy.LoadAndDelete(dialogueID)
 	if !ok || stored != nil {
 		return stored
 	}
 	t.markDirty()
 	return v.(*dialoguemanager.PolicyRecord)
+}
+
+// keepsPolicy reports whether a dialogue stored with the policy r still
+// decides with it. A policy a model wrote needs an agent whose models may
+// write policies.
+func (a *Agent) keepsPolicy(r *dialoguemanager.PolicyRecord) bool {
+	if r == nil {
+		return false
+	}
+	if r.Origin != policyOriginTool && r.Origin != policyOriginSide {
+		return true
+	}
+	switch a.config.PolicyAuthor {
+	case PolicyAuthorSide:
+		return true
+	case PolicyAuthorOff:
+		return false
+	}
+	_, ok := a.registry.Get(policyToolName, a.provider())
+	return ok
 }
 
 // compactRatio returns the context usage at which the default policy
@@ -2713,25 +2739,40 @@ func ArchivedID(dialogueID string) string {
 // It returns "<base>-archived" if that slot is free, otherwise
 // "<base>-archived-2", "<base>-archived-3", etc.
 func NextArchivedID(ctx context.Context, store dialoguemanager.Store, dialogueID string) (string, error) {
-	base := ArchivedID(dialogueID)
-	if _, err := store.Get(ctx, base); errors.Is(err, storageapi.ErrNotFound) {
-		return base, nil
-	} else if err != nil {
+	n, err := nextArchive(ctx, store, dialogueID)
+	if err != nil {
 		return "", err
 	}
-	for i := 2; ; i++ {
-		candidate := base + "-" + strconv.Itoa(i)
-		if _, err := store.Get(ctx, candidate); errors.Is(err, storageapi.ErrNotFound) {
-			return candidate, nil
-		} else if err != nil {
-			return "", err
+	return archiveID(dialogueID, n), nil
+}
+
+// nextArchive returns the number, from 1, of the first archive of
+// dialogueID that store does not have.
+func nextArchive(ctx context.Context, store dialoguemanager.Store, dialogueID string) (int, error) {
+	for n := 1; ; n++ {
+		_, err := store.Get(ctx, archiveID(dialogueID, n))
+		if errors.Is(err, storageapi.ErrNotFound) {
+			return n, nil
+		}
+		if err != nil {
+			return 0, err
 		}
 	}
+}
+
+// archiveID returns the ID of the n-th archive of dialogueID, from 1.
+func archiveID(dialogueID string, n int) string {
+	base := ArchivedID(dialogueID)
+	if n == 1 {
+		return base
+	}
+	return base + "-" + strconv.Itoa(n)
 }
 
 var (
 	reAnalysis         = regexp.MustCompile(`(?s)<analysis>.*?</analysis>`)
 	reSummary          = regexp.MustCompile(`(?s)<summary>(.*?)</summary>`)
+	reRecap            = regexp.MustCompile(`(?s)<recap>(.*?)</recap>`)
 	reBlankLines       = regexp.MustCompile(`\n\n+`)
 	reTrailingToolTags = regexp.MustCompile(`(?:\s*</(?:parameter|invoke)>)+\s*$`)
 )
@@ -2739,7 +2780,8 @@ var (
 // SummarizePrompt is the prompt sent to the LLM when compacting a
 // conversation. It instructs the model to produce a structured 9-section
 // summary wrapped in <summary> tags, with an optional <analysis>
-// scratchpad that is stripped before use.
+// scratchpad that is stripped before use, and a <recap> for the
+// conversation index.
 const SummarizePrompt = `Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.
 This summary should be thorough in capturing technical details, code patterns, and architectural decisions that would be essential for continuing development work without losing context.
 
@@ -2776,7 +2818,11 @@ Please provide your output in the following format:
 [Your summary here, with all 9 sections]
 </summary>
 
-IMPORTANT: Do NOT use any tools. You MUST respond with ONLY the <summary>...</summary> block as your text output.`
+<recap>
+[One sentence of at most 25 words that tells this conversation apart in an index of conversations: what was done and how it ended. When the conversation starts from an earlier summary, cover only what happened after it.]
+</recap>
+
+IMPORTANT: Do NOT use any tools. You MUST respond with ONLY the <summary>...</summary> and <recap>...</recap> blocks as your text output.`
 
 // cleanSummary strips the <analysis> scratchpad from the raw LLM output
 // and extracts the <summary> content, also when the closing tag is missing.
@@ -2796,7 +2842,8 @@ func cleanSummary(raw string) string {
 }
 
 // Summarize sends the given messages to the LLM and asks it to produce
-// a structured summary. It returns the cleaned summary text. When
+// a structured summary. It returns the cleaned summary text, and a one-line
+// recap of the conversation, empty when the model wrote none. When
 // maxOutputTokens is greater than zero it is set on the request so the
 // provider's smaller default cap does not truncate long summaries.
 // Non-empty instructions are appended to SummarizePrompt as additional
@@ -2811,7 +2858,7 @@ func Summarize(
 	maxOutputTokens int,
 	instructions string,
 	tokenCount int,
-) (string, error) {
+) (summary, recap string, err error) {
 	summaryReq := llmapi.Request{
 		Messages:   summaryMessages(messages, instructions),
 		TokenCount: tokenCount,
@@ -2823,7 +2870,7 @@ func Summarize(
 	sanitizeRequest(&summaryReq)
 	it, err := svc.CreateCompletion(ctx, model, summaryReq)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer it.Close() //nolint:errcheck
 
@@ -2841,11 +2888,11 @@ func Summarize(
 			done = ev.DoneData
 		}
 		if ev.Type == llmapi.EventStreamError {
-			return "", ev.Error
+			return "", "", ev.Error
 		}
 	}
 	if err := it.Err(); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if done != nil && done.FinishReason == llmapi.FinishReasonLength {
 		limit := "the provider's default output limit"
@@ -2856,23 +2903,32 @@ func Summarize(
 		if canRaise := llmarg.ValidateMaxOutputTokens(model, maxOutputTokens+1) == nil; !canRaise {
 			advice = "compact with a model that allows longer output"
 		}
-		return "", fmt.Errorf("summary truncated at %s; %s", limit, advice)
+		return "", "", fmt.Errorf("summary truncated at %s; %s", limit, advice)
 	}
-	summary := cleanSummary(sb.String())
+	text, recap := cutRecap(sb.String())
+	summary = cleanSummary(text)
 	if summary == "" {
-		return "", fmt.Errorf("LLM returned an empty summary")
+		return "", "", fmt.Errorf("LLM returned an empty summary")
 	}
-	return summary, nil
+	return summary, recap, nil
 }
 
 // summaryMessages returns the messages of the request that summarizes
-// messages with the given additional instructions.
+// messages with the given additional instructions. The conversation index
+// of an earlier summary is left out: it is carried over as it is, and the
+// model would repeat it.
 func summaryMessages(messages []llmapi.Message, instructions string) []llmapi.Message {
 	promptText := SummarizePrompt
 	if instructions != "" {
 		promptText += "\n\nAdditional instructions for this summary:\n" + instructions
 	}
-	return append(normalizeMessages(slices.Clone(messages)), llmapi.Message{
+	messages = slices.Clone(messages)
+	for i, m := range messages {
+		if m.Role == llmapi.RoleUser {
+			_, messages[i].Content, _ = cutIndex(m.Content)
+		}
+	}
+	return append(normalizeMessages(messages), llmapi.Message{
 		Role:    llmapi.RoleUser,
 		Content: promptText,
 	})
@@ -2882,6 +2938,10 @@ func summaryMessages(messages []llmapi.Message, instructions string) []llmapi.Me
 // under a unique archived ID, and overwrites the current dialogue in-place
 // with the compacted messages. The dialogue ID never changes. It returns
 // both the compacted messages and the archived dialogue ID.
+//
+// The summary starts with an index of every conversation compacted into it,
+// oldest first: the ID each was archived as and a one-line recap. The last
+// one is the conversation being compacted.
 //
 // Manual compact callers (e.g. /compact slash command) may pass
 // WithCompactHooks to fire the PreCompact hook with trigger="manual".
@@ -2894,7 +2954,7 @@ func CompactDialogue(
 	d dialoguemanager.Dialogue,
 	opts ...CompactOption,
 ) (compactedMsgs []llmapi.Message, archivedDialogueID string, err error) {
-	var copts compactOptions
+	copts := compactOptions{recoveryTip: true}
 	for _, o := range opts {
 		o(&copts)
 	}
@@ -2915,7 +2975,7 @@ func CompactDialogue(
 	}
 
 	summarized, carried := splitSteps(d.Messages, copts.stepActions)
-	summaryText, err := Summarize(ctx, svc, model, summarized,
+	summaryText, recap, err := Summarize(ctx, svc, model, summarized,
 		copts.maxOutputTokens, copts.instructions, copts.tokenCount)
 	if err != nil {
 		return nil, "", err
@@ -2924,10 +2984,21 @@ func CompactDialogue(
 		summaryText += "\n\n" + copts.note
 	}
 
-	archivedID, err := NextArchivedID(ctx, store, d.ID)
+	next, err := nextArchive(ctx, store, d.ID)
 	if err != nil {
 		return nil, "", fmt.Errorf("archive: %w", err)
 	}
+	archivedID := archiveID(d.ID, next)
+	index, err := earlierConversations(ctx, store, d, next)
+	if err != nil {
+		return nil, "", fmt.Errorf("conversation index: %w", err)
+	}
+	if recap == "" {
+		recap = fallbackRecap(d.Messages)
+	}
+	index = addIndexEntry(index, indexEntry{name: archivedID, recap: recap})
+	// The agent of a private chat cannot talk with others.
+	summaryText = formatIndex(index, copts.recoveryTip && !d.Private) + summaryText
 
 	// Re-inject the system prompt from the original messages.
 	var systemPrompt string
@@ -3077,6 +3148,7 @@ type compactOptions struct {
 	stepActions     map[string]turnpolicy.Action
 	tokenCount      int
 	note            string
+	recoveryTip     bool
 }
 
 // WithCompactHooks fires the PreCompact hook (manual trigger) before
@@ -3097,6 +3169,13 @@ func WithMaxOutputTokens(n int) CompactOption {
 // of SummarizePrompt. An empty string leaves the prompt unchanged.
 func WithCompactInstructions(instructions string) CompactOption {
 	return func(o *compactOptions) { o.instructions = instructions }
+}
+
+// WithRecoveryTip sets whether the summary tells the agent to ask the
+// agents its conversation index names for what it misses, as it does
+// without this option. Pass false for an agent without talk_to_agent.
+func WithRecoveryTip(tip bool) CompactOption {
+	return func(o *compactOptions) { o.recoveryTip = tip }
 }
 
 // WithStepActions sets what the compaction does with each tool step, keyed

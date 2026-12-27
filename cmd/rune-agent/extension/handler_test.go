@@ -1945,7 +1945,7 @@ func TestAgentCommandCompactRefitAsksThePolicy(t *testing.T) {
 			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 				ID: id, Model: model.Name, Messages: toolHistory(tc.steps...),
 				TurnState: dialoguemanager.TurnState{Policy: &dialoguemanager.PolicyRecord{
-					Version: 1, Source: policy, Hash: turnpolicy.Hash(policy), Origin: "tool",
+					Version: 1, Source: policy, Hash: turnpolicy.Hash(policy), Origin: "user",
 				}},
 			}))
 			h, wm := newChatTestHandler(t, svc, store)
@@ -2000,6 +2000,7 @@ func TestAgentCommandPolicySeesCompactFallbacks(t *testing.T) {
 	}))
 	h, wm := newChatTestHandler(t, svc, store)
 	h.baseTools = agentools.TurnTools(agent.PolicyAuthorTool)
+	h.policies = &policies{cfg: policyConfig{author: agent.PolicyAuthorTool}}
 	c := runAgentCommand(t, h, wm, id, width, height)
 	typeInto(t, c, "Finish the follow-up<enter>")
 	awaitScreen(t, c, width, height, "so test/test-model summarized it", "Done.")
@@ -2011,6 +2012,97 @@ func TestAgentCommandPolicySeesCompactFallbacks(t *testing.T) {
 	require.Len(t, attempts, 5)
 	assert.False(t, containsText(attempts[3].req, reviseNote), "revise runs after a tool batch")
 	assert.True(t, containsText(attempts[4].req, reviseNote), "the policy saw the fallback")
+}
+
+// wordCountingLLM estimates the size of a request as windowLimitedLLM
+// counts it.
+type wordCountingLLM struct {
+	*windowLimitedLLM
+}
+
+func (wordCountingLLM) CountTokens(_ llmapi.ModelEntry, msgs []llmapi.Message) (int, error) {
+	var words int
+	for _, m := range msgs {
+		if m.Role != llmapi.RoleSystem {
+			words += len(strings.Fields(m.Content))
+		}
+	}
+	return words, nil
+}
+
+func TestAgentCommandAsksACompactedConversation(t *testing.T) {
+	const id, archivedID, width, height = "quiet-owl", "quiet-owl-archived", 200, 60
+	const detail, question, answer = "The metrics server listens on 7443.", "Which port did we choose?", "It is 7443."
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 100_000}
+	respond := func(name, args string) llmtest.Response {
+		return llmtest.Response{
+			ToolCalls: []llmapi.ToolCall{toolCall(name+"-1", name, args)}, FinishReason: llmapi.FinishReasonToolCall,
+		}
+	}
+	svc := wordCountingLLM{&windowLimitedLLM{Service: llmtest.New([]llmapi.ModelEntry{model},
+		llmtest.Response{Chunks: []string{"<summary>Chose a port.</summary>\n<recap>Set up the metrics server.</recap>"}},
+		respond(agent.TalkToAgentToolName, `{"conversation":"`+archivedID+`","model":null,"message":"`+question+`"}`),
+		llmtest.Response{Chunks: []string{"We chose 7443."}},
+		respond("end_conversation", `{"summary":"The port is 7443."}`),
+		llmtest.Response{Chunks: []string{answer}},
+	)}}
+	svc.SetAlias(agent.CompactModelAlias, model)
+	store := newDiskDialogueStore(t)
+	// Were the policy the agent wrote earlier still active, it would hold
+	// off the compaction and ask for a revision.
+	const evolved = "def should_compact(s):\n    return False\n\ndef revise(s):\n    return True\n"
+	history := []llmapi.Message{
+		{Role: llmapi.RoleSystem, Content: "system"},
+		{Role: llmapi.RoleUser, Content: "set up the metrics server"},
+		{Role: llmapi.RoleAssistant, Content: detail + strings.Repeat(" detail", model.ContextWindow*86/100)},
+	}
+	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
+		ID: id, Model: model.Name, WorkspaceURI: dirURI("").String(), Messages: history,
+		TurnState: dialoguemanager.TurnState{Policy: &dialoguemanager.PolicyRecord{
+			Version: 2, Source: evolved, Hash: turnpolicy.Hash(evolved), Origin: "tool",
+		}},
+	}))
+	h, wm := newChatTestHandler(t, svc, store)
+	h.policies = &policies{cfg: readPolicyConfig(config.MapConfig(map[string]any{}), turnpolicy.DefaultCompactRatio, nil)}
+	h.baseTools = agentools.TurnTools(h.policies.author())
+	c := runAgentCommand(t, h, wm, id, width, height)
+	typeInto(t, c, "Document the port<enter>")
+	awaitScreen(t, c, width, height, "Conversation compacted.", answer)
+	d := awaitPersistedAnswer(t, store, id, answer)
+
+	attempts := svc.attempts()
+	require.Len(t, attempts, 5)
+	assert.Equal(t, agent.SummarizePrompt, attempts[0].req.Messages[len(attempts[0].req.Messages)-1].Content)
+
+	tools := requestTools(attempts[1].req)
+	assert.Contains(t, tools, agent.TalkToAgentToolName)
+	assert.NotContains(t, tools, "policy")
+	for _, a := range attempts {
+		assert.False(t, containsText(a.req, "turn policy"), "no request mentions a policy to revise")
+	}
+	assert.Nil(t, d.TurnState.Policy)
+	resumed := conversation(attempts[1].req.Messages)
+	require.Len(t, resumed, 1)
+	assert.Contains(t, resumed[0].Content, agent.CompactSummaryPrefix+"Conversation index, oldest first:\n"+
+		"- `"+archivedID+"`: Set up the metrics server.\n\nIf this summary is missing a detail,")
+	assert.NotContains(t, resumed[0].Content, "7443", "the summary misses the detail")
+
+	asked := attempts[2].req
+	assert.True(t, containsText(asked, detail), "the earlier agent has its whole conversation, not a summary")
+	assert.True(t, containsText(asked, question))
+	assert.GreaterOrEqual(t, attempts[2].tokens*100, model.ContextWindow*85, "though that is nearly full")
+	result, ok := findToolResult(attempts[4].req.Messages, agent.TalkToAgentToolName+"-1")
+	require.True(t, ok)
+	assert.Contains(t, result, "The port is 7443.")
+
+	_, running := h.runningChat(archivedID)
+	assert.False(t, running, "the earlier agent was not running")
+	archived, err := store.Get(t.Context(), archivedID)
+	require.NoError(t, err)
+	assert.Len(t, archived.Messages, len(history)+1, "asking leaves the archive as it is")
+	copied, err := store.Get(t.Context(), "quiet-owl-earlier-with-quiet-owl")
+	require.NoError(t, err)
+	assert.Equal(t, archivedID, copied.ForkOf)
 }
 
 func TestAgentCommandContextWindowErrorWhenCompactionCannotHelp(t *testing.T) {

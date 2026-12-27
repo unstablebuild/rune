@@ -334,6 +334,7 @@ func (s *GoroutineSpawner) Run(
 		projectInstructions = ""
 	}
 	ag := NewAgent(svc, registry, s.skillRegistry, s.store, s.memory, Config{
+		AutoCompactRatio:    req.AutoCompactRatio,
 		SystemPrompt:        prompt,
 		Attribution:         s.attribution,
 		ProjectInstructions: projectInstructions,

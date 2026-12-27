@@ -43,7 +43,7 @@ extensions:
 | `memory_reminder_enabled` | boolean | `true` | Remind you, at most once a day, when Rune Agent has at least five new conversations to learn from. Set it to `false` to stop the reminders. See [Making memories](./intro.md#making-memories). |
 | `force_builtin_tools` | boolean | `true` | Reject bare `grep`-style shell commands so the agent uses its built-in search tools instead. Set to `false` to let the agent run them. |
 | `policies` | list | `.rune/policies`, `~/.rune/policies` | Ordered list of directories holding [turn policies](#turn-policies), one `<name>.star` file each. The first directory holding a name wins. |
-| `policy.author` | string | `tool` | Who writes a chat's [turn policy](#turn-policies): `tool` (the agent, with its `policy` tool), `side` (the `policy` model, outside the conversation) or `off` (only you). |
+| `policy.author` | string | `off` | Who writes a chat's [turn policy](#turn-policies): `off` (only you), `tool` (the agent, with its `policy` tool) or `side` (the `policy` model, outside the conversation). With `off`, a chat drops a policy that a model wrote for it earlier. |
 | `policy.file` | string | unset | The turn policy every chat starts with: a name from `policies`, or a path. Left unset, chats start with the default policy. |
 | `policy.rules` | map | none | Properties every turn policy must have before it loads. See [Rules](#rules). |
 | `web_search.provider` | string | unset | Gives the agent a `web_search` tool that sends its search queries to a search API instead of opening a search engine in headless Chrome. The only provider is `keenable` ([Keenable](https://docs.keenable.ai)), which needs no account; set `KEENABLE_API_KEY` in Rune's environment for higher rate limits. Left unset, the agent has no `web_search` tool. `web_browser` is not affected. |
@@ -163,10 +163,8 @@ only decides. Without one, chats compact once at `auto_compact_ratio` and
 shorten tool outputs over about 1000 tokens.
 
 Policies are small [Starlark](https://github.com/bazelbuild/starlark)
-functions, without loops, that read the state of the turn. The agent can
-write and revise its own with its `policy` tool, which also gives it the
-reference for every hook. You can also keep policies in a policies directory
-and load one:
+functions, without loops, that read the state of the turn. Keep them in a
+policies directory and load one:
 
 ```python
 def should_compact(s):
@@ -176,6 +174,9 @@ def should_compact(s):
 def output_action(o, s):
     return TRIM if o.tokens > 6000 else KEEP
 ```
+
+Set `policy.author` to `tool` to let the agent write and revise its own with
+its `policy` tool, which also gives it the reference for every hook.
 
 A shortened tool output ends with a note that names its call, and the agent
 reads the rest with its `read_output` tool. It can also `pin` a tool call that a

@@ -125,6 +125,14 @@ func TestNextPeerCopyID(t *testing.T) {
 			name: "a copy of a copy", existing: []string{"rolling-fox-fork"},
 			id: "rolling-fox-fork", peer: "quiet-owl", want: "rolling-fox-fork-with-quiet-owl",
 		},
+		{
+			name: "a copy of an archive", id: "quiet-owl-archived-2", peer: "quiet-owl",
+			want: "quiet-owl-earlier-2-with-quiet-owl",
+		},
+		{
+			name: "a copy that talks with an archive is no archive", id: "quiet-owl", peer: "quiet-owl-archived",
+			want: "quiet-owl-with-quiet-owl-earlier",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -80,6 +80,9 @@ type RunRequest struct {
 	// Peer names the dialogue on the other side of the conversation the
 	// copy ForkOf makes is for.
 	Peer string
+	// AutoCompactRatio is the context usage at which the default turn
+	// policy compacts the child dialogue; 0 uses the default ratio.
+	AutoCompactRatio float64
 	// OmitProjectInstructions keeps the project instructions of the
 	// spawner's workspace from the sub-agent, as from the copy of a
 	// dialogue of another workspace.

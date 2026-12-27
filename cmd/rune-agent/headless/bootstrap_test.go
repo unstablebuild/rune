@@ -1,0 +1,62 @@
+// Copyright (C) 2017-2026 The Rune Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at
+// your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package headless
+
+import (
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"unstable.build/rune/cmd/rune-agent/agent/agentools"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
+	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
+)
+
+// emptyFS is a file system without files.
+type emptyFS struct {
+	workspaceapi.FileSystem
+}
+
+func (emptyFS) URI(path string) (workspaceapi.URI, error) {
+	return workspaceapi.ParseURI("file:///work/" + path)
+}
+func (emptyFS) Stat(string) (os.FileInfo, error)      { return nil, os.ErrNotExist }
+func (emptyFS) ReadDir(string) ([]os.DirEntry, error) { return nil, os.ErrNotExist }
+func (emptyFS) OpenFile(string, int, os.FileMode) (workspaceapi.File, error) {
+	return nil, os.ErrNotExist
+}
+
+func TestHostAgentWritesNoTurnPolicy(t *testing.T) {
+	cwd, err := workspaceapi.ParseURI("file:///work")
+	require.NoError(t, err)
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 1000}
+	svc := llmtest.New([]llmapi.ModelEntry{model}, llmtest.Response{Chunks: []string{"done"}})
+	built := Host{FS: emptyFS{}, Search: agentools.NoIndex(), LLM: svc}.NewAgent(AgentConfig{
+		Cwd:     cwd,
+		Store:   dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir()),
+		Model:   model,
+		Outputs: dialoguemanager.NewOutputStore(t.TempDir()),
+	})
+	_, ok := built.Registry.Get("read_output", model.Provider)
+	assert.True(t, ok, "the other turn tools stay")
+	_, ok = built.Registry.Get("policy", model.Provider)
+	assert.False(t, ok)
+}

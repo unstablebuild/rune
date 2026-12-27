@@ -127,9 +127,12 @@ func TestPeerTargetError(t *testing.T) {
 		{name: "a sub-agent", d: dialoguemanager.DialogueHeader{ID: "sub-agent-x", SubAgent: true}},
 		{name: "a copy", d: dialoguemanager.DialogueHeader{ID: peerToID + "-fork", ForkOf: peerToID}},
 		{
-			name:    "archived",
-			d:       dialoguemanager.DialogueHeader{ID: peerToID + "-archived-2", WorkspaceURI: cwd.String()},
-			wantErr: "is an archived dialogue",
+			name: "archived",
+			d:    dialoguemanager.DialogueHeader{ID: peerToID + "-archived-2", WorkspaceURI: cwd.String()},
+		},
+		{
+			name: "its own archive",
+			d:    dialoguemanager.DialogueHeader{ID: peerFromID + "-archived", WorkspaceURI: cwd.String()},
 		},
 		{
 			name:    "itself",
@@ -176,7 +179,7 @@ func TestPeerHostOpen(t *testing.T) {
 		{name: "a chat of another workspace", to: "far-chat"},
 		{name: "a sub-agent", to: "sub-agent-default-1"},
 		{name: "itself", to: peerFromID, wantErr: "quiet-owl is your own dialogue"},
-		{name: "archived", to: peerToID + "-archived", wantErr: "rolling-fox-archived is an archived dialogue"},
+		{name: "archived", to: peerToID + "-archived"},
 		{name: "private", to: "private-chat", wantErr: "there is no dialogue private-chat"},
 		{name: "unknown", to: "no-such-chat", wantErr: "there is no dialogue no-such-chat"},
 		{
@@ -251,6 +254,20 @@ func TestPeerHostOpenResumes(t *testing.T) {
 			existing: []dialoguemanager.Dialogue{copyOf(peerToID+"-fork", peerToID, peerFromID, 0)},
 			to:       peerToID + "-fork",
 			want:     peerToID + "-fork",
+		},
+		{
+			name:     "naming an archive of a copy made for the caller",
+			existing: []dialoguemanager.Dialogue{copyOf(peerToID+"-fork-archived", peerToID, peerFromID, 0)},
+			to:       peerToID + "-fork-archived",
+		},
+		{
+			name: "a copy of an archive made for the caller",
+			existing: []dialoguemanager.Dialogue{
+				{ID: peerToID + "-archived"},
+				copyOf(peerToID+"-earlier-with-"+peerFromID, peerToID+"-archived", peerFromID, 0),
+			},
+			to:   peerToID + "-archived",
+			want: peerToID + "-earlier-with-" + peerFromID,
 		},
 		{
 			name:     "naming a copy made for another caller",

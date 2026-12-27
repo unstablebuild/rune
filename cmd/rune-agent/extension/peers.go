@@ -37,6 +37,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
+	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 // consultTools are the only tools of the copy of an agent of another
@@ -70,24 +71,27 @@ type peerHost struct {
 }
 
 // peerTargetError returns why the agent of the dialogue from cannot
-// consult the agent of the dialogue d, or nil when it can: d must be
-// neither archived nor from.
+// consult the agent of the dialogue d, or nil when it can: d must not be
+// from. An archived dialogue, such as one the conversation index of a
+// compaction summary names, can be consulted.
 func peerTargetError(d dialoguemanager.DialogueHeader, from string) error {
 	switch {
 	case d.Private:
 		return fmt.Errorf("there is no dialogue %s", d.ID)
-	case baseDialogueID(d.ID) != d.ID:
-		return fmt.Errorf("%s is an archived dialogue", d.ID)
 	case d.ID == from:
 		return fmt.Errorf("%s is your own dialogue", d.ID)
 	}
 	return nil
 }
 
+func archivedDialogue(id string) bool {
+	return baseDialogueID(id) != id
+}
+
 // Open implements agentools.Peers. It continues the copy of to made for
 // a conversation with from, the one last updated, or to itself when it is
-// such a copy. A sub-agent naming no stored dialogue is pointed to the
-// peers it can consult.
+// such a copy, unless archived: an archive stays as it is. A sub-agent
+// naming no stored dialogue is pointed to the peers it can consult.
 func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerConversation, error) {
 	shared := dialoguemanager.SharedStore(p.h.dialogueStore)
 	d, err := shared.Get(ctx, to)
@@ -105,7 +109,10 @@ func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerCon
 		return nil, err
 	}
 	c := &peerConversation{spawner: p.spawner, from: from, to: to}
-	if d.ForkOf != "" && d.Peer == from {
+	if archivedDialogue(to) {
+		c.compactRatio = turnpolicy.ForceCompactRatio
+	}
+	if d.ForkOf != "" && d.Peer == from && !archivedDialogue(to) {
 		c.copyID = d.ID
 	} else {
 		if c.copyID, err = p.copyFor(ctx, to, from); err != nil {
@@ -140,6 +147,7 @@ func (p *peerHost) copyFor(ctx context.Context, to, from string) (string, error)
 	var found dialoguemanager.DialogueHeader
 	for _, d := range all {
 		if d.ForkOf == to && d.Peer == from && peerTargetError(d, from) == nil &&
+			!archivedDialogue(d.ID) &&
 			(found.ID == "" || d.UpdatedAt.After(found.UpdatedAt)) {
 			found = d
 		}
@@ -227,6 +235,10 @@ type peerConversation struct {
 	// which gets neither the tools nor the project instructions of this
 	// one.
 	consultOnly bool
+	// compactRatio is the RunRequest.AutoCompactRatio of the copy's turns.
+	// An archived conversation was often compacted for being nearly full,
+	// and its copy must not compact it again before it answers.
+	compactRatio float64
 	// copyID is the copy's dialogue, once known.
 	copyID string
 	// system and history seed the copy the first Send makes.
@@ -251,6 +263,7 @@ func (c *peerConversation) Send(ctx context.Context, text string) (iterator.Iter
 		Sender:                  agent.PeerSender(c.from),
 		Tools:                   tools,
 		OmitProjectInstructions: c.consultOnly,
+		AutoCompactRatio:        c.compactRatio,
 		Cleanup:                 "keep",
 	}
 	if c.copyID == "" {

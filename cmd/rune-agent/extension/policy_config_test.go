@@ -45,7 +45,7 @@ func TestReadPolicyConfig(t *testing.T) {
 		{
 			name: "defaults",
 			cfg:  map[string]any{},
-			want: policyConfig{author: agent.PolicyAuthorTool, dirs: defaultPolicyDirs},
+			want: policyConfig{author: agent.PolicyAuthorOff, dirs: defaultPolicyDirs},
 		},
 		{
 			name: "author, file and directories",
@@ -56,9 +56,14 @@ func TestReadPolicyConfig(t *testing.T) {
 			want: policyConfig{author: agent.PolicyAuthorSide, file: "long-task", dirs: []string{"~/policies"}},
 		},
 		{
-			name:      "an unknown author keeps the tool author",
+			name: "the tool author is opted into",
+			cfg:  map[string]any{"policy": map[string]any{"author": "tool"}},
+			want: policyConfig{author: agent.PolicyAuthorTool, dirs: defaultPolicyDirs},
+		},
+		{
+			name:      "an unknown author keeps the default",
 			cfg:       map[string]any{"policy": map[string]any{"author": "robot"}},
-			want:      policyConfig{author: agent.PolicyAuthorTool, dirs: defaultPolicyDirs},
+			want:      policyConfig{author: agent.PolicyAuthorOff, dirs: defaultPolicyDirs},
 			wantNotes: []string{`policy.author: unknown author "robot", expected tool, side or off`},
 		},
 		{
@@ -75,7 +80,7 @@ func TestReadPolicyConfig(t *testing.T) {
 				"notamap":  "x",
 				"unknowns": map[string]any{"expr": "s.budget > 0"},
 			}}},
-			want: policyConfig{author: agent.PolicyAuthorTool, dirs: defaultPolicyDirs, rules: []turnpolicy.Rule{
+			want: policyConfig{author: agent.PolicyAuthorOff, dirs: defaultPolicyDirs, rules: []turnpolicy.Rule{
 				{Name: "allow", Expr: "allow_stop(s)"},
 				{Name: "keep-errors", Expr: "implies(b.is_error, compact_action(b, s) != DROP)",
 					Doc: "failed steps are never dropped"},
@@ -96,7 +101,7 @@ func TestReadPolicyConfig(t *testing.T) {
 					"doc":  "recent failed tool calls are never dropped",
 				},
 			}}},
-			want: policyConfig{author: agent.PolicyAuthorTool, dirs: defaultPolicyDirs, rules: []turnpolicy.Rule{
+			want: policyConfig{author: agent.PolicyAuthorOff, dirs: defaultPolicyDirs, rules: []turnpolicy.Rule{
 				{Name: "keep-failures", Expr: "implies(b.is_error and b.age < 10, compact_action(b, s) != DROP)",
 					Doc: "recent failed tool calls are never dropped"},
 			}},
@@ -128,7 +133,7 @@ func TestShippedConfigPolicies(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(data, &doc))
 	noti := &capturingNotifications{}
 	got := readPolicyConfig(config.MapConfig(doc.Extensions.RuneAgent.Config), turnpolicy.DefaultCompactRatio, noti)
-	assert.Equal(t, policyConfig{author: agent.PolicyAuthorTool, dirs: []string{".rune/policies", "~/.rune/policies"}}, got)
+	assert.Equal(t, policyConfig{author: agent.PolicyAuthorOff, dirs: []string{".rune/policies", "~/.rune/policies"}}, got)
 	assert.Empty(t, noti.captured())
 }
 

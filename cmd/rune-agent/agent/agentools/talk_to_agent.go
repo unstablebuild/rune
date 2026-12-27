@@ -37,8 +37,9 @@ import (
 // agents of other models.
 type Peers interface {
 	// Open starts a conversation of the agent of the dialogue from with a copy of the
-	// agent of the dialogue to: a chat of any workspace or a sub-agent's dialogue. It
-	// fails when to is no stored dialogue, is archived, or is from.
+	// agent of the dialogue to: a chat of any workspace, a sub-agent's dialogue, or an
+	// archived one, whose agent knows what a compaction left out. It fails when to is no
+	// stored dialogue, or is from.
 	Open(ctx context.Context, from, to string) (PeerConversation, error)
 	// Invite starts a conversation of the agent of the dialogue from with a new agent
 	// that runs model, in a chat of its own that it keeps, with the tools of the chats of
@@ -181,7 +182,10 @@ func (t *talkToAgentTool) Definition() llmapi.Tool {
 				"chat of any workspace or a sub-agent's, or a new agent running another model. " +
 				"Use it when the user asks you to talk to, ask or agree with an agent, such as " +
 				"one mentioned as @<id>, or with a model, such as one mentioned as " +
-				"@<provider>/<model>. A sub-agent finds the agents it can talk to, its peers " +
+				"@<provider>/<model>. Use it too when the summary of a compaction misses a " +
+				"detail: ask the earlier agent its conversation index names, which still has " +
+				"its whole conversation, one specific question. The other agent need not be " +
+				"running. A sub-agent finds the agents it can talk to, its peers " +
 				"and the agent that started it, with " + ListPeersToolName + ".\n\n" +
 				"With conversation, a copy of the other agent, which knows its conversation " +
 				"as it is now, answers in a dialogue of its own, so the other dialogue's " +
@@ -200,7 +204,8 @@ func (t *talkToAgentTool) Definition() llmapi.Tool {
 					"conversation": map[string]any{
 						"type": []string{"string", "null"},
 						"description": "The ID of the dialogue whose agent to consult: a chat, " +
-							"a copy of one, or a peer or parent from " + ListPeersToolName +
+							"a copy of one, an earlier conversation from the conversation index " +
+							"of a compaction summary, or a peer or parent from " + ListPeersToolName +
 							". Give either conversation or model.",
 					},
 					"model": map[string]any{

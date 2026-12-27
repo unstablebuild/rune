@@ -113,7 +113,7 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 		tools = append(tools, agentools.NewTaskTools(taskstore.New(), cfg.Progress)...)
 	}
 	if cfg.Outputs != nil {
-		tools = append(tools, agentools.TurnTools(agent.PolicyAuthorTool)...)
+		tools = append(tools, agentools.TurnTools(agent.PolicyAuthorOff)...)
 	}
 	registry := agent.NewRegistry(tools...)
 	if cfg.Progress != nil {
@@ -136,7 +136,7 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 			SessionKey:          cfg.SessionKey,
 			Prompter:            cfg.Prompter,
 			Outputs:             cfg.Outputs,
-			PolicyAuthor:        agent.PolicyAuthorTool,
+			PolicyAuthor:        agent.PolicyAuthorOff,
 		})
 	return Built{Agent: ag, Registry: registry, Skills: skillRegistry}
 }
