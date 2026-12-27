@@ -268,7 +268,8 @@ func pluginPermissionPromptMessage(req PermissionRequest) string {
 		if !command.block {
 			message += "."
 		}
-		return message + commandDescriptionNote(req) + recursiveDeleteNote(req) + commandScopeNote
+		return message + modelReasonNote(req.ModelReason) + commandDescriptionNote(req) +
+			recursiveDeleteNote(req) + commandScopeNote
 	}
 	if req.ExtensionID != "" && req.ExtensionName != "" {
 		return fmt.Sprintf("Extension %s by %s wants to %s.",
@@ -285,7 +286,8 @@ func pluginPermissionPromptMessage(req PermissionRequest) string {
 		if !command.block {
 			message += "."
 		}
-		return message + commandDescriptionNote(req) + recursiveDeleteNote(req) + commandScopeNote
+		return message + modelReasonNote(req.ModelReason) + commandDescriptionNote(req) +
+			recursiveDeleteNote(req) + commandScopeNote
 	}
 	program := programPromptFragment(req.Path, req.Args, false, false)
 	if req.LauncherPath != "" {
@@ -462,12 +464,31 @@ func joinAdjacentPromptFragments(left promptFragment, right promptFragment) prom
 }
 
 // commandDescriptionNote shows what the requester says the command is
-// for. The requester writes it, so it is shown as its claim and verbatim
-// on one line, without the characters that would change how the prompt
-// reads, and cut short, so that it can neither pass for what Rune says of
+// for. The requester writes it, so it is shown as its claim and verbatim,
+// as oneLine leaves it, so that it can neither pass for what Rune says of
 // the command nor push it out of sight.
 func commandDescriptionNote(req PermissionRequest) string {
-	description := strings.Map(func(r rune) rune {
+	description := oneLine(req.CommandDescription, maxCommandDescriptionRunes)
+	if description == "" {
+		return ""
+	}
+	return "\n\nStated purpose: " + inlineCode(description)
+}
+
+// modelReasonNote shows why the authorizer model asks the user. The model
+// reads what the command runs, so it is shown as its claim, as the
+// requester's description is.
+func modelReasonNote(reason string) string {
+	if reason = oneLine(reason, maxModelReasonRunes); reason == "" {
+		return ""
+	}
+	return "\n\n**The authorizer model asks you:** " + inlineCode(reason)
+}
+
+// oneLine returns s on one line, without the characters that would change
+// how a prompt reads, and cut to at most n runes and an ellipsis.
+func oneLine(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
 		switch {
 		case unicode.IsControl(r):
 			return ' '
@@ -475,15 +496,12 @@ func commandDescriptionNote(req PermissionRequest) string {
 			return -1
 		}
 		return r
-	}, req.CommandDescription)
-	description = strings.Join(strings.Fields(description), " ")
-	if description == "" {
-		return ""
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if runes := []rune(s); len(runes) > n {
+		s = strings.TrimSpace(string(runes[:n])) + "…"
 	}
-	if runes := []rune(description); len(runes) > maxCommandDescriptionRunes {
-		description = strings.TrimSpace(string(runes[:maxCommandDescriptionRunes])) + "…"
-	}
-	return "\n\nStated purpose: " + inlineCode(description)
+	return s
 }
 
 // recursiveDeleteNote shows the user the recursive rms of the command with
@@ -589,6 +607,9 @@ func renewalPromptMessage(req RenewalRequest) string {
 			inlineCode(fingerprintPreview(c.Old.SHA256)),
 			inlineCode(fingerprintPreview(c.New.SHA256)),
 			c.New.ModTime.Local().Format("2006-01-02 15:04"))
+	}
+	if note := modelReasonNote(req.ModelReason); note != "" {
+		msg.WriteString(strings.TrimPrefix(note, "\n\n") + "\n\n")
 	}
 	msg.WriteString("Renew authorization?")
 	return msg.String()

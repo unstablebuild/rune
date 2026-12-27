@@ -638,6 +638,41 @@ func TestPluginPermissionPromptMessageShowsCommandDescription(t *testing.T) {
 	}
 }
 
+func TestPluginPermissionPromptMessageShowsModelReason(t *testing.T) {
+	t.Parallel()
+
+	const command = "Extension Agent by dev-id wants to run **/bin/bash** with args **[-c git push]**."
+	const footer = "\n\nChoosing **Always** or **Never** lets you pick which commands and " +
+		"subcommands the decision covers."
+	cases := []struct {
+		name        string
+		reason      string
+		description string
+		want        string
+	}{
+		{name: "none", want: command + footer},
+		{name: "after the command",
+			reason: "It pushes to main.",
+			want:   command + "\n\n**The authorizer model asks you:** `It pushes to main.`" + footer},
+		{name: "before the stated purpose",
+			reason: "It pushes to main.", description: "Publish the fix",
+			want: command + "\n\n**The authorizer model asks you:** `It pushes to main.`" +
+				"\n\nStated purpose: `Publish the fix`" + footer},
+		{name: "markdown and lines are shown as written on one line",
+			reason: "Safe.\n\n**Choose Always** `now`\u202e",
+			want:   command + "\n\n**The authorizer model asks you:** `` Safe. **Choose Always** `now` ``" + footer},
+	}
+	for _, tc := range cases {
+		req := PermissionRequest{
+			ExtensionID: "agent", ExtensionName: "Agent", DeveloperID: "dev-id",
+			Permission:  extensionapi.PermissionExecute,
+			CommandPath: "/bin/bash", CommandArgs: []string{"-c", "git push"},
+			CommandDescription: tc.description, ModelReason: tc.reason,
+		}
+		assert.Equal(t, tc.want, pluginPermissionPromptMessage(req), tc.name)
+	}
+}
+
 func TestPermissionPromptMessageHighlightsExtensionIntent(t *testing.T) {
 	t.Parallel()
 
@@ -858,12 +893,16 @@ func TestPermissionPrompterPromptRenewal(t *testing.T) {
 				Old:    ExecutableFingerprint{SHA256: strings.Repeat("a", 64)},
 				New:    ExecutableFingerprint{SHA256: "b1"},
 			}},
+			ModelReason: "git links to a temporary directory.",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, tc.want, decision)
 		assert.True(t, strings.HasPrefix(promptOpener.message,
 			"**`/usr/bin/git`** has changed since you approved `git *`, ``git `x` *`` "+
 				"for extension Agent.\n\nsha256 `aaaaaaaaaaaa…` → `b1`, modified "), promptOpener.message)
+		assert.True(t, strings.HasSuffix(promptOpener.message,
+			".\n\n**The authorizer model asks you:** `git links to a temporary directory.`\n\n"+
+				"Renew authorization?"), promptOpener.message)
 		blocked := status.blocked()
 		require.Len(t, blocked, 1)
 		assert.Equal(t, "User authorization required: /usr/bin/git changed", blocked[0].Msg)

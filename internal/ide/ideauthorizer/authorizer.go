@@ -91,6 +91,11 @@ type PermissionRequest struct {
 	// RecursiveDeletes are the rm commands that delete directories which
 	// the command runs, as far as Rune can follow it.
 	RecursiveDeletes []shellplan.RecursiveDelete
+	// ModelReason tells, in the authorizer model's words, why it leaves
+	// the command to the user, or is "" when it was not asked or failed.
+	// The model reads what the command runs, which may be written to sway
+	// it, so prompts show it as the model's claim.
+	ModelReason string
 }
 
 // CommandRemember is what deciding for good on a command does, which
@@ -151,6 +156,8 @@ type RenewalRequest struct {
 	// Requester names who runs the command, such as "extension Agent".
 	Requester string
 	Changes   []ExecutableChange
+	// ModelReason is as for PermissionRequest.
+	ModelReason string
 }
 
 // RenewalDecision is the user's answer to a RenewalRequest.
@@ -523,12 +530,16 @@ func (a *Authorizer) askCommand(
 	req.CommandRemember = c.remember()
 	req.CommandOnceReason = c.plan.Reason
 	req.RecursiveDeletes = c.recursiveDeletes()
-	run := func(ctx context.Context) (PermissionDecision, error) {
+	run := func(ctx context.Context, modelReason string) (PermissionDecision, error) {
+		req := req
+		req.ModelReason = modelReason
 		return a.approveCommand(ctx, c, req, u.identity, u.perm)
 	}
 	if u.renew {
 		renewal := RenewalRequest{Requester: requesterName(req), Changes: c.executableChanges(u.changed)}
-		run = func(ctx context.Context) (PermissionDecision, error) {
+		run = func(ctx context.Context, modelReason string) (PermissionDecision, error) {
+			renewal := renewal
+			renewal.ModelReason = modelReason
 			return a.renewExecutables(ctx, c, u.changed, renewal)
 		}
 	}
@@ -545,6 +556,7 @@ func (a *Authorizer) askCommand(
 		decided.source, decided.judgement = source, j
 	}
 	ask := func(ctx context.Context) (PermissionDecision, error) {
+		modelReason := ""
 		if judge != nil {
 			// Waiters reach applyDecision only after the pending prompt is
 			// gone, so a caller arriving in between would judge again
@@ -565,10 +577,11 @@ func (a *Authorizer) askCommand(
 				return PermissionAllowOnce, nil
 			}
 			decide(commandSourceUser, &j)
+			modelReason = j.reason
 		} else {
 			decide(commandSourceUser, nil)
 		}
-		return run(ctx)
+		return run(ctx, modelReason)
 	}
 	decision, err := a.coalescedPrompt(ctx, u.onceKey, ask)
 	if err == nil {

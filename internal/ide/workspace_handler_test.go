@@ -10991,13 +10991,16 @@ func TestBuildExtensionsModelAuthorizerStartsCommands(t *testing.T) {
 		wantCalls   int
 		// wantLog is in what authorizer log tells of the command.
 		wantLog string
+		// wantShown is in the prompt, when there is one.
+		wantShown string
 	}{
 		{name: "the model allows", mode: authorizerModeModel, ext: verified, reply: "run",
 			wantStarted: true, wantCalls: 1,
 			wantLog: "allowed by the model (anthropic/claude-haiku-5-5: run in "},
-		{name: "the model asks", mode: authorizerModeModel, ext: verified, reply: "ask",
+		{name: "the model asks", mode: authorizerModeModel, ext: verified, reply: "ask: It runs tool.",
 			wantPrompt: true, wantCalls: 1,
-			wantLog: "refused by you, after the model (anthropic/claude-haiku-5-5: ask in "},
+			wantLog:   "refused by you, after the model (anthropic/claude-haiku-5-5: ask in ",
+			wantShown: "The authorizer model asks you: It runs tool."},
 		{name: "the model fails", mode: authorizerModeModel, ext: verified, reply: "",
 			wantPrompt: true, wantCalls: 1,
 			wantLog: "refused by you, after the model (anthropic/claude-haiku-5-5: failed: "},
@@ -11030,6 +11033,9 @@ func TestBuildExtensionsModelAuthorizerStartsCommands(t *testing.T) {
 			})
 			if tt.wantPrompt {
 				a.waitFor("Choosing Always or Never lets you pick")
+				if tt.wantShown != "" {
+					assert.Contains(t, a.screen(), tt.wantShown)
+				}
 				a.h.Handle(term.Event{Type: term.EventKey, Ch: 'N'})
 				assert.ErrorContains(t, a.await(done), "authorize start command")
 			} else {

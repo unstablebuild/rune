@@ -139,8 +139,12 @@ func (r commandRecord) String() string {
 	if len(r.Changed) > 0 {
 		changed = ", changed since approved: " + strings.Join(r.Changed, " ")
 	}
-	return fmt.Sprintf("%s %s — %s (sha256:%s)%s, for %s, workspace %s", r.Time.Local().Format(time.DateTime),
-		r.decision(), r.Command, r.Fingerprint, changed, r.Requester, r.Workspace)
+	reason := ""
+	if r.Judgement != nil && r.Judgement.Reason != "" {
+		reason = fmt.Sprintf(": %q", r.Judgement.Reason)
+	}
+	return fmt.Sprintf("%s %s%s — %s (sha256:%s)%s, for %s, workspace %s", r.Time.Local().Format(time.DateTime),
+		r.decision(), reason, r.Command, r.Fingerprint, changed, r.Requester, r.Workspace)
 }
 
 // logLine describes r for Rune's log, which must not hold the command.
@@ -185,6 +189,9 @@ func (r commandRecord) decision() string {
 type loggedJudgement struct {
 	Model string
 	Run   bool
+	// Reason tells why the model asked, in its words. Rune's log does not
+	// show it, since it may quote the command.
+	Reason string
 	// Failure tells why the call failed, and is empty when it did not.
 	Failure  string
 	Duration time.Duration

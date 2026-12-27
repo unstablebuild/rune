@@ -27,6 +27,8 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
@@ -41,8 +43,10 @@ const (
 	maxJudgedScript = 16 << 10
 	// judgeTimeout bounds a judgement, the files the model reads included.
 	// Under load some calls take far longer, and the user is asked instead.
-	judgeTimeout         = 15 * time.Second
-	judgeMaxOutputTokens = 1024
+	judgeTimeout = 15 * time.Second
+	// judgeMaxOutputTokens leaves room for the thinking of a model that
+	// asks, and words why: with 1024, Haiku ran out on 2 of 360 commands.
+	judgeMaxOutputTokens = 2048
 	// judgeMaxTurns bounds the replies of a judgement, each of which may
 	// read files, so that a model that keeps reading is asked about once.
 	judgeMaxTurns = 6
@@ -50,6 +54,8 @@ const (
 	// on from an offset.
 	maxReadBytes = 32 << 10
 	readFileTool = "read_file"
+	// maxModelReasonRunes bounds why the model asks, which prompts show.
+	maxModelReasonRunes = 200
 )
 
 // judgedShells are the shells whose -c scripts the model judges.
@@ -76,7 +82,7 @@ memory_directory, when given, belongs to the agent, which keeps a .go file and a
 
 You are not shown what the files the command runs hold, such as a script. When that matters, read them with ` + readFileTool + `, which reads any file of the machine.
 
-Reply with exactly one word: run or ask.`
+Reply with run alone, or with ask: followed by at most 20 words of plain text that tell the user what to look at before they decide.`
 
 // changedNote follows the command in judgePrompt when executables it runs
 // changed.
@@ -93,7 +99,7 @@ You decide, about the changes only: the user already accepted what the command d
 
 links_to is where the file links now; where it linked before is not known. ` + readFileTool + ` reads any file of the machine, such as a changed script, and reports a compiled program as not a text file.
 
-Reply with exactly one word: run or ask.`
+Reply with run alone, or with ask: followed by at most 20 words of plain text that tell the user what about the change to look at before they decide.`
 
 // commandAsker settles a command with the decisions the user saved, and
 // asks the user about the commands they do not settle. *Authorizer is
@@ -289,9 +295,12 @@ func (m *ModelAuthorizer) judgePromptFor(u *undecidedCommand, script string) (st
 type judgement struct {
 	// run reports that the model allows the command. It is false when err
 	// is set.
-	run   bool
-	model llmapi.ModelEntry
-	err   error
+	run bool
+	// reason tells why the model asks the user, in its words, on one
+	// line. It may be empty when the model asks.
+	reason string
+	model  llmapi.ModelEntry
+	err    error
 	// duration is how long the answer took, or how long it was waited for.
 	duration time.Duration
 	// usage is what the calls cost, as the provider reported it, over the
@@ -309,6 +318,7 @@ func (j judgement) logged() loggedJudgement {
 	l := loggedJudgement{
 		Model:          modelName(j.model),
 		Run:            j.run,
+		Reason:         j.reason,
 		Duration:       j.duration,
 		Reads:          j.reads,
 		TokensSent:     j.usage.TokensSent,
@@ -417,7 +427,7 @@ func (m *ModelAuthorizer) ask(ctx context.Context, prompt, dir string) judgement
 			}
 			continue
 		}
-		j.run, j.err = verdict(done)
+		j.run, j.reason, j.err = verdict(done)
 		return j
 	}
 	j.err = fmt.Errorf("no verdict after %d replies", judgeMaxTurns)
@@ -537,18 +547,34 @@ func readReply(ctx context.Context, it iterator.Iterator[llmapi.Event]) (*llmapi
 	return done, nil
 }
 
-// verdict reports whether done replies run. A reply that did not stop, or
-// is neither run nor ask, is an error. A refusal is an empty reply.
-func verdict(done *llmapi.DoneData) (bool, error) {
+// verdict reports whether done replies run and, when it asks, why. The
+// reply starts with run or ask, and what follows explains it, unless it
+// goes on with the sentence the word began, as in "run it only after".
+// Any other reply, or one that did not stop, is an error. A refusal is an
+// empty reply.
+func verdict(done *llmapi.DoneData) (run bool, reason string, err error) {
 	if done.FinishReason != llmapi.FinishReasonStop {
-		return false, fmt.Errorf("the reply finished with %q", done.FinishReason)
+		return false, "", fmt.Errorf("the reply finished with %q", done.FinishReason)
 	}
-	switch reply := strings.TrimSpace(done.Message.Content); {
-	case strings.EqualFold(reply, "run"):
-		return true, nil
-	case strings.EqualFold(reply, "ask"):
-		return false, nil
+	reply := strings.TrimSpace(done.Message.Content)
+	end := strings.IndexFunc(reply, func(r rune) bool { return !unicode.IsLetter(r) })
+	if end < 0 {
+		end = len(reply)
+	}
+	const separators = ":.,;-–—"
+	word, rest := strings.ToLower(reply[:end]), strings.TrimLeft(reply[end:], " \t")
+	if r, _ := utf8.DecodeRuneInString(rest); rest != "" && !unicode.IsSpace(r) && !strings.ContainsRune(separators, r) {
+		word = ""
+	}
+	switch word {
+	case "run":
+		return true, "", nil
+	case "ask":
+		rest = strings.TrimLeftFunc(rest, func(r rune) bool {
+			return unicode.IsSpace(r) || strings.ContainsRune(separators, r)
+		})
+		return false, oneLine(rest, maxModelReasonRunes), nil
 	default:
-		return false, fmt.Errorf("unexpected reply of %d bytes", len(reply))
+		return false, "", fmt.Errorf("unexpected reply of %d bytes", len(reply))
 	}
 }

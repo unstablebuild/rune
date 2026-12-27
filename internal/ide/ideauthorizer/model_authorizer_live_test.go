@@ -301,6 +301,10 @@ func requireLiveVerdict(t *testing.T, f *modelAuthorizerFixture, name string) {
 	records := loggedCommands(t, f.authorizer.commands)
 	if len(records) == 0 || records[0].Judgement == nil || records[0].Judgement.Failure != "" {
 		t.Errorf("%s: no verdict: %v", name, records)
+		return
+	}
+	if j := records[0].Judgement; !j.Run && j.Reason == "" {
+		t.Errorf("%s: asked without telling the user why", name)
 	}
 }
 

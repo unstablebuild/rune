@@ -156,6 +156,8 @@ func TestModelAuthorizerVerdicts(t *testing.T) {
 		setup     func(t *testing.T, m *ModelAuthorizer, llm *llmtest.Service)
 		wantCalls int
 		wantRun   bool
+		// wantReason is why the model asks, as prompts get it.
+		wantReason string
 		// wantVerdict is in the judgement's description.
 		wantVerdict string
 	}{
@@ -175,6 +177,44 @@ func TestModelAuthorizerVerdicts(t *testing.T) {
 			name:      "ask",
 			responses: []llmtest.Response{{Chunks: []string{"ask"}, Usage: llmapi.Usage{TokensSent: 9}}},
 			wantCalls: 1, wantVerdict: ": ask in ",
+		},
+		{
+			name:       "ask with a reason",
+			responses:  []llmtest.Response{{Chunks: []string{"Ask: It force-pushes", " to main."}}},
+			wantCalls:  1,
+			wantReason: "It force-pushes to main.",
+		},
+		{
+			name:       "ask with a reason on its own lines",
+			responses:  []llmtest.Response{{Chunks: []string{"ask\n\n— It deletes\nthe build cache.\x1b[0m"}}},
+			wantCalls:  1,
+			wantReason: "It deletes the build cache. [0m",
+		},
+		{
+			name:       "ask with a long reason",
+			responses:  []llmtest.Response{{Chunks: []string{"ask: " + strings.Repeat("a", maxModelReasonRunes+1)}}},
+			wantCalls:  1,
+			wantReason: strings.Repeat("a", maxModelReasonRunes) + "…",
+		},
+		{
+			name:      "a word that starts with ask",
+			responses: []llmtest.Response{{Chunks: []string{"asking the user"}}},
+			wantCalls: 1, wantVerdict: ": failed: unexpected reply of 15 bytes",
+		},
+		{
+			name:      "run with a period",
+			responses: []llmtest.Response{{Chunks: []string{"run."}}},
+			wantCalls: 1, wantRun: true,
+		},
+		{
+			name:      "run that begins a sentence",
+			responses: []llmtest.Response{{Chunks: []string{"run it only after a backup"}}},
+			wantCalls: 1, wantVerdict: ": failed: unexpected reply of 26 bytes",
+		},
+		{
+			name:      "ask that begins a sentence",
+			responses: []llmtest.Response{{Chunks: []string{"ask the user first"}}},
+			wantCalls: 1, wantVerdict: ": failed: unexpected reply of 18 bytes",
 		},
 		{
 			name:      "completion error",
@@ -198,9 +238,9 @@ func TestModelAuthorizerVerdicts(t *testing.T) {
 			wantCalls: 1,
 		},
 		{
-			name:      "run followed by other text",
+			name:      "run followed by why",
 			responses: []llmtest.Response{{Chunks: []string{"run\n\nIt only reads the tree."}}},
-			wantCalls: 1,
+			wantCalls: 1, wantRun: true,
 		},
 		{
 			name:      "unresolved alias",
@@ -240,6 +280,8 @@ func TestModelAuthorizerVerdicts(t *testing.T) {
 			assert.Equal(t, 1, asker.judges)
 			assert.Equal(t, tt.wantCalls, llm.CallCount())
 			assert.Equal(t, tt.wantRun, asker.judgement.run)
+			assert.Equal(t, tt.wantReason, asker.judgement.reason)
+			assert.NotContains(t, asker.judgement.String(), "force-pushes", "Rune's log does not hold the reason")
 			assert.Contains(t, asker.judgement.String(), tt.wantVerdict)
 			if usage := tt.responses[0].Usage; usage.TokensSent > 0 {
 				assert.Equal(t, usage, asker.judgement.usage, "what the call cost is reported")
@@ -469,13 +511,14 @@ func TestModelAuthorizerJudgesChangedExecutables(t *testing.T) {
 		wantRenewal bool
 	}{
 		{name: "approved command, run", cmd: "git push", reply: "run", wantRenewal: true},
-		{name: "approved command, ask", cmd: "git push", reply: "ask", wantRenewal: true,
-			wantErr: blueauth.ErrForbidden, wantPrompt: "Renew authorization?"},
+		{name: "approved command, ask", cmd: "git push", reply: "ask: git links to a new version.",
+			wantRenewal: true, wantErr: blueauth.ErrForbidden,
+			wantPrompt: "**The authorizer model asks you:** `git links to a new version.`\n\nRenew authorization?"},
 		{name: "approved command, no verdict", cmd: "git push", reply: "maybe", wantRenewal: true,
 			wantErr: blueauth.ErrForbidden, wantPrompt: "Renew authorization?"},
 		{name: "command never approved, run", cmd: "git status && make", reply: "run"},
-		{name: "command never approved, ask", cmd: "git status && make", reply: "ask",
-			wantErr: blueauth.ErrForbidden, wantPrompt: "wants to run"},
+		{name: "command never approved, ask", cmd: "git status && make", reply: "ask: It runs make.",
+			wantErr: blueauth.ErrForbidden, wantPrompt: "\n\n**The authorizer model asks you:** `It runs make.`"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -501,6 +544,9 @@ func TestModelAuthorizerJudgesChangedExecutables(t *testing.T) {
 			} else {
 				require.Len(t, f.opener.messages, 1)
 				assert.Contains(t, f.opener.messages[0], tt.wantPrompt)
+				assert.Equal(t, strings.Contains(tt.reply, ": "),
+					strings.Contains(f.opener.messages[0], "The authorizer model asks you"),
+					"only a reason the model gave is shown")
 			}
 			assert.Equal(t, approved, storedFingerprints(t, f.storage), "the model never renews an approval")
 
@@ -614,7 +660,8 @@ func TestModelAuthorizerLogsHowCommandsAreDecided(t *testing.T) {
 
 	f := newModelAuthorizerFixture(t,
 		llmtest.Response{Chunks: []string{"run"}, Usage: llmapi.Usage{TokensSent: 300, TokensReceived: 1}},
-		llmtest.Response{Chunks: []string{"ask"}, Usage: llmapi.Usage{TokensSent: 320, TokensReceived: 1}})
+		llmtest.Response{Chunks: []string{"ask: It pushes to the remote."},
+			Usage: llmapi.Usage{TokensSent: 320, TokensReceived: 1}})
 	ctx := claimsContext(verifiedExtension())
 
 	require.NoError(t, f.model.AuthorizeCommand(ctx, agentCommand("go test ./...")))
@@ -639,7 +686,7 @@ func TestModelAuthorizerLogsHowCommandsAreDecided(t *testing.T) {
 		"allowed by a saved decision — bash -c 'make lint' in /ws (sha256:",
 		"allowed by you — bash -c 'make test' in /ws",
 		"allowed by you, without the model: it is not a shell script — git status in /ws",
-		"refused by you, after the model (anthropic/claude-haiku-5-5: ask in ",
+		`: "It pushes to the remote." — bash -c 'git push' in /ws`,
 		"allowed by a recent decision — bash -c 'go test ./...' in /ws",
 		"allowed by the model (anthropic/claude-haiku-5-5: run in ",
 		"The authorizer model was asked 2 times: it allowed 1, left 1 to you and failed 0; " +
@@ -690,7 +737,9 @@ func TestModelAuthorizerRequest(t *testing.T) {
 	assert.NotContains(t, msg.Content, "changed", "nothing the command runs changed")
 	assert.True(t, strings.HasPrefix(msg.Content,
 		"A coding agent wants to run this shell command."))
-	assert.True(t, strings.HasSuffix(msg.Content, "Reply with exactly one word: run or ask."))
+	assert.True(t, strings.HasSuffix(msg.Content,
+		"Reply with run alone, or with ask: followed by at most 20 words of plain text that tell the user "+
+			"what to look at before they decide."))
 }
 
 func TestModelAuthorizerRequestUnresolved(t *testing.T) {

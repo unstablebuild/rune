@@ -89,6 +89,10 @@ In `model` mode:
 - The model can only let a command run once. It never refuses a command and
   never saves a decision. When it does not answer `run`, fails, or takes
   longer than 15 seconds, Rune asks you.
+- When the model leaves a command to you, the prompt says why in its own
+  words, after **The authorizer model asks you:**, such as what the command
+  would delete or where it sends your code. The model may have read files
+  written to mislead it, so take this as its opinion, not Rune's.
 - No list of commands is allowed or forbidden: the model decides. It is told
   to be mindful of destructive changes, of what leaves this machine and of
   credentials, and that the memories in `$RUNE_DATADIR/memory` are the
@@ -119,9 +123,10 @@ To see who decided each command, run `authorizer log` in the
 the latest 100. It lists the commands of every workspace, newest first, with
 the workspace and what let each run or refused it: a saved decision, a recent
 one, `authorizer.mode: off`, the model or you. For the commands the model
-judged, it also shows the model, its answer, how long it took and the tokens
-it spent; for those it did not, it shows why. It names the files that changed
-since you approved them, and ends with the totals of all the model calls.
+judged, it also shows the model, its answer and why it asked you, how long it
+took and the tokens it spent; for those it did not, it shows why. It names
+the files that changed since you approved them, and ends with the totals of
+all the model calls.
 
 Rune keeps the log in its storage on this machine, across restarts, and
 drops the oldest commands past the latest 100,000. Each entry holds the
@@ -130,8 +135,9 @@ command decided as Rune quits may be left out.
 
 Rune's own log also gets a line for every decision, such as `authorizer:
 command sha256:1f3a9c0e refused by you, after the model (…: ask in 640ms, …)`.
-It never holds the command: the `sha256` fingerprint is also shown by
-`authorizer log`, and ties the two together.
+It never holds the command, nor why the model asked, which may quote it: the
+`sha256` fingerprint is also shown by `authorizer log`, and ties the two
+together.
 
 Choosing **Always** in a command prompt lets you pick which
 commands the approval covers, such as `git commit *`. Approvals are bound to
