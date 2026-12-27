@@ -162,18 +162,15 @@ func (t *bashTool) Execute(ctx context.Context, arguments string) agent.ToolResu
 		return rejected
 	}
 
-	if isGrepInvocation(args.Command) {
-		if t.guard.rejectGrep(ctx) {
-			return agent.ToolResult{
-				Content: builtinToolsErrorMessage("anthropic"),
-				IsError: true,
-			}
-		}
-	}
-
 	workDir := t.cwd.Path()
 	if args.WorkingDir != "" {
 		workDir = resolvePath(t.cwd, args.WorkingDir)
+	}
+	if searchesWorkspace(t.cwd.Path(), workDir, args.Command) && t.guard.rejectGrep(ctx) {
+		return agent.ToolResult{
+			Content: builtinToolsErrorMessage("anthropic"),
+			IsError: true,
+		}
 	}
 
 	var buf bytes.Buffer

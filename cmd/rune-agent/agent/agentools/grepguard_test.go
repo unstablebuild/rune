@@ -74,6 +74,11 @@ func TestBash_force_builtin_tools(t *testing.T) {
 		{"absent rejects grep", newMemConfig(), grepCmd, true},
 		{"config false runs grep", withForce(false), grepCmd, false},
 		{"non-grep command bypasses guard", newMemConfig(), goTestCmd, false},
+		{"grep of a log outside the workspace runs", newMemConfig(), `{"command":"make test > /var/log/t.log; grep FAIL /var/log/t.log"}`, false},
+		{"git grep of a revision runs", newMemConfig(), `{"command":"git grep -n foo HEAD~1 -- a.go"}`, false},
+		{"git grep of the work tree is rejected", newMemConfig(), `{"command":"git grep foo"}`, true},
+		{"grep in a working dir outside the workspace runs", newMemConfig(), `{"command":"grep -r foo .","working_dir":"/elsewhere"}`, false},
+		{"grep in a working dir inside the workspace is rejected", newMemConfig(), `{"command":"grep -r foo .","working_dir":"sub"}`, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -89,6 +94,7 @@ func TestBash_force_builtin_tools(t *testing.T) {
 			if tt.rejected {
 				assert.True(t, res.IsError)
 				assert.Contains(t, res.Content, "Do not use grep")
+				assert.Contains(t, res.Content, "Nothing in this command ran")
 				assert.Contains(t, res.Content, "search_content")
 				assert.Equal(t, int32(0), n.Load())
 				return

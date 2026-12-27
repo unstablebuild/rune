@@ -21,6 +21,7 @@ import (
 	"errors"
 	"log/slog"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -51,60 +52,47 @@ var grepProgramNames = map[string]bool{
 	"ag": true, "ack": true, "ack-grep": true,
 }
 
-// grepWrapperPrograms run another command as their effective payload.
-// When we see one of these as the program word (or anywhere in the
-// argument chain after one), we keep scanning the remaining literal
-// arguments for a grep-like program name so wrappers like:
+// grepWrapperPrograms run the command their later words name, so a
+// grep program anywhere among those words searches as it would alone:
 //
-//	xargs grep foo
 //	sudo grep foo
 //	timeout 5 grep foo
 //	env LC_ALL=C grep foo
-//	git grep foo
-//	find . -name '*.go' -exec grep foo {} \;
 //
-// are all intercepted just like a plain `grep foo` would be.
-//
-// `find` is intentionally included even though its `-exec` syntax can
-// in theory match `-name grep` (a search for files literally named
-// "grep"). That ambiguity is not seen in practice; the cost of
-// missing `find -exec grep` evasion is much higher.
+// git, hg, jj, fossil, find, xargs and parallel run grep too, but what
+// it reads depends on their own arguments; searchScan.call handles them.
 var grepWrapperPrograms = map[string]bool{
-	"xargs":    true,
-	"env":      true,
-	"time":     true,
-	"command":  true,
-	"exec":     true,
-	"sudo":     true,
-	"doas":     true,
-	"nohup":    true,
-	"nice":     true,
-	"ionice":   true,
-	"watch":    true,
-	"timeout":  true,
-	"stdbuf":   true,
-	"parallel": true,
-	"git":      true,
-	"hg":       true,
-	"jj":       true,
-	"fossil":   true,
-	"find":     true,
+	"env":     true,
+	"time":    true,
+	"command": true,
+	"exec":    true,
+	"sudo":    true,
+	"doas":    true,
+	"nohup":   true,
+	"nice":    true,
+	"ionice":  true,
+	"watch":   true,
+	"timeout": true,
+	"stdbuf":  true,
 }
 
-// isGrepInvocation reports whether the script invokes grep/rg/ag/ack
-// as the first stage of execution — directly, behind &&/||, inside
-// command substitution, after env assignments, or as a redirection
-// source/target. We deliberately allow search tools when they appear
-// as a downstream stage of a pipeline (e.g. `cat file | grep foo`,
-// `find . | xargs grep foo`) because in that role they are filtering
-// data that is already on stdin rather than performing a filesystem
-// search.
+// searchesWorkspace reports whether script, started in dir, searches
+// files of the workspace at root with grep, rg, ag, ack or a variant:
+// with a file or directory operand in the workspace, recursively in a
+// working directory in it, as git grep of a work tree in it, or on the
+// files that find -exec, xargs or parallel pass it there.
 //
-// Known gap: we do not re-parse the body of `bash -c "..."`. A model
-// determined enough to wrap grep in a subshell string still gets
-// through, but the canonical evasion patterns from real chats no
-// longer work.
-func isGrepInvocation(script string) bool {
+// Only the first stage of a pipeline counts: in a later stage grep
+// filters what the stage before it prints, so `go test ./... | grep
+// FAIL` and `find . | xargs grep foo` do not. Neither do grep of
+// standard input, grep of files outside the workspace such as a log in
+// /tmp, and git grep of a revision or of the index, which the search
+// tools cannot read.
+//
+// The scan follows literal cd commands. A target the script computes,
+// such as "$f", is not known to be in the workspace, and the body of
+// `bash -c "..."` or eval is not parsed.
+func searchesWorkspace(root, dir, script string) bool {
 	script = strings.TrimSpace(script)
 	if script == "" {
 		return false
@@ -113,174 +101,525 @@ func isGrepInvocation(script string) bool {
 	if err != nil || file == nil {
 		return false
 	}
-	for _, stmt := range file.Stmts {
-		if stmtMentionsGrep(stmt) {
+	s := &searchScan{root: root, dir: dir}
+	return s.stmts(file.Stmts)
+}
+
+// searchScan walks a script for a search of the workspace at root.
+type searchScan struct {
+	root string
+	// dir is the directory the next command runs in, or "" when it
+	// depends on what the script computes.
+	dir string
+	// stdin is set while the command reads a redirected standard input.
+	stdin bool
+}
+
+// subshell returns a scan of commands that run in a subshell, whose cd
+// does not reach the commands after it.
+func (s *searchScan) subshell() *searchScan {
+	sub := *s
+	return &sub
+}
+
+func (s *searchScan) stmts(stmts []*syntax.Stmt) bool {
+	for _, st := range stmts {
+		if s.stmt(st) {
 			return true
 		}
 	}
 	return false
 }
 
-// stmtMentionsGrep returns true if the statement or any of its
-// pipeline/redirection components invokes a grep-like program.
-func stmtMentionsGrep(stmt *syntax.Stmt) bool {
-	if stmt == nil {
+func (s *searchScan) stmt(st *syntax.Stmt) bool {
+	if st == nil {
 		return false
 	}
-	// Redirections (e.g. `< $(grep ...)`) may themselves contain a
-	// command substitution that invokes grep.
-	for _, r := range stmt.Redirs {
-		if wordMentionsGrep(r.Word) || wordMentionsGrep(r.Hdoc) {
+	stdin := s.stdin
+	for _, r := range st.Redirs {
+		// `< $(grep ...)` runs a search to name the file.
+		if s.word(r.Word) || s.word(r.Hdoc) {
 			return true
 		}
+		switch r.Op {
+		case syntax.RdrIn, syntax.RdrInOut, syntax.DplIn, syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			stdin = true
+		}
 	}
-	return commandMentionsGrep(stmt.Cmd)
+	prev := s.stdin
+	s.stdin = stdin
+	found := s.command(st.Cmd)
+	s.stdin = prev
+	return found
 }
 
-// commandMentionsGrep walks every command shape the parser can produce
-// and reports whether grep appears anywhere inside.
-func commandMentionsGrep(cmd syntax.Command) bool {
+func (s *searchScan) command(cmd syntax.Command) bool {
 	switch c := cmd.(type) {
-	case nil:
-		return false
 	case *syntax.CallExpr:
-		return callExprMentionsGrep(c)
+		return s.call(c)
 	case *syntax.BinaryCmd:
 		if c.Op == syntax.Pipe || c.Op == syntax.PipeAll {
-			// Pipelines parse left-associatively: `a | b | c` becomes
-			// BinaryCmd{X: BinaryCmd{X: a, Y: b}, Y: c}. We descend
-			// only into the left subtree so we ultimately inspect the
-			// leftmost (first) stage of the pipeline. Downstream
-			// stages are intentionally ignored: a model running `cat
-			// file | grep foo`, `find . | xargs grep`, or `cmd1 |
-			// cmd2 | grep` is using grep as an output filter, not as
-			// a filesystem searcher, and that is allowed.
-			return stmtMentionsGrep(c.X)
+			// `a | b | c` parses as ((a | b) | c), so descending
+			// into X reaches the first stage. Later stages filter
+			// the output of the one before them.
+			return s.subshell().stmt(c.X)
 		}
-		// && and || — both sides are independent commands.
-		return stmtMentionsGrep(c.X) || stmtMentionsGrep(c.Y)
+		return s.stmt(c.X) || s.stmt(c.Y)
 	case *syntax.Subshell:
-		return stmtsMentionGrep(c.Stmts)
+		return s.subshell().stmts(c.Stmts)
 	case *syntax.Block:
-		return stmtsMentionGrep(c.Stmts)
+		return s.stmts(c.Stmts)
 	case *syntax.IfClause:
-		if stmtsMentionGrep(c.Cond) || stmtsMentionGrep(c.Then) {
+		if s.stmts(c.Cond) || s.stmts(c.Then) {
 			return true
 		}
 		// c.Else is a typed-nil *IfClause when there is no
-		// elif/else branch. A typed-nil pointer wrapped in the
-		// syntax.Command interface does not match `case nil` in this
-		// switch, so we must avoid passing it through the interface.
+		// elif/else branch, which `case nil` would not match once
+		// wrapped in the syntax.Command interface.
 		if c.Else == nil {
 			return false
 		}
-		return commandMentionsGrep(c.Else)
+		return s.command(c.Else)
 	case *syntax.WhileClause:
-		return stmtsMentionGrep(c.Cond) || stmtsMentionGrep(c.Do)
+		return s.stmts(c.Cond) || s.stmts(c.Do)
 	case *syntax.ForClause:
-		return stmtsMentionGrep(c.Do)
+		return s.stmts(c.Do)
 	case *syntax.CaseClause:
 		for _, item := range c.Items {
-			if stmtsMentionGrep(item.Stmts) {
+			if s.stmts(item.Stmts) {
 				return true
 			}
 		}
 		return false
 	case *syntax.FuncDecl:
-		// Delegate to stmtMentionsGrep so a nil Body, a nil Cmd
-		// interface, and any redirections on the body are all handled
-		// uniformly.
-		return stmtMentionsGrep(c.Body)
+		return s.subshell().stmt(c.Body)
 	case *syntax.TimeClause:
-		// `time grep foo` — time is a reserved keyword in bash.
-		return stmtMentionsGrep(c.Stmt)
+		return s.stmt(c.Stmt)
 	case *syntax.CoprocClause:
-		return stmtMentionsGrep(c.Stmt)
+		return s.subshell().stmt(c.Stmt)
 	default:
 		return false
 	}
 }
 
-func stmtsMentionGrep(stmts []*syntax.Stmt) bool {
-	for _, s := range stmts {
-		if stmtMentionsGrep(s) {
+// call checks a simple command. A program that is neither a search nor
+// a wrapper of one ends the check, so `echo grep foo` prints.
+func (s *searchScan) call(c *syntax.CallExpr) bool {
+	if c == nil {
+		return false
+	}
+	for _, a := range c.Assigns {
+		if s.word(a.Value) {
+			return true
+		}
+	}
+	for _, w := range c.Args {
+		if s.word(w) {
+			return true
+		}
+	}
+	if len(c.Args) == 0 {
+		return false
+	}
+	args := shellWords(c.Args)
+	if name, _ := programName(args[0]); name == "cd" || name == "pushd" {
+		s.dir = s.cd(args[1:])
+		return false
+	}
+	wrapped, fromStdin := false, false
+	for i, a := range args {
+		name, ok := programName(a)
+		switch {
+		case !ok:
+		case grepProgramNames[name]:
+			if fromStdin {
+				// xargs and parallel pass grep the files their
+				// input names, relative to the working directory.
+				return s.inside(".")
+			}
+			return s.grep(name, args[i+1:])
+		case name == "git":
+			return s.gitGrep(args[i+1:])
+		case name == "hg" || name == "jj" || name == "fossil":
+			return s.vcsGrep(args[i+1:])
+		case name == "find":
+			return s.findGrep(args[i+1:])
+		case name == "xargs" || name == "parallel":
+			fromStdin = true
+			wrapped = true
+			continue
+		case grepWrapperPrograms[name]:
+			wrapped = true
+			continue
+		}
+		// The words of a wrapper, such as the 5 of `timeout 5`, come
+		// before the program it runs.
+		if !wrapped {
+			return false
+		}
+	}
+	return false
+}
+
+// cd returns the directory that cd with args changes to.
+func (s *searchScan) cd(args []shellWord) string {
+	for len(args) > 0 && args[0].literal && strings.HasPrefix(args[0].value, "-") && args[0].value != "-" {
+		args = args[1:]
+	}
+	if len(args) == 0 || !args[len(args)-1].literal {
+		return ""
+	}
+	return resolveFrom(s.dir, args[len(args)-1].value)
+}
+
+// resolveFrom returns path made absolute against dir, or "" when path
+// names standard input, lies under the home directory, or is relative
+// to an unknown dir.
+func resolveFrom(dir, path string) string {
+	switch {
+	case path == "" || path == "-" || strings.HasPrefix(path, "~"):
+		return ""
+	case filepath.IsAbs(path):
+		return filepath.Clean(path)
+	case dir == "":
+		return ""
+	}
+	return filepath.Join(dir, path)
+}
+
+// inside reports whether path, resolved against the directory the
+// command runs in, is known to lie in the workspace.
+func (s *searchScan) inside(path string) bool {
+	abs := resolveFrom(s.dir, path)
+	return abs != "" && within(s.root, abs)
+}
+
+// grep reports whether args, the words after a grep-like program,
+// search files in the workspace.
+func (s *searchScan) grep(prog string, args []shellWord) bool {
+	syn := grepSyntaxOf(prog)
+	pattern, recursive, operands, options := false, false, 0, true
+	for len(args) > 0 {
+		a := args[0]
+		args = args[1:]
+		if options && a.literal && len(a.value) > 1 && a.value[0] == '-' {
+			if a.value == "--" {
+				options = false
+				continue
+			}
+			opt := syn.option(a.value)
+			if opt.help {
+				return false
+			}
+			if opt.takesValue && !opt.attached && len(args) > 0 {
+				opt.value = args[0].value
+				args = args[1:]
+			}
+			pattern = pattern || opt.pattern
+			recursive = recursive || opt.recursive || opt.directories && opt.value == "recurse"
+			continue
+		}
+		if !pattern {
+			pattern = true
+			continue
+		}
+		operands++
+		if a.literal && s.inside(a.value) {
+			return true
+		}
+	}
+	if !pattern || operands > 0 {
+		return false
+	}
+	// Without operands grep reads standard input unless asked to
+	// recurse; rg and ag recurse unless standard input is redirected.
+	return (recursive || syn.recursive && !s.stdin) && s.inside(".")
+}
+
+// grepSyntax describes how a grep-like program reads its options, to
+// tell its pattern and option values from the files it searches.
+type grepSyntax struct {
+	// recursive programs search the working directory when they get
+	// no operand and no redirected standard input.
+	recursive bool
+	// shortValues are the short options that take a value: of them,
+	// shortPatterns give the pattern and shortDirectories the action
+	// on directories, where "recurse" asks for recursion.
+	shortValues, shortPatterns, shortDirectories string
+	// shortRecursive are the short options that ask for recursion.
+	shortRecursive string
+	// longValues are the long options that take a value.
+	longValues map[string]bool
+}
+
+var (
+	grepSyntaxGNU = grepSyntax{
+		shortValues: "efmABCdD", shortPatterns: "ef", shortDirectories: "d", shortRecursive: "rR",
+		longValues: map[string]bool{
+			"--regexp": true, "--file": true, "--max-count": true,
+			"--after-context": true, "--before-context": true, "--context": true,
+			"--include": true, "--exclude": true, "--exclude-dir": true,
+			"--exclude-from": true, "--directories": true, "--devices": true,
+			"--label": true, "--binary-files": true,
+		},
+	}
+	grepSyntaxRipgrep = grepSyntax{
+		recursive:   true,
+		shortValues: "efmABCgtTjMErd", shortPatterns: "ef",
+		longValues: map[string]bool{
+			"--regexp": true, "--file": true, "--max-count": true,
+			"--after-context": true, "--before-context": true, "--context": true,
+			"--glob": true, "--iglob": true, "--type": true, "--type-not": true,
+			"--type-add": true, "--type-clear": true, "--max-depth": true,
+			"--max-columns": true, "--max-filesize": true, "--replace": true,
+			"--threads": true, "--encoding": true, "--ignore-file": true,
+			"--pre": true, "--pre-glob": true, "--sort": true, "--sortr": true,
+			"--color": true, "--colors": true, "--engine": true,
+			"--path-separator": true, "--context-separator": true,
+		},
+	}
+	grepSyntaxAg = grepSyntax{
+		recursive:   true,
+		shortValues: "ABCGgm", shortPatterns: "g",
+		longValues: map[string]bool{
+			"--after": true, "--before": true, "--context": true,
+			"--max-count": true, "--ignore": true, "--ignore-dir": true,
+			"--file-search-regex": true, "--depth": true, "--pager": true,
+		},
+	}
+	grepSyntaxGit = grepSyntax{
+		shortValues: "efABCm", shortPatterns: "ef",
+		longValues: map[string]bool{
+			"--max-count": true, "--max-depth": true, "--threads": true,
+			"--after-context": true, "--before-context": true, "--context": true,
+		},
+	}
+)
+
+func grepSyntaxOf(prog string) grepSyntax {
+	switch prog {
+	case "rg", "ripgrep":
+		return grepSyntaxRipgrep
+	case "ag", "ack", "ack-grep":
+		return grepSyntaxAg
+	case "rgrep":
+		syn := grepSyntaxGNU
+		syn.recursive = true
+		return syn
+	}
+	return grepSyntaxGNU
+}
+
+// grepOption is what one option word says about a search.
+type grepOption struct {
+	// takesValue options read their value from the next word unless
+	// attached is set, when value holds it already.
+	takesValue, attached bool
+	value                string
+	// pattern options give the pattern, so the first operand is a
+	// file; recursive ones ask for recursion, and directories ones
+	// for it when their value is "recurse".
+	pattern, recursive, directories bool
+	// help options print help or a version instead of searching.
+	help bool
+}
+
+func (syn grepSyntax) option(word string) grepOption {
+	if strings.HasPrefix(word, "--") {
+		name, value, attached := strings.Cut(word, "=")
+		switch name {
+		case "--help", "--version", "--type-list", "--pcre2-version":
+			return grepOption{help: true}
+		case "--files":
+			// rg --files lists the files it would search.
+			return grepOption{pattern: true}
+		case "--recursive", "--dereference-recursive":
+			return grepOption{recursive: true}
+		}
+		return grepOption{
+			takesValue:  syn.longValues[name],
+			attached:    attached,
+			value:       value,
+			pattern:     name == "--regexp" || name == "--file",
+			directories: name == "--directories",
+		}
+	}
+	var opt grepOption
+	for i, c := range word[1:] {
+		switch {
+		case c == 'V':
+			return grepOption{help: true}
+		case strings.ContainsRune(syn.shortRecursive, c):
+			opt.recursive = true
+		case strings.ContainsRune(syn.shortValues, c):
+			// The rest of the word, as in -A3 or -efoo, is the value.
+			opt.takesValue = true
+			opt.pattern = opt.pattern || strings.ContainsRune(syn.shortPatterns, c)
+			opt.directories = strings.ContainsRune(syn.shortDirectories, c)
+			opt.value = word[1+i+1:]
+			opt.attached = opt.value != ""
+			return opt
+		}
+	}
+	return opt
+}
+
+// gitGrep reports whether args, the words after git, run git grep on
+// the files of a work tree in the workspace.
+func (s *searchScan) gitGrep(args []shellWord) bool {
+	scan := s.subshell()
+	for len(args) > 0 && args[0].literal && strings.HasPrefix(args[0].value, "-") {
+		switch args[0].value {
+		case "-C":
+			if len(args) < 2 || !args[1].literal {
+				return false
+			}
+			scan.dir = resolveFrom(scan.dir, args[1].value)
+			args = args[2:]
+			continue
+		case "-c", "--git-dir", "--work-tree", "--namespace", "--config-env":
+			args = args[min(2, len(args)):]
+			continue
+		}
+		args = args[1:]
+	}
+	if len(args) == 0 || !args[0].literal || args[0].value != "grep" {
+		return false
+	}
+	// trees holds the words between the pattern and --, which name
+	// revisions when -- follows them and otherwise may name paths.
+	var trees []shellWord
+	pattern, dashdash := false, false
+	for args = args[1:]; len(args) > 0 && !dashdash; args = args[1:] {
+		a := args[0]
+		switch {
+		case a.literal && a.value == "--":
+			dashdash = true
+		case a.literal && len(a.value) > 1 && a.value[0] == '-':
+			if a.value == "--cached" {
+				return false
+			}
+			opt := grepSyntaxGit.option(a.value)
+			if opt.help {
+				return false
+			}
+			if opt.takesValue && !opt.attached && len(args) > 1 {
+				args = args[1:]
+			}
+			pattern = pattern || opt.pattern
+		case !pattern:
+			pattern = true
+		default:
+			trees = append(trees, a)
+		}
+	}
+	if !pattern || dashdash && len(trees) > 0 {
+		return false
+	}
+	for _, t := range trees {
+		if !t.literal || looksLikeRevision(t.value) {
+			return false
+		}
+	}
+	return scan.inside(".")
+}
+
+var commitHash = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+
+// looksLikeRevision reports whether a git grep word that no -- follows
+// names a revision rather than a path: a commit hash, a symbolic ref
+// such as HEAD, or a word in revision syntax such as HEAD~1, main^,
+// v1.0:dir, @{u} or refs/heads/main.
+func looksLikeRevision(word string) bool {
+	switch word {
+	case "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD":
+		return true
+	}
+	return strings.ContainsAny(word, "~^:@") || strings.HasPrefix(word, "refs/") || commitHash.MatchString(word)
+}
+
+// vcsGrep reports whether args, the words after hg, jj or fossil, run
+// its grep, which searches the work tree, in the workspace.
+func (s *searchScan) vcsGrep(args []shellWord) bool {
+	for _, a := range args {
+		if !a.literal || !strings.HasPrefix(a.value, "-") {
+			return a.literal && a.value == "grep" && s.inside(".")
+		}
+	}
+	return false
+}
+
+// findGrep reports whether args, the words after find, run grep on the
+// files under a starting point in the workspace. Any grep word in the
+// expression counts, although `-name grep` searches for files named
+// grep: that does not come up in practice, while missing `find -exec
+// grep` would.
+func (s *searchScan) findGrep(args []shellWord) bool {
+	i := 0
+	for i < len(args) && args[i].literal {
+		v := args[i].value
+		if v == "-D" {
+			i += 2
+			continue
+		}
+		if v != "-H" && v != "-L" && v != "-P" && !strings.HasPrefix(v, "-O") {
+			break
+		}
+		i++
+	}
+	i = min(i, len(args))
+	var starts []shellWord
+	for ; i < len(args); i++ {
+		v := args[i].value
+		if args[i].literal && (strings.HasPrefix(v, "-") || v == "(" || v == `\(` || v == "!" || v == `\!`) {
+			break
+		}
+		starts = append(starts, args[i])
+	}
+	grep := false
+	for _, a := range args[i:] {
+		if name, ok := programName(a); ok && grepProgramNames[name] {
+			grep = true
+			break
+		}
+	}
+	if !grep {
+		return false
+	}
+	if len(starts) == 0 {
+		return s.inside(".")
+	}
+	for _, st := range starts {
+		if st.literal && s.inside(st.value) {
 			return true
 		}
 	}
 	return false
 }
 
-// callExprMentionsGrep checks whether a simple command invokes grep,
-// taking into account leading environment assignments (`FOO=bar grep
-// ...`) and any grep tucked inside argument-level command substitution.
-func callExprMentionsGrep(call *syntax.CallExpr) bool {
-	if call == nil {
-		return false
+// shellWord is a word of a command: its value when literal is set, or
+// a word the script computes, whose value is unknown.
+type shellWord struct {
+	value   string
+	literal bool
+}
+
+func shellWords(words []*syntax.Word) []shellWord {
+	out := make([]shellWord, len(words))
+	for i, w := range words {
+		out[i].value, out[i].literal = literalWord(w)
 	}
-	// `VAR=$(grep ...)` style — env values may themselves contain grep.
-	for _, a := range call.Assigns {
-		if wordMentionsGrep(a.Value) {
-			return true
-		}
+	return out
+}
+
+// programName returns the name of the program that word runs, without
+// its directory or a leading backslash.
+func programName(word shellWord) (string, bool) {
+	name := strings.TrimSpace(word.value)
+	if !word.literal || name == "" || strings.ContainsAny(name, " \t\r\n") {
+		return "", false
 	}
-	if len(call.Args) == 0 {
-		return false
-	}
-	// First: any argument may contain a $(grep ...) or <(grep ...)
-	// substitution, regardless of what the leading program is.
-	// This catches `echo $(grep foo)`, `diff <(grep a) <(grep b)`,
-	// and other patterns where a non-search command's input is
-	// produced by grep.
-	for _, w := range call.Args {
-		if wordMentionsGrep(w) {
-			return true
-		}
-	}
-	// Second: walk literal program words and chain through wrappers.
-	// The rules:
-	//
-	//   1. A literal word whose base name is a grep program matches.
-	//   2. The leading program word is allowed to be a wrapper
-	//      (xargs, sudo, env, git, find, ...). Once we have seen a
-	//      wrapper, every subsequent literal word is scanned for a
-	//      grep program — flags, wrapper-arguments, sub-commands
-	//      and find-action arguments are all transparent to us, so
-	//      `timeout 5 grep`, `git grep`, and `find . -exec grep ...`
-	//      all match.
-	//   3. If args[0] is neither a wrapper nor a grep program, we
-	//      stop literal scanning so `echo grep foo` does NOT match.
-	seenWrapper := false
-	for i, w := range call.Args {
-		name, ok := literalProgramName(w)
-		if !ok {
-			// Non-literal word (variable expansion, expansion-only
-			// arg, etc.). If we have already seen a wrapper, keep
-			// scanning; otherwise stop.
-			if !seenWrapper {
-				return false
-			}
-			continue
-		}
-		base := filepath.Base(stripLeadingBackslash(name))
-		if grepProgramNames[base] {
-			return true
-		}
-		if grepWrapperPrograms[base] {
-			if i == 0 || seenWrapper {
-				seenWrapper = true
-				continue
-			}
-		}
-		if seenWrapper {
-			// Wrapper args (numbers, paths, sub-commands, flags)
-			// are transparent to us; keep scanning for grep.
-			continue
-		}
-		// Leading non-wrapper, non-grep program — `echo grep foo`,
-		// `make build`, etc. Stop scanning.
-		return false
-	}
-	return false
+	return filepath.Base(stripLeadingBackslash(name)), true
 }
 
 // stripLeadingBackslash removes a single leading backslash from a
@@ -298,6 +637,17 @@ func stripLeadingBackslash(s string) string {
 // Returns ("", false) if the word contains expansions or substitutions
 // that we cannot statically resolve.
 func literalProgramName(word *syntax.Word) (string, bool) {
+	name, ok := literalWord(word)
+	name = strings.TrimSpace(name)
+	if !ok || name == "" || strings.ContainsAny(name, " \t\r\n") {
+		return "", false
+	}
+	return name, true
+}
+
+// literalWord returns the value of a word made of literals and quotes
+// only, and false for a word with expansions or substitutions.
+func literalWord(word *syntax.Word) (string, bool) {
 	if word == nil || len(word.Parts) == 0 {
 		return "", false
 	}
@@ -320,36 +670,28 @@ func literalProgramName(word *syntax.Word) (string, bool) {
 			return "", false
 		}
 	}
-	name := strings.TrimSpace(b.String())
-	if name == "" || strings.ContainsAny(name, " \t\r\n") {
-		return "", false
-	}
-	return name, true
+	return b.String(), true
 }
 
-// wordMentionsGrep returns true when a word contains a command or
-// process substitution that itself invokes grep. Plain literals and
-// parameter expansions are ignored.
-func wordMentionsGrep(word *syntax.Word) bool {
-	if word == nil {
-		return false
-	}
-	return partsMentionGrep(word.Parts)
+// word reports whether a command or process substitution in w searches
+// the workspace.
+func (s *searchScan) word(w *syntax.Word) bool {
+	return w != nil && s.parts(w.Parts)
 }
 
-func partsMentionGrep(parts []syntax.WordPart) bool {
+func (s *searchScan) parts(parts []syntax.WordPart) bool {
 	for _, part := range parts {
 		switch p := part.(type) {
 		case *syntax.CmdSubst:
-			if stmtsMentionGrep(p.Stmts) {
+			if s.subshell().stmts(p.Stmts) {
 				return true
 			}
 		case *syntax.ProcSubst:
-			if stmtsMentionGrep(p.Stmts) {
+			if s.subshell().stmts(p.Stmts) {
 				return true
 			}
 		case *syntax.DblQuoted:
-			if partsMentionGrep(p.Parts) {
+			if s.parts(p.Parts) {
 				return true
 			}
 		}
@@ -379,8 +721,11 @@ func builtinToolsErrorMessage(provider string) string {
 		symbolSearchTool = "codebase_search"
 		outlineTool = "view_file_outline"
 	}
-	return "Do not use grep for searching. Prefer Rune's semantic " +
-		"tools, which understand code structure:\n" +
+	return "Do not use grep to search the workspace. Nothing in this " +
+		"command ran: run the rest of it again without the search. grep " +
+		"may still filter the output of a command, read files outside the " +
+		"workspace, and search a revision with git grep.\n" +
+		"Prefer Rune's semantic tools, which understand code structure:\n" +
 		"  • `find_definition` (takes a symbol name) — locate where a " +
 		"function/type/var is defined.\n" +
 		"  • `find_references` (takes a symbol name) — list every use " +

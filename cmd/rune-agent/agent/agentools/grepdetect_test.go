@@ -27,7 +27,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/configedit"
 )
 
-func TestIsGrepInvocation(t *testing.T) {
+func TestSearchesWorkspace(t *testing.T) {
 	tests := []struct {
 		name   string
 		script string
@@ -72,34 +72,34 @@ func TestIsGrepInvocation(t *testing.T) {
 		// --- path / quoting variants -----------------------------------
 		{"absolute path grep", "/usr/bin/grep foo .", true},
 		{"opt homebrew grep", "/opt/homebrew/bin/grep foo .", true},
-		{"relative path grep", "./grep foo", true},
+		{"relative path grep", "./grep foo .", true},
 		{"double-quoted grep program", `"grep" foo .`, true},
 		{"single-quoted grep program", `'grep' foo .`, true},
 		{"backslash-escaped grep", `\grep foo .`, true},
 		{"grep with quoted args", `grep "hello world" file.go`, true},
 
 		// --- compound statements ---------------------------------------
-		{"cd then grep", "cd /tmp && grep foo .", true},
-		{"cd then grep with quoted path", `cd "/tmp" && grep foo .`, true},
-		{"cd; grep via two stmts", "cd /tmp; grep foo .", true},
-		{"grep && echo", "grep foo && echo ok", true},
-		{"ls && grep", "ls && grep foo", true},
-		{"grep && grep", "grep foo && grep bar", true},
-		{"grep || true", "grep foo || true", true},
+		{"cd then grep", "cd sub && grep foo .", true},
+		{"cd then grep with quoted path", `cd "/ws/sub" && grep foo .`, true},
+		{"cd; grep via two stmts", "cd sub; grep foo .", true},
+		{"grep && echo", "grep foo . && echo ok", true},
+		{"ls && grep", "ls && grep foo .", true},
+		{"grep && grep", "grep foo /tmp/a && grep bar .", true},
+		{"grep || true", "grep foo . || true", true},
 		{"if grep -q", "if grep -q foo file; then echo yes; fi", true},
 		{"while grep", "while grep -q foo file; do sleep 1; done", true},
-		{"for then grep", `for f in *.go; do grep foo "$f"; done`, true},
-		{"case then grep", `case "$x" in *) grep foo;; esac`, true},
-		{"function body uses grep", `f() { grep foo; }; f`, true},
-		{"brace group", `{ grep foo; }`, true},
-		{"subshell group", `( grep foo )`, true},
+		{"for then grep", `for p in a b; do grep "$p" *.go; done`, true},
+		{"case then grep", `case "$x" in *) grep -r foo;; esac`, true},
+		{"function body uses grep", `f() { grep -r foo; }; f`, true},
+		{"brace group", `{ grep -r foo; }`, true},
+		{"subshell group", `( grep -r foo )`, true},
 
 		// --- pipes: first stage only -----------------------------------
 		// We only guard the first (leftmost) stage of a pipeline.
 		// grep/sed/awk/perl appearing as a downstream filter are
 		// allowed because they are filtering stdin rather than
 		// performing a filesystem search.
-		{"grep first stage", "grep foo | head", true},
+		{"grep first stage", "grep -r foo | head", true},
 		{"grep then sort", "grep -rl foo . 2>/dev/null | sort -u", true},
 		{"sed first stage", `sed -n '/foo/p' file | sort`, false},
 		{"awk first stage", `awk '/foo/' file | sort`, false},
@@ -117,39 +117,42 @@ func TestIsGrepInvocation(t *testing.T) {
 		{"3-stage with grep middle (filter)", "cmd1 | grep foo | cmd2", false},
 
 		// --- redirects -------------------------------------------------
-		{"grep with stdout redirect", "grep foo > out", true},
-		{"grep with append redirect", "grep foo >> out", true},
-		{"grep with stderr redirect", "grep foo 2>/dev/null", true},
-		{"grep with merged redirect", "grep foo 2>&1", true},
-		{"grep with combined redirect", "grep foo &>/dev/null", true},
-		{"grep with stdin redirect", "grep foo < in", true},
-		{"grep with heredoc", "grep foo <<EOF\nhello\nEOF\n", true},
-		{"grep with herestring", `grep foo <<< "hello"`, true},
-		{"redirect source is grep", `cat < $(grep -l foo)`, true},
+		{"grep with stdout redirect", "grep -r foo > out", true},
+		{"grep with append redirect", "grep -r foo >> out", true},
+		{"grep with stderr redirect", "grep -r foo 2>/dev/null", true},
+		{"grep with merged redirect", "grep -r foo 2>&1", true},
+		{"grep with combined redirect", "grep -r foo &>/dev/null", true},
+		{"grep with stdin redirect", "grep foo < in", false},
+		{"grep with heredoc", "grep foo <<EOF\nhello\nEOF\n", false},
+		{"grep with herestring", `grep foo <<< "hello"`, false},
+		{"rg with stdin redirect", "rg foo < data.log", false},
+		{"redirect source is grep", `cat < $(grep -rl foo)`, true},
 
 		// --- command substitution / backticks --------------------------
-		{"grep inside cmd subst", "echo $(grep foo)", true},
+		{"grep inside cmd subst", "echo $(grep -r foo)", true},
+		{"grep of stdin inside cmd subst", "echo $(grep foo)", false},
 		{"grep with cmd subst arg", "grep $(echo foo) .", true},
-		{"legacy backtick grep", "echo `grep foo`", true},
-		{"env assignment value uses grep", `VAR=$(grep foo) echo "$VAR"`, true},
+		{"legacy backtick grep", "echo `grep -r foo`", true},
+		{"env assignment value uses grep", `VAR=$(grep -r foo) echo "$VAR"`, true},
 		{"process substitution", "diff <(grep foo a) <(grep foo b)", true},
 
 		// --- wrapper programs ------------------------------------------
-		{"env assignment then grep", "FOO=bar grep foo", true},
-		{"LC_ALL then grep", "LC_ALL=C grep foo", true},
-		{"sudo grep", "sudo grep foo", true},
-		{"doas grep", "doas grep foo", true},
-		{"time grep", "time grep foo", true},
-		{"nohup grep", "nohup grep foo &", true},
-		{"nice grep", "nice grep foo", true},
-		{"ionice grep", "ionice -c2 grep foo", true},
-		{"watch grep", "watch grep foo", true},
-		{"timeout grep", "timeout 5 grep foo", true},
-		{"stdbuf grep", "stdbuf -oL grep foo", true},
+		{"env assignment then grep", "FOO=bar grep -r foo", true},
+		{"LC_ALL then grep", "LC_ALL=C grep -r foo", true},
+		{"sudo grep", "sudo grep -r foo", true},
+		{"doas grep", "doas grep -r foo", true},
+		{"time grep", "time grep -r foo", true},
+		{"nohup grep", "nohup grep -r foo &", true},
+		{"nice grep", "nice grep -r foo", true},
+		{"ionice grep", "ionice -c2 grep -r foo", true},
+		{"watch grep", "watch grep -r foo", true},
+		{"timeout grep", "timeout 5 grep -r foo", true},
+		{"timeout grep outside the workspace", "timeout 5 grep foo /tmp/x.log", false},
+		{"stdbuf grep", "stdbuf -oL grep -r foo", true},
 		{"parallel grep", "parallel grep foo ::: *.go", true},
 		{"xargs grep", "xargs grep foo", true},
-		{"command grep", "command grep foo", true},
-		{"exec grep", "exec grep foo", true},
+		{"command grep", "command grep -r foo", true},
+		{"exec grep", "exec grep -r foo", true},
 		{"git grep", "git grep foo", true},
 		{"hg grep", "hg grep foo", true},
 		{"jj grep", "jj grep foo", true},
@@ -158,6 +161,9 @@ func TestIsGrepInvocation(t *testing.T) {
 		// --- find -exec ------------------------------------------------
 		{"find -exec grep", `find . -name '*.go' -exec grep foo {} \;`, true},
 		{"find -exec sed", `find . -name '*.go' -exec sed -n '/foo/p' {} \;`, false},
+		{"find -exec grep from the working directory", `find -name '*.go' -exec grep foo {} +`, true},
+		{"find -exec grep in a subdirectory", `find -L src \( -name '*.go' \) -exec grep foo {} +`, true},
+		{"find -exec grep outside the workspace", `find /tmp -name '*.log' -exec grep foo {} +`, false},
 
 		// --- negatives: must NOT flag legitimate non-search shell work -
 		{"empty script", "", false},
@@ -173,7 +179,7 @@ func TestIsGrepInvocation(t *testing.T) {
 		// compound command must be inspected as a full Stmt so a nil
 		// inner Cmd does not panic and so redirections on the body
 		// are scanned.
-		{"function body uses grep with redirect", `f() { grep foo; } > out; f`, true},
+		{"function body uses grep with redirect", `f() { grep -r foo; } > out; f`, true},
 		{"non-grep pipeline", "cat foo | head", false},
 		{"malformed shell", "grep 'unterminated", false},
 		{"non-grep command", "ls -la", false},
@@ -233,17 +239,17 @@ func TestIsGrepInvocation(t *testing.T) {
 		// CaseClause with all-non-grep arms exercises the "return false"
 		// tail of the for-range loop.
 		{"case no grep in any arm", `case $x in a) echo hi;; b) echo bye;; esac`, false},
-		{"case grep in non-first arm", `case $x in a) echo hi;; b) grep foo;; esac`, true},
+		{"case grep in non-first arm", `case $x in a) echo hi;; b) grep foo .;; esac`, true},
 
 		// ForClause with no grep in its body.
 		{"for body no grep", `for f in a b; do echo "$f"; done`, false},
 
 		// FuncDecl body redirections are scanned (Body Stmt redirs).
 		{"function with no grep", `f() { echo hi; }; f`, false},
-		{"function body redir uses grep", `f() { echo hi; } > $(grep -l foo); f`, true},
+		{"function body redir uses grep", `f() { echo hi; } > $(grep -rl foo); f`, true},
 
 		// Constructs we currently treat as "not a grep invocation".
-		// These reach the `default` branch of commandMentionsGrep.
+		// These reach the `default` branch of searchScan.command.
 		{"arithmetic command", "(( i++ ))", false},
 		{"test clause", `[[ -f x ]]`, false},
 		{"let clause", "let x=1", false},
@@ -254,31 +260,109 @@ func TestIsGrepInvocation(t *testing.T) {
 		// short-circuit path.
 		{"env assignment only, no command", "VAR=value", false},
 
-		// Wrapper followed by a non-literal program word — exercises
-		// the "seenWrapper && !ok ⇒ continue" branch.
-		{"sudo then variable program", `sudo $CMD grep foo`, true},
+		// Wrapper followed by a non-literal program word, which the
+		// scan steps over.
+		{"sudo then variable program", `sudo $CMD grep -r foo`, true},
 		{"sudo only variable program (no grep)", `sudo $CMD other`, false},
 
 		// Words built from concatenated literal+single+double quotes —
-		// exercises the literalProgramName builder loop.
-		{"concatenated literal program name", `gr"e"p foo`, true},
-		{"single-quote concat program name", `gr'ep' foo`, true},
+		// exercises the literalWord builder loop.
+		{"concatenated literal program name", `gr"e"p foo .`, true},
+		{"single-quote concat program name", `gr'ep' foo .`, true},
 
 		// DblQuoted containing a command substitution exercises the
-		// recursive partsMentionGrep DblQuoted branch.
-		{"dblquoted contains cmd subst grep", `echo "x $(grep foo) y"`, true},
+		// recursive searchScan.parts DblQuoted branch.
+		{"dblquoted contains cmd subst grep", `echo "x $(grep -r foo) y"`, true},
 		{"dblquoted parameter expansion only", `echo "x ${VAR} y"`, false},
 
 		// Word with a literal containing whitespace cannot be a real
 		// program name. Build it via a here-doc-style redir target
 		// where leading-whitespace tokens parse as one Word.
 		{"empty double-quoted program", `"" foo`, false},
+
+		// --- targets ---------------------------------------------------
+		// Only a search of files in the workspace counts: grep of a
+		// log a command wrote elsewhere, or of standard input, does not.
+		{"file outside the workspace", "grep FAIL /tmp/x.log", false},
+		{"log written then filtered", "make test > /tmp/l; grep FAIL /tmp/l", false},
+		{"logs of a loop filtered", `for t in a b; do make harness-$t >/tmp/h-$t.log; done; grep -hiE 'fail|panic' /tmp/h-a.log`, false},
+		{"inverted filter of a log", `go run . > /tmp/ox/hang.log; grep -v '^ox: ' /tmp/ox/hang.log`, false},
+		{"absolute file inside the workspace", "grep foo /ws/src/a.go", true},
+		{"file in the workspace", "grep foo src/a.go", true},
+		{"files inside and outside", "grep foo /tmp/x.log src/a.go", true},
+		{"relative path out of the workspace", "grep foo ../other/a.go", false},
+		{"home directory", "grep foo ~/notes.txt", false},
+		{"computed operand", `grep foo "$f"`, false},
+		{"standard input", "grep foo", false},
+		{"standard input named", "grep foo -", false},
+		{"recursive without a path", "grep -rn foo", true},
+		{"recursive with directories=recurse", "grep --directories=recurse foo", true},
+		{"recursive with -d recurse", "grep -d recurse foo", true},
+		{"recursive outside the workspace", "grep -rn foo /tmp/src", false},
+		{"rg outside the workspace", "rg foo /tmp/other", false},
+		{"rg in the workspace", "rg -n foo src", true},
+		{"pattern from -e then path", "grep -e foo -e bar src", true},
+		{"pattern from -e reads stdin", "grep -e foo", false},
+		{"pattern from attached -e", "grep -nefoo src", true},
+		{"option value is not the pattern", "grep -A 3 foo /tmp/x.log", false},
+		{"attached option value", "grep -A3 foo src/a.go", true},
+		{"long option value", "grep --max-count 1 foo /tmp/x", false},
+		{"pattern after --", "grep -- -foo /tmp/x", false},
+		{"rg glob value", "rg -g '*.go' foo", true},
+		{"rg glob value and outside path", "rg -g '*.go' foo /tmp/src", false},
+		{"rg replace value", "rg -r bar foo /tmp/src", false},
+		{"rg files", "rg --files", true},
+		{"ag file names", "ag -g foo", true},
+		{"help", "grep --help", false},
+		{"version", "rg --version", false},
+		{"cd out of the workspace", "cd /tmp && grep -r foo", false},
+		{"cd with quoted path out of the workspace", `cd "/tmp" && grep foo .`, false},
+		{"cd out in a subshell", "(cd /tmp && grep -r foo); grep foo /tmp/x", false},
+		{"cd in a subshell stays there", "(cd /tmp); grep -r foo", true},
+		{"cd to a computed directory", `cd "$D" && grep -r foo .`, false},
+		{"cd home", "cd && grep -r foo .", false},
+
+		// git grep reads the files of a work tree unless it names a
+		// revision or the index, which the search tools cannot read.
+		{"git grep of a revision", "git grep foo HEAD~1", false},
+		{"git grep of HEAD", "git grep -n foo HEAD", false},
+		{"git grep of a commit and path", "git grep -n foo abc1234 -- path", false},
+		{"git grep of a computed commit", `git grep -n "foo" ${C} -- a.go b.go`, false},
+		{"git grep of a branch before --", "git grep foo main -- src", false},
+		{"git grep of the index", "git grep --cached foo", false},
+		{"git grep with pathspecs", "git grep foo -- src", true},
+		{"git grep with a path", "git grep foo src", true},
+		{"git grep with -e", "git grep -n -e foo", true},
+		{"git grep with attached -e", "git grep -ne foo", true},
+		{"git grep with a context value", "git grep -C 2 foo", true},
+		{"git -C into the workspace", "git -C sub grep foo", true},
+		{"git -C out of the workspace", "git -C /tmp/repo grep foo", false},
+		{"git subcommand argument named grep", "git log -S grep", false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := isGrepInvocation(tt.script)
-			assert.Equal(t, tt.want, got, "isGrepInvocation(%q)", tt.script)
+			got := searchesWorkspace("/ws", "/ws", tt.script)
+			assert.Equal(t, tt.want, got, "searchesWorkspace(%q)", tt.script)
+		})
+	}
+}
+
+func TestSearchesWorkspace_startsOutside(t *testing.T) {
+	tests := []struct {
+		name   string
+		script string
+		want   bool
+	}{
+		{"recursive grep", "grep -r foo .", false},
+		{"relative file", "grep foo src/a.go", false},
+		{"git grep", "git grep foo", false},
+		{"cd into the workspace", "cd /ws/sub && grep -r foo .", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := searchesWorkspace("/ws", "/elsewhere", tt.script)
+			assert.Equal(t, tt.want, got, "searchesWorkspace(%q)", tt.script)
 		})
 	}
 }
@@ -286,6 +370,7 @@ func TestIsGrepInvocation(t *testing.T) {
 func TestBuiltinToolsErrorMessage(t *testing.T) {
 	t.Run("anthropic uses search_content", func(t *testing.T) {
 		msg := builtinToolsErrorMessage("anthropic")
+		assert.Contains(t, msg, "Nothing in this command ran")
 		assert.Contains(t, msg, "find_references")
 		assert.Contains(t, msg, "find_definition")
 		assert.Contains(t, msg, "find_implementations")
@@ -363,23 +448,23 @@ func TestRejectGrep(t *testing.T) {
 // written to tolerate. They are exercised directly to lock the
 // guarantees in place.
 
-func TestStmtMentionsGrep_NilStmt(t *testing.T) {
-	assert.False(t, stmtMentionsGrep(nil))
+func TestSearchScan_NilStmt(t *testing.T) {
+	assert.False(t, (&searchScan{root: "/ws", dir: "/ws"}).stmt(nil))
 }
 
-func TestCommandMentionsGrep_NilInterface(t *testing.T) {
-	assert.False(t, commandMentionsGrep(nil))
+func TestSearchScan_NilCommand(t *testing.T) {
+	assert.False(t, (&searchScan{root: "/ws", dir: "/ws"}).command(nil))
 }
 
-func TestCommandMentionsGrep_UnknownCommandType(t *testing.T) {
+func TestSearchScan_UnknownCommandType(t *testing.T) {
 	// ArithmCmd is reachable as the parser type but our switch
 	// intentionally has no case for it, so it falls to the default
 	// branch.
-	assert.False(t, commandMentionsGrep(&syntax.ArithmCmd{}))
+	assert.False(t, (&searchScan{root: "/ws", dir: "/ws"}).command(&syntax.ArithmCmd{}))
 }
 
-func TestCallExprMentionsGrep_Nil(t *testing.T) {
-	assert.False(t, callExprMentionsGrep(nil))
+func TestSearchScan_NilCall(t *testing.T) {
+	assert.False(t, (&searchScan{root: "/ws", dir: "/ws"}).call(nil))
 }
 
 func TestLiteralProgramName(t *testing.T) {

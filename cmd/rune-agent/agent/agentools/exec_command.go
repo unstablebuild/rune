@@ -159,18 +159,15 @@ func (t *execCommandTool) Execute(ctx context.Context, arguments string) agent.T
 		return rejected
 	}
 
-	if isGrepInvocation(args.Cmd) {
-		if t.guard.rejectGrep(ctx) {
-			return agent.ToolResult{
-				Content: builtinToolsErrorMessage("openai"),
-				IsError: true,
-			}
-		}
-	}
-
 	workDir := t.cwd.Path()
 	if args.WorkDir != "" {
 		workDir = resolvePath(t.cwd, args.WorkDir)
+	}
+	if searchesWorkspace(t.cwd.Path(), workDir, args.Cmd) && t.guard.rejectGrep(ctx) {
+		return agent.ToolResult{
+			Content: builtinToolsErrorMessage("openai"),
+			IsError: true,
+		}
 	}
 
 	tty := false
