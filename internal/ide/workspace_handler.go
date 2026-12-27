@@ -2712,7 +2712,11 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		configOverlay:       configOverlay,
 		extensionConfig:     extension.NewLiveConfig(cfg.cfg),
 	}
-	tm.attach(ex.Browser(), wh)
+	// A terminal of the workspace can already be naming its tab: the
+	// event loop applies that under the IDE locker.
+	h.mu.Lock()
+	tm.tm, tm.workspace = ex.Browser(), wh
+	h.mu.Unlock()
 
 	wsExec := workspaceshell.NewExecutor(cwd)
 	trackedCwd := &trackedWorkspace{Workspace: cwd, exec: wsExec}
@@ -6387,16 +6391,6 @@ type workspaceTabManager struct {
 	workspace *workspaceHandler
 	parent    *workspaceManagerHandler
 	tm        browser.TabManager
-}
-
-// attach is called off the event loop while the workspace builds, and
-// the callbacks the tab manager schedules read tm and w on the loop: the
-// IDE locker orders the two.
-func (f *workspaceTabManager) attach(tm browser.TabManager, w *workspaceHandler) {
-	f.parent.mu.Lock()
-	defer f.parent.mu.Unlock()
-	f.tm = tm
-	f.workspace = w
 }
 
 func (f *workspaceTabManager) Tab(uri workspaceapi.URI, icon rune, name string, h browserapi.Handler) (
