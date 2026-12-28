@@ -114,7 +114,11 @@ func Search(s Store, dialogue string, ids []string, opts SearchOptions, token st
 			res.Skipped = append(res.Skipped, fmt.Sprintf("%s: %v", ids[pos.Doc], err))
 			continue
 		}
-		if d.Expired {
+		switch {
+		case d.Withheld != "":
+			res.Skipped = append(res.Skipped, d.ID+": its content was withheld")
+			continue
+		case d.Expired:
 			res.Skipped = append(res.Skipped, d.ID+": its content expired")
 			continue
 		}

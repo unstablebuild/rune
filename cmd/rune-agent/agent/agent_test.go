@@ -6773,6 +6773,60 @@ type kindTool struct {
 
 func (t kindTool) ResultKind() agentenv.Kind { return t.kind }
 
+func TestOperations(t *testing.T) {
+	docs := dialoguemanager.NewOutputStore(t.TempDir())
+	reader := &mockTool{name: "reader", executeFn: func(_ context.Context, args string) ToolResult {
+		return ToolResult{Content: "read " + args, Document: &agentenv.Document{
+			Kind: agentenv.KindMatches, Items: []any{agentenv.Match{Path: "a.go", Line: 3}},
+		}}
+	}}
+	ack := kindTool{&mockTool{name: "ack", result: ToolResult{Content: "done"}}, agentenv.KindControl}
+	type invoked struct {
+		result ToolResult
+		err    error
+	}
+	var got []invoked
+	var available []llmapi.Tool
+	script := &mockTool{name: "script", executeFn: func(ctx context.Context, _ string) ToolResult {
+		ops := EnvironmentFromContext(ctx).Operations
+		available = ops.Available()
+		for _, name := range []string{"reader", "reader", "ack", "hidden"} {
+			r, err := ops.Invoke(ctx, name, `{"n":1}`)
+			got = append(got, invoked{r, err})
+		}
+		return ToolResult{Content: "ran"}
+	}}
+	svc := &mockService{responses: []mockResponse{toolCallResponse("script", `{}`, "s1"), stopResponse("done")}}
+	ag := NewAgent(svc, NewRegistry(script, reader, ack), noSkills(), newMockStore(), NoMemory(), Config{
+		SystemPrompt: "sys", Documents: docs,
+	})
+	collectEvents(t, ag.Run(t.Context(), "d", "go"))
+
+	require.Len(t, got, 4)
+	assert.Equal(t, int32(2), reader.execCount.Load(), "each invocation runs the tool once")
+	for i, id := range []string{"s1.1", "s1.2"} {
+		require.NoError(t, got[i].err)
+		require.NotNil(t, got[i].result.Descriptor, "a nested result is a document of the dialogue")
+		d := *got[i].result.Descriptor
+		assert.Equal(t, id, d.Origin.CallID)
+		assert.Equal(t, "s1", d.Origin.Script, "it names the call that ran it")
+		assert.Equal(t, "reader", d.Origin.Tool)
+		assert.Equal(t, 1, d.Items, "and keeps its typed rows")
+		raw, err := docs.ReadItems("d", d.ID, 0, 0)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"path":"a.go","line":3,"text":""}`, string(raw[0]))
+	}
+	assert.NotEqual(t, got[0].result.Descriptor.ID, got[1].result.Descriptor.ID)
+	require.ErrorContains(t, got[2].err, "steers the conversation")
+	assert.Zero(t, ack.execCount.Load())
+	require.ErrorContains(t, got[3].err, `no tool "hidden"`)
+	var names []string
+	for _, def := range available {
+		names = append(names, def.Function.Name)
+	}
+	assert.Equal(t, []string{"reader", "script"}, names)
+}
+
 func TestEveryInformativeResultIsStored(t *testing.T) {
 	svc := &mockService{responses: []mockResponse{
 		toolCallsResponse(

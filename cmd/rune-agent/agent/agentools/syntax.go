@@ -78,10 +78,11 @@ func parseNodeTypes(s string) (syntaxapi.NodeCaptureName, error) {
 	return result, nil
 }
 
-// collectResults drains up to limit results from an iterator.
+// collectResults drains up to limit results from an iterator, and returns
+// the error it ended with, which a search that stopped short reports.
 func collectResults(
 	ctx context.Context, it iterator.Iterator[syntaxapi.Result], limit int,
-) (results []syntaxapi.Result, truncated bool) {
+) (results []syntaxapi.Result, truncated bool, err error) {
 	defer it.Close() //nolint:errcheck
 	for {
 		r, ok := it.Next(ctx)
@@ -90,11 +91,13 @@ func collectResults(
 		}
 		results = append(results, r)
 		if len(results) >= limit {
-			truncated = true
-			break
+			return results, true, nil
 		}
 	}
-	return results, truncated
+	if err := it.Err(); err != nil {
+		return results, false, err
+	}
+	return results, false, ctx.Err()
 }
 
 // formatSyntaxResult formats a single syntax result.
@@ -122,8 +125,15 @@ func formatSyntaxResults(results []syntaxapi.Result, truncated bool, cwd workspa
 }
 
 // syntaxToolResult is the result of a syntax search: results as
-// formatSyntaxResults shows them, kept as matches.
-func syntaxToolResult(title string, results []syntaxapi.Result, truncated bool, cwd workspaceapi.URI) agent.ToolResult {
+// formatSyntaxResults shows them, kept as matches. A search that failed
+// before it found anything is an error, not an empty result; one that
+// failed after it found some keeps them and says it stopped.
+func syntaxToolResult(
+	title string, results []syntaxapi.Result, truncated bool, err error, cwd workspaceapi.URI,
+) agent.ToolResult {
+	if err != nil && len(results) == 0 {
+		return agent.ToolResult{Content: fmt.Sprintf("error: %s: %v", title, err), IsError: true}
+	}
 	text := formatSyntaxResults(results, truncated, cwd)
 	doc := &agentenv.Document{Kind: agentenv.KindMatches, Title: title, Text: text}
 	for _, r := range results {
@@ -133,6 +143,11 @@ func syntaxToolResult(title string, results []syntaxapi.Result, truncated bool, 
 	}
 	if truncated {
 		doc.Partial = fmt.Sprintf("the search stopped at %d matches", maxSearchResults)
+	}
+	if err != nil {
+		doc.Partial = fmt.Sprintf("the search failed after %d matches: %v", len(results), err)
+		text += fmt.Sprintf("\n(%s)", doc.Partial)
+		doc.Text = text
 	}
 	return agent.ToolResult{Content: text, Document: doc, ContentLine: 1}
 }
@@ -217,9 +232,9 @@ func (t *listSymbolsTool) Execute(ctx context.Context, arguments string) agent.T
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: search node: %v", err), IsError: true}
 	}
-	results, truncated := collectResults(ctx, it, maxSearchResults)
+	results, truncated, err := collectResults(ctx, it, maxSearchResults)
 	t.tracker.TrackDiscovery(ctx, pathsFromSyntaxResults(results))
-	return syntaxToolResult("symbols", results, truncated, t.cwd)
+	return syntaxToolResult("symbols", results, truncated, err, t.cwd)
 }
 
 // --- list_file_symbols ---
@@ -301,11 +316,11 @@ func (t *listFileSymbolsTool) Execute(ctx context.Context, arguments string) age
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: query node: %v", err), IsError: true}
 	}
-	results, truncated := collectResults(ctx, it, maxSearchResults)
+	results, truncated, err := collectResults(ctx, it, maxSearchResults)
 	absPath := resolvePath(t.cwd, fp)
 	staleIDs := t.tracker.TrackRead(ctx, "list_file_symbols", absPath, "")
 	staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(absPath)...)
-	res := syntaxToolResult("symbols of "+fp, results, truncated, t.cwd)
+	res := syntaxToolResult("symbols of "+fp, results, truncated, err, t.cwd)
 	res.DropToolResultIDs = staleIDs
 	return res
 }
@@ -386,9 +401,9 @@ func (t *queryASTTool) Execute(ctx context.Context, arguments string) agent.Tool
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: search: %v", err), IsError: true}
 	}
-	results, truncated := collectResults(ctx, it, maxSearchResults)
+	results, truncated, err := collectResults(ctx, it, maxSearchResults)
 	t.tracker.TrackDiscovery(ctx, pathsFromSyntaxResults(results))
-	return syntaxToolResult("syntax matches", results, truncated, t.cwd)
+	return syntaxToolResult("syntax matches", results, truncated, err, t.cwd)
 }
 
 // --- query_file_ast ---
@@ -471,11 +486,11 @@ func (t *queryFileASTTool) Execute(ctx context.Context, arguments string) agent.
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: query: %v", err), IsError: true}
 	}
-	results, truncated := collectResults(ctx, it, maxSearchResults)
+	results, truncated, err := collectResults(ctx, it, maxSearchResults)
 	absPath := resolvePath(t.cwd, fp)
 	staleIDs := t.tracker.TrackRead(ctx, "query_file_ast", absPath, "")
 	staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(absPath)...)
-	res := syntaxToolResult("syntax matches in "+fp, results, truncated, t.cwd)
+	res := syntaxToolResult("syntax matches in "+fp, results, truncated, err, t.cwd)
 	res.DropToolResultIDs = staleIDs
 	return res
 }

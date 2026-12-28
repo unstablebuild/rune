@@ -151,6 +151,24 @@ type Environment struct {
 	Documents agentenv.Store
 	// Private keeps the dialogue's documents to itself.
 	Private bool
+	// Operations runs the agent's tools for a tool, such as a script, that
+	// runs operations of its own. Nil outside the agent loop.
+	Operations Operations
+}
+
+// Operations runs the tools an agent may call on behalf of one of its tool
+// calls, through the same policy, context, hooks and documents as the
+// model's own calls, so that a script calling read_file gets what the
+// model would, and its results are documents of the dialogue too.
+type Operations interface {
+	// Invoke runs the tool name with arguments once, as a nested call of
+	// the tool call ctx carries, and returns its result, whose Descriptor
+	// names the document that keeps it, and whose Document holds its
+	// typed rows. It fails for a tool the agent may not call, and for one
+	// whose results only steer the conversation, such as compact.
+	Invoke(ctx context.Context, name, arguments string) (ToolResult, error)
+	// Available returns the definitions of the tools Invoke runs.
+	Available() []llmapi.Tool
 }
 
 // WithEnvironment returns a context carrying the environment of the

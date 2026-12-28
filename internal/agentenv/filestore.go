@@ -19,6 +19,7 @@ package agentenv
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -253,7 +254,7 @@ func (s *FileStore) load(dir string) (*catalog, error) {
 	})
 	for i, d := range c.docs {
 		c.byID[d.ID] = i
-		if !d.Expired {
+		if d.Readable() == nil {
 			c.bytes += d.Bytes + d.ItemBytes
 		}
 	}
@@ -422,17 +423,48 @@ func (c *catalog) reserve() (int, *os.File, error) {
 func (s *FileStore) evict(c *catalog) {
 	for i := 0; c.bytes > s.maxDialogue && i < len(c.docs)-1; i++ {
 		d := &c.docs[i]
-		if d.Expired {
+		if d.Readable() != nil {
 			continue
 		}
-		n, _ := ParseDocumentID(d.ID)
-		for _, ext := range []string{".txt", ".lines", ".items", ".iidx"} {
-			_ = os.Remove(c.path(n, ext))
-		}
 		d.Expired = true
-		c.bytes -= d.Bytes + d.ItemBytes
-		_ = writeJSONAtomic(c.path(n, ".json"), *d)
+		_ = c.dropContent(d)
 	}
+}
+
+// dropContent removes the content of d, which its fields say why, and
+// publishes the descriptor that says so.
+func (c *catalog) dropContent(d *Descriptor) error {
+	n, _ := ParseDocumentID(d.ID)
+	for _, ext := range []string{".txt", ".lines", ".items", ".iidx"} {
+		_ = os.Remove(c.path(n, ext))
+	}
+	c.bytes -= d.Bytes + d.ItemBytes
+	return writeJSONAtomic(c.path(n, ".json"), *d)
+}
+
+// Withhold implements Store.
+func (s *FileStore) Withhold(dialogue, id, reason string) error {
+	c, err := s.catalog(dialogue)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	i, ok := c.byID[strings.TrimSpace(id)]
+	if !ok {
+		return fmt.Errorf("document %q: %w", id, ErrNotFound)
+	}
+	d := &c.docs[i]
+	if d.Withheld != "" {
+		return nil
+	}
+	wasReadable := d.Readable() == nil
+	d.Withheld = cmp.Or(strings.TrimSpace(reason), "withheld")
+	if !wasReadable {
+		n, _ := ParseDocumentID(d.ID)
+		return writeJSONAtomic(c.path(n, ".json"), *d)
+	}
+	return c.dropContent(d)
 }
 
 func (s *FileStore) descriptor(dialogue, id string) (*catalog, Descriptor, error) {
@@ -521,8 +553,8 @@ func (s *FileStore) ReadLines(dialogue, id string, from, to int) ([]string, erro
 	if err != nil {
 		return nil, err
 	}
-	if d.Expired {
-		return nil, fmt.Errorf("document %s: %w", d.ID, ErrExpired)
+	if err := d.Readable(); err != nil {
+		return nil, err
 	}
 	first := d.FirstLine()
 	a, b := max(from-first+1, 1), min(to-first+1, d.Lines)
@@ -548,8 +580,8 @@ func (s *FileStore) ReadBytes(dialogue, id string, offset int64, limit int) (str
 	if err != nil {
 		return "", 0, err
 	}
-	if d.Expired {
-		return "", d.Bytes, fmt.Errorf("document %s: %w", d.ID, ErrExpired)
+	if err := d.Readable(); err != nil {
+		return "", d.Bytes, err
 	}
 	n, _ := ParseDocumentID(d.ID)
 	total := d.Bytes
@@ -587,8 +619,8 @@ func (s *FileStore) LineSpan(dialogue, id string, n int) (int64, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	if d.Expired {
-		return 0, 0, fmt.Errorf("document %s: %w", d.ID, ErrExpired)
+	if err := d.Readable(); err != nil {
+		return 0, 0, err
 	}
 	i := n - d.FirstLine() + 1
 	if i < 1 || i > d.Lines {
@@ -613,8 +645,8 @@ func (s *FileStore) ReadItems(dialogue, id string, offset, limit int) ([]json.Ra
 	if err != nil {
 		return nil, err
 	}
-	if d.Expired {
-		return nil, fmt.Errorf("document %s: %w", d.ID, ErrExpired)
+	if err := d.Readable(); err != nil {
+		return nil, err
 	}
 	offset = max(offset, 0)
 	end := d.Items
@@ -739,8 +771,8 @@ func (s *FileStore) Import(to, from, callID string, ids []string) ([]Descriptor,
 		if d.Private {
 			return out, fmt.Errorf("document %s is private to its conversation", d.ID)
 		}
-		if d.Expired {
-			return out, fmt.Errorf("document %s: %w", d.ID, ErrExpired)
+		if err := d.Readable(); err != nil {
+			return out, err
 		}
 		text, _, err := s.ReadBytes(from, d.ID, 0, 0)
 		if err != nil {

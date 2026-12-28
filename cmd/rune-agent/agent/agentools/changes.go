@@ -58,7 +58,7 @@ func ChangeTools(fs workspaceapi.FileSystem, cwd workspaceapi.URI, tracker *File
 
 // agentEdit reports whether d records changes the agent made to files.
 func agentEdit(d agentenv.Descriptor) bool {
-	if d.Kind != agentenv.KindChangeset || d.Expired {
+	if d.Kind != agentenv.KindChangeset || d.Readable() != nil {
 		return false
 	}
 	switch d.Origin.Tool {

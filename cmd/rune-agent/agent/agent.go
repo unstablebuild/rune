@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
@@ -382,6 +383,17 @@ type toolCallInfo struct {
 	tool    Tool
 	found   bool
 	summary string
+	// script is the call whose tool invoked this one, for a nested
+	// operation; empty for the model's own calls.
+	script string
+}
+
+// operations runs the tools of an agent for the tools it runs, such as a
+// script, as the agent loop runs the model's calls.
+type operations struct {
+	agent *Agent
+	// calls numbers the nested calls, whose IDs extend their parent's.
+	calls atomic.Int64
 }
 
 type executedToolCall struct {
@@ -800,6 +812,7 @@ func (a *Agent) run(
 		Documents: a.config.Documents,
 		Private:   dialogue.Private || dialoguemanager.IsPrivate(a.store),
 	}
+	env.Operations = &operations{agent: a}
 
 	var transient []llmapi.Message
 	var reads readCoverage
@@ -1322,17 +1335,7 @@ func (a *Agent) run(
 						defer wg.Done()
 						var result ToolResult
 						var dur time.Duration
-						if !info.found {
-							log.Warn("unknown tool", "name", info.call.Function.Name)
-							msg := fmt.Sprintf("error: unknown tool %q", info.call.Function.Name)
-							if repl := a.registry.ReplacementFor(info.call.Function.Name, a.provider()); repl != "" {
-								msg += fmt.Sprintf("; use the %q tool instead", repl)
-							}
-							result = ToolResult{
-								Content: msg,
-								IsError: true,
-							}
-						} else {
+						if info.found {
 							toolCtx := WithCurrentModel(ctx, a.ModelEntry())
 							toolCtx = WithParentToolCallID(toolCtx, info.call.ID)
 							toolCtx = WithHooks(toolCtx, a.config.Hooks)
@@ -1343,15 +1346,9 @@ func (a *Agent) run(
 							toolCtx = WithToolPolicy(toolCtx, a.config.Tools)
 							toolCtx = WithEnvironment(toolCtx, env)
 							toolCtx = WithPolicyHost(toolCtx, tracker)
-							toolStart := time.Now()
-							result = info.tool.Execute(toolCtx, info.call.Function.Arguments)
-							dur = time.Since(toolStart)
-							log.Debug("executed tool",
-								"name", info.call.Function.Name,
-								"error", result.IsError,
-								"output", len(result.Content),
-								"duration", dur,
-							)
+							result, dur = a.runTool(toolCtx, env, info)
+						} else {
+							result = a.unknownTool(info.call.Function.Name)
 						}
 						// Ordered edits can refer to images produced earlier in this
 						// batch, before fan-in persists the hidden user message.
@@ -1366,16 +1363,6 @@ func (a *Agent) run(
 								toolConversation = append(toolConversation, llmapi.Message{Role: llmapi.RoleUser, MultiContent: images})
 							}
 						}
-						// Layer 1: belt-and-suspenders sanitisation so
-						// a stray invalid UTF-8 byte in any tool
-						// output (or in an error message that embeds
-						// raw bytes) can never wedge the proto-go
-						// marshaller downstream.
-						result.Content = utf8validate.Sanitize(result.Content)
-						capToolImages(&result)
-						// I5: a result is stored before the policy may shape
-						// it at fan-in, so that the document holds all of it.
-						a.storeDocument(env, info, &result)
 						results <- executedToolCall{index: i, info: info, result: result, duration: dur}
 					}(i, info)
 				}
@@ -1545,19 +1532,7 @@ func (a *Agent) run(
 				})
 				// PostToolUse hook: may block tool output, replacing
 				// the content the model sees with a structured reason.
-				hres := a.config.Hooks.Run(ctx, hooks.Payload{
-					SessionID:     dialogueID,
-					Cwd:           a.config.Workspace,
-					HookEventName: hooks.EventPostToolUse,
-					ToolName:      tr.info.call.Function.Name,
-					ToolInput:     toolInputJSON(tr.info.call.Function.Arguments),
-					ToolResponse:  toolResponseJSON(result.Content, result.IsError),
-					ToolUseID:     tr.info.call.ID,
-				})
-				if hres.Blocked() {
-					result.Content = hres.Reason
-					result.IsError = true
-				}
+				result = a.postToolUse(ctx, env, tr.info.call, result)
 				tracker.recordStep(tr.info.call.ID, result.IsError)
 				if !result.IsError && tr.info.call.Function.Name == "read_file" {
 					reads.record(result.ReadObservation)
@@ -2516,6 +2491,7 @@ func (a *Agent) storeDocument(env Environment, info toolCallInfo, r *ToolResult)
 	doc.Origin.Operation = info.summary
 	doc.Origin.Arguments = info.call.Function.Arguments
 	doc.Origin.CallID = info.call.ID
+	doc.Origin.Script = info.script
 	doc.Origin.Workspace = safeWorkspace(env.Workspace)
 	d, err := env.Documents.Put(env.Dialogue, doc)
 	if err != nil {
@@ -2524,6 +2500,108 @@ func (a *Agent) storeDocument(env Environment, info toolCallInfo, r *ToolResult)
 		return
 	}
 	r.Descriptor = &d
+}
+
+// runTool runs the call info names once, in toolCtx, and returns its
+// result, sanitized and stored as a document of env's dialogue, and how
+// long it ran. The model's calls and the operations tools invoke run
+// through it alike.
+func (a *Agent) runTool(toolCtx context.Context, env Environment, info toolCallInfo) (ToolResult, time.Duration) {
+	start := time.Now()
+	result := info.tool.Execute(toolCtx, info.call.Function.Arguments)
+	dur := time.Since(start)
+	slog.Debug("executed tool",
+		"name", info.call.Function.Name, "script", info.script,
+		"error", result.IsError, "output", len(result.Content), "duration", dur)
+	// A stray invalid UTF-8 byte in any output, or in an error message
+	// that embeds raw bytes, must never wedge the proto-go marshaller
+	// downstream.
+	result.Content = utf8validate.Sanitize(result.Content)
+	capToolImages(&result)
+	// I5: a result is stored before the policy may shape it, so that the
+	// document holds all of it.
+	a.storeDocument(env, info, &result)
+	return result, dur
+}
+
+// unknownTool is the result of a call of a tool the agent does not have.
+func (a *Agent) unknownTool(name string) ToolResult {
+	slog.Warn("unknown tool", "name", name)
+	msg := fmt.Sprintf("error: unknown tool %q", name)
+	if repl := a.registry.ReplacementFor(name, a.provider()); repl != "" {
+		msg += fmt.Sprintf("; use the %q tool instead", repl)
+	}
+	return ToolResult{Content: msg, IsError: true}
+}
+
+// postToolUse runs the PostToolUse hook on the result of call. A hook
+// that blocks the result replaces what the model sees with its reason,
+// and withholds the result's document, which the document tools would
+// otherwise read.
+func (a *Agent) postToolUse(ctx context.Context, env Environment, call llmapi.ToolCall, result ToolResult) ToolResult {
+	hres := a.config.Hooks.Run(ctx, hooks.Payload{
+		SessionID:     env.Dialogue,
+		Cwd:           a.config.Workspace,
+		HookEventName: hooks.EventPostToolUse,
+		ToolName:      call.Function.Name,
+		ToolInput:     toolInputJSON(call.Function.Arguments),
+		ToolResponse:  toolResponseJSON(result.Content, result.IsError),
+		ToolUseID:     call.ID,
+	})
+	if !hres.Blocked() {
+		return result
+	}
+	if d := result.Descriptor; d != nil && env.Documents != nil {
+		if err := env.Documents.Withhold(env.Dialogue, d.ID, "a PostToolUse hook blocked it: "+hres.Reason); err != nil {
+			slog.Warn("withhold blocked tool result", "tool", call.Function.Name, "error", err)
+		}
+	}
+	result.Content = hres.Reason
+	result.IsError = true
+	result.Descriptor, result.Document = nil, nil
+	return result
+}
+
+// Invoke implements Operations.
+func (o *operations) Invoke(ctx context.Context, name, arguments string) (ToolResult, error) {
+	a := o.agent
+	tool, ok := a.registry.Get(name, a.provider())
+	if !ok {
+		return ToolResult{}, fmt.Errorf("this agent has no tool %q", name)
+	}
+	if ResultKindOf(tool) == agentenv.KindControl {
+		return ToolResult{}, fmt.Errorf("%s steers the conversation, so only the model calls it", name)
+	}
+	parent := ParentToolCallID(ctx)
+	if parent == "" {
+		return ToolResult{}, errors.New("operations run within a tool call")
+	}
+	if err := ctx.Err(); err != nil {
+		return ToolResult{}, err
+	}
+	env := EnvironmentFromContext(ctx)
+	info := toolCallInfo{
+		call: llmapi.ToolCall{
+			ID:       fmt.Sprintf("%s.%d", parent, o.calls.Add(1)),
+			Type:     llmapi.ToolTypeFunction,
+			Function: llmapi.FunctionCall{Name: name, Arguments: arguments},
+		},
+		tool: tool, found: true, summary: tool.Summary(arguments), script: parent,
+	}
+	result, _ := a.runTool(WithParentToolCallID(ctx, info.call.ID), env, info)
+	return a.postToolUse(ctx, env, info.call, result), nil
+}
+
+// Available implements Operations.
+func (o *operations) Available() []llmapi.Tool {
+	a := o.agent
+	var out []llmapi.Tool
+	for _, def := range a.registry.Tools(a.provider()) {
+		if t, ok := a.registry.Get(def.Function.Name, a.provider()); ok && ResultKindOf(t) != agentenv.KindControl {
+			out = append(out, def)
+		}
+	}
+	return out
 }
 
 // guardedPolicy returns the tracker's active policy behind the built-in

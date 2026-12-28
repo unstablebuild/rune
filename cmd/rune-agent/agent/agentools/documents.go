@@ -72,11 +72,15 @@ func documents(ctx context.Context) (agent.Environment, *agent.ToolResult) {
 }
 
 // describeError says what went wrong reading document id, honestly: one
-// that never existed, or one whose content expired.
+// that never existed, one whose content expired, or one whose content was
+// withheld.
 func describeError(env agent.Environment, id string, err error) agent.ToolResult {
 	switch {
 	case errors.Is(err, agentenv.ErrNotFound):
 		return docError("this conversation has no document %q; document_list lists those it has", id)
+	case errors.Is(err, agentenv.ErrWithheld):
+		d, _ := env.Documents.Get(env.Dialogue, id)
+		return docError("the content of %s was withheld (%s): %s", id, d.Withheld, agentenv.Summary(d))
 	case errors.Is(err, agentenv.ErrExpired):
 		d, _ := env.Documents.Get(env.Dialogue, id)
 		return docError("the content of %s expired, as the conversation kept more than its storage cap: %s",
@@ -321,8 +325,8 @@ func (documentReadTool) Execute(ctx context.Context, arguments string) agent.Too
 	if err != nil {
 		return describeError(env, id, err)
 	}
-	if d.Expired {
-		return describeError(env, id, agentenv.ErrExpired)
+	if err := d.Readable(); err != nil {
+		return describeError(env, id, err)
 	}
 	maxBytes := documentReadDefaultBytes
 	if args.MaxBytes != nil && *args.MaxBytes > 0 {
@@ -530,7 +534,7 @@ func (documentSearchTool) Execute(ctx context.Context, arguments string) agent.T
 		for i := len(all) - 1; i >= 0; i-- {
 			d := all[i]
 			// Earlier searches repeat what they found.
-			if d.Expired || d.Origin.Tool == "document_search" {
+			if d.Readable() != nil || d.Origin.Tool == "document_search" {
 				continue
 			}
 			if len(ids) == documentSearchDocs {

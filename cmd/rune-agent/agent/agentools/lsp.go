@@ -114,21 +114,23 @@ func LSPTools(
 func resolveSymbol(
 	ctx context.Context, lsp semanticapi.LSP, parser syntaxapi.Parser, symbol string,
 ) ([]semanticapi.Location, bool, error) {
-	if it, err := parser.ResolveSymbol(ctx, symbol, nil); err == nil {
-		matches, err := iterator.ToSlice(ctx, it)
-		if err == nil && len(matches) > 0 {
-			locs := make([]semanticapi.Location, 0, len(matches))
-			for _, m := range matches {
-				pos := semanticapi.Position{
-					Line:      uint32(m.Pos.Y),
-					Character: uint32(m.Pos.X),
+	if parser != nil {
+		if it, err := parser.ResolveSymbol(ctx, symbol, nil); err == nil {
+			matches, err := iterator.ToSlice(ctx, it)
+			if err == nil && len(matches) > 0 {
+				locs := make([]semanticapi.Location, 0, len(matches))
+				for _, m := range matches {
+					pos := semanticapi.Position{
+						Line:      uint32(m.Pos.Y),
+						Character: uint32(m.Pos.X),
+					}
+					locs = append(locs, semanticapi.Location{
+						URI:   m.URI,
+						Range: semanticapi.Range{Start: pos, End: pos},
+					})
 				}
-				locs = append(locs, semanticapi.Location{
-					URI:   m.URI,
-					Range: semanticapi.Range{Start: pos, End: pos},
-				})
+				return capLocations(locs)
 			}
-			return capLocations(locs)
 		}
 	}
 	syms, err := lsp.WorkspaceSymbol(ctx, semanticapi.WorkspaceSymbolParams{

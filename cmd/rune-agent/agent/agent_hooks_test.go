@@ -34,6 +34,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/hooks"
+	"unstable.build/rune/internal/agentenv"
 )
 
 func TestHooks_PostToolUseBlock(t *testing.T) {
@@ -70,6 +71,29 @@ func TestHooks_PostToolUseBlock(t *testing.T) {
 	}
 	require.NotNil(t, lastTool)
 	assert.Equal(t, "hooked: not allowed", lastTool.Content)
+}
+
+func TestHooks_PostToolUseBlockWithholdsTheDocument(t *testing.T) {
+	t.Parallel()
+	cfg := hookCfg(hooks.EventPostToolUse, "my_tool", `printf "hooked: not allowed" 1>&2; exit 2`)
+	runner := hooks.NewRunner(cfg, hooksTestExec{}, nil, "")
+	svc := &mockService{responses: []mockResponse{toolCallResponse("my_tool", `{}`, "c1"), stopResponse("done")}}
+	docs := dialoguemanager.NewOutputStore(t.TempDir())
+	tool := &mockTool{name: "my_tool", result: ToolResult{Content: "the secret output"}}
+	ag := NewAgent(svc, NewRegistry(tool), noSkills(), newMockStore(), NoMemory(), Config{
+		SystemPrompt: "t", Hooks: runner, Documents: docs,
+	})
+
+	events := collectEvents(t, ag.Run(context.Background(), "d", "hi"))
+	require.True(t, hasEventType(events, EventDone))
+	stored, err := docs.ByCall("d", "c1")
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	assert.Contains(t, stored[0].Withheld, "hooked: not allowed")
+	_, _, err = docs.ReadBytes("d", stored[0].ID, 0, 0)
+	require.ErrorIs(t, err, agentenv.ErrWithheld, "what the hook blocked cannot be read back as a document")
+	last := svc.requests[1].Messages[len(svc.requests[1].Messages)-1]
+	assert.Equal(t, "hooked: not allowed", last.Content, "nor named to the model")
 }
 
 func TestHooks_StopContinuationGuard(t *testing.T) {

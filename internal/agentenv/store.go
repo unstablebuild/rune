@@ -33,6 +33,10 @@ var ErrNotFound = fmt.Errorf("not found: %w", fs.ErrNotExist)
 // removed. Its descriptor is still there.
 var ErrExpired = errors.New("the document's content expired: the conversation kept more than its storage cap")
 
+// ErrWithheld is the error of reading a document whose content was
+// withheld. Its descriptor is still there.
+var ErrWithheld = errors.New("the document's content was withheld")
+
 // Store keeps the documents of dialogues. Each dialogue has its own
 // catalog: an ID names a document only within its dialogue, and nothing
 // in one dialogue reads another's documents except through Import and
@@ -47,6 +51,9 @@ type Store interface {
 	// normalizes it, replacing the one it had; an empty subject removes it.
 	// It changes nothing else: the content stays as it was stored.
 	SetSubject(dialogue, id, subject string) (Descriptor, error)
+	// Withhold removes the content of document id, for reason, so that
+	// nothing reads it anymore. Its descriptor stays.
+	Withhold(dialogue, id, reason string) error
 	// List returns the descriptors of the dialogue's documents in the
 	// order they were stored.
 	List(dialogue string) ([]Descriptor, error)

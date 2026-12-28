@@ -64,3 +64,20 @@ func TestHostAgentWritesNoTurnPolicy(t *testing.T) {
 	_, ok = built.Registry.Get("policy", model.Provider)
 	assert.False(t, ok)
 }
+
+func TestHostAgentOffersOnlyTheServicesItHas(t *testing.T) {
+	cwd, err := workspaceapi.ParseURI("file:///work")
+	require.NoError(t, err)
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 1000}
+	built := Host{FS: emptyFS{}, Search: agentools.NoIndex(), LLM: llmtest.New([]llmapi.ModelEntry{model})}.NewAgent(AgentConfig{
+		Cwd:   cwd,
+		Store: dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir()),
+		Model: model,
+	})
+	for _, name := range []string{"find_definition", "check_file_errors", "list_symbols", "query_ast"} {
+		_, ok := built.Registry.Get(name, model.Provider)
+		assert.False(t, ok, "%s needs a service the host does not have", name)
+	}
+	_, ok := built.Registry.Get("read_file", model.Provider)
+	assert.True(t, ok)
+}

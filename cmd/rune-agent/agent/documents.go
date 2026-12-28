@@ -90,7 +90,7 @@ func LinkResults(env Environment, child, callID string) []agentenv.Descriptor {
 	}
 	var ids []string
 	for _, d := range docs {
-		if d.Kind == agentenv.KindChangeset && !d.Expired && !d.Private && d.Origin.Tool == "apply_patch" {
+		if d.Kind == agentenv.KindChangeset && d.Readable() == nil && !d.Private && d.Origin.Tool == "apply_patch" {
 			ids = append(ids, d.ID)
 		}
 	}

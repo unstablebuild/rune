@@ -278,6 +278,34 @@ func TestFileStoreSubjects(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 }
 
+func TestFileStoreWithhold(t *testing.T) {
+	s, root := newTestStore(t)
+	d, err := s.Put("chat", Document{Text: "token=hunter2\n", Items: []any{Match{Path: "a", Line: 1}}})
+	require.NoError(t, err)
+	require.NoError(t, s.Withhold("chat", d.ID, "a hook blocked it"))
+	for _, read := range []func() error{
+		func() error { _, err := s.ReadLines("chat", d.ID, 1, 1); return err },
+		func() error { _, _, err := s.ReadBytes("chat", d.ID, 0, 0); return err },
+		func() error { _, err := s.ReadItems("chat", d.ID, 0, 0); return err },
+		func() error { _, err := s.Import("other", "chat", "", []string{d.ID}); return err },
+	} {
+		require.ErrorIs(t, read(), ErrWithheld)
+	}
+	res, err := Search(s, "chat", []string{d.ID}, SearchOptions{Pattern: "hunter2"}, "")
+	require.NoError(t, err)
+	assert.Empty(t, res.Hits)
+	assert.Equal(t, []string{d.ID + ": its content was withheld"}, res.Skipped)
+	_, err = os.Stat(filepath.Join(root, "chat", "1.txt"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "the content is gone from disk")
+
+	reopened, err := NewFileStore(func(d string) string { return filepath.Join(root, d) }).Get("chat", d.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "a hook blocked it", reopened.Withheld)
+	_, bytes, err := s.Usage("chat")
+	require.NoError(t, err)
+	assert.Zero(t, bytes)
+}
+
 func TestFileStoreImport(t *testing.T) {
 	s, _ := newTestStore(t)
 	_, err := s.Put("parent", Document{Text: "secret", Private: true})

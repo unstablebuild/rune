@@ -108,8 +108,14 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 	conf := configedit.NewConfig(h.FS, cfg.Cwd, nil)
 	tools, tracker := agentools.DefaultTools(
 		h.FS, h.Executor, cfg.Cwd, h.LSP, h.Search, agentools.Config{}, conf)
-	tools = append(tools, agentools.LSPTools(h.LSP, h.FS, h.Parser, cfg.Cwd, tracker)...)
-	tools = append(tools, agentools.SyntaxTools(h.Parser, h.FS, cfg.Cwd, tracker)...)
+	// A tool whose service the host lacks would answer as if it found
+	// nothing, so the agent is not offered it.
+	if h.LSP != nil {
+		tools = append(tools, agentools.LSPTools(h.LSP, h.FS, h.Parser, cfg.Cwd, tracker)...)
+	}
+	if h.Parser != nil {
+		tools = append(tools, agentools.SyntaxTools(h.Parser, h.FS, cfg.Cwd, tracker)...)
+	}
 	if cfg.Progress != nil {
 		tools = append(tools, agentools.NewTaskTools(taskstore.New(), cfg.Progress)...)
 	}

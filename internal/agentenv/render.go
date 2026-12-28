@@ -66,6 +66,9 @@ func Describe(d Descriptor) string {
 	if d.Expired {
 		parts = append(parts, "expired")
 	}
+	if d.Withheld != "" {
+		parts = append(parts, "withheld")
+	}
 	if d.Origin.ImportedFrom != "" {
 		parts = append(parts, "shared from "+d.Origin.ImportedFrom)
 	}

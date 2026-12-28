@@ -23,6 +23,7 @@
 package agentenv
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -150,10 +151,25 @@ type Descriptor struct {
 	// Expired reports that retention removed the content: the descriptor
 	// stays so that the ID still says what it named.
 	Expired bool `json:"expired,omitempty"`
+	// Withheld says why the content was removed so that no one reads it,
+	// such as a hook that blocked the result. The descriptor stays.
+	Withheld string `json:"withheld,omitempty"`
 }
 
 // Complete reports whether the document holds the whole result.
 func (d Descriptor) Complete() bool { return d.Partial == "" }
+
+// Readable returns nil when the document's content can be read, and else
+// an error that wraps ErrExpired or ErrWithheld.
+func (d Descriptor) Readable() error {
+	switch {
+	case d.Withheld != "":
+		return fmt.Errorf("document %s: %w: %s", d.ID, ErrWithheld, d.Withheld)
+	case d.Expired:
+		return fmt.Errorf("document %s: %w", d.ID, ErrExpired)
+	}
+	return nil
+}
 
 // FirstLine is the number that line 1 of the document's text carries: the
 // file line a source document starts at, and 1 for any other.

@@ -214,6 +214,39 @@ func TestListSymbols(t *testing.T) {
 		assert.Contains(t, result.Content, "parser offline")
 	})
 
+	t.Run("a search that fails is no empty result", func(t *testing.T) {
+		parser := &stubParser{
+			searchNodeFn: func(syntaxapi.NodeCaptureName) (iterator.Iterator[syntaxapi.Result], error) {
+				return iterator.Error[syntaxapi.Result](fmt.Errorf("no grammar for this language")), nil
+			},
+		}
+		tool := &listSymbolsTool{parser: parser, cwd: dirURI(root)}
+		result := tool.Execute(context.Background(), `{"node_types":"func"}`)
+
+		assert.True(t, result.IsError, result.Content)
+		assert.Contains(t, result.Content, "no grammar for this language")
+		assert.NotContains(t, result.Content, "no results found")
+	})
+
+	t.Run("a search that fails part way keeps its results and says so", func(t *testing.T) {
+		parser := &stubParser{
+			searchNodeFn: func(syntaxapi.NodeCaptureName) (iterator.Iterator[syntaxapi.Result], error) {
+				return iterator.Aggregate(
+					iterator.FromSlice([]syntaxapi.Result{syntaxResult("/workspace/main.go", 4, 0, "func main()")}),
+					iterator.Error[syntaxapi.Result](fmt.Errorf("index went away")),
+				), nil
+			},
+		}
+		tool := &listSymbolsTool{parser: parser, cwd: dirURI(root)}
+		result := tool.Execute(context.Background(), `{"node_types":"func"}`)
+
+		assert.False(t, result.IsError, result.Content)
+		assert.Contains(t, result.Content, "main.go:5:func main()")
+		assert.Contains(t, result.Content, "index went away")
+		require.NotNil(t, result.Document)
+		assert.Contains(t, result.Document.Partial, "index went away")
+	})
+
 	t.Run("invalid JSON", func(t *testing.T) {
 		tool := &listSymbolsTool{parser: &stubParser{}, cwd: dirURI(root)}
 		result := tool.Execute(context.Background(), `bad`)
@@ -344,8 +377,9 @@ func TestCollectResults(t *testing.T) {
 			items[i] = syntaxapi.Result{Text: fmt.Sprintf("item%d", i)}
 		}
 		it := iterator.FromSlice(items)
-		results, truncated := collectResults(context.Background(), it, 3)
+		results, truncated, err := collectResults(context.Background(), it, 3)
 
+		require.NoError(t, err)
 		assert.Len(t, results, 3)
 		assert.True(t, truncated)
 	})
@@ -353,16 +387,27 @@ func TestCollectResults(t *testing.T) {
 	t.Run("under limit", func(t *testing.T) {
 		items := []syntaxapi.Result{{Text: "a"}, {Text: "b"}}
 		it := iterator.FromSlice(items)
-		results, truncated := collectResults(context.Background(), it, 100)
+		results, truncated, err := collectResults(context.Background(), it, 100)
 
+		require.NoError(t, err)
 		assert.Len(t, results, 2)
 		assert.False(t, truncated)
 	})
 
 	t.Run("empty", func(t *testing.T) {
 		it := iterator.FromSlice[syntaxapi.Result](nil)
-		results, truncated := collectResults(context.Background(), it, 100)
+		results, truncated, err := collectResults(context.Background(), it, 100)
 
+		require.NoError(t, err)
+		assert.Empty(t, results)
+		assert.False(t, truncated)
+	})
+
+	t.Run("failed", func(t *testing.T) {
+		results, truncated, err := collectResults(context.Background(),
+			iterator.Error[syntaxapi.Result](fmt.Errorf("boom")), 100)
+
+		require.ErrorContains(t, err, "boom")
 		assert.Empty(t, results)
 		assert.False(t, truncated)
 	})
