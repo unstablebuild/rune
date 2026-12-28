@@ -18,6 +18,7 @@ package headless
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,7 +26,9 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/agentools"
+	"unstable.build/rune/cmd/rune-agent/agent/documentstest"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 )
@@ -80,4 +83,44 @@ func TestHostAgentOffersOnlyTheServicesItHas(t *testing.T) {
 	}
 	_, ok := built.Registry.Get("read_file", model.Provider)
 	assert.True(t, ok)
+}
+
+func TestHostAgentKeepsTheDocumentsOfItsChat(t *testing.T) {
+	dir, outputs := t.TempDir(), t.TempDir()
+	fs, cwd, err := documentstest.Setup(dir)
+	require.NoError(t, err)
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 100_000}
+	svc := llmtest.New([]llmapi.ModelEntry{model}, documentstest.Responses()...)
+	built := Host{FS: fs, Search: agentools.NoIndex(), LLM: svc}.NewAgent(AgentConfig{
+		Cwd:       cwd,
+		Store:     dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir()),
+		Model:     model,
+		Documents: dialoguemanager.NewOutputStore(outputs),
+	})
+	it := built.Agent.Run(t.Context(), "chat", documentstest.Prompt)
+	for {
+		ev, ok := it.Next(t.Context())
+		if !ok {
+			break
+		}
+		require.NotEqual(t, agent.EventError, ev.Type, "%v", ev.Error)
+	}
+
+	results := documentstest.Results(svc.Requests())
+	for call, want := range documentstest.WantResults {
+		assert.Contains(t, results[call], want, call)
+	}
+	for name, want := range documentstest.WantFiles {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got), name)
+	}
+	// A new store of the same directory, as a restart makes, keeps them.
+	reopened := dialoguemanager.NewOutputStore(outputs)
+	got, err := documentstest.Catalog(reopened, "chat")
+	require.NoError(t, err)
+	assert.Equal(t, documentstest.Want, got)
+	other, err := documentstest.Catalog(reopened, "other")
+	require.NoError(t, err)
+	assert.Empty(t, other, "another chat sees none of them")
 }

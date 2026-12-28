@@ -148,6 +148,20 @@ func registerOpenAITools(
 	}
 }
 
+// workspaceTools returns the tools of the workspace's files, code and
+// changes, and the file tracker they share.
+func workspaceTools(
+	fs workspaceapi.FileSystem, executor workspaceapi.Executor, cwd workspaceapi.URI,
+	lsp semanticapi.LSP, parser syntaxapi.Parser, searcher searchapi.Searcher,
+	toolsCfg agentools.Config, cfg configedit.Config,
+) ([]agent.Tool, *agentools.FileTracker) {
+	tools, tracker := agentools.DefaultTools(fs, executor, cwd, lsp, searcher, toolsCfg, cfg)
+	tools = append(tools, agentools.LSPTools(lsp, fs, parser, cwd, tracker)...)
+	tools = append(tools, agentools.SyntaxTools(parser, fs, cwd, tracker)...)
+	tools = append(tools, agentools.ChangeTools(fs, cwd, lsp, tracker)...)
+	return tools, tracker
+}
+
 func defaultMarkdownConfig() *markdown.Config {
 	cfg := markdown.DefaultConfig()
 	cfg.HeaderPrefix = false
@@ -234,12 +248,8 @@ func newCommandEventHandler(
 	lsp := w.LSP(ctx)
 	searcher := w.Search(ctx)
 	cfg := configedit.NewConfig(fs, cwd, pconfig)
-	tools, tracker := agentools.DefaultTools(fs, executor, cwd, lsp, searcher, toolsCfg, cfg)
-
 	parser := w.Parser(ctx)
-	tools = append(tools, agentools.LSPTools(lsp, fs, parser, cwd, tracker)...)
-	tools = append(tools, agentools.SyntaxTools(parser, fs, cwd, tracker)...)
-	tools = append(tools, agentools.ChangeTools(fs, cwd, lsp, tracker)...)
+	tools, tracker := workspaceTools(fs, executor, cwd, lsp, parser, searcher, toolsCfg, cfg)
 
 	// Discover skills from config dirs.
 	var skillDirs []string

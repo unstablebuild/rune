@@ -61,6 +61,7 @@ import (
 
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/agentools"
+	"unstable.build/rune/cmd/rune-agent/agent/documentstest"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/configedit"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
@@ -2098,6 +2099,43 @@ func TestAgentCommandPolicySeesCompactFallbacks(t *testing.T) {
 	require.Len(t, attempts, 5)
 	assert.False(t, containsText(attempts[3].req, reviseNote), "revise runs after a tool batch")
 	assert.True(t, containsText(attempts[4].req, reviseNote), "the policy saw the fallback")
+}
+
+func TestAgentChatKeepsTheDocumentsOfItsChat(t *testing.T) {
+	const id, width, height = "tidy-wren", 200, 60
+	dir, outputs := t.TempDir(), t.TempDir()
+	fs, cwd, err := documentstest.Setup(dir)
+	require.NoError(t, err)
+	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 100_000}
+	svc := llmtest.New([]llmapi.ModelEntry{model}, documentstest.Responses()...)
+	store := newDiskDialogueStore(t)
+	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{ID: id, Model: model.Name}))
+	h, wm := newChatTestHandler(t, svc, store)
+	h.fs, h.cwd = fs, cwd
+	tools, _ := workspaceTools(fs, nil, cwd, stubLSP{}, nil, agentools.NoIndex(), agentools.Config{}, configedit.NopConfig())
+	h.baseTools = append(tools, agentools.TurnTools(agent.PolicyAuthorOff)...)
+	h.outputStore = dialoguemanager.NewOutputStore(outputs)
+	c := runAgentCommand(t, h, wm, id, width, height)
+	typeInto(t, c, documentstest.Prompt+"<enter>")
+	awaitScreen(t, c, width, height, "Done.")
+
+	results := documentstest.Results(svc.Requests())
+	for call, want := range documentstest.WantResults {
+		assert.Contains(t, results[call], want, call)
+	}
+	for name, want := range documentstest.WantFiles {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got), name)
+	}
+	// A new store of the same directory, as a restart makes, keeps them.
+	reopened := dialoguemanager.NewOutputStore(outputs)
+	got, err := documentstest.Catalog(reopened, id)
+	require.NoError(t, err)
+	assert.Equal(t, documentstest.Want, got)
+	other, err := documentstest.Catalog(reopened, "other")
+	require.NoError(t, err)
+	assert.Empty(t, other, "another chat sees none of them")
 }
 
 // wordCountingLLM estimates the size of a request as windowLimitedLLM
