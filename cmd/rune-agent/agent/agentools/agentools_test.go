@@ -442,14 +442,14 @@ func TestReadFile_readObservation(t *testing.T) {
 		start, end    int
 		content       string
 	}{
-		{"relative", "hello.txt", 0, 0, 0, 4, "L1: first\nL2: second\nL3: third\nL4: \n"},
+		{"relative", "hello.txt", 0, 0, 0, 3, "L1: first\nL2: second\nL3: third\n"},
 		{"absolute", path, 2, 1, 1, 2, "L2: second\n"},
 		{"dot alias", "./hello.txt", 2, 1, 1, 2, "L2: second\n"},
 		{"parent alias", "sub/../hello.txt", 2, 1, 1, 2, "L2: second\n"},
-		{"limit clamped", "hello.txt", 3, 99, 2, 4, "L3: third\nL4: \n"},
-		{"offset clamped", "hello.txt", 99, 1, 4, 4, ""},
+		{"limit clamped", "hello.txt", 3, 99, 2, 3, "L3: third\n"},
+		{"offset clamped", "hello.txt", 99, 1, 3, 3, ""},
 		{"negative offset", "hello.txt", -1, 1, 0, 1, "L1: first\n"},
-		{"unlimited", "hello.txt", 3, -1, 2, 4, "L3: third\nL4: \n"},
+		{"unlimited", "hello.txt", 3, -1, 2, 3, "L3: third\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -462,15 +462,28 @@ func TestReadFile_readObservation(t *testing.T) {
 			}, result.ReadObservation)
 		})
 	}
-	for _, content := range []string{"", "single", "single\n"} {
-		t.Run(fmt.Sprintf("content %q", content), func(t *testing.T) {
-			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	for _, tt := range []struct {
+		content, want string
+		lines         int
+	}{
+		// An empty file reads as one empty line, as an editor shows it.
+		{"", "L1: \n", 1},
+		{"single", "L1: single\n", 1},
+		{"single\n", "L1: single\n", 1},
+		{"single\n\n", "L1: single\nL2: \n", 2},
+		{"a\r\nb\r\n", "L1: a\r\nL2: b\r\n", 2},
+	} {
+		t.Run(fmt.Sprintf("content %q", tt.content), func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o644))
 			result := tool.Execute(context.Background(), `{"path":"hello.txt"}`)
 			require.False(t, result.IsError, result.Content)
+			assert.Equal(t, tt.want, result.Content, "the line break that ends a file starts no line")
 			require.NotNil(t, result.ReadObservation)
 			assert.Equal(t, 0, result.ReadObservation.StartLine)
-			assert.Equal(t, len(strings.Split(content, "\n")), result.ReadObservation.EndLine)
-			assert.Equal(t, sha256.Sum256([]byte(content)), result.ReadObservation.ContentHash)
+			assert.Equal(t, tt.lines, result.ReadObservation.EndLine)
+			assert.Equal(t, sha256.Sum256([]byte(tt.content)), result.ReadObservation.ContentHash)
+			require.NotNil(t, result.Document)
+			assert.Equal(t, tt.lines, result.Document.Source.FileLines, "the result and its document count the same lines")
 		})
 	}
 }

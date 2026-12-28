@@ -232,10 +232,7 @@ func (t *readFileTool) ResultKind() agentenv.Kind { return agentenv.KindSource }
 // 1-based line offset, limit lines long. Its text holds the lines as the
 // file has them, before any presentation cuts them.
 func sourceDocument(path string, data []byte, offset, limit, start, end int) *agentenv.Document {
-	lines := strings.Split(string(data), "\n")
-	if strings.HasSuffix(string(data), "\n") {
-		lines = lines[:len(lines)-1]
-	}
+	lines := fileLines(data)
 	start = min(start, len(lines))
 	end = max(min(end, len(lines)), start)
 	text := strings.Join(lines[start:end], "\n")
@@ -259,6 +256,17 @@ func sourceDocument(path string, data []byte, offset, limit, start, end int) *ag
 	return &agentenv.Document{Kind: agentenv.KindSource, Title: path, Text: text, Source: src}
 }
 
+// fileLines splits data into its lines, without their line feeds. The
+// line feed that ends a file ends its last line rather than starting
+// another, and an empty file has one empty line, as an editor shows them.
+func fileLines(data []byte) []string {
+	lines := strings.Split(string(data), "\n")
+	if len(lines) > 1 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
 // docPath names path in a document: relative to cwd inside the
 // workspace, absolute outside it.
 func docPath(cwd workspaceapi.URI, path string) string {
@@ -270,7 +278,7 @@ func docPath(cwd workspaceapi.URI, path string) string {
 }
 
 func (t *readFileTool) textSlice(data []byte, args readFileArgs) (string, int, int) {
-	lines := strings.Split(string(data), "\n")
+	lines := fileLines(data)
 
 	// Apply offset (1-based)
 	start := 0
