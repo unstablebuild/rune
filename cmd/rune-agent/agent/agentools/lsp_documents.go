@@ -121,6 +121,25 @@ func newOutlines(lsp semanticapi.LSP) *outlines {
 // that outlines files flat, as gopls and pyright do for Rune, gives no
 // selection ranges: the symbols nest gives them have empty ones.
 func (o *outlines) enclosing(ctx context.Context, uri string, pos semanticapi.Position) (semanticapi.DocumentSymbol, string, bool) {
+	return o.innermost(ctx, uri, func(r semanticapi.Range) bool { return contains(r, pos) })
+}
+
+// enclosingLine is enclosing for a whole line, 0-based: the innermost
+// symbol whose range spans line. A range may start at the symbol's name,
+// as Rune's syntax fallback outlines, so the line's first character need
+// not be in it.
+func (o *outlines) enclosingLine(ctx context.Context, uri string, line uint32) (string, bool) {
+	_, name, ok := o.innermost(ctx, uri, func(r semanticapi.Range) bool {
+		return r.Start.Line <= line && line <= r.End.Line
+	})
+	return name, ok
+}
+
+// innermost returns the innermost symbol of uri whose range holds is
+// true of, and its qualified name.
+func (o *outlines) innermost(
+	ctx context.Context, uri string, holds func(semanticapi.Range) bool,
+) (semanticapi.DocumentSymbol, string, bool) {
 	if o == nil {
 		return semanticapi.DocumentSymbol{}, "", false
 	}
@@ -145,7 +164,7 @@ func (o *outlines) enclosing(ctx context.Context, uri string, pos semanticapi.Po
 	for level := syms; ; {
 		next := false
 		for _, s := range level {
-			if contains(s.Range, pos) {
+			if holds(s.Range) {
 				found, ok = s, true
 				if name != "" {
 					name += "."

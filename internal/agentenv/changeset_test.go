@@ -62,4 +62,15 @@ func TestCompose(t *testing.T) {
 		{Path: "c", Origin: "a", Before: "a0", After: "a3", Docs: []string{"d1", "d2", "d3"}},
 		{Path: "b", Origin: "b", Before: "", After: "b1", Docs: []string{"d1"}},
 	}, got)
+
+	// Someone changed b from b1 to b2 between the changes of d1 and d4,
+	// and deleted it after d4 removed it.
+	sets = append(sets, []FileChange{{Path: "b", Op: ChangeDelete, Before: "b2"}},
+		[]FileChange{{Path: "b", Op: ChangeAdd, After: "b3"}})
+	got = Compose(sets, []string{"d1", "d2", "d3", "d4", "d5"})
+	assert.Equal(t, []Net{
+		{Path: "c", Origin: "a", Before: "a0", After: "a3", Docs: []string{"d1", "d2", "d3"}},
+		{Path: "b", Origin: "b", Before: "", After: "b1", Docs: []string{"d1"}, Superseded: true},
+		{Path: "b", Origin: "b", Before: "b2", After: "b3", Docs: []string{"d4", "d5"}, Interrupted: true, Prior: "b1"},
+	}, got)
 }

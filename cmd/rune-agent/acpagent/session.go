@@ -464,7 +464,7 @@ func toolKind(name string) acp.ToolKind {
 	switch name {
 	case "read_file", "list_dir", "outline_file", "describe_symbol", "list_file_symbols", "check_file_errors":
 		return acp.ToolKindRead
-	case "apply_patch", "format_file":
+	case "apply_patch", "format_file", "revert_changes", "apply_changes":
 		return acp.ToolKindEdit
 	case "bash", "exec_command", "write_stdin":
 		return acp.ToolKindExecute

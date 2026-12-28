@@ -205,7 +205,7 @@ func TestEveryToolDeclaresItsResults(t *testing.T) {
 	tools, tracker := DefaultTools(fs, localExec{}, cwd, nil, NoIndex(), Config{}, configedit.NopConfig())
 	tools = append(tools, LSPTools(nil, fs, nil, cwd, tracker)...)
 	tools = append(tools, SyntaxTools(nil, fs, cwd, tracker)...)
-	tools = append(tools, ChangeTools(fs, cwd, tracker)...)
+	tools = append(tools, ChangeTools(fs, cwd, nil, tracker)...)
 	tools = append(tools, TurnTools(agent.PolicyAuthorTool)...)
 	tools = append(tools, SessionTools(&mockSpawner{}, nil, nil, nil)...)
 	tools = append(tools, NewTaskTools(taskstore.New(), nil)...)

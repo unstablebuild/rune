@@ -121,7 +121,7 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 	}
 	if cfg.Documents != nil {
 		tools = append(tools, agentools.TurnTools(agent.PolicyAuthorOff)...)
-		tools = append(tools, agentools.ChangeTools(h.FS, cfg.Cwd, tracker)...)
+		tools = append(tools, agentools.ChangeTools(h.FS, cfg.Cwd, h.LSP, tracker)...)
 	}
 	registry := agent.NewRegistry(tools...)
 	if cfg.Progress != nil {

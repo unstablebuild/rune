@@ -239,7 +239,7 @@ func newCommandEventHandler(
 	parser := w.Parser(ctx)
 	tools = append(tools, agentools.LSPTools(lsp, fs, parser, cwd, tracker)...)
 	tools = append(tools, agentools.SyntaxTools(parser, fs, cwd, tracker)...)
-	tools = append(tools, agentools.ChangeTools(fs, cwd, tracker)...)
+	tools = append(tools, agentools.ChangeTools(fs, cwd, lsp, tracker)...)
 
 	// Discover skills from config dirs.
 	var skillDirs []string

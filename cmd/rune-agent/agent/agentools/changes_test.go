@@ -20,6 +20,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -60,9 +62,12 @@ type changeFixture struct {
 	dir     string
 	ctx     context.Context
 	store   *dialoguemanager.OutputStore
+	lsp     *stubLSP
+	events  *[]semanticapi.FileEvent
 	patch   agent.Tool
 	changes agent.Tool
 	revert  agent.Tool
+	apply   agent.Tool
 	check   agent.Tool
 }
 
@@ -71,11 +76,15 @@ func newChangeFixture(t *testing.T) changeFixture {
 	dir := t.TempDir()
 	ctx, store := docsEnv(t)
 	fs, cwd, tracker := localFS{root: dir}, dirURI(dir), NewFileTracker()
-	lsp := &stubLSP{didChangeWatchedFilesFn: func(semanticapi.DidChangeWatchedFilesParams) error { return nil }}
-	tools := ChangeTools(fs, cwd, tracker)
+	events := new([]semanticapi.FileEvent)
+	lsp := &stubLSP{didChangeWatchedFilesFn: func(p semanticapi.DidChangeWatchedFilesParams) error {
+		*events = append(*events, p.Changes...)
+		return nil
+	}}
+	tools := ChangeTools(fs, cwd, lsp, tracker)
 	return changeFixture{
-		dir: dir, ctx: ctx, store: store, patch: newApplyPatch(fs, cwd, tracker, lsp),
-		check: tools[0], changes: tools[1], revert: tools[2],
+		dir: dir, ctx: ctx, store: store, lsp: lsp, events: events, patch: newApplyPatch(fs, cwd, tracker, lsp),
+		check: tools[0], changes: tools[1], revert: tools[2], apply: tools[3],
 	}
 }
 
@@ -172,4 +181,152 @@ func TestChangesSinceCheckpoint(t *testing.T) {
 
 	r = run(t, f.ctx, f.revert, map[string]any{"changes": keep(t, f.store, "changes", r).ID})
 	assert.True(t, r.IsError, "changes nobody recorded are never undone")
+}
+
+func TestApplyChanges(t *testing.T) {
+	f := newChangeFixture(t)
+	lines := "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
+	writeTestFile(t, f.dir, "a.txt", lines)
+	r := run(t, f.ctx, f.patch, map[string]any{"patch": "*** Begin Patch\n" +
+		"*** Update File: a.txt\n@@\n 1\n-2\n+two\n 3\n@@\n 10\n-11\n+eleven\n 12\n" +
+		"*** Add File: c.txt\n+new\n" +
+		"*** End Patch"})
+	require.False(t, r.IsError, r.Content)
+	edit := keep(t, f.store, "apply_patch", r)
+	added := readTestFile(t, f.dir, "c.txt")
+	r = run(t, f.ctx, f.revert, map[string]any{"changes": edit.ID})
+	require.False(t, r.IsError, r.Content)
+	r = run(t, f.ctx, f.revert, map[string]any{"apply": keep(t, f.store, "revert_changes", r).ID})
+	require.False(t, r.IsError, r.Content)
+	keep(t, f.store, "revert_changes", r)
+	require.Equal(t, lines, readTestFile(t, f.dir, "a.txt"))
+	// Someone edits the line of the first hunk.
+	edited := strings.Replace(lines, "2\n", "2!\n", 1)
+	writeTestFile(t, f.dir, "a.txt", edited)
+
+	r = run(t, f.ctx, f.apply, map[string]any{"changes": edit.ID, "paths": []string{"a.txt"}, "hunks": []int{3}})
+	assert.True(t, r.IsError, "a.txt has no third hunk")
+	assert.Contains(t, r.Content, "a.txt: no such hunks")
+
+	r = run(t, f.ctx, f.apply, map[string]any{"changes": edit.ID})
+	require.False(t, r.IsError, r.Content)
+	assert.Contains(t, r.Content, "Preview of making "+edit.ID+"; nothing was changed yet.")
+	assert.Contains(t, r.Content, "do not apply: their lines changed, or the file has them already")
+	assert.Equal(t, edited, readTestFile(t, f.dir, "a.txt"), "a preview changes nothing")
+	preview := keep(t, f.store, "apply_changes", r)
+
+	r = run(t, f.ctx, f.revert, map[string]any{"apply": preview.ID})
+	assert.True(t, r.IsError, "revert_changes makes only its own previews")
+
+	*f.events = nil
+	r = run(t, f.ctx, f.apply, map[string]any{"apply": preview.ID})
+	require.False(t, r.IsError, r.Content)
+	assert.Contains(t, r.Content, "a.txt: applied (update, +1 -1)")
+	assert.Equal(t, "1\n2!\n3\n4\n5\n6\n7\n8\n9\n10\neleven\n12\n", readTestFile(t, f.dir, "a.txt"),
+		"only the hunk whose lines are as they were applies")
+	assert.Equal(t, added, readTestFile(t, f.dir, "c.txt"), "the file is added again")
+	assert.Len(t, *f.events, 2, "the language server hears of both files")
+	keep(t, f.store, "apply_changes", r)
+
+	r = run(t, f.ctx, f.changes, map[string]any{"paths": []string{"c.txt"}})
+	assert.Contains(t, r.Content, "c.txt: add by agent, +1 -0\n", "what apply_changes made is the agent's")
+
+	r = run(t, f.ctx, f.apply, map[string]any{"changes": edit.ID})
+	assert.True(t, r.IsError, "nothing is left to make")
+	assert.Contains(t, r.Content, "c.txt: exists already, so it is not added")
+}
+
+func TestChangesTellOthersEditsFromTheAgents(t *testing.T) {
+	f := newChangeFixture(t)
+	var lines []string
+	for i := 1; i <= 20; i++ {
+		lines = append(lines, strconv.Itoa(i))
+	}
+	text := func(edits ...string) string {
+		out := slices.Clone(lines)
+		for _, e := range edits {
+			n, _ := strconv.Atoi(strings.TrimRight(e, "!"))
+			out[n-1] = e
+		}
+		return strings.Join(out, "\n") + "\n"
+	}
+	writeTestFile(t, f.dir, "a.txt", text())
+	r := run(t, f.ctx, f.check, map[string]any{"paths": []string{"a.txt"}})
+	require.False(t, r.IsError, r.Content)
+	cp := keep(t, f.store, "checkpoint", r)
+	// The user edits lines 2, 10 and 18 after the checkpoint, between the
+	// agent's edits of lines 6 and 14 and after them.
+	writeTestFile(t, f.dir, "a.txt", text("2!"))
+	edit := func(line string) {
+		t.Helper()
+		r := run(t, f.ctx, f.patch, map[string]any{"patch": "*** Begin Patch\n*** Update File: a.txt\n@@\n-" +
+			line + "\n+" + line + "!\n*** End Patch"})
+		require.False(t, r.IsError, r.Content)
+		keep(t, f.store, "apply_patch", r)
+	}
+	edit("6")
+	writeTestFile(t, f.dir, "a.txt", text("2!", "6!", "10!"))
+	edit("14")
+	writeTestFile(t, f.dir, "a.txt", text("2!", "6!", "10!", "14!", "18!"))
+
+	r = run(t, f.ctx, f.changes, map[string]any{"since": cp.ID})
+	require.False(t, r.IsError, r.Content)
+	head, _, _ := strings.Cut(r.Content, "[compared")
+	assert.Equal(t, "a.txt: update by unattributed, +1 -1\n"+
+		"a.txt: update by agent, +1 -1\n"+
+		"a.txt: update by unattributed, +1 -1\n"+
+		"a.txt: update by agent, +1 -1\n"+
+		"a.txt: update by unattributed, +1 -1\n", head,
+		"each of the user's edits is apart from the agent's")
+	changes := keep(t, f.store, "changes", r)
+
+	r = run(t, f.ctx, f.revert, map[string]any{"changes": changes.ID})
+	require.False(t, r.IsError, r.Content)
+	r = run(t, f.ctx, f.revert, map[string]any{"apply": keep(t, f.store, "revert_changes", r).ID})
+	require.False(t, r.IsError, r.Content)
+	assert.Equal(t, text("2!", "10!", "18!"), readTestFile(t, f.dir, "a.txt"),
+		"both of the agent's edits are undone and none of the user's")
+}
+
+func TestChangesNameTheSymbolsTheyTouch(t *testing.T) {
+	for name, flat := range outlineShapes {
+		t.Run(name, func(t *testing.T) { changesNameTheSymbolsTheyTouch(t, flat) })
+	}
+}
+
+func changesNameTheSymbolsTheyTouch(t *testing.T, flat bool) {
+	f := newChangeFixture(t)
+	writeTestFile(t, f.dir, "a.go", "package a\n\nfunc A() {\n\treturn\n}\n\nfunc B() {\n\treturn\n}\n")
+	// Ranges start at the symbols' names, as Rune's syntax fallback
+	// outlines a file.
+	symbol := func(name string, start, end uint32) semanticapi.DocumentSymbol {
+		r := semanticapi.Range{Start: semanticapi.Position{Line: start, Character: 5}, End: semanticapi.Position{Line: end, Character: 1}}
+		return semanticapi.DocumentSymbol{Name: name, Kind: semanticapi.SymbolKindFunction, Range: r, SelectionRange: r}
+	}
+	f.lsp.documentSymbolFn = func(semanticapi.DocumentSymbolParams) (semanticapi.DocumentSymbolResult, error) {
+		return semanticapi.DocumentSymbolResult{DocumentSymbols: []semanticapi.DocumentSymbol{
+			symbol("A", 2, 4), symbol("B", 6, 9),
+		}}, nil
+	}
+	if flat {
+		flatOutline(f.lsp)
+	}
+	r := run(t, f.ctx, f.patch, map[string]any{"patch": "*** Begin Patch\n*** Update File: a.go\n" +
+		"@@\n-func B() {\n+func B() { // b\n \treturn\n*** End Patch"})
+	require.False(t, r.IsError, r.Content)
+	keep(t, f.store, "apply_patch", r)
+
+	r = run(t, f.ctx, f.changes, map[string]any{})
+	require.False(t, r.IsError, r.Content)
+	assert.Contains(t, r.Content, "a.go: update by agent, +1 -1 in B\n", "the line declaring B is B's")
+	d := keep(t, f.store, "changes", r)
+	changes, err := agentenv.Changes(f.store, "chat", d.ID)
+	require.NoError(t, err)
+	require.Len(t, changes, 1)
+	assert.Equal(t, []string{"B"}, changes[0].Symbols)
+
+	writeTestFile(t, f.dir, "a.go", readTestFile(t, f.dir, "a.go")+"\nfunc C() {}\n")
+	r = run(t, f.ctx, f.changes, map[string]any{})
+	assert.Contains(t, r.Content, "a.go: update by agent, +1 -1\n",
+		"the outline is of the file as it is now, so it names nothing of an older version")
 }

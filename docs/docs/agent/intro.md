@@ -136,10 +136,15 @@ the name up again.
 
 The agent also keeps track of the files it changes. `changes` shows what
 its edits did, and, apart from them, changes it did not make, such as yours
-or a command's, in the files it edited or recorded with `checkpoint`.
+or a command's, in the files it edited or recorded with `checkpoint`, even
+when you edit a file between two of its edits. Where a language server
+outlines a file, a change names the functions and types it touched.
 `revert_changes` undoes its own changes: it shows a preview first, skips
-any hunk that changed since, and never undoes a change it did not make. It
-does not reset, stash or check out anything.
+any hunk that changed since, and never undoes a change it did not make.
+`apply_changes` makes the changes of a changeset the same way, such as
+those it undid before. Neither resets, stashes or checks out anything.
+They write files on disk: if you have unsaved edits to one in the editor,
+Rune asks whether to keep yours or the new file.
 
 A sub-agent gets copies of the documents the agent gives it, and nothing
 else of the chat; the records of what it changed come back with its reply.

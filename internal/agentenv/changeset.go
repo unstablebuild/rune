@@ -59,6 +59,10 @@ type FileChange struct {
 	Added       int    `json:"added"`
 	Removed     int    `json:"removed"`
 	Attribution string `json:"attribution"`
+	// Symbols names the symbols that hold the lines the change added, as
+	// a language server outlined the file's new version. It is empty
+	// when none did, and never covers what the change only removed.
+	Symbols []string `json:"symbols,omitempty"`
 	// Error says why the change did not happen, for an operation that
 	// made only some of its changes.
 	Error string `json:"error,omitempty"`
@@ -126,6 +130,9 @@ func ChangesetDocument(title string, changes []FileChange) Document {
 		}
 		fmt.Fprintf(&b, "diff --git a/%s b/%s\n", c.Path, c.Target())
 		fmt.Fprintf(&b, "# %s by %s, +%d -%d", c.Op, c.Attribution, c.Added, c.Removed)
+		if len(c.Symbols) > 0 {
+			fmt.Fprintf(&b, " in %s", strings.Join(c.Symbols, ", "))
+		}
 		if c.Error != "" {
 			fmt.Fprintf(&b, "; not made: %s", c.Error)
 		}
@@ -178,7 +185,9 @@ type CheckpointFile struct {
 }
 
 // Net is what a sequence of changes did to one file overall: the first
-// version the agent saw and the last one it left.
+// version the agent saw and the last one it left. A file someone changed
+// between two of the changes has a Net for each run of changes, so that
+// no Net holds what they did.
 type Net struct {
 	// Path is where the file is now, after any moves.
 	Path string
@@ -189,11 +198,19 @@ type Net struct {
 	Before, After string
 	// Docs are the changesets that touched the file, oldest first.
 	Docs []string
+	// Interrupted is set when the file was changed by nobody's recorded
+	// change before this Net's first: from Prior, the version the Net
+	// before it left, to Before.
+	Interrupted bool
+	Prior       string
+	// Superseded is set when a later Net carries on with the file, so
+	// that After is not what the changes left last.
+	Superseded bool
 }
 
 // Compose folds the changes of changesets, given oldest first with the
-// documents that hold them, into the net change to each file. Changes
-// that did not happen are left out.
+// documents that hold them, into the net change to each file, oldest
+// first. Changes that did not happen are left out.
 func Compose(sets [][]FileChange, docs []string) []Net {
 	var nets []*Net
 	byPath := make(map[string]*Net)
@@ -203,6 +220,11 @@ func Compose(sets [][]FileChange, docs []string) []Net {
 				continue
 			}
 			n := byPath[c.Path]
+			if n != nil && n.After != c.Before {
+				n.Superseded = true
+				n = &Net{Path: c.Path, Origin: c.Path, Before: c.Before, Interrupted: true, Prior: n.After}
+				nets = append(nets, n)
+			}
 			if n == nil {
 				n = &Net{Path: c.Path, Origin: c.Path, Before: c.Before}
 				nets = append(nets, n)
