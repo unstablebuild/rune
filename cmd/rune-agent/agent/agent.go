@@ -174,6 +174,9 @@ type Agent struct {
 	// pendingPolicy maps dialogues not stored yet to the
 	// *dialoguemanager.PolicyRecord LoadPolicy gave them.
 	pendingPolicy sync.Map
+	// pendingOverrides maps dialogues not stored yet to the
+	// dialoguemanager.Overrides SetOverrides gave them.
+	pendingOverrides sync.Map
 }
 
 // SwapService replaces the LLM service and model used by the agent.
@@ -2060,17 +2063,38 @@ func (a *Agent) saveMessages(
 	ctx context.Context, dialogueID string, dialogue dialoguemanager.Dialogue,
 	newMessages []llmapi.Message, usage llmapi.DialogueUsage,
 ) error {
+	var overrides dialoguemanager.Overrides
+	if v, ok := a.pendingOverrides.Load(dialogueID); ok {
+		overrides = v.(dialoguemanager.Overrides)
+	}
 	err := a.store.Create(ctx, dialoguemanager.Dialogue{
 		ID:           dialogueID,
 		AgentID:      a.config.AgentID,
 		Model:        a.config.Model.Name,
 		WorkspaceURI: a.config.Workspace.String(),
+		Overrides:    overrides,
 		SubAgent:     a.config.SubAgent,
 		Messages:     newMessages,
 		Usage:        usage,
 	})
+	if err == nil {
+		a.pendingOverrides.Delete(dialogueID)
+	}
 	if errors.Is(err, storageapi.ErrAlreadyExists) {
 		err = a.store.AppendMessages(ctx, dialogue, newMessages, usage)
+	}
+	return err
+}
+
+// SetOverrides stores o as the model and effort the user chose for
+// dialogueID, which it reopens with. A dialogue not stored yet is stored
+// with them when its first messages are. It changes neither the model nor
+// the effort the agent runs at.
+func (a *Agent) SetOverrides(ctx context.Context, dialogueID string, o dialoguemanager.Overrides) error {
+	err := a.store.SetOverrides(ctx, dialogueID, o)
+	if errors.Is(err, storageapi.ErrNotFound) {
+		a.pendingOverrides.Store(dialogueID, o)
+		return nil
 	}
 	return err
 }

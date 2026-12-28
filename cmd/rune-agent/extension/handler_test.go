@@ -1241,6 +1241,80 @@ func TestHandleChatTracksTabURIForActivity(t *testing.T) {
 	assert.Equal(t, wm.gotURI, s.shownURI())
 }
 
+func TestChatReopensWithWhatItWasSetTo(t *testing.T) {
+	models := []llmapi.ModelEntry{
+		{Provider: "test", Name: "test-model", ContextWindow: 128_000},
+		{Provider: "test", Name: "other-model", ContextWindow: 128_000},
+	}
+	for _, tt := range []struct {
+		name       string
+		args       []string
+		commands   [][]string
+		want       dialoguemanager.Overrides
+		wantModel  string
+		wantEffort llmapi.ReasoningEffort
+	}{
+		{name: "set to nothing", wantModel: "test-model"},
+		{
+			name:       "set with /model and /effort",
+			commands:   [][]string{{"model", "other-model"}, {"effort", "low"}},
+			want:       dialoguemanager.Overrides{Model: "test/other-model", Effort: llmapi.ReasoningEffortLow},
+			wantModel:  "other-model",
+			wantEffort: llmapi.ReasoningEffortLow,
+		},
+		{
+			name:      "opened with a model",
+			args:      []string{sessionTestID, "other-model"},
+			want:      dialoguemanager.Overrides{Model: "test/other-model"},
+			wantModel: "other-model",
+		},
+		{
+			name:      "opened with the default model",
+			args:      []string{sessionTestID, "test-model"},
+			wantModel: "test-model",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := llmtest.New(models, llmtest.Response{Chunks: []string{"Hi there."}})
+			store := newMemDialogueStore()
+			h, _ := newChatTestHandler(t, svc, store)
+			args := tt.args
+			if args == nil {
+				args = []string{sessionTestID}
+			}
+			c, err := h.newChat(textapi.Command{Name: commandChat, Args: args}, workspaceapi.URI{})
+			require.NoError(t, err)
+			s, ok := h.runningChat(sessionTestID)
+			require.True(t, ok)
+			for _, cmd := range tt.commands {
+				_, err := s.commands.HandleCommand(t.Context(), cmd[0], cmd[1:])
+				require.NoError(t, err)
+			}
+			c.content.Resize(60, 12)
+			typeInto(t, c, "hi<enter>")
+			require.Eventually(t, func() bool {
+				d, err := store.Get(t.Context(), sessionTestID)
+				return err == nil && len(d.Messages) == 3
+			}, 5*time.Second, 10*time.Millisecond, "the chat is stored with its first turn")
+			require.NoError(t, c.content.Close())
+			awaitClosed(t, s)
+
+			uri, err := getModelUri(sessionTestID, "test-model")
+			require.NoError(t, err)
+			content, err := h.OpenResource(t.Context(), uri)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, content.Close()) })
+			s, ok = h.runningChat(sessionTestID)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantModel, s.agent.Model())
+			assert.Equal(t, tt.wantEffort, s.agent.Effort())
+			d, err := store.Get(t.Context(), sessionTestID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, d.Overrides)
+		})
+	}
+}
+
 func TestOpenResourceResumesChat(t *testing.T) {
 	const dialogueID = "rolling-fox"
 	chatURI := func(model string) workspaceapi.URI {
@@ -1271,15 +1345,23 @@ func TestOpenResourceResumesChat(t *testing.T) {
 			wantModel: "test-model",
 		},
 		{
-			name:      "stored model is resumed",
-			uri:       chatURI("test-model").String(),
-			stored:    &dialoguemanager.Dialogue{ID: dialogueID, Model: "other-model"},
+			name: "the model the chat is set to is resumed",
+			uri:  chatURI("test-model").String(),
+			stored: &dialoguemanager.Dialogue{ID: dialogueID, Model: "test-model",
+				Overrides: dialoguemanager.Overrides{Model: "test/other-model"}},
 			wantModel: "other-model",
 		},
 		{
-			name:      "unavailable stored model falls back to the default",
-			uri:       chatURI("gone-model").String(),
-			stored:    &dialoguemanager.Dialogue{ID: dialogueID, Model: "gone-model"},
+			name:      "a chat set to no model resumes with the default, not the one it ran on",
+			uri:       chatURI("other-model").String(),
+			stored:    &dialoguemanager.Dialogue{ID: dialogueID, Model: "other-model"},
+			wantModel: "test-model",
+		},
+		{
+			name: "a chat set to a model no longer available resumes with the default",
+			uri:  chatURI("gone-model").String(),
+			stored: &dialoguemanager.Dialogue{ID: dialogueID, Model: "gone-model",
+				Overrides: dialoguemanager.Overrides{Model: "test/gone-model"}},
 			wantModel: "test-model",
 		},
 	}

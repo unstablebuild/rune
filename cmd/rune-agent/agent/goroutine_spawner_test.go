@@ -279,7 +279,7 @@ func TestGoroutineSpawner_Run_inherits_context_model_qualified(t *testing.T) {
 		"should qualify the inherited context model with its provider")
 }
 
-func TestGoroutineSpawner_RunOnTheParentModelKeepsItsAliasEffort(t *testing.T) {
+func TestGoroutineSpawner_RunEffort(t *testing.T) {
 	cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", AllowAny: true}})
 	parent := llmapi.ModelEntry{
 		Name: "gpt-5.5", Provider: "openai", ContextWindow: 400_000,
@@ -288,10 +288,13 @@ func TestGoroutineSpawner_RunOnTheParentModelKeepsItsAliasEffort(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		resolved llmapi.ModelEntry
+		effort   llmapi.ReasoningEffort
 		want     llmapi.ReasoningEffort
 	}{
 		{name: "the parent's model", resolved: llmapi.ModelEntry{Name: "gpt-5.5", Provider: "openai", ContextWindow: 400_000}, want: llmapi.ReasoningEffortLow},
 		{name: "another model", resolved: llmapi.ModelEntry{Name: "gpt-5.5-pro", Provider: "openai", ContextWindow: 400_000}, want: llmapi.ReasoningEffortHigh},
+		{name: "the parent's model at the effort of the request", resolved: llmapi.ModelEntry{Name: "gpt-5.5", Provider: "openai", ContextWindow: 400_000},
+			effort: llmapi.ReasoningEffortXHigh, want: llmapi.ReasoningEffortXHigh},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := &mockService{responses: []mockResponse{stopResponse("ok")}}
@@ -302,7 +305,7 @@ func TestGoroutineSpawner_RunOnTheParentModelKeepsItsAliasEffort(t *testing.T) {
 				NoMemory(), "", "session-1", "agent", workspaceapi.URI{}, noopPrompter{},
 			)
 			handle, err := spawner.Run(WithCurrentModel(context.Background(), parent), RunRequest{
-				AgentID: "agent", Message: "hello",
+				AgentID: "agent", Message: "hello", Effort: tt.effort,
 			})
 			require.NoError(t, err)
 			consumeReply(t, handle)
@@ -1152,6 +1155,7 @@ func TestGoroutineSpawnerRunForks(t *testing.T) {
 			original: dialoguemanager.Dialogue{
 				ID: "rolling-fox", AgentID: "default", WorkspaceURI: "file:///other",
 				ApprovedPlan: plan, TurnState: turnState,
+				Overrides: dialoguemanager.Overrides{Model: "openai/gpt-5.5", Effort: llmapi.ReasoningEffortLow},
 			},
 			wantID: "rolling-fox-with-quiet-owl",
 		},
@@ -1238,6 +1242,7 @@ func TestGoroutineSpawnerRunForks(t *testing.T) {
 			assert.Equal(t, want.SubAgent, d.SubAgent)
 			assert.Equal(t, want.ApprovedPlan, d.ApprovedPlan)
 			assert.Equal(t, want.TurnState, d.TurnState)
+			assert.Equal(t, want.Overrides, d.Overrides, "the copy reopens as the original does")
 			require.NotEmpty(t, d.Messages)
 			assert.Equal(t, "you are the original", d.Messages[0].Content)
 			assert.Equal(t, "earlier", d.Messages[1].Content)

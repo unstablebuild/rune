@@ -69,6 +69,10 @@ type commandAdapter struct {
 	ctx          context.Context
 	storage      storageapi.Service
 	currentModel string
+	defaultModel string
+	// overrides are the model and effort the chat is set to, which it
+	// reopens with.
+	overrides    dialoguemanager.Overrides
 	auditStore   *audit.Store
 	modelToolsFn func(llmapi.Service, llmapi.ModelEntry)
 
@@ -99,6 +103,7 @@ type commandAdapterDeps struct {
 	ctx           context.Context
 	storage       storageapi.Service
 	currentModel  string
+	defaultModel  string
 	skillRegistry *skills.SkillRegistry
 	auditStore    *audit.Store
 	cwd           workspaceapi.URI
@@ -122,6 +127,7 @@ func newCommandAdapter(deps commandAdapterDeps) *commandAdapter {
 		ctx:           deps.ctx,
 		storage:       deps.storage,
 		currentModel:  deps.currentModel,
+		defaultModel:  deps.defaultModel,
 		skillRegistry: deps.skillRegistry,
 		auditStore:    deps.auditStore,
 		cwd:           deps.cwd,
@@ -177,7 +183,7 @@ func (a *commandAdapter) HandleCommand(
 	case "model":
 		return a.handleModel(ctx, args)
 	case "effort":
-		return a.handleEffort(args)
+		return a.handleEffort(ctx, args)
 	case "policy":
 		return a.handlePolicy(ctx, args)
 	case "speed":
@@ -255,7 +261,8 @@ func formatSkillMessage(skill skills.Skill, args string) string {
 	return b.String()
 }
 
-// handleModel shows the current model or switches to a new one.
+// handleModel shows the current model or switches to a new one, which
+// the chat reopens with.
 func (a *commandAdapter) handleModel(
 	ctx context.Context, args []string,
 ) (dialoguetui.CommandResult, error) {
@@ -273,6 +280,12 @@ func (a *commandAdapter) handleModel(
 	if err != nil {
 		return dialoguetui.CommandResult{}, err
 	}
+	overrides := a.overrides
+	overrides.Model = overrideModel(arg, a.defaultModel, entry)
+	if err := a.agent.SetOverrides(ctx, a.dialogueID, overrides); err != nil {
+		return dialoguetui.CommandResult{}, fmt.Errorf("save the chat's model: %w", err)
+	}
+	a.overrides = overrides
 	svc := a.llmSvc
 	if a.auditStore != nil {
 		svc = audit.NewService(svc, a.auditStore, entry)
@@ -291,6 +304,21 @@ func (a *commandAdapter) handleModel(
 	return dialoguetui.CommandResult{
 		Display: iterator.FromSlice([]component.Responsive{md}),
 	}, nil
+}
+
+// overrideModel returns what a chat stores as the model arg it was set
+// to, which resolved to entry: nothing for defaultModel, which a chat set
+// to no model follows too; an alias as is, so that the chat follows it;
+// and a bare model name with its provider, so that it does not become
+// ambiguous once another provider offers the name.
+func overrideModel(arg, defaultModel string, entry llmapi.ModelEntry) string {
+	switch arg {
+	case defaultModel:
+		return ""
+	case entry.Name:
+		return llmarg.Qualify(entry)
+	}
+	return arg
 }
 
 // resolvedModelLabel returns the qualified provider/model the session
@@ -345,8 +373,9 @@ var validEffortLevels = []llmapi.ReasoningEffort{
 	llmapi.ReasoningEffortUltra,
 }
 
-// handleEffort shows the current effort level or sets a new one.
-func (a *commandAdapter) handleEffort(args []string) (dialoguetui.CommandResult, error) {
+// handleEffort shows the current effort level or sets a new one, which
+// the chat reopens with.
+func (a *commandAdapter) handleEffort(ctx context.Context, args []string) (dialoguetui.CommandResult, error) {
 	if len(args) == 0 {
 		md, err := markdown.New(effortLabel(a.agent.Effort(), a.agent.EffectiveEffort()))
 		if err != nil {
@@ -371,6 +400,12 @@ func (a *commandAdapter) handleEffort(args []string) (dialoguetui.CommandResult,
 			args[0])
 	}
 
+	overrides := a.overrides
+	overrides.Effort = level
+	if err := a.agent.SetOverrides(ctx, a.dialogueID, overrides); err != nil {
+		return dialoguetui.CommandResult{}, fmt.Errorf("save the chat's effort: %w", err)
+	}
+	a.overrides = overrides
 	a.agent.SetEffort(level)
 	a.syncStatusBarModel()
 	md, err := markdown.New(fmt.Sprintf("Set effort level to **%s**.", level))

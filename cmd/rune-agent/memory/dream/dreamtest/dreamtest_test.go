@@ -822,6 +822,10 @@ func (s *mockDialogueStore) SetTurnState(context.Context, string, dialoguemanage
 	return nil
 }
 
+func (s *mockDialogueStore) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
+	return nil
+}
+
 // mockExec implements workspaceapi.Executor. Every Start returns
 // success without spawning a process — `go test ./...` and
 // `go mod tidy` thus pass instantly.

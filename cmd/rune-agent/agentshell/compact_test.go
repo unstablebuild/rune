@@ -81,6 +81,10 @@ func (s *compactDialogueStore) SetTurnState(_ context.Context, _ string, ts dial
 	s.dialogue.TurnState = ts
 	return nil
 }
+func (s *compactDialogueStore) SetOverrides(_ context.Context, _ string, o dialoguemanager.Overrides) error {
+	s.dialogue.Overrides = o
+	return nil
+}
 
 func TestCompactConversationModelSelection(t *testing.T) {
 	chatModel := llmapi.ModelEntry{Provider: "openai", Name: "chat", ContextWindow: 100_000}

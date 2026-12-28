@@ -2071,6 +2071,7 @@ func (s *shell) forkDialogue(ctx context.Context, d dialoguemanager.Dialogue, me
 		AgentID:      d.AgentID,
 		Model:        d.Model,
 		WorkspaceURI: d.WorkspaceURI,
+		Overrides:    d.Overrides,
 		SubAgent:     d.SubAgent,
 		Private:      d.Private,
 		Messages:     slices.Clone(d.Messages[:end]),

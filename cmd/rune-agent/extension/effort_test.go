@@ -29,6 +29,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
+	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 	"unstable.build/rune/internal/llm/openai"
 )
@@ -115,48 +116,70 @@ func TestStartQueryRebindsOnlyWhenNoQueryIsOpen(t *testing.T) {
 	assert.Equal(t, effortTestPro, h.queryAgent.ModelEntry(), "a query alias that does not resolve keeps the model")
 }
 
-// TestReopenedChatRunsAtTheDefaultAliasEffort reopens a dialogue, which
-// stores the name of the model it ran on.
-func TestReopenedChatRunsAtTheDefaultAliasEffort(t *testing.T) {
+// TestReopenedChatRunsAtWhatItIsSetTo reopens a dialogue, which stores the
+// name of the model it ran on, after the default alias moved to another
+// model.
+func TestReopenedChatRunsAtWhatItIsSetTo(t *testing.T) {
+	gpt := llmarg.Qualify(effortTestGPT)
 	for _, tt := range []struct {
-		name   string
-		alias  llmapi.ModelEntry
-		stored llmapi.ModelEntry
-		want   llmapi.ReasoningEffort
+		name       string
+		overrides  dialoguemanager.Overrides
+		wantModel  llmapi.ModelEntry
+		wantEffort llmapi.ReasoningEffort
 	}{
 		{
-			name:   "the alias still targets the model",
-			alias:  withEffort(effortTestGPT, llmapi.ReasoningEffortLow),
-			stored: effortTestGPT,
-			want:   llmapi.ReasoningEffortLow,
+			name:       "set to nothing, it follows the alias",
+			wantModel:  effortTestPro,
+			wantEffort: llmapi.ReasoningEffortMedium,
 		},
 		{
-			name:   "the alias moved to another model",
-			alias:  withEffort(effortTestPro, llmapi.ReasoningEffortMedium),
-			stored: effortTestGPT,
-			want:   llmapi.ReasoningEffortHigh,
+			name:       "set to a model",
+			overrides:  dialoguemanager.Overrides{Model: gpt},
+			wantModel:  effortTestGPT,
+			wantEffort: llmapi.ReasoningEffortHigh,
+		},
+		{
+			name:       "set to an effort",
+			overrides:  dialoguemanager.Overrides{Effort: llmapi.ReasoningEffortLow},
+			wantModel:  effortTestPro,
+			wantEffort: llmapi.ReasoningEffortLow,
+		},
+		{
+			name:       "set to both",
+			overrides:  dialoguemanager.Overrides{Model: gpt, Effort: llmapi.ReasoningEffortXHigh},
+			wantModel:  effortTestGPT,
+			wantEffort: llmapi.ReasoningEffortXHigh,
+		},
+		{
+			name:       "set to a model no longer available",
+			overrides:  dialoguemanager.Overrides{Model: "openai/gone", Effort: llmapi.ReasoningEffortLow},
+			wantModel:  effortTestPro,
+			wantEffort: llmapi.ReasoningEffortLow,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := llmtest.New([]llmapi.ModelEntry{effortTestGPT, effortTestPro})
-			svc.SetAlias(llmapi.DefaultModel, tt.alias)
+			svc.SetAlias(llmapi.DefaultModel, withEffort(effortTestPro, llmapi.ReasoningEffortMedium))
 			h, _ := newChatTestHandler(t, svc, newMemDialogueStore())
 			h.defaultModel = llmapi.DefaultModel
 			require.NoError(t, h.dialogueStore.Create(t.Context(), dialoguemanager.Dialogue{
-				ID: "stored", Model: tt.stored.Name,
+				ID: "stored", Model: effortTestGPT.Name, Overrides: tt.overrides,
 				Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}},
 			}))
 
-			uri, err := getModelUri("stored", tt.stored.Name)
+			uri, err := getModelUri("stored", effortTestGPT.Name)
 			require.NoError(t, err)
 			content, err := h.OpenResource(t.Context(), uri)
 			require.NoError(t, err)
 			s, ok := h.runningChat("stored")
 			require.True(t, ok)
-			assert.Equal(t, tt.stored.Name, s.agent.ModelEntry().Name)
-			assert.Equal(t, tt.want, s.agent.EffectiveEffort())
+			assert.Equal(t, tt.wantModel.Name, s.agent.ModelEntry().Name)
+			assert.Equal(t, tt.wantEffort, s.agent.EffectiveEffort())
 			require.NoError(t, content.Close())
 			awaitClosed(t, s)
+			d, err := h.dialogueStore.Get(t.Context(), "stored")
+			require.NoError(t, err)
+			assert.Equal(t, tt.overrides, d.Overrides, "reopening a chat leaves what it is set to")
 		})
 	}
 }

@@ -178,6 +178,11 @@ func (s *Store) SetTurnState(context.Context, string, dialoguemanager.TurnState)
 	return errReadOnly
 }
 
+// SetOverrides is not supported on a read-only store.
+func (s *Store) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
+	return errReadOnly
+}
+
 func parseFile(path, id string) (dialoguemanager.Dialogue, error) {
 	f, err := os.Open(path)
 	if err != nil {

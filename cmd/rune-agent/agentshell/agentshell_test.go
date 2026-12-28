@@ -597,11 +597,12 @@ func TestFormatAgentMessages(t *testing.T) {
 	}
 }
 
-func TestForkDialogueKeepsPrivate(t *testing.T) {
+func TestForkDialogueKeepsPrivateAndOverrides(t *testing.T) {
+	overrides := dialoguemanager.Overrides{Model: "openai/gpt-5", Effort: llmapi.ReasoningEffortLow}
 	for _, private := range []bool{false, true} {
 		t.Run(fmt.Sprintf("private %t", private), func(t *testing.T) {
 			store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir())
-			d := dialoguemanager.Dialogue{ID: "fox", Private: private, Messages: []llmapi.Message{
+			d := dialoguemanager.Dialogue{ID: "fox", Private: private, Overrides: overrides, Messages: []llmapi.Message{
 				{Role: llmapi.RoleUser, Content: "hi"}, {Role: llmapi.RoleAssistant, Content: "hello"},
 			}}
 			require.NoError(t, store.Create(t.Context(), d))
@@ -610,6 +611,7 @@ func TestForkDialogueKeepsPrivate(t *testing.T) {
 			forked, err := store.Get(t.Context(), id)
 			require.NoError(t, err)
 			assert.Equal(t, private, forked.Private)
+			assert.Equal(t, overrides, forked.Overrides)
 			assert.Len(t, forked.Messages, 1)
 		})
 	}

@@ -925,6 +925,40 @@ func TestStoreTurnState(t *testing.T) {
 	assert.Equal(t, updated, normalTurnState(archived.TurnState), "the archive keeps the old turn state")
 }
 
+func TestStoreOverrides(t *testing.T) {
+	ctx := context.Background()
+	s := newTempStore(t, storagestub.NewInMemoryService())
+	o := Overrides{Model: "openai/gpt-5", Effort: llmapi.ReasoningEffortLow}
+
+	d := Dialogue{ID: "chat", Overrides: o, Messages: []llmapi.Message{{Role: llmapi.RoleSystem, Content: "sys"}}}
+	require.NoError(t, s.Create(ctx, d))
+	got, err := s.Get(ctx, "chat")
+	require.NoError(t, err)
+	assert.Equal(t, o, got.Overrides, "Create round-trips the overrides")
+
+	updated := Overrides{Effort: llmapi.ReasoningEffortMax}
+	require.NoError(t, s.SetOverrides(ctx, "chat", updated))
+	require.NoError(t, s.AppendMessages(ctx, got, []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}}, llmapi.DialogueUsage{}))
+	got, err = s.Get(ctx, "chat")
+	require.NoError(t, err)
+	assert.Equal(t, updated, got.Overrides, "AppendMessages keeps the overrides stored")
+	assert.Len(t, got.Messages, 2, "SetOverrides leaves the messages")
+	assert.ErrorIs(t, s.SetOverrides(ctx, "missing", updated), storageapi.ErrNotFound)
+
+	read := got
+	compacted := Overrides{Model: "default"}
+	require.NoError(t, s.SetOverrides(ctx, "chat", compacted))
+	require.NoError(t, s.ArchiveAndReplace(ctx, ArchiveAndReplaceParams{
+		Dialogue:           read,
+		ArchivedDialogueID: "chat-archived",
+		Messages:           []llmapi.Message{{Role: llmapi.RoleSystem, Content: "sys"}},
+	}))
+	got, err = s.Get(ctx, "chat")
+	require.NoError(t, err)
+	assert.Equal(t, compacted, got.Overrides,
+		"ArchiveAndReplace keeps the overrides set after the dialogue was read")
+}
+
 // normalTurnState makes empty slices nil, which the storage stub does not
 // preserve.
 func normalTurnState(ts TurnState) TurnState {

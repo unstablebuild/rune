@@ -327,6 +327,18 @@ func (s *memDialogueStore) SetTurnState(_ context.Context, id string, ts dialogu
 	return nil
 }
 
+func (s *memDialogueStore) SetOverrides(_ context.Context, id string, o dialoguemanager.Overrides) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.dialogues[id]
+	if !ok {
+		return storageapi.ErrNotFound
+	}
+	d.Overrides = o
+	s.dialogues[id] = d
+	return nil
+}
+
 // promptFlusher wraps a wrapped chat tui.Handler with an async barrier
 // that drains the dialogue handler's consumeIncoming goroutine and the
 // scripted agent loop after every Handle. This lets

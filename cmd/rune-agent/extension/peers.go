@@ -37,6 +37,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
+	"unstable.build/rune/internal/llm"
 	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
@@ -126,7 +127,7 @@ func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerCon
 	}
 	// d is now the copy, or the dialogue the first Send copies. Only a
 	// dialogue of this workspace can reach its files.
-	c.model = p.model(ctx, d.Model)
+	c.model, c.effort = p.settings(ctx, d)
 	ws, ok := d.Workspace()
 	c.consultOnly = !ok || !ws.Equal(p.h.cwd)
 	c.chat, _ = p.h.runningChat(to)
@@ -153,6 +154,32 @@ func (p *peerHost) copyFor(ctx context.Context, to, from string) (string, error)
 		}
 	}
 	return found.ID, nil
+}
+
+// settings returns the model and effort the copy of d answers with: those
+// the chat of d reopens with, as startChat chooses them. A sub-agent set to
+// no model answers on the one it ran on, at the effort the spawner gives a
+// sub-agent on it.
+func (p *peerHost) settings(ctx context.Context, d dialoguemanager.Dialogue) (string, llmapi.ReasoningEffort) {
+	o := d.Overrides
+	if d.SubAgent && o.Model == "" {
+		return p.model(ctx, d.Model), o.Effort
+	}
+	entry, err := llmarg.Resolve(ctx, p.h.llmSvc, cmp.Or(o.Model, p.h.defaultModel))
+	if err != nil {
+		entry, err = llmarg.Resolve(ctx, p.h.llmSvc, p.h.defaultModel)
+	}
+	if err != nil {
+		return p.h.defaultModel, o.Effort
+	}
+	return llmarg.Qualify(entry), p.effort(entry, o.Effort)
+}
+
+// effort returns the effort a chat on entry runs at when it is set to
+// chosen. The agent it is given to runs on the model's name, which has
+// lost the effort of the alias entry may have been resolved from.
+func (p *peerHost) effort(entry llmapi.ModelEntry, chosen llmapi.ReasoningEffort) llmapi.ReasoningEffort {
+	return llm.Effort(entry, cmp.Or(chosen, p.h.getDefaultEffort()))
 }
 
 // model returns the model the copy of a dialogue stored with model
@@ -186,6 +213,7 @@ func (p *peerHost) Invite(ctx context.Context, from, model string) (agentools.Pe
 		from:       from,
 		id:         id,
 		model:      llmarg.Qualify(entry),
+		effort:     p.effort(entry, ""),
 		transcript: path.Join(p.h.transcriptsDir, id+".md"),
 	}
 	_, history := agentools.ForkConversation(agent.Conversation(ctx))
@@ -199,6 +227,7 @@ func (p *peerHost) Invite(ctx context.Context, from, model string) (agentools.Pe
 		AgentID:      chatAgentID,
 		Model:        c.model,
 		WorkspaceURI: p.h.cwd.String(),
+		Overrides:    dialoguemanager.Overrides{Model: overrideModel(model, p.h.defaultModel, entry)},
 		Peer:         from,
 		Messages: []llmapi.Message{{
 			Role: llmapi.RoleSystem, Content: p.h.systemPrompt + agent.ProviderToolAddendum(entry.Provider),
@@ -231,6 +260,7 @@ type peerConversation struct {
 	spawner  peerSpawner
 	from, to string
 	model    string
+	effort   llmapi.ReasoningEffort
 	// consultOnly is set for the copy of a dialogue of another workspace,
 	// which gets neither the tools nor the project instructions of this
 	// one.
@@ -258,6 +288,7 @@ func (c *peerConversation) Send(ctx context.Context, text string) (iterator.Iter
 	req := agent.RunRequest{
 		Label:                   c.from,
 		Model:                   c.model,
+		Effort:                  c.effort,
 		Message:                 agentools.PeerMessage(c.from, text, c.consultOnly),
 		DisplayMessage:          text,
 		Sender:                  agent.PeerSender(c.from),
@@ -322,6 +353,7 @@ func (c *peerConversation) Close() {}
 type invitedConversation struct {
 	spawner         peerSpawner
 	from, id, model string
+	effort          llmapi.ReasoningEffort
 	// transcript is the path of the transcript of the conversation of
 	// from, and read the read of its latest part that the first message
 	// comes with.
@@ -338,6 +370,7 @@ func (c *invitedConversation) Send(ctx context.Context, text string) (iterator.I
 		DialogueID:     c.id,
 		Label:          c.from,
 		Model:          c.model,
+		Effort:         c.effort,
 		Message:        agentools.AgentMessage(c.from, text),
 		DisplayMessage: text,
 		Sender:         agent.PeerSender(c.from),

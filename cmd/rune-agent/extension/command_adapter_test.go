@@ -161,23 +161,59 @@ func TestCommandAdapterEffortReportsTheAliasEffort(t *testing.T) {
 	a := newMaxTokensAdapter(t, model)
 	require.Empty(t, a.agent.Effort(), "fresh agent must not carry an injected effort")
 
-	res, err := a.handleEffort(nil)
+	res, err := a.handleEffort(t.Context(), nil)
 	require.NoError(t, err)
 	assert.Contains(t, renderDisplay(t, res.Display), "Current effort level: medium, the model alias's")
 
-	_, err = a.handleEffort([]string{"low"})
+	_, err = a.handleEffort(t.Context(), []string{"low"})
 	require.NoError(t, err)
 	assert.Equal(t, llmapi.ReasoningEffortLow, a.agent.Effort())
-	res, err = a.handleEffort(nil)
+	res, err = a.handleEffort(t.Context(), nil)
 	require.NoError(t, err)
 	assert.Contains(t, renderDisplay(t, res.Display), "Current effort level: low")
 	assert.NotContains(t, renderDisplay(t, res.Display), "alias")
 
 	a.agent.SwapService(a.llmSvc, llmapi.ModelEntry{Provider: "custom", Name: "my-model"})
 	a.agent.SetEffort("")
-	res, err = a.handleEffort(nil)
+	res, err = a.handleEffort(t.Context(), nil)
 	require.NoError(t, err)
 	assert.Contains(t, renderDisplay(t, res.Display), "model default", "a model that takes no effort")
+}
+
+func TestCommandAdapterStoresWhatTheChatIsSetTo(t *testing.T) {
+	model := llmapi.ModelEntry{Provider: "openai", Name: "model"}
+	other := llmapi.ModelEntry{Provider: "openai", Name: "other"}
+	svc := llmtest.New([]llmapi.ModelEntry{model, other})
+	svc.SetAlias(llmapi.DefaultModel, model)
+	svc.SetAlias("fast", other)
+	store := newMemDialogueStore()
+	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{ID: "chat"}))
+	skillReg := skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil)
+	a := &commandAdapter{
+		dialogueID:    "chat",
+		llmSvc:        svc,
+		defaultModel:  llmapi.DefaultModel,
+		skillRegistry: skillReg,
+		agent: agent.NewAgent(svc, agent.NewRegistry(), skillReg, store, agent.NoMemory(),
+			agent.Config{SystemPrompt: "test", Model: model}),
+	}
+
+	for _, step := range []struct {
+		command, arg string
+		want         dialoguemanager.Overrides
+	}{
+		{"model", "openai/other", dialoguemanager.Overrides{Model: "openai/other"}},
+		{"effort", "low", dialoguemanager.Overrides{Model: "openai/other", Effort: llmapi.ReasoningEffortLow}},
+		{"model", "fast", dialoguemanager.Overrides{Model: "fast", Effort: llmapi.ReasoningEffortLow}},
+		{"model", "other", dialoguemanager.Overrides{Model: "openai/other", Effort: llmapi.ReasoningEffortLow}},
+		{"model", llmapi.DefaultModel, dialoguemanager.Overrides{Effort: llmapi.ReasoningEffortLow}},
+	} {
+		_, err := a.HandleCommand(t.Context(), step.command, []string{step.arg})
+		require.NoError(t, err, "/%s %s", step.command, step.arg)
+		d, err := store.Get(t.Context(), "chat")
+		require.NoError(t, err)
+		assert.Equal(t, step.want, d.Overrides, "/%s %s", step.command, step.arg)
+	}
 }
 
 func TestCommandAdapterSpeed(t *testing.T) {

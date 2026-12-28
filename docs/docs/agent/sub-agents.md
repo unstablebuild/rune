@@ -338,8 +338,10 @@ closing it, stops both sides and ends the conversation with an error.
 
 Naming a chat does not start it, and its agent does not take part. The
 other side is a copy of that chat's agent, made from its stored
-conversation, with that chat's instructions and model, or the default
-model if that one is no longer available.
+conversation, with that chat's instructions, on the model and at the
+effort the chat reopens with: those chosen for it, and the `default`
+alias's for what was not chosen or is no longer available. The copy of a
+sub-agent runs on the sub-agent's model.
 
 - **A chat of this workspace**: the copy has your chat's tools, so it can
   read files, run commands and tests, and change the workspace.
@@ -362,7 +364,9 @@ list copies of chats after the chats themselves. Open one with
 
 **Talking to the same chat again** continues the copy made for your chat,
 which remembers the earlier conversations, instead of copying the chat
-again. That copy does not see what the chat did after it was made. Naming
+again. That copy does not see what the chat did after it was made, nor a
+model or effort chosen for the chat since: it keeps those it was made with,
+and reopens with them. Naming
 a copy, as in `@rolling-fox-with-quiet-owl`, continues it when it was made for your
 chat. Otherwise the copy itself is copied.
 
@@ -406,7 +410,8 @@ of the transcript's latest part, so the agent starts from the recent
 messages and can read further back when it needs to.
 
 Each `talk_to_agent` with a model invites a new agent. The invited
-agent's chat stays, and records your chat as the one it talked with.
+agent's chat stays, and records your chat as the one it talked with. It
+runs at the effort of the alias you named, if any, as its chat reopens.
 Open it with **Open in chat** or `chat <id>` to go on talking to it
 yourself. It is listed with the other chats, so `@lucky-elk` names it
 as any chat, and gets a copy of its agent.

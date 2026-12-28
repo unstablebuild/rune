@@ -403,6 +403,12 @@ focused conversation's model, reasoning effort, or inference speed with the
 `chatmodel`, `chateffort`, and `chatspeed`
 [command prompt](../learn/command-prompt.md) commands.
 
+A chat keeps the model and effort you choose for it with `chatmodel` and
+`chateffort`, `/model` and `/effort` inside the chat, or
+`agent <id> <model>`, and reopens with them. What you have not chosen
+follows the `default` alias as it is when the chat opens; `/model default`
+puts a chat back on it.
+
 ### Model aliases
 
 Which model the agent uses for each kind of work is controlled by named

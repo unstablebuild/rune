@@ -48,6 +48,10 @@ type RunRequest struct {
 	// restrictions. AgentID is then ignored.
 	Skill string
 	Model string
+	// Effort, when set, is the reasoning effort the sub-agent runs at, as
+	// if chosen for it (see Agent.SetEffort), whatever its model or its
+	// caller's.
+	Effort llmapi.ReasoningEffort
 	// Tools restricts the tools of the sub-agent. It is combined with the
 	// restrictions of the caller, which the context of Run carries (see
 	// WithToolPolicy), so a sub-agent never gets more than its parent.

@@ -1135,25 +1135,6 @@ func (h *aiEditorHandler) modelService(ctx context.Context, model string) (
 	return svc, entry, nil
 }
 
-// withDefaultAliasEffort gives entry, which names a model rather than an
-// alias, the effort of the default alias when that alias targets the same
-// model, so that a dialogue, which stores the model it ran on, reopens at
-// the effort of the alias that chose it. An entry resolved from an alias
-// keeps its own.
-func (h *aiEditorHandler) withDefaultAliasEffort(
-	ctx context.Context, entry llmapi.ModelEntry,
-) llmapi.ModelEntry {
-	if entry.ReasoningEffort != "" {
-		return entry
-	}
-	def, err := h.llmSvc.GetModel(ctx, llmapi.ModelEntry{Name: h.defaultModel})
-	if err != nil || def.Provider != entry.Provider || def.Name != entry.Name {
-		return entry
-	}
-	entry.ReasoningEffort = def.ReasoningEffort
-	return entry
-}
-
 // startQuery counts a query that runs on queryAgent until the returned
 // function is called. When no other query is open it first rebinds
 // queryAgent to what queryDefaultModel resolves to now, so that a change to
@@ -1368,12 +1349,12 @@ func dialogueIDFromURI(uri workspaceapi.URI) (string, bool) {
 }
 
 // OpenResource satisfies textapi.ResourceOpenHandler. It returns the chat
-// uri identifies, resumed with the model the dialogue was stored with when
-// that model is still available and the default model otherwise. A chat
-// that is running gets a new view, shown at uri, or a preview when uri
-// carries text.PreviewQuery, which a chat that does not run cannot have.
+// uri identifies, resumed as newChat resumes it, whatever model uri names.
+// A chat that is running gets a new view, shown at uri, or a preview when
+// uri carries text.PreviewQuery, which a chat that does not run cannot
+// have.
 func (h *aiEditorHandler) OpenResource(
-	ctx context.Context, uri workspaceapi.URI,
+	_ context.Context, uri workspaceapi.URI,
 ) (browserapi.Handler, error) {
 	id, ok := dialogueIDFromURI(uri)
 	if !ok {
@@ -1386,15 +1367,7 @@ func (h *aiEditorHandler) OpenResource(
 		}
 		return s.preview()
 	}
-	args := []string{id}
-	// The URI host is a lossy encoding of the model (see getModelUri), so
-	// the model comes from the stored dialogue instead.
-	if d, err := h.dialogueStore.Get(ctx, id); err == nil && d.Model != "" {
-		if _, err := llmarg.Resolve(h.ctx, h.llmSvc, d.Model); err == nil {
-			args = append(args, d.Model)
-		}
-	}
-	c, err := h.newChat(textapi.Command{Name: commandChat, Args: args}, uri)
+	c, err := h.newChat(textapi.Command{Name: commandChat, Args: []string{id}}, uri)
 	if err != nil {
 		return nil, err
 	}
@@ -1778,7 +1751,7 @@ func (h *aiEditorHandler) showChat(win browserapi.Window, c *chat) error {
 
 // openChatBeside shows the chat id in a split of the focused window, or
 // focuses the window that shows it already. A chat that is not running
-// resumes with the model it was stored with, as OpenResource resumes it.
+// resumes as OpenResource resumes it.
 func (h *aiEditorHandler) openChatBeside(id string) error {
 	var uri workspaceapi.URI
 	if s, ok := h.runningChat(id); ok {
@@ -1881,8 +1854,8 @@ type chat struct {
 
 // newChat opens a view of the chat cmd names, or of a new one, shown at
 // uri, or at a URI derived from the dialogue and its model when uri is
-// zero. A chat that is not running starts with the model cmd names, or
-// the default one, and opts; a running one keeps its own.
+// zero. A chat that is not running starts as startChat starts it, with
+// opts and the model cmd names, if any; a running one keeps its own.
 func (h *aiEditorHandler) newChat(
 	cmd textapi.Command, uri workspaceapi.URI, opts ...chatOption,
 ) (*chat, error) {
@@ -1893,7 +1866,7 @@ func (h *aiEditorHandler) newChat(
 				"check command manual for more details")
 		}
 	}
-	model := h.defaultModel
+	var model string
 	if len(cmd.Args) > 1 {
 		model = cmd.Args[1]
 		if _, err := llmarg.Resolve(h.ctx, h.llmSvc, model); err != nil {
@@ -1996,9 +1969,11 @@ func withoutMemory() chatOption {
 	return func(s *chatSettings) { s.noMemory = true }
 }
 
-// startChat starts the session of the chat of d with model and opts. Its
-// views are shown at uri, or at the URI derived from the dialogue and its
-// model when uri is zero.
+// startChat starts the session of the chat of d with opts. The chat runs
+// on model, which d is then set to; when model is empty, on the model d is
+// set to while it is available, else on the default one. It runs at the
+// effort d is set to, else the default one. Its views are shown at uri, or
+// at the URI derived from the dialogue and its model when uri is zero.
 func (h *aiEditorHandler) startChat(
 	d dialoguemanager.Dialogue, model string, uri workspaceapi.URI, opts ...chatOption,
 ) (*chatSession, error) {
@@ -2006,11 +1981,21 @@ func (h *aiEditorHandler) startChat(
 	for _, o := range opts {
 		o(&settings)
 	}
+	overrides, chosen := d.Overrides, model
+	model = cmp.Or(chosen, overrides.Model, h.defaultModel)
 	backendService, chatEntry, err := h.modelService(h.ctx, model)
+	if err != nil && chosen == "" && overrides.Model != "" {
+		slog.Warn("agent chat: the model it is set to is unavailable, using the default",
+			"dialogue", d.ID, "model", overrides.Model, "error", err)
+		model = h.defaultModel
+		backendService, chatEntry, err = h.modelService(h.ctx, model)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("new backend: %v", err)
 	}
-	chatEntry = h.withDefaultAliasEffort(h.ctx, chatEntry)
+	if chosen != "" {
+		overrides.Model = overrideModel(chosen, h.defaultModel, chatEntry)
+	}
 	if uri == (workspaceapi.URI{}) {
 		uri, err = getModelUri(d.ID, model)
 	} else {
@@ -2088,6 +2073,7 @@ func (h *aiEditorHandler) startChat(
 		ctx:           h.ctx,
 		storage:       h.db,
 		currentModel:  model,
+		defaultModel:  h.defaultModel,
 		skillRegistry: h.skillRegistry,
 		auditStore:    h.auditStore,
 		cwd:           h.cwd,
@@ -2198,13 +2184,19 @@ func (h *aiEditorHandler) startChat(
 			Tools:               policy,
 		},
 	)
-	if effort := h.getDefaultEffort(); effort != "" {
+	if effort := cmp.Or(overrides.Effort, h.getDefaultEffort()); effort != "" {
 		chatAgent.SetEffort(effort)
 	}
 	if maxTokens := h.getDefaultMaxTokens(); maxTokens > 0 {
 		chatAgent.SetMaxOutputTokens(maxTokens)
 	}
 	adapter.agent = chatAgent
+	adapter.overrides = overrides
+	if overrides != d.Overrides {
+		if err := chatAgent.SetOverrides(h.ctx, d.ID, overrides); err != nil {
+			slog.Warn("agent chat: store the model it was opened with", "dialogue", d.ID, "error", err)
+		}
+	}
 	s.agent = chatAgent
 	syncComp.setStatusBarState(func(s *dialoguetui.StatusBarState) {
 		s.Conversation = label

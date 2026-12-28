@@ -58,6 +58,10 @@ type Store interface {
 	// SetTurnState replaces the turn state of the dialogue with the given
 	// ID, leaving its messages and other metadata as they are.
 	SetTurnState(ctx context.Context, id string, ts TurnState) error
+	// SetOverrides replaces the overrides of the dialogue with the given
+	// ID, leaving its messages and other metadata as they are. It fails
+	// with storageapi.ErrNotFound when the dialogue is not stored.
+	SetOverrides(ctx context.Context, id string, o Overrides) error
 }
 
 // ApprovedPlan holds the durable, first-class state for a user-approved plan.
@@ -93,6 +97,16 @@ type PolicyRecord struct {
 	Origin string
 }
 
+// Overrides are the model and effort the user chose for a dialogue, which
+// it reopens with. An empty field leaves the default in place: the model
+// of the default alias, and the effort its model runs at.
+type Overrides struct {
+	// Model names the model as Resolve takes it: provider/name, or an
+	// alias, which the dialogue follows.
+	Model  string                 `json:",omitempty"`
+	Effort llmapi.ReasoningEffort `json:",omitempty"`
+}
+
 // NewStore allocates storage for a new Store using the given backend for
 // dialogue metadata and the given directory for dialogue message bodies.
 // Every dialogue that is not private also gets a Markdown transcript in
@@ -114,6 +128,7 @@ type Dialogue struct {
 	WorkspaceURI string
 	ApprovedPlan *ApprovedPlan
 	TurnState    TurnState
+	Overrides    Overrides
 	SubAgent     bool
 	// ForkOf is the dialogue this one is a copy of, or "" when it is no
 	// copy.
@@ -139,6 +154,7 @@ type storedDialogue struct {
 	WorkspaceURI      string
 	ApprovedPlan      *ApprovedPlan
 	TurnState         TurnState
+	Overrides         Overrides
 	SubAgent          bool
 	ForkOf            string `json:",omitempty"`
 	Peer              string `json:",omitempty"`
@@ -239,6 +255,7 @@ func storedDialogueFromDialogue(d Dialogue) storedDialogue {
 		WorkspaceURI:      d.WorkspaceURI,
 		ApprovedPlan:      d.ApprovedPlan,
 		TurnState:         d.TurnState,
+		Overrides:         d.Overrides,
 		SubAgent:          d.SubAgent,
 		ForkOf:            d.ForkOf,
 		Peer:              d.Peer,
@@ -264,6 +281,7 @@ func dialogueFromStoredDialogue(d storedDialogue) Dialogue {
 		WorkspaceURI: d.WorkspaceURI,
 		ApprovedPlan: d.ApprovedPlan,
 		TurnState:    d.TurnState,
+		Overrides:    d.Overrides,
 		SubAgent:     d.SubAgent,
 		ForkOf:       d.ForkOf,
 		Peer:         d.Peer,
@@ -665,6 +683,11 @@ func (s store) ArchiveAndReplace(ctx context.Context, p ArchiveAndReplaceParams)
 		return fmt.Errorf("archive-and-replace: %w", err)
 	}
 	p.Dialogue.Private = p.Dialogue.Private || stored.Private
+	// p.Dialogue was read before its summary was written, and the user
+	// may have chosen another model or effort since.
+	if err == nil {
+		p.Dialogue.Overrides = stored.Overrides
+	}
 	archived := p.Dialogue
 	archived.ID = p.ArchivedDialogueID
 	replaced := p.Dialogue
@@ -830,6 +853,19 @@ func (s store) SetTurnState(ctx context.Context, id string, ts TurnState) error 
 	stored := storedDialogueFromDialogue(current)
 	if err := s.backend.Set(ctx, id, &stored); err != nil {
 		return fmt.Errorf("set turn state: document service set: %w", err)
+	}
+	return nil
+}
+
+func (s store) SetOverrides(ctx context.Context, id string, o Overrides) error {
+	current, err := s.getStoredDialogue(ctx, id)
+	if err != nil {
+		return fmt.Errorf("set overrides: %w", err)
+	}
+	current.Overrides = o
+	stored := storedDialogueFromDialogue(current)
+	if err := s.backend.Set(ctx, id, &stored); err != nil {
+		return fmt.Errorf("set overrides: document service set: %w", err)
 	}
 	return nil
 }

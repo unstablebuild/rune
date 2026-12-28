@@ -134,3 +134,15 @@ func (s *ephemeralStore) SetTurnState(_ context.Context, id string, ts dialoguem
 	s.data[id] = d
 	return nil
 }
+
+func (s *ephemeralStore) SetOverrides(_ context.Context, id string, o dialoguemanager.Overrides) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.data[id]
+	if !ok {
+		return storageapi.ErrNotFound
+	}
+	d.Overrides = o
+	s.data[id] = d
+	return nil
+}

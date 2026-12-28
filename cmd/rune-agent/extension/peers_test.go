@@ -330,29 +330,48 @@ func requestTools(req llmapi.Request) []string {
 }
 
 func TestPeerConversationAnswersInACopy(t *testing.T) {
+	wsTools := []string{"bash", "list_conversations", "read_file", "web_search"}
 	tests := []struct {
 		name string
 		// workspace is the workspace of the chat consulted.
 		workspace string
-		// model is the model the chat consulted was stored with.
-		model            string
+		// model is the model the chat consulted was stored with, and
+		// overrides the model and effort it is set to.
+		model     string
+		overrides dialoguemanager.Overrides
+		subAgent  bool
+		// defaultEffort is the effort of new chats.
+		defaultEffort    llmapi.ReasoningEffort
 		wantModel        string
+		wantEffort       llmapi.ReasoningEffort
 		wantInstructions bool
 		wantTools        []string
 	}{
 		{
 			name: "a chat of the workspace", workspace: "/workspace", wantModel: "test-model", wantInstructions: true,
-			wantTools: []string{"bash", "list_conversations", "read_file", "web_search"},
+			wantTools: wsTools,
 		},
 		{
 			name: "a chat of another workspace", workspace: "/elsewhere", wantModel: "test-model",
 			wantTools: []string{"list_conversations", "web_search"},
 		},
-		{name: "a chat on another model", workspace: "/workspace", model: "other-model", wantModel: "other-model",
-			wantInstructions: true, wantTools: []string{"bash", "list_conversations", "read_file", "web_search"}},
-		{name: "a chat on a model that is gone", workspace: "/workspace", model: "gone-model",
-			wantModel: "test-model", wantInstructions: true,
-			wantTools: []string{"bash", "list_conversations", "read_file", "web_search"}},
+		{name: "a chat set to another model", workspace: "/workspace", model: "test-model",
+			overrides: dialoguemanager.Overrides{Model: "test/other-model"}, wantModel: "other-model",
+			wantInstructions: true, wantTools: wsTools},
+		{name: "a chat set to no model follows the default", workspace: "/workspace", model: "other-model",
+			wantModel: "test-model", wantInstructions: true, wantTools: wsTools},
+		{name: "a chat set to a model that is gone", workspace: "/workspace",
+			overrides: dialoguemanager.Overrides{Model: "test/gone-model", Effort: llmapi.ReasoningEffortLow},
+			wantModel: "test-model", wantEffort: llmapi.ReasoningEffortLow, wantInstructions: true, wantTools: wsTools},
+		{name: "a chat set to an effort", workspace: "/workspace",
+			overrides: dialoguemanager.Overrides{Effort: llmapi.ReasoningEffortLow}, defaultEffort: llmapi.ReasoningEffortMedium,
+			wantModel: "test-model", wantEffort: llmapi.ReasoningEffortLow, wantInstructions: true, wantTools: wsTools},
+		{name: "a chat set to no effort runs at the default one", workspace: "/workspace",
+			defaultEffort: llmapi.ReasoningEffortMedium,
+			wantModel:     "test-model", wantEffort: llmapi.ReasoningEffortMedium, wantInstructions: true, wantTools: wsTools},
+		{name: "a sub-agent on another model", workspace: "/workspace", model: "other-model", subAgent: true,
+			defaultEffort: llmapi.ReasoningEffortMedium,
+			wantModel:     "other-model", wantInstructions: true, wantTools: wsTools},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -363,13 +382,15 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 				llmtest.Response{Chunks: []string{"Still owl."}},
 			)
 			h := newPeerTestHandler(t, svc)
+			h.defaultEffort = tt.defaultEffort
 			history := []llmapi.Message{
 				{Role: llmapi.RoleSystem, Content: "fox"},
 				{Role: llmapi.RoleUser, Content: "We need a name for X."},
 				{Role: llmapi.RoleAssistant, Content: "Noted."},
 			}
 			require.NoError(t, h.dialogueStore.Create(t.Context(), dialoguemanager.Dialogue{
-				ID: peerToID, WorkspaceURI: dirURI(tt.workspace).String(), Model: tt.model, Messages: history,
+				ID: peerToID, WorkspaceURI: dirURI(tt.workspace).String(), Model: tt.model,
+				Overrides: tt.overrides, SubAgent: tt.subAgent, Messages: history,
 			}))
 			p := newTestPeerHost(t, h, peerFromID)
 			conv, err := p.Open(t.Context(), peerFromID, peerToID)
@@ -407,6 +428,7 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 			require.Len(t, requests, 3)
 			for _, req := range requests {
 				assert.Equal(t, tt.wantModel, req.Model.Name)
+				assert.Equal(t, tt.wantEffort, req.Request.ReasoningEffort)
 				assert.Equal(t, tt.wantTools, requestTools(req.Request),
 					"only the copy of a chat of this workspace can reach its files")
 			}
@@ -430,7 +452,8 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 
 			copied, err := h.dialogueStore.Get(t.Context(), copyID)
 			require.NoError(t, err)
-			assert.False(t, copied.SubAgent, "a copy of a chat is a chat")
+			assert.Equal(t, tt.subAgent, copied.SubAgent, "a copy of a chat is a chat")
+			assert.Equal(t, tt.overrides, copied.Overrides, "the copy is set to what the chat is")
 			assert.Equal(t, peerToID, copied.ForkOf)
 			assert.Equal(t, peerFromID, copied.Peer)
 			assert.Equal(t, dirURI(tt.workspace).String(), copied.WorkspaceURI)
@@ -546,6 +569,8 @@ func TestPeerHostInvite(t *testing.T) {
 			d, err := h.dialogueStore.Get(t.Context(), id)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantModel, d.Model)
+			assert.Equal(t, dialoguemanager.Overrides{Model: tt.wantModel}, d.Overrides,
+				"the user who opens the chat finds the invited model")
 			assert.Equal(t, chatAgentID, d.AgentID)
 			assert.Equal(t, h.cwd.String(), d.WorkspaceURI)
 			assert.False(t, d.SubAgent, "the invited agent's dialogue is a chat")
@@ -627,6 +652,39 @@ func TestInvitedConversationAnswersInItsChat(t *testing.T) {
 	}, got)
 	_, running := h.runningChat(id)
 	assert.False(t, running)
+}
+
+func TestInvitedConversationRunsAtTheEffortOfItsChat(t *testing.T) {
+	other := llmapi.ModelEntry{Provider: "test", Name: "other-model"}
+	for _, tt := range []struct {
+		name          string
+		model         string
+		defaultEffort llmapi.ReasoningEffort
+		want          llmapi.ReasoningEffort
+	}{
+		{name: "a model", model: "test/other-model"},
+		{name: "an alias", model: "fast", want: llmapi.ReasoningEffortLow},
+		{name: "an alias with a default effort", model: "fast", defaultEffort: llmapi.ReasoningEffortMedium,
+			want: llmapi.ReasoningEffortMedium},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := llmtest.New(inviteTestModels, llmtest.Response{Chunks: []string{"Use owl."}})
+			svc.SetAlias("fast", withEffort(other, llmapi.ReasoningEffortLow))
+			h := newPeerTestHandler(t, svc)
+			h.defaultEffort = tt.defaultEffort
+			conv, err := newTestPeerHost(t, h, peerFromID).Invite(inviteContext(t.Context()), peerFromID, tt.model)
+			require.NoError(t, err)
+			defer conv.Close()
+			events, err := conv.Send(t.Context(), "Pick a name.")
+			require.NoError(t, err)
+			assert.Equal(t, "Use owl.", drainTurn(t, events))
+
+			requests := svc.Requests()
+			require.Len(t, requests, 1)
+			assert.Equal(t, other.Name, requests[0].Model.Name)
+			assert.Equal(t, tt.want, requests[0].Request.ReasoningEffort, "it runs as its chat reopens")
+		})
+	}
 }
 
 func TestTranscript(t *testing.T) {

@@ -4534,6 +4534,18 @@ func (s *mockStore) SetTurnState(_ context.Context, id string, ts dialoguemanage
 	return nil
 }
 
+func (s *mockStore) SetOverrides(_ context.Context, id string, o dialoguemanager.Overrides) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.data[id]
+	if !ok {
+		return storageapi.ErrNotFound
+	}
+	d.Overrides = o
+	s.data[id] = d
+	return nil
+}
+
 func (s *mockStore) getDialogue(id string) (dialoguemanager.Dialogue, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -7048,6 +7060,41 @@ func TestTurnPolicyStoredReload(t *testing.T) {
 			assert.Equal(t, tc.wantFallback, hasEventType(events, EventPolicyFallback))
 		})
 	}
+}
+
+func TestSetOverrides(t *testing.T) {
+	o := dialoguemanager.Overrides{Model: "test/other", Effort: llmapi.ReasoningEffortLow}
+
+	t.Run("a stored dialogue stores them at once", func(t *testing.T) {
+		store := seededStore(t)
+		ag := NewAgent(&mockService{}, NewRegistry(), noSkills(), store, NoMemory(), Config{SystemPrompt: "sys"})
+
+		require.NoError(t, ag.SetOverrides(t.Context(), "d", o))
+		d, ok := store.getDialogue("d")
+		require.True(t, ok)
+		assert.Equal(t, o, d.Overrides)
+	})
+
+	t.Run("a dialogue not stored yet is stored with them", func(t *testing.T) {
+		store := newMockStore()
+		svc := &mockService{responses: []mockResponse{stopResponse("done"), stopResponse("again")}}
+		ag := NewAgent(svc, NewRegistry(), noSkills(), store, NoMemory(), Config{SystemPrompt: "sys"})
+
+		require.NoError(t, ag.SetOverrides(t.Context(), "new", o))
+		_, ok := store.getDialogue("new")
+		require.False(t, ok, "choosing a model stores no dialogue")
+
+		collectEvents(t, ag.Run(t.Context(), "new", "go"))
+		d, ok := store.getDialogue("new")
+		require.True(t, ok)
+		assert.Equal(t, o, d.Overrides)
+
+		require.NoError(t, store.Delete(t.Context(), "new"))
+		collectEvents(t, ag.Run(t.Context(), "new", "go"))
+		d, ok = store.getDialogue("new")
+		require.True(t, ok)
+		assert.Zero(t, d.Overrides, "the overrides are stored with the dialogue once")
+	})
 }
 
 func TestLoadPolicy(t *testing.T) {

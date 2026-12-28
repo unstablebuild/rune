@@ -1396,6 +1396,10 @@ func (s *mockDialogueStore) SetTurnState(context.Context, string, dialoguemanage
 	return nil
 }
 
+func (s *mockDialogueStore) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
+	return nil
+}
+
 // mockExec implements workspaceapi.Executor for testing.
 // Set failVerify > 0 to make the first N `go test` invocations fail.
 type mockExec struct {

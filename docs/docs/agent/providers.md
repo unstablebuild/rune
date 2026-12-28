@@ -251,9 +251,9 @@ it does; tab completion offers them. A request runs at:
    it, and the model's own default when it does not.
 
 `models alias` lists the effort of each alias. A change to an alias applies
-to new chats and the next `?` query, and to a chat you reopen when the alias
-still points at its model. Rune warns you when the model cannot honor the
-level a chat asks for.
+to new chats and the next `?` query, and to the chats you reopen, but for
+the model or effort you chose for a chat, which it keeps. Rune warns you when
+the model cannot honor the level a chat asks for.
 
 ### Speed
 

@@ -215,6 +215,9 @@ func (emptyDialogueStore) List(context.Context) (
 func (emptyDialogueStore) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
 	return storageapi.ErrNotFound
 }
+func (emptyDialogueStore) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
+	return storageapi.ErrNotFound
+}
 
 var _ dialoguemanager.Store = emptyDialogueStore{}
 

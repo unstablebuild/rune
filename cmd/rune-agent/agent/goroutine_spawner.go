@@ -353,6 +353,9 @@ func (s *GoroutineSpawner) Run(
 		Tools:               policy,
 		Outputs:             s.outputs,
 	})
+	if req.Effort != "" {
+		ag.SetEffort(req.Effort)
+	}
 
 	// Sub-agent runs inherit the caller's cancellation but have no
 	// artificial deadline: a tool call may block indefinitely on user
@@ -388,6 +391,7 @@ func (s *GoroutineSpawner) Run(
 			d.SubAgent = original.SubAgent
 			d.ApprovedPlan = original.ApprovedPlan
 			d.TurnState = original.TurnState
+			d.Overrides = original.Overrides
 			d.ForkOf = req.ForkOf
 			d.Peer = req.Peer
 		}

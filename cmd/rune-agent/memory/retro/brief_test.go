@@ -129,6 +129,9 @@ func (s *listStore) List(context.Context) (iterator.Iterator[dialoguemanager.Dia
 func (s *listStore) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
 	return nil
 }
+func (s *listStore) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
+	return nil
+}
 
 var briefNow = time.Date(2026, 5, 8, 12, 0, 0, 0, time.UTC)
 
