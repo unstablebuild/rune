@@ -19,16 +19,32 @@ package text
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
+	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/debug"
 )
 
 var _ browserapi.Handler = (*pendingHandler)(nil)
+
+// PendingTabEffect is what plays over the content of a tab that waits for
+// the extension owning its URI's scheme to open it.
+type PendingTabEffect struct {
+	// Play returns what plays the effect over root until it is closed,
+	// which it is once the tab no longer waits: when its content takes
+	// its place, when it fails to open, and when the effect changes. Nil
+	// plays none.
+	Play func(root tui.Component) browser.ComponentCloser
+	// Delay is how long a tab waits before the effect starts, so that a
+	// tab that opens quickly doesn't flash it. The spinner of a tab that
+	// waits redraws it, which starts the effect once it is due.
+	Delay time.Duration
+}
 
 // pendingHandler is the content of a tab restored before the extension
 // owning its URI's scheme registered a resource opener. It tells the user
@@ -40,14 +56,23 @@ type pendingHandler struct {
 	message *component.ResponsiveString
 	width   int
 	height  int
+	// effect plays over message once the tab waited effect.Delay since
+	// opened, while it waits.
+	effect PendingTabEffect
+	opened time.Time
+	now    func() time.Time
+	// anim plays effect, nil until it starts and once it stops.
+	anim browser.ComponentCloser
 	// done is closed once the tab no longer waits, which stops its
 	// loading spinner.
 	done     chan struct{}
 	doneOnce sync.Once
 }
 
-func newPendingHandler(uri workspaceapi.URI) *pendingHandler {
-	h := &pendingHandler{uri: uri, done: make(chan struct{})}
+func newPendingHandler(uri workspaceapi.URI, effect PendingTabEffect) *pendingHandler {
+	h := &pendingHandler{
+		uri: uri, effect: effect, opened: time.Now(), now: time.Now, done: make(chan struct{}),
+	}
 	h.show(fmt.Sprintf("Waiting for the owning extension to open\n%s", uri))
 	return h
 }
@@ -68,6 +93,40 @@ func (h *pendingHandler) show(message string) {
 
 func (h *pendingHandler) settle() {
 	h.doneOnce.Do(func() { close(h.done) })
+	h.stopEffect()
+}
+
+func (h *pendingHandler) waiting() bool {
+	select {
+	case <-h.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// setEffect plays e over the placeholder from then on, starting it over.
+func (h *pendingHandler) setEffect(e PendingTabEffect) {
+	h.stopEffect()
+	h.effect = e
+}
+
+// startEffect starts the effect once it is due, unless it plays already
+// or the tab no longer waits.
+func (h *pendingHandler) startEffect() {
+	if h.anim != nil || h.effect.Play == nil || !h.waiting() ||
+		h.now().Sub(h.opened) < h.effect.Delay {
+		return
+	}
+	h.anim = h.effect.Play(h.message)
+	h.anim.Resize(h.width, h.height)
+}
+
+func (h *pendingHandler) stopEffect() {
+	if h.anim != nil {
+		_ = h.anim.Close()
+		h.anim = nil
+	}
 }
 
 func (h *pendingHandler) URI() workspaceapi.URI { return h.uri }
@@ -80,13 +139,23 @@ func (h *pendingHandler) Close() error {
 func (h *pendingHandler) Resize(width, height int) {
 	h.width, h.height = width, height
 	h.message.Resize(width, height)
+	if h.anim != nil {
+		h.anim.Resize(width, height)
+	}
 }
 
 func (h *pendingHandler) Dimensions() (width, height int) {
 	return h.width, h.height
 }
 
-func (h *pendingHandler) Draw(w term.Writer) { h.message.Draw(w) }
+func (h *pendingHandler) Draw(w term.Writer) {
+	h.startEffect()
+	if h.anim != nil {
+		h.anim.Draw(w)
+		return
+	}
+	h.message.Draw(w)
+}
 
 func (h *pendingHandler) Cursor() (term.Coordinates, term.CursorStyle, bool) {
 	return term.Coordinates{}, term.CursorStyleDefault, false
@@ -103,6 +172,7 @@ type PendingTabs struct {
 	tabs *browser.Component
 	// animateLoading shows the tab of uri as loading until done is closed.
 	animateLoading func(uri workspaceapi.URI, done <-chan struct{})
+	effect         PendingTabEffect
 }
 
 func newPendingTabs(
@@ -110,6 +180,17 @@ func newPendingTabs(
 	animateLoading func(uri workspaceapi.URI, done <-chan struct{}),
 ) PendingTabs {
 	return PendingTabs{tabs: tabs, animateLoading: animateLoading}
+}
+
+// SetEffect plays e over the placeholders, those that show and those
+// opened later, starting it over where one plays.
+func (p *PendingTabs) SetEffect(e PendingTabEffect) {
+	p.effect = e
+	for _, t := range p.tabs.Tabs() {
+		if h, ok := t.Handler().(*pendingHandler); ok {
+			h.setEffect(e)
+		}
+	}
 }
 
 // Open creates the tab of uri with a placeholder as its content, which
@@ -122,7 +203,7 @@ func (p *PendingTabs) Open(
 	if t, ok := p.tabs.Tab(uri); ok {
 		return t
 	}
-	h := newPendingHandler(uri)
+	h := newPendingHandler(uri, p.effect)
 	t := p.tabs.NewTab(uri, icon, name, h, nil)
 	go debug.CapturePanicReport(func() {
 		p.animateLoading(uri, h.done)

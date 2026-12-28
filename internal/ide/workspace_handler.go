@@ -994,6 +994,7 @@ func (h *workspaceManagerHandler) init(
 	}
 	h.empty.sponsorsURL = h.sponsorsURL
 	h.empty.loading.cfg = cfg.loadingDiffview()
+	h.empty.setPendingTabEffect(cfg.pendingTab())
 	h.empty.statusBars = homeStatusBars
 	tm.tm = h.empty.Browser()
 	if err = h.subscribeAllCommands(h.empty); err != nil {
@@ -2650,6 +2651,7 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 	}
 	ex.sponsorsURL = h.sponsorsURL
 	ex.loading.cfg = cfg.loadingDiffview()
+	ex.setPendingTabEffect(cfg.pendingTab())
 	ex.statusBars = statusBars
 	if indexedSymbols {
 		if serr := ex.comp.SubscribeEvents(

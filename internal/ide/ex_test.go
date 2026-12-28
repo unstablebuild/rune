@@ -5505,6 +5505,69 @@ func TestExFocusBackgroundFollowsTheTheme(t *testing.T) {
 	assert.NotZero(t, screen, "the config's focus background colours the focus window")
 }
 
+func TestExPendingTabEffect(t *testing.T) {
+	const width, height = 60, 12
+	uri, err := workspaceapi.ParseURI("fake://host/chat")
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		// pendingTab is animations.pending_tab.
+		pendingTab any
+		// want is whether an effect colours the message of a waiting tab.
+		want bool
+	}{
+		{name: "a cell effect", pendingTab: map[string]any{"shader": "blaze"}, want: true},
+		{
+			name: "the fallback of a Kage shader where it cannot run",
+			pendingTab: map[string]any{
+				"shader": "testdata/animation_reveal.kage", "fallback": "blaze",
+			},
+			want: true,
+		},
+		{name: "disabled", pendingTab: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newExForTesting(t, texttest.NopEditor())
+			defer b.Close()
+			b.Resize(width, height)
+			cfg := ideConfig{cfg: map[string]any{
+				"animations": map[string]any{"pending_tab": tt.pendingTab},
+			}, errors: map[string]error{}}
+			style := cfg.hudStyle()
+			require.Empty(t, cfg.errors)
+			b.ex.restyle(style)
+			tab := b.comp.PendingTabs().Open(uri, 'x', "chat")
+			win, err := b.comp.Focus()
+			require.NoError(t, err)
+			require.NoError(t, win.SetContent(tab))
+
+			// colored reports whether the first letter of the message
+			// has a colour of its own.
+			colored := func() bool {
+				w := term.NewStringWriter(width, height)
+				b.Draw(w)
+				require.NoError(t, w.Flush())
+				cells := w.Cells()
+				for i := range cells {
+					word := make([]rune, 0, len("Waiting"))
+					for _, c := range cells[i:min(i+len("Waiting"), len(cells))] {
+						word = append(word, c.Ch)
+					}
+					if string(word) == "Waiting" {
+						return cells[i].Fg != term.ColorDefault
+					}
+				}
+				require.Fail(t, "the tab must show what it waits for")
+				return false
+			}
+			assert.False(t, colored(), "the effect must wait for the tab to wait a moment")
+			time.Sleep(loadingCardDelay)
+			assert.Equal(t, tt.want, colored())
+		})
+	}
+}
+
 func TestCommandPromptHasNoWindowBar(t *testing.T) {
 	b := newExForTesting(t, texttest.NopEditor(), text.WithCommandKey(testCommandKey))
 	defer b.Close()

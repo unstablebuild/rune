@@ -857,6 +857,82 @@ func TestAnimationsLoadingDiffview(t *testing.T) {
 	})
 }
 
+func TestAnimationsPendingTab(t *testing.T) {
+	tests := []struct {
+		name   string
+		src    string
+		shader string
+		kage   bool
+		fps    int
+		loop   time.Duration
+		errors []string
+	}{
+		{
+			name: "on by default", src: `config = {}`,
+			shader: "pulse", fps: shaderloop.DefaultFPS, loop: shaderloop.DefaultLoop,
+		},
+		{
+			name: "off", src: `config = {"animations": {"pending_tab": False}}`,
+			fps: shaderloop.DefaultFPS, loop: shaderloop.DefaultLoop,
+		},
+		{
+			name: "disabled", src: `config = {"animations": {"pending_tab": {"enabled": False, "shader": "shine"}}}`,
+			fps: shaderloop.DefaultFPS, loop: shaderloop.DefaultLoop,
+		},
+		{
+			name:   "a cell effect",
+			src:    `config = {"animations": {"pending_tab": {"shader": "shine", "fps": 8, "loop": "2s"}}}`,
+			shader: "shine", fps: 8, loop: 2 * time.Second,
+		},
+		{
+			name: "a Kage shader",
+			src: `config = {"animations": {"pending_tab": {
+				"shader": "testdata/animation_reveal.kage", "fallback": "blaze",
+			}}}`,
+			shader: "blaze", kage: true, fps: shaderloop.DefaultFPS, loop: shaderloop.DefaultLoop,
+		},
+		{
+			name: "a Kage shader without a fallback",
+			src: `config = {"animations": {"pending_tab": {
+				"shader": "testdata/animation_reveal.kage", "fallback": False,
+			}}}`,
+			kage: true, fps: shaderloop.DefaultFPS, loop: shaderloop.DefaultLoop,
+		},
+		{
+			name:   "an unknown shader",
+			src:    `config = {"animations": {"pending_tab": {"shader": "nope"}}}`,
+			shader: "pulse", fps: shaderloop.DefaultFPS, loop: shaderloop.DefaultLoop,
+			errors: []string{"animations.pending_tab.shader"},
+		},
+		{
+			name:   "a bad fps",
+			src:    `config = {"animations": {"pending_tab": {"shader": "shine", "fps": 0}}}`,
+			shader: "shine", fps: shaderloop.DefaultFPS, loop: shaderloop.DefaultLoop,
+			errors: []string{"animations.pending_tab.fps"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newAnimConfig(t, tt.src)
+			got := c.pendingTab()
+			assert.Equal(t, tt.shader, got.Shader)
+			assert.Equal(t, tt.kage, got.Kage != nil)
+			assert.Equal(t, tt.fps, got.FPS)
+			assert.Equal(t, tt.loop, got.Loop)
+			assert.ElementsMatch(t, tt.errors, slices.Collect(maps.Keys(c.errors)))
+		})
+	}
+	t.Run("the settings of each shader", func(t *testing.T) {
+		c := newAnimConfig(t, `config = {"animations": {"pending_tab": {
+			"shader": "shine", "shine": {"intensity": 0.6, "direction": "left_to_right"},
+		}}}`)
+		got := c.pendingTab()
+		assert.InDelta(t, 0.6, got.Params.Shine.Intensity, 1e-9)
+		assert.Equal(t, glslshader.DirectionLeftToRight, got.Params.Shine.Direction)
+		assert.Empty(t, c.errors)
+	})
+}
+
 func TestAnimationsScreensaver(t *testing.T) {
 	defaults := screensaverConfig{
 		idleTimeout: defaultScreensaverIdleTimeout,

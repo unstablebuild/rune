@@ -319,6 +319,24 @@ config = {
                 "direction":  "left_to_right",
             },
         },
+        # Plays over the content of a tab that waits for its extension
+        # to open it, as a chat restored before Rune Agent starts.
+        # "shader" is one of blaze, burn, inferno, pulse or shine, or the
+        # path of a .kage file, and takes the settings of
+        # active_content_tab below. See "While a tab waits for its
+        # extension" in the Animations guide.
+        "pending_tab": {
+            "enabled": True,
+            "shader":  "shine",
+            "fps":     15,
+            "loop":    "1600ms",
+            "shine": {
+                "color":      "#ffffff",
+                "intensity":  0.6,
+                "band_width": 0.5,
+                "direction":  "left_to_right",
+            },
+        },
         # Plays the intro of the built-in logo when Rune starts. Your own
         # wallpapers have no intro.
         "intro": True,

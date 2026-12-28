@@ -26,6 +26,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/term/graphemecluster"
+	"github.com/unstablebuild/rune-go-sdk/tui"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/shader"
@@ -164,28 +165,30 @@ func (c *loadingCard) show() {
 	style := c.style()
 	c.content = newLoadingContent(c.cfg, style, c.now)
 	c.content.setMessage(c.message())
-	c.anim = c.play(c.content, style.defAttr)
+	c.anim = playEffect(c.cfg.effect, c.content, style.defAttr, c.interrupter)
 }
 
-// play returns what plays the effect of c over content.
-func (c *loadingCard) play(content *loadingContent, defAttr term.Attributes) animation {
-	e := c.cfg.effect
+// playEffect returns what plays e over root, a loop at a time, until it is
+// closed, with defAttr resolving term.ColorDefault: Kage where it can run,
+// and the effect e.Shader names in its place. Without either, root still
+// redraws at e.FPS, as the ASCII animation of a loadingContent needs.
+func playEffect(
+	e handler.TabEffect, root tui.Component, defAttr term.Attributes, interrupter term.Interrupter,
+) animation {
 	fps, loop := cmp.Or(e.FPS, shaderloop.DefaultFPS), cmp.Or(e.Loop, shaderloop.DefaultLoop)
 	cells := func() *shader.Component {
-		// Without an effect, it still draws the frames of the ASCII
-		// animation.
 		inner, ok := shaderloop.New(e.Shader, defAttr, e.Params, loop)
 		if !ok {
 			inner = shader.Nop()
 		}
-		return shader.New(content, inner, c.interrupter, fps, shaderloop.Duration)
+		return shader.New(root, inner, interrupter, fps, shaderloop.Duration)
 	}
 	if e.Kage == nil {
 		return cells()
 	}
 	frames := max(1, int(loop*time.Duration(fps)/time.Second))
-	return gshader.New(content, gshader.Period(e.Kage, frames), gshader.Config{
-		FPS: fps, Duration: shaderloop.Duration, Interrupter: c.interrupter,
+	return gshader.New(root, gshader.Period(e.Kage, frames), gshader.Config{
+		FPS: fps, Duration: shaderloop.Duration, Interrupter: interrupter,
 		OnError: e.OnError, Fallback: shader.NewLazy(cells),
 	})
 }

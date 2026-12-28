@@ -48,6 +48,9 @@ type hudStyle struct {
 	commandPromptShader commandPromptShaderConfig
 	// loadingDiffview plays while the reviews load from then on.
 	loadingDiffview loadingCardConfig
+	// pendingTab plays over the tabs that wait for their extension,
+	// those that wait already and those opened from then on.
+	pendingTab handler.TabEffect
 	// commandOverlay colours the command prompts opened from then on,
 	// and whether they show the manual and progress hints.
 	commandOverlay text.CommandOverlayConfig

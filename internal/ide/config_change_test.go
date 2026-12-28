@@ -415,6 +415,7 @@ func TestHUDLivePathsAreRestyled(t *testing.T) {
 		"animations.loading_diffview":                         {value: map[string]any{"frames": "|/-"}},
 		"animations.loading_workspace":                        {value: map[string]any{"shader": "rain"}},
 		"animations.open_workspace":                           {value: map[string]any{"shader": "burn"}},
+		"animations.pending_tab":                              {value: false},
 		"animations.screensaver":                              {value: false},
 		"browser.focus_tab_attr":                              {value: attr},
 		"browser.focus_tab_highlight_attr":                    {value: attr},

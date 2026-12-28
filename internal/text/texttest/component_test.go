@@ -2973,6 +2973,44 @@ func TestComponentPendingTabs(t *testing.T) {
 			"an open tab must not be failed")
 		assert.False(t, c.PendingTabs().Fail(workspaceapi.URI{}, errors.New("none")))
 	})
+
+	t.Run("the effect plays over the placeholders while they wait", func(t *testing.T) {
+		c, _ := newComponent(t)
+		var played []*closeRecorder
+		effect := text.PendingTabEffect{Play: func(root tui.Component) browser.ComponentCloser {
+			e := &closeRecorder{Component: root}
+			played = append(played, e)
+			return e
+		}}
+		c.PendingTabs().SetEffect(effect)
+		tab := c.PendingTabs().Open(uri, 'P', "chat")
+		failed := c.PendingTabs().Open(other, 'P', "other")
+		assert.Contains(t, contentOf(t, tab), "Waiting for the owning extension")
+		require.Len(t, played, 1, "a placeholder opened after SetEffect must play it")
+
+		c.PendingTabs().SetEffect(effect)
+		assert.True(t, played[0].closed, "a new effect must stop the one playing")
+		contentOf(t, tab)
+		require.Len(t, played, 2, "a new effect must play over a placeholder that shows")
+
+		require.True(t, c.PendingTabs().Fail(other, errors.New("boom")))
+		assert.Contains(t, contentOf(t, failed), "boom")
+		require.Len(t, played, 2, "a failed placeholder must not play the effect")
+
+		require.True(t, c.PendingTabs().Replace(uri, browsertest.NewTestHandler()))
+		assert.True(t, played[1].closed, "the effect must stop once the content shows")
+	})
+}
+
+// closeRecorder is a component that records whether it was closed.
+type closeRecorder struct {
+	tui.Component
+	closed bool
+}
+
+func (r *closeRecorder) Close() error {
+	r.closed = true
+	return nil
 }
 
 type testREPLHandler struct{}

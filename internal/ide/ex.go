@@ -4154,6 +4154,19 @@ func (e *ex) loadingCardStyle() loadingCardStyle {
 	return s
 }
 
+// setPendingTabEffect plays effect over the tabs that wait for their
+// extension, as it plays over the loading card, after the same delay: none
+// without a Shader or a Kage.
+func (e *ex) setPendingTabEffect(effect thandler.TabEffect) {
+	pending := text.PendingTabEffect{Delay: loadingCardDelay}
+	if effect.Shader != "" || effect.Kage != nil {
+		pending.Play = func(root tui.Component) browser.ComponentCloser {
+			return playEffect(effect, root, e.defAttr, e)
+		}
+	}
+	e.comp.PendingTabs().SetEffect(pending)
+}
+
 // promptFrameCharSets returns the charset the command prompt draws its frame
 // with, and the one whose runes its radar shades.
 func (e *ex) promptFrameCharSets() (frame, radar component.FrameCharSet) {
@@ -4176,6 +4189,7 @@ func (e *ex) restyle(s hudStyle) {
 	e.commandPromptCfg.separator = s.commandPromptSeparator
 	e.commandPromptCfg.shader = s.commandPromptShader
 	e.loading.cfg = s.loadingDiffview
+	e.setPendingTabEffect(s.pendingTab)
 	if e.emulatorConfig.BellSound != nil {
 		e.emulatorConfig.BellSound.Store(new(s.bellSound))
 	}

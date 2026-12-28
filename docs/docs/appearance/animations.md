@@ -5,17 +5,18 @@ sidebar_position: 4
 # Animations
 
 Rune plays short animations when it starts, while a workspace opens, while a
-review loads, over the command prompt, over tabs whose program is working,
-while you are away, and when the cursor jumps. They come in three kinds:
+review loads, while a tab waits for its extension, over the command prompt,
+over tabs whose program is working, while you are away, and when the cursor
+jumps. They come in three kinds:
 
 - **Cell shaders** animate the characters and colors of the cells on screen.
   They are built into Rune, and play in the GUI and when Rune runs in a
   terminal.
 - **[Kage shaders](#kage-shaders)** draw over the pixels of the window. You
   write or install them as `.kage` files, and give the path of one wherever a
-  workspace loads or opens, a review loads, over the command prompt or
-  working tabs, or in the screensaver, in place of a cell shader's name. They
-  play in the GUI,
+  workspace loads or opens, a review loads, a tab waits for its extension,
+  over the command prompt or working tabs, or in the screensaver, in place of
+  a cell shader's name. They play in the GUI,
   and a cell shader plays in their place in a terminal.
 - **The cursor effect** is a shader that draws over the pixels of the window
   when the cursor jumps. It plays in the GUI only, and you can install more
@@ -173,6 +174,41 @@ config["animations"]["loading_diffview"]["fps"] = 8
 config["animations"]["loading_diffview"]["shader"] = "pulse"
 ```
 
+### While a tab waits for its extension
+
+`animations.pending_tab` plays over a tab that an extension opens, such as a
+Rune Agent chat, while it waits for the extension to show it: when you open
+the tab, and when Rune restores your tabs before the extension starts. The tab
+says what it's waiting for. The animation starts only once the tab has waited
+more than a moment, and stops when the extension shows the tab or fails to.
+
+- `shader`: one of `blaze`, `burn`, `inferno`, `pulse` or `shine`, or the path
+  of a [Kage shader](#kage-shaders), to play over the tab's window, a loop at a
+  time. `pulse` plays in its place in a terminal, unless `fallback` names
+  another of them, or is `false`.
+- `fps`: how many frames it plays per second.
+- `loop`: how long one loop of the shader lasts, such as `"1600ms"`.
+
+The cell shaders color the text the tab shows, and leave the empty cells
+around it as they are; a Kage shader can draw the whole window. They take the
+same settings as they do [over working tabs](#over-working-tabs), under a key
+named after each.
+
+```yaml tab
+animations:
+  pending_tab:
+    shader: pulse
+    loop: 2s
+    pulse:
+      color: "#7aa2f7"
+```
+
+```python tab
+config["animations"]["pending_tab"]["shader"] = "pulse"
+config["animations"]["pending_tab"]["loop"] = "2s"
+config["animations"]["pending_tab"]["pulse"] = {"color": "#7aa2f7"}
+```
+
 ### Over the command prompt
 
 `animations.command_prompt` sends a radar sweep round the frame of the command
@@ -324,7 +360,8 @@ A Kage shader is a `.kage` file written in
 [Kage](https://ebitengine.org/en/documents/shader.html), the Go-like shading
 language of Ebitengine, which draws Rune's window. Give its path as the
 `shader` of `loading_workspace`, `open_workspace`, `loading_diffview`,
-`command_prompt`, `active_content_tab` or `active_workspace_tab`, or as one of
+`pending_tab`, `command_prompt`, `active_content_tab` or
+`active_workspace_tab`, or as one of
 the screensaver's `shaders`. `$VARS` and `~` in the path are expanded. The section that sets it
 can also set:
 
@@ -332,7 +369,7 @@ can also set:
 | --- | --- |
 | `uniforms` | Values for the uniforms the shader declares: a number for a `float` or an `int`, a list of numbers for a vector, a matrix or an array, and a color, such as `"blue"` or `"#D34728"`, for a `vec4`. Colors follow the theme. |
 | `images` | The paths of PNGs for the inputs that the animation leaves to you, which the shader reads at their own size, as a [wallpaper shader](./wallpaper.md#use-images-in-a-shader) reads its images. |
-| `fallback` | The cell shader to play in its place in a terminal, or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, working tabs and a review that loads to `pulse` or another of [their effects](#over-working-tabs), the command prompt to its radar sweep alone, and the screensaver to none, which leaves the screen as it is. |
+| `fallback` | The cell shader to play in its place in a terminal, or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, working tabs, a review that loads and a tab that waits for its extension to `pulse` or another of [their effects](#over-working-tabs), the command prompt to its radar sweep alone, and the screensaver to none, which leaves the screen as it is. |
 
 ```yaml tab
 animations:
@@ -377,6 +414,7 @@ at `srcPos`. The inputs that follow them are the `images` you set:
 | `loading_workspace` | The screen, as it changes. | | From `imageSrc1`. |
 | `open_workspace` | The workspace that opened, as it changes. | The screen it takes over, as loading left it. | From `imageSrc2`. |
 | `loading_diffview` | The card, as its `frames` play. | | From `imageSrc1`. |
+| `pending_tab` | The window of the tab, with what it waits for. | | From `imageSrc1`. |
 | `command_prompt` | The command prompt, as it changes. | | From `imageSrc1`. |
 | `active_content_tab`, `active_workspace_tab` | The tab and the cells around it, as they change. | | From `imageSrc1`. |
 | Screensaver | The screen, as it changes. | | From `imageSrc1`. |

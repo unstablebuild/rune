@@ -2021,6 +2021,9 @@ const (
 	animActiveWorkspaceTab = "active_workspace_tab"
 	// animLoadingDiffview configures the card shown while a review loads.
 	animLoadingDiffview = "loading_diffview"
+	// animPendingTab configures the effect over the content of the tabs
+	// that wait for their extension to open them.
+	animPendingTab = "pending_tab"
 	// defaultActiveTabShader is the effect run over active tabs when
 	// animations.<key>.shader is absent.
 	defaultActiveTabShader = "pulse"
@@ -2098,6 +2101,13 @@ func (c ideConfig) loadingDiffview() loadingCardConfig {
 		frames:  c.animationFrames(animLoadingDiffview, defaultLoadingFrames),
 		effect:  c.activeTabEffect(animLoadingDiffview),
 	}
+}
+
+// pendingTab reads animations.pending_tab, the effect over the content of
+// a tab that waits for the extension owning its URI's scheme: that of a
+// working tab, with neither a Shader nor a Kage when it is disabled.
+func (c ideConfig) pendingTab() handler.TabEffect {
+	return c.activeTabEffect(animPendingTab)
 }
 
 // animationFrames returns the frames of the ASCII animation that
@@ -2687,6 +2697,7 @@ func (c ideConfig) hudStyle() hudStyle {
 		commandPromptSeparator: separator,
 		commandPromptShader:    c.commandPromptShaderCfg(),
 		loadingDiffview:        c.loadingDiffview(),
+		pendingTab:             c.pendingTab(),
 		commandOverlay:         c.commandOverlayConfig(),
 		statusBar:              c.statusBarStyle(),
 		bellSound:              c.terminalBellSound(),
@@ -6124,8 +6135,8 @@ func (c ideConfig) shaderFiles() []shaderFile {
 		}
 	}
 	for _, key := range []string{
-		animActiveContentTab, animActiveWorkspaceTab, animLoadingDiffview, "loading_workspace",
-		"open_workspace", "command_prompt", "cursor",
+		animActiveContentTab, animActiveWorkspaceTab, animLoadingDiffview, animPendingTab,
+		"loading_workspace", "open_workspace", "command_prompt", "cursor",
 	} {
 		d, ok := c.animationsDict(key)
 		if !ok {

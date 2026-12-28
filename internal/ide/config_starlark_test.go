@@ -426,6 +426,10 @@ func TestRuneStarFixture(t *testing.T) {
 			assert.Equal(t, defaultLoadingFrames, loading.frames)
 			assert.Equal(t, "shine", loading.effect.Shader)
 			assert.Greater(t, loading.effect.Params.Shine.Intensity, 0.5, "the card shines plainly")
+			pending := ide.pendingTab()
+			assert.Equal(t, "shine", pending.Shader)
+			assert.Equal(t, 15, pending.FPS)
+			assert.Greater(t, pending.Params.Shine.Intensity, 0.5, "the waiting tab shines plainly")
 			inbox, want := ide.statusInboxStyle(), idestatus.DefaultInboxStyle()
 			want.MarkerAttr = term.Attributes{Fg: ide.highlightTabAttr().Fg, Attrs: ide.highlightTabAttr().Attrs}
 			if c.params["tui"].(bool) {
