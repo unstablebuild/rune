@@ -8624,6 +8624,7 @@ func newTestWorkspaceManagerHandlerWithDir(
 func newTestWorkspaceManagerHandlerWithDirs(
 	t *testing.T, cc ideConfig, dir, dataDir string,
 	shutdownShaderCfg shutdownShaderConfig,
+	prepare ...func(*workspaceManagerHandler),
 ) *testWorkspaceManagerHandler {
 	mu, sched, drain := buildTestSchedulerForCfg(t, &cc)
 	manager := workspace.NewManager(config.NopConfig(), sched)
@@ -8647,7 +8648,7 @@ func newTestWorkspaceManagerHandlerWithDirs(
 	}
 	runner := FuncExtensionsRunner(testRunnerFn)
 	return newTestWorkspaceManagerHandlerWithManagerMu(t, manager, mu, drain,
-		uri, cc, runner, nil, dataDir, nil, shutdownShaderCfg)
+		uri, cc, runner, nil, dataDir, nil, shutdownShaderCfg, prepare...)
 }
 
 func newTestWorkspaceManagerHandler(

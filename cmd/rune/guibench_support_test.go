@@ -273,7 +273,7 @@ func newGUIBenchSession(tb testing.TB, cfg guiBenchConfig) *guiBenchSession {
 		s.mu, publishEvent, cellPixelSize,
 		func(*url.URL) error { return nil }, clipboard.NewInMemory(), soundOutput,
 		s.dataDir /* installBackupDir */, rootCfg,
-		pkgtrust.NewStore(),
+		pkgtrust.NewStore(), nil, /* git */
 	)
 	if err != nil {
 		tb.Fatalf("new bootstrap handler: %v", err)

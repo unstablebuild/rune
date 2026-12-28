@@ -602,7 +602,7 @@ func TestRunGUIOffersToReopenTheLastSessionWithoutAnIntro(t *testing.T) {
 				ide.FuncExtensionsRunner(testE2EExtensionsRunner),
 				mu, publisher.publish, nil, /* cellPixelSize */
 				func(*url.URL) error { return nil }, clipboard.NewInMemory(), soundOutput,
-				dataDir, rootCfg, pkgtrust.NewStore(),
+				dataDir, rootCfg, pkgtrust.NewStore(), nil, /* git */
 			)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = root.Close() })

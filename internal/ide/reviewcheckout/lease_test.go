@@ -29,7 +29,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 
 	"unstable.build/rune/internal/ide/vctrl"
-	"unstable.build/rune/internal/ide/vctrl/testgit"
+	"unstable.build/rune/internal/ide/vctrl/fakegit"
 	"unstable.build/rune/internal/workspace"
 )
 
@@ -37,36 +37,35 @@ const refs12 = "refs/rune/reviews/12/"
 
 // leaseRepo is a clone of a PullFixture on main that fetched #12.
 type leaseRepo struct {
-	f   *testgit.PullFixture
+	f   *fakegit.PullFixture
 	dir string
-	co  vctrl.Checkout
-	fs  workspaceapi.FileSystem
+	// wt is the clone as the user's own git commands change it.
+	wt *fakegit.Worktree
+	co vctrl.Checkout
+	fs workspaceapi.FileSystem
 }
 
 func newLeaseRepo(t *testing.T) *leaseRepo {
 	t.Helper()
-	f := testgit.NewPullFixture(t)
+	f := fakegit.NewPullFixture()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	dir := filepath.Join(root, "widget")
-	f.Clone(t, dir)
-	r := &leaseRepo{f: f, dir: dir}
-	r.co, r.fs = checkoutOf(t, dir)
+	wt, err := f.Clone(f.URL, dir)
+	require.NoError(t, err)
+	r := &leaseRepo{f: f, dir: dir, wt: wt}
+	r.co, r.fs = r.checkoutOf(t, dir)
 	require.NoError(t, r.co.Fetch(context.Background(), "origin", "+refs/pull/12/head:"+refs12+"head"))
 	return r
 }
 
-func checkoutOf(t *testing.T, dir string) (vctrl.Checkout, workspaceapi.FileSystem) {
+func (r *leaseRepo) checkoutOf(t *testing.T, dir string) (vctrl.Checkout, workspaceapi.FileSystem) {
 	t.Helper()
 	uri, err := workspaceapi.ParseURI("file://" + dir)
 	require.NoError(t, err)
 	scheme, err := workspace.NewFileScheme(context.Background(), config.NopConfig(), uri)
 	require.NoError(t, err)
-	return vctrl.NewGitCheckout(uri, testExecutor(t), scheme), scheme
-}
-
-func testExecutor(t *testing.T) workspaceapi.Executor {
-	return testgit.NewExecutor(t)
+	return r.f.Checkout(uri, nil, scheme), scheme
 }
 
 func (r *leaseRepo) take(t *testing.T, stash bool) *Lease {
@@ -97,11 +96,6 @@ func (r *leaseRepo) read(t *testing.T, rel string) string {
 	return string(b)
 }
 
-func (r *leaseRepo) git(t *testing.T, args ...string) string {
-	t.Helper()
-	return strings.TrimSpace(string(testgit.Run(t, r.dir, args...)))
-}
-
 func TestTakeChecksOutTheHead(t *testing.T) {
 	r := newLeaseRepo(t)
 	r.write(t, "alpha.txt", "mine\n")
@@ -116,7 +110,7 @@ func TestTakeChecksOutTheHead(t *testing.T) {
 	assert.Equal(t, []string{"notes.txt"}, s.Untracked)
 	assert.Equal(t, "f1\n", r.read(t, "feature.txt"))
 	assert.NotEmpty(t, l.Stash)
-	assert.Equal(t, "stash@{0}: On main: rune: before reviewing #12", r.git(t, "stash", "list"))
+	assert.Equal(t, []string{"rune: before reviewing #12"}, r.wt.Stashes())
 
 	got, ok, err := Leftover(context.Background(), r.co, r.fs)
 	require.NoError(t, err)
@@ -146,7 +140,7 @@ func TestTakeThatFailsPutsTheStashBack(t *testing.T) {
 	assert.Equal(t, r.f.Main, s.Head)
 	assert.Equal(t, "main", s.Branch)
 	assert.Equal(t, "mine\n", r.read(t, "alpha.txt"))
-	assert.Empty(t, r.git(t, "stash", "list"))
+	assert.Empty(t, r.wt.Stashes())
 	_, ok, err := Leftover(context.Background(), r.co, r.fs)
 	require.NoError(t, err)
 	assert.False(t, ok)
@@ -175,7 +169,7 @@ func TestLeaseRelease(t *testing.T) {
 		},
 		{
 			name:   "untouched detached",
-			before: func(t *testing.T, r *leaseRepo) { r.git(t, "checkout", "-q", "--detach", r.f.Base) },
+			before: func(t *testing.T, r *leaseRepo) { r.wt.CheckOut(t, r.f.Base, "") },
 			want:   "Back on %base.", wantHead: func(_ *testing.T, r *leaseRepo) string { return r.f.Base },
 		},
 		{
@@ -189,10 +183,10 @@ func TestLeaseRelease(t *testing.T) {
 			name: "committed during the review",
 			during: func(t *testing.T, r *leaseRepo) {
 				r.write(t, "alpha.txt", "fixed\n")
-				r.git(t, "commit", "-q", "-am", "fix during the review")
+				r.wt.Commit(t)
 			},
 			want:       "The checkout stays at #12 because it changed during the review: run diffview restore to put main back.",
-			wantHead:   func(t *testing.T, r *leaseRepo) string { return r.git(t, "rev-parse", "HEAD") },
+			wantHead:   func(_ *testing.T, r *leaseRepo) string { return r.wt.Head() },
 			wantRecord: true,
 		},
 		{
@@ -210,7 +204,7 @@ func TestLeaseRelease(t *testing.T) {
 			before: func(t *testing.T, r *leaseRepo) { r.write(t, "alpha.txt", "mine\n") },
 			stash:  true,
 			during: func(t *testing.T, r *leaseRepo) {
-				r.git(t, "worktree", "add", "-q", filepath.Join(filepath.Dir(r.dir), "other"), "main")
+				r.wt.AddWorktree(t, filepath.Join(filepath.Dir(r.dir), "other"), r.f.Main, "main")
 			},
 			want: "The checkout stays at #12 because main is checked out in %other. " +
 				"Your earlier changes are in the stash «rune: before reviewing #12».",
@@ -222,7 +216,7 @@ func TestLeaseRelease(t *testing.T) {
 			before: func(t *testing.T, r *leaseRepo) { r.write(t, "alpha.txt", "mine\n") },
 			stash:  true,
 			during: func(t *testing.T, r *leaseRepo) {
-				r.git(t, "update-ref", "refs/heads/main", r.f.Base)
+				r.wt.SetRef("refs/heads/main", r.f.Base)
 			},
 			want:       "Back on main, but your earlier changes don't apply to it: they're in the stash «rune: before reviewing #12».",
 			wantBranch: "main", wantHead: func(_ *testing.T, r *leaseRepo) string { return r.f.Base }, wantStash: true,
@@ -247,7 +241,7 @@ func TestLeaseRelease(t *testing.T) {
 			if tt.reopen {
 				var ok bool
 				var err error
-				co, fs := checkoutOf(t, r.dir)
+				co, fs := r.checkoutOf(t, r.dir)
 				l, ok, err = Leftover(context.Background(), co, fs)
 				require.NoError(t, err)
 				require.True(t, ok)
@@ -263,8 +257,8 @@ func TestLeaseRelease(t *testing.T) {
 			_, ok, err := Leftover(context.Background(), r.co, r.fs)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantRecord, ok)
-			assert.Equal(t, tt.wantRecord, r.git(t, "for-each-ref", refs12) != "", "the refs go with the record")
-			assert.Equal(t, tt.wantStash, r.git(t, "stash", "list") != "")
+			assert.Equal(t, tt.wantRecord, len(r.wt.Refs(refs12)) > 0, "the refs go with the record")
+			assert.Equal(t, tt.wantStash, len(r.wt.Stashes()) > 0)
 			if tt.check != nil {
 				tt.check(t, r)
 			}
@@ -278,8 +272,7 @@ func TestLeaseRestore(t *testing.T) {
 		r := newLeaseRepo(t)
 		l := r.take(t, false)
 		r.write(t, "alpha.txt", "fixed\n")
-		r.git(t, "commit", "-q", "-am", "fix during the review")
-		fix := r.git(t, "rev-parse", "HEAD")
+		fix := r.wt.Commit(t)
 		got, err := l.Restore(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, "Back on main. The commits you made during the review are at "+fix[:7]+".", got)
@@ -301,7 +294,7 @@ func TestLeaseRestore(t *testing.T) {
 		r := newLeaseRepo(t)
 		r.write(t, "alpha.txt", "mine\n")
 		l := r.take(t, true)
-		r.git(t, "checkout", "-q", "-b", "elsewhere", r.f.Base)
+		r.wt.CheckOut(t, r.f.Base, "elsewhere")
 		got, err := l.Restore(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, "The checkout moved on since the review of #12: there's nothing to put back. "+
@@ -312,6 +305,6 @@ func TestLeaseRestore(t *testing.T) {
 		_, ok, err := Leftover(ctx, r.co, r.fs)
 		require.NoError(t, err)
 		assert.False(t, ok)
-		assert.NotEmpty(t, r.git(t, "stash", "list"))
+		assert.NotEmpty(t, r.wt.Stashes())
 	})
 }

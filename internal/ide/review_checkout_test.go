@@ -19,7 +19,6 @@ package ide
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,13 +31,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/unstablebuild/rune-go-sdk/term"
 
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/handler/diffview"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/ide/idediff"
+	"unstable.build/rune/internal/ide/vctrl"
+	"unstable.build/rune/internal/ide/vctrl/fakegit"
 	"unstable.build/rune/internal/ide/vctrl/hostcli/hostclitest"
-	"unstable.build/rune/internal/ide/vctrl/testgit"
 	"unstable.build/rune/internal/term/programstatus"
 )
 
@@ -49,19 +50,20 @@ func TestReviewPullRequestChecksOutInPlace(t *testing.T) {
 	r := newReviewRig(t)
 	r.diffview(t, pullURL12)
 	r.waitReviewing(t, "github.com/acme/widget#12")
-	assert.Equal(t, r.f.Head, r.head(t), "the head is checked out")
-	assert.Equal(t, "", r.branch(t), "detached")
+	assert.Equal(t, r.f.Head, r.wt.Head(), "the head is checked out")
+	assert.Equal(t, "", r.wt.Branch(), "detached")
 	assert.Equal(t, "a1\nA2\na3\n", r.read(t, "alpha.txt"), "the code the review jumps to is the head's")
-	assert.Equal(t, []string{"refs/rune/reviews/12/base", "refs/rune/reviews/12/head"}, r.refs(t))
+	assert.Equal(t, []string{"refs/rune/reviews/12/base", "refs/rune/reviews/12/head"}, r.wt.Refs("refs/rune/"))
 
+	r.waitDrawn(t, "Post to GitHub")
 	handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
 		{Expected: reviewFrame12},
-		{InputSequence: "q", Expected: noReviewFrame},
 	})
-	r.waitReleased(t)
-	assert.Equal(t, "main", r.branch(t))
-	assert.Equal(t, r.f.Main, r.head(t))
-	assert.Empty(t, r.refs(t), "the refs of the review are gone")
+	r.press(t, "q")
+	r.waitFrame(t, backOnMainFrame)
+	assert.Equal(t, "main", r.wt.Branch())
+	assert.Equal(t, r.f.Main, r.wt.Head())
+	assert.Empty(t, r.wt.Refs("refs/rune/"), "the refs of the review are gone")
 }
 
 func TestReviewPullRequestWhenBusy(t *testing.T) {
@@ -169,14 +171,8 @@ func TestReviewPullRequestWhenBusy(t *testing.T) {
 		{
 			name: "a rebase in progress",
 			make: func(t *testing.T, r *reviewRig) {
-				r.git(t, "checkout", "-q", "-b", "other")
-				r.write(t, "alpha.txt", "a1\nX2\na3\n")
-				r.git(t, "commit", "-q", "-am", "X2")
-				r.git(t, "checkout", "-q", "main")
-				r.write(t, "alpha.txt", "a1\nY2\na3\n")
-				r.git(t, "commit", "-q", "-am", "Y2")
-				out, err := testgit.Command(t, r.dir, "rebase", "other").CombinedOutput()
-				require.Error(t, err, "the rebase conflicts: %s", out)
+				r.write(t, "alpha.txt", "a1\n<<<<<<< HEAD\nX2\n=======\nY2\n>>>>>>> Y2\na3\n")
+				r.wt.SetOperation(vctrl.OpRebase)
 			},
 			frame: strings.Join([]string{
 				"┌──────────────────────────────────────────────────────────────────────────────┐",
@@ -203,13 +199,13 @@ func TestReviewPullRequestWhenBusy(t *testing.T) {
 			t.Parallel()
 			r := newReviewRig(t)
 			tt.make(t, r)
-			before := r.head(t)
+			before := r.wt.Head()
 			r.diffview(t, pullURL12)
 			r.waitPrompting(t)
 			handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
 				{Expected: tt.frame},
 			})
-			assert.Equal(t, before, r.head(t), "nothing changes before the answer")
+			assert.Equal(t, before, r.wt.Head(), "nothing changes before the answer")
 		})
 	}
 }
@@ -222,18 +218,17 @@ func TestReviewPullRequestWhenBusyAnswers(t *testing.T) {
 		r.write(t, "alpha.txt", "edited\n")
 		r.diffview(t, pullURL12)
 		r.waitPrompting(t)
-		handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
-			{InputSequence: "<enter>", Expected: noReviewFrame},
-		})
+		r.press(t, "<enter>")
 		r.waitReviewing(t, "github.com/acme/widget#12")
+		r.waitDrawn(t, "Post to GitHub")
 		handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
 			{Expected: worktreeReviewFrame12},
 		})
 		var dir string
 		r.m.locked(func() { dir = r.m.workspaces[r.m.focus].uri.Path() })
 		assert.Equal(t, "pr-12", filepath.Base(dir))
-		assert.Equal(t, r.f.Head, strings.TrimSpace(string(testgit.Run(t, dir, "rev-parse", "HEAD"))))
-		assert.Equal(t, "main", r.branch(t), "the first workspace stays")
+		assert.Equal(t, r.f.Head, r.f.Worktree(t, dir).Head())
+		assert.Equal(t, "main", r.wt.Branch(), "the first workspace stays")
 		assert.Equal(t, "edited\n", r.read(t, "alpha.txt"))
 	})
 	t.Run("stash and review here", func(t *testing.T) {
@@ -242,20 +237,16 @@ func TestReviewPullRequestWhenBusyAnswers(t *testing.T) {
 		r.write(t, "alpha.txt", "edited\n")
 		r.diffview(t, pullURL12)
 		r.waitPrompting(t)
-		handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
-			{InputSequence: "<right><enter>", Expected: noReviewFrame},
-		})
+		r.press(t, "<right><enter>")
 		r.waitReviewing(t, "github.com/acme/widget#12")
-		assert.Equal(t, r.f.Head, r.head(t))
+		assert.Equal(t, r.f.Head, r.wt.Head())
 		assert.Equal(t, "a1\nA2\na3\n", r.read(t, "alpha.txt"))
 
-		handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
-			{InputSequence: "q", Expected: noReviewFrame},
-		})
+		r.press(t, "q")
 		r.waitReleased(t)
-		assert.Equal(t, "main", r.branch(t))
+		assert.Equal(t, "main", r.wt.Branch())
 		assert.Equal(t, "edited\n", r.read(t, "alpha.txt"), "the stash is popped")
-		assert.Empty(t, r.git(t, "stash", "list"))
+		assert.Empty(t, r.wt.Stashes())
 	})
 	t.Run("cancel", func(t *testing.T) {
 		t.Parallel()
@@ -266,9 +257,9 @@ func TestReviewPullRequestWhenBusyAnswers(t *testing.T) {
 		handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
 			{InputSequence: "<right><right><enter>", Expected: noReviewFrame},
 		})
-		r.waitUntil(t, "the fetched refs to go", func() bool { return len(r.refs(t)) == 0 })
-		assert.Equal(t, "main", r.branch(t))
-		assert.Equal(t, r.f.Main, r.head(t))
+		r.waitUntil(t, "the fetched refs to go", func() bool { return len(r.wt.Refs("refs/rune/")) == 0 })
+		assert.Equal(t, "main", r.wt.Branch())
+		assert.Equal(t, r.f.Main, r.wt.Head())
 		assert.Equal(t, "edited\n", r.read(t, "alpha.txt"))
 	})
 }
@@ -366,7 +357,8 @@ func TestReviewPullRequestInTheEmptySlotClones(t *testing.T) {
 	slot, dir := r.focused(t)
 	assert.Equal(t, 4, slot, "the review opens in the slot it was asked in")
 	assert.Equal(t, clone, dir)
-	assert.Equal(t, r.f.Head, strings.TrimSpace(string(testgit.Run(t, clone, "rev-parse", "HEAD"))))
+	assert.Equal(t, r.f.Head, r.f.Worktree(t, clone).Head())
+	r.waitDrawn(t, "Post to GitHub")
 	handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
 		{Expected: strings.Join([]string{
 			"┌━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━────────────────────────────────┐",
@@ -401,9 +393,10 @@ func TestReviewARangeInTheEmptySlotFails(t *testing.T) {
 func TestReviewPullRequestOfAnotherRepositoryPrompts(t *testing.T) {
 	other := func(t *testing.T, r *reviewRig) {
 		dir := filepath.Join(r.root, "rune")
-		testgit.Run(t, r.root, "init", "-q", "-b", "main", dir)
-		testgit.Run(t, dir, "remote", "add", "origin", "https://github.com/ernestrc/rune.git")
-		testgit.Run(t, dir, "commit", "-q", "--allow-empty", "-m", "init")
+		const url = "https://github.com/ernestrc/rune.git"
+		r.f.Serve(url, "refs/heads/main", r.f.Commit("", nil))
+		_, err := r.f.Clone(url, dir)
+		require.NoError(t, err)
 		r.open(t, dir)
 	}
 	t.Run("open workspace", func(t *testing.T) {
@@ -431,8 +424,8 @@ func TestReviewPullRequestOfAnotherRepositoryPrompts(t *testing.T) {
 				"│1 1  2 2                                                                      │",
 				"└─────━━━──────────────────────────────────────────────────────────────────────┘",
 			}, "\n")},
-			{InputSequence: "<enter>", Expected: noReviewFrame},
 		})
+		r.press(t, "<enter>")
 		r.waitReviewing(t, "github.com/acme/widget#12")
 		slot, dir := r.focused(t)
 		assert.Equal(t, 2, slot, "the next free slot")
@@ -468,8 +461,8 @@ func TestReviewPullRequestOfAnotherRepositoryPrompts(t *testing.T) {
 				"│1 1  2 2                                                                      │",
 				"└─────━━━──────────────────────────────────────────────────────────────────────┘",
 			}, "\n")},
-			{InputSequence: "<enter>", Expected: noReviewFrame},
 		})
+		r.press(t, "<enter>")
 		r.waitReviewing(t, "github.com/acme/widget#12")
 		_, dir := r.focused(t)
 		assert.Equal(t, r.dir, dir)
@@ -505,9 +498,8 @@ func TestReviewPullRequestSwitchesToTheSlotReviewingIt(t *testing.T) {
 	t.Run("a worktree at its head", func(t *testing.T) {
 		t.Parallel()
 		r := newReviewRig(t)
-		r.git(t, "fetch", "-q", "origin", "refs/pull/12/head")
 		wt := filepath.Join(r.root, "pr-12")
-		r.git(t, "worktree", "add", "-q", "--detach", wt, r.f.Head)
+		r.wt.AddWorktree(t, wt, r.f.Head, "")
 		r.open(t, wt)
 		r.m.locked(func() { r.m.switchToWorkspace(1) })
 		r.diffview(t, pullURL12)
@@ -515,7 +507,7 @@ func TestReviewPullRequestSwitchesToTheSlotReviewingIt(t *testing.T) {
 		slot, dir := r.focused(t)
 		assert.Equal(t, 2, slot)
 		assert.Equal(t, wt, dir)
-		assert.Equal(t, r.f.Main, r.head(t), "the first workspace stays")
+		assert.Equal(t, r.f.Main, r.wt.Head(), "the first workspace stays")
 	})
 }
 
@@ -556,11 +548,11 @@ func TestReviewPullRequestFromAFork(t *testing.T) {
 				"│1 1  2 2                                                                      │",
 				"└─────━━━──────────────────────────────────────────────────────────────────────┘",
 			}, "\n")},
-			{InputSequence: "<enter>", Expected: noReviewFrame},
 		})
+		r.press(t, "<enter>")
 		r.waitReviewing(t, "github.com/acme/widget#12")
-		assert.Equal(t, r.f.Head, r.head(t))
-		assert.Equal(t, "origin", r.git(t, "remote"), "no remote is added")
+		assert.Equal(t, r.f.Head, r.wt.Head())
+		assert.Equal(t, []vctrl.GitRemote{{Name: "origin", URL: r.f.URL}}, r.wt.Remotes(), "no remote is added")
 	})
 	t.Run("of another author, cancelled", func(t *testing.T) {
 		t.Parallel()
@@ -572,8 +564,8 @@ func TestReviewPullRequestFromAFork(t *testing.T) {
 			{InputSequence: "<right><enter>", Expected: noReviewFrame},
 		})
 		r.m.quiesce()
-		assert.Equal(t, r.f.Main, r.head(t))
-		assert.Empty(t, r.refs(t), "nothing is fetched before the answer")
+		assert.Equal(t, r.f.Main, r.wt.Head())
+		assert.Empty(t, r.wt.Refs("refs/rune/"), "nothing is fetched before the answer")
 	})
 	t.Run("of the user", func(t *testing.T) {
 		t.Parallel()
@@ -581,7 +573,7 @@ func TestReviewPullRequestFromAFork(t *testing.T) {
 		fork(r, "ernestrc")
 		r.diffview(t, pullURL12)
 		r.waitReviewing(t, "github.com/acme/widget#12")
-		assert.Equal(t, r.f.Head, r.head(t))
+		assert.Equal(t, r.f.Head, r.wt.Head())
 	})
 }
 
@@ -598,26 +590,7 @@ func TestReviewPullRequestWithAllSlotsTaken(t *testing.T) {
 	r.write(t, "alpha.txt", "edited\n")
 	r.diffview(t, pullURL12)
 	r.waitPrompting(t)
-	handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
-		{InputSequence: "<enter>", Expected: strings.Join([]string{
-			"┌──────────────────────────────────────────────────────────────────────────────┐",
-			"│                                                                              │",
-			"├──────────────────────────────────────────────────────────────────────────────┤",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                              workspaceWallpaper                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"├──────────────────────────────────────────────────────────────────────────────┤",
-			"│1 1  2 2  3 3  4 4  5 5  6 6  7 7  8 8  9 9                                   │",
-			"└─────━━━──────────────────────────────────────────────────────────────────────┘",
-		}, "\n")},
-	})
+	r.press(t, "<enter>")
 	r.waitFrame(t, strings.Join([]string{
 		"┌────────────────────────────────────────────────────────────────┌─────────────┐",
 		"│                                                                │ All 9       │",
@@ -711,26 +684,7 @@ func TestReviewWhileACommentedReviewIsOpen(t *testing.T) {
 	})
 	assert.Empty(t, r.script.Lines(), "nothing is looked up before the review closes")
 
-	handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
-		{InputSequence: "<right><enter>", Expected: strings.Join([]string{
-			"┌──────────────────────────────────────────────────────────────────────────────┐",
-			"│                                                                              │",
-			"├──────────────────────────────────────────────────────────────────────────────┤",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                              workspaceWallpaper                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"├──────────────────────────────────────────────────────────────────────────────┤",
-			"│1 1  2 2                                                                      │",
-			"└─────━━━──────────────────────────────────────────────────────────────────────┘",
-		}, "\n")},
-	})
+	r.press(t, "<right><enter>")
 	r.waitPrompting(t)
 	assert.Equal(t, []string{"gh api --hostname github.com repos/acme/widget/pulls/12"}, r.script.Lines(),
 		"the pull request is looked up once the review closes")
@@ -769,26 +723,7 @@ func TestReviewPullRequestKeepsAChangedCheckout(t *testing.T) {
 	r.diffview(t, pullURL12)
 	r.waitReviewing(t, "github.com/acme/widget#12")
 	r.write(t, "alpha.txt", "edited\n")
-	handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
-		{InputSequence: "q", Expected: strings.Join([]string{
-			"┌──────────────────────────────────────────────────────────────────────────────┐",
-			"│                                                                              │",
-			"├──────────────────────────────────────────────────────────────────────────────┤",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                              workspaceWallpaper                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"│                                                                              │",
-			"├──────────────────────────────────────────────────────────────────────────────┤",
-			"│1 1  2 2                                                                      │",
-			"└─────━━━──────────────────────────────────────────────────────────────────────┘",
-		}, "\n")},
-	})
+	r.press(t, "q")
 	r.waitFrame(t, strings.Join([]string{
 		"┌────────────────────────────────────────────────────────────────┌─────────────┐",
 		"│                                                                │ The         │",
@@ -807,7 +742,7 @@ func TestReviewPullRequestKeepsAChangedCheckout(t *testing.T) {
 		"│1 1  2 2                                                                      │",
 		"└─────━━━──────────────────────────────────────────────────────────────────────┘",
 	}, "\n"))
-	assert.Equal(t, r.f.Head, r.head(t), "the checkout stays")
+	assert.Equal(t, r.f.Head, r.wt.Head(), "the checkout stays")
 	assert.FileExists(t, filepath.Join(r.dir, ".git", "rune", "review.json"), "for diffview restore")
 
 	r.diffview(t, "restore")
@@ -829,13 +764,13 @@ func TestReviewPullRequestKeepsAChangedCheckout(t *testing.T) {
 		"│1 1  2 2                                                                      │",
 		"└─────━━━──────────────────────────────────────────────────────────────────────┘",
 	}, "\n"))
-	assert.Equal(t, r.f.Head, r.head(t))
+	assert.Equal(t, r.f.Head, r.wt.Head())
 
-	r.git(t, "checkout", "--", "alpha.txt")
+	r.write(t, "alpha.txt", "a1\nA2\na3\n")
 	r.diffview(t, "restore")
 	r.waitReleased(t)
-	assert.Equal(t, "main", r.branch(t))
-	assert.Empty(t, r.refs(t))
+	assert.Equal(t, "main", r.wt.Branch())
+	assert.Empty(t, r.wt.Refs("refs/rune/"))
 }
 
 func TestReviewLeftoverCheckoutAfterRestart(t *testing.T) {
@@ -844,7 +779,7 @@ func TestReviewLeftoverCheckoutAfterRestart(t *testing.T) {
 	r.diffview(t, pullURL12)
 	r.waitReviewing(t, "github.com/acme/widget#12")
 	r.stop(t)
-	assert.Equal(t, r.f.Head, r.head(t), "closing Rune leaves the checkout")
+	assert.Equal(t, r.f.Head, r.wt.Head(), "closing Rune leaves the checkout")
 
 	r.start(t)
 	r.open(t, r.dir)
@@ -868,22 +803,16 @@ func TestReviewLeftoverCheckoutAfterRestart(t *testing.T) {
 	}, "\n"))
 	r.diffview(t, "restore")
 	r.waitReleased(t)
-	assert.Equal(t, "main", r.branch(t))
-	assert.Empty(t, r.refs(t))
+	assert.Equal(t, "main", r.wt.Branch())
+	assert.Empty(t, r.wt.Refs("refs/rune/"))
 }
 
 func TestReviewPullRequestRefresh(t *testing.T) {
 	t.Parallel()
 	push := func(t *testing.T, r *reviewRig) string {
 		t.Helper()
-		dir := filepath.Join(t.TempDir(), "author")
-		testgit.Run(t, filepath.Dir(dir), "clone", "-q", r.f.Bare, dir)
-		testgit.Run(t, dir, "fetch", "-q", "origin", "refs/pull/12/head")
-		testgit.Run(t, dir, "checkout", "-q", "--detach", r.f.Head)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("f1\nf2\n"), 0o644))
-		testgit.Run(t, dir, "commit", "-q", "-am", "f2")
-		pushed := strings.TrimSpace(string(testgit.Run(t, dir, "rev-parse", "HEAD")))
-		testgit.Run(t, dir, "push", "-q", "origin", "HEAD:refs/pull/12/head")
+		pushed := r.f.Commit(r.f.Head, map[string]string{"feature.txt": "f1\nf2\n"})
+		r.f.Serve(r.f.URL, "refs/pull/12/head", pushed)
 		r.script.Add(hostclitest.Answer{
 			Line: "gh api --hostname github.com repos/acme/widget/pulls/12",
 			Out:  strings.Replace(r.pullJSON(), r.f.Head, pushed, 1),
@@ -901,7 +830,8 @@ func TestReviewPullRequestRefresh(t *testing.T) {
 			e := r.m.focusEx()
 			return reviewLoaded(e) && reviewPane(e).Session().Range.Head == pushed
 		})
-		assert.Equal(t, pushed, r.head(t))
+		assert.Equal(t, pushed, r.wt.Head())
+		r.waitDrawn(t, "Post to GitHub")
 		handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
 			{InputSequence: "]f", Expected: strings.Join([]string{
 				"┌━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━────────────────────────────────┐",
@@ -922,11 +852,9 @@ func TestReviewPullRequestRefresh(t *testing.T) {
 				"└─────━━━──────────────────────────────────────────────────────────────────────┘",
 			}, "\n")},
 		})
-		handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
-			{InputSequence: "q", Expected: noReviewFrame},
-		})
-		r.waitReleased(t)
-		assert.Equal(t, "main", r.branch(t), "the lease follows the head")
+		r.press(t, "q")
+		r.waitFrame(t, backOnMainFrame)
+		assert.Equal(t, "main", r.wt.Branch(), "the lease follows the head")
 	})
 	t.Run("a changed checkout stays", func(t *testing.T) {
 		t.Parallel()
@@ -954,18 +882,19 @@ func TestReviewPullRequestRefresh(t *testing.T) {
 			"│1 1  2 2                                                                      │",
 			"└─────━━━──────────────────────────────────────────────────────────────────────┘",
 		}, "\n"))
-		assert.Equal(t, r.f.Head, r.head(t))
+		assert.Equal(t, r.f.Head, r.wt.Head())
 	})
 }
 
 func TestReviewRangeChecksOutItsHead(t *testing.T) {
 	t.Parallel()
 	r := newReviewRig(t)
-	r.git(t, "fetch", "-q", "origin", "refs/pull/12/head:feature")
+	r.wt.SetRef("refs/heads/feature", r.f.Head)
 	r.diffview(t, "main...feature")
 	r.waitReviewing(t, "git:main...feature")
-	assert.Equal(t, r.f.Head, r.head(t))
-	assert.Empty(t, r.branch(t), "detached")
+	assert.Equal(t, r.f.Head, r.wt.Head())
+	assert.Empty(t, r.wt.Branch(), "detached")
+	r.waitDrawn(t, "Copy review")
 	handlertest.RunHandlerSequence(t, newSafeHandler(r.m), 80, 16, []handlertest.SequenceTestCase{
 		{Expected: strings.Join([]string{
 			"┌━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─────────────────────────────────────────────┐",
@@ -985,10 +914,10 @@ func TestReviewRangeChecksOutItsHead(t *testing.T) {
 			"│1 1  2 2                                                                      │",
 			"└─────━━━──────────────────────────────────────────────────────────────────────┘",
 		}, "\n")},
-		{InputSequence: "q", Expected: noReviewFrame},
 	})
-	r.waitReleased(t)
-	assert.Equal(t, "main", r.branch(t))
+	r.press(t, "q")
+	r.waitFrame(t, backOnMainFrame)
+	assert.Equal(t, "main", r.wt.Branch())
 }
 
 func TestReviewPullRequestDoesNotApplyItsWorkspaceConfig(t *testing.T) {
@@ -1014,14 +943,8 @@ func TestReviewPullRequestDoesNotApplyItsWorkspaceConfig(t *testing.T) {
 	trust(r.m)
 
 	// #15 adds a workspace config.
-	author := filepath.Join(t.TempDir(), "author")
-	testgit.Run(t, filepath.Dir(author), "clone", "-q", r.f.Bare, author)
-	require.NoError(t, os.MkdirAll(filepath.Join(author, ".rune"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(author, ".rune", "config.yaml"), []byte(wsConfig), 0o644))
-	testgit.Run(t, author, "add", ".rune")
-	testgit.Run(t, author, "commit", "-q", "-m", "Add a workspace config")
-	head := strings.TrimSpace(string(testgit.Run(t, author, "rev-parse", "HEAD")))
-	testgit.Run(t, author, "push", "-q", "origin", "HEAD:refs/pull/15/head")
+	head := r.f.Commit(r.f.Main, map[string]string{".rune/config.yaml": wsConfig})
+	r.f.Serve(r.f.URL, "refs/pull/15/head", head)
 	r.script.Add(hostclitest.Answer{
 		Line: "gh api --hostname github.com repos/acme/widget/pulls/15",
 		Out: strings.NewReplacer(`"number":12`, `"number":15`, "pull/12", "pull/15", r.f.Head, head,
@@ -1031,7 +954,7 @@ func TestReviewPullRequestDoesNotApplyItsWorkspaceConfig(t *testing.T) {
 	r.open(t, r.dir)
 	r.diffview(t, "https://github.com/acme/widget/pull/15")
 	r.waitReviewing(t, "github.com/acme/widget#15")
-	assert.Equal(t, head, r.head(t))
+	assert.Equal(t, head, r.wt.Head())
 	assert.Empty(t, asked(), "the checkout doesn't read the config it brings")
 
 	r.stop(t)
@@ -1100,6 +1023,27 @@ var worktreeReviewFrame12 = strings.Join([]string{
 	"└──────────━━━─────────────────────────────────────────────────────────────────┘",
 }, "\n")
 
+// backOnMainFrame is the workspace of 80x16 once a review closed and put
+// main back.
+var backOnMainFrame = strings.Join([]string{
+	"┌────────────────────────────────────────────────────────────────┌─────────────┐",
+	"│                                                                │ Back on     │",
+	"├────────────────────────────────────────────────────────────────│ main.       │",
+	"│                                                                └─────────────┘",
+	"│                                                                              │",
+	"│                                                                              │",
+	"│                                                                              │",
+	"│                              workspaceWallpaper                              │",
+	"│                                                                              │",
+	"│                                                                              │",
+	"│                                                                              │",
+	"│                                                                              │",
+	"│                                                                              │",
+	"├──────────────────────────────────────────────────────────────────────────────┤",
+	"│1 1  2 2                                                                      │",
+	"└─────━━━──────────────────────────────────────────────────────────────────────┘",
+}, "\n")
+
 // reviewFrame12 is the review of #12 in a workspace of 80x16.
 var reviewFrame12 = strings.Join([]string{
 	"┌━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━────────────────────────────────┐",
@@ -1123,8 +1067,10 @@ var reviewFrame12 = strings.Join([]string{
 // reviewRig is a workspace with the clone of a repository on a code host
 // whose pull requests a script of its command line tool describes.
 type reviewRig struct {
-	f   *testgit.PullFixture
+	f   *fakegit.PullFixture
 	dir string
+	// wt is the clone as the user's own git commands change it.
+	wt *fakegit.Worktree
 	// root holds dir, and data is the data directory of Rune.
 	root, data string
 	uri        workspaceapi.URI
@@ -1146,11 +1092,12 @@ func newReviewRig(t *testing.T) *reviewRig {
 // clone open.
 func newReviewRigWithout(t *testing.T) *reviewRig {
 	t.Helper()
-	r := &reviewRig{f: testgit.NewPullFixture(t)}
+	r := &reviewRig{f: fakegit.NewPullFixture()}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	r.dir = filepath.Join(root, "widget")
-	r.f.Clone(t, r.dir)
+	r.wt, err = r.f.Clone(r.f.URL, r.dir)
+	require.NoError(t, err)
 	r.uri, err = workspaceapi.ParseURI("file://" + r.dir)
 	require.NoError(t, err)
 	r.script = hostclitest.New(t,
@@ -1170,7 +1117,8 @@ func (r *reviewRig) start(t *testing.T) {
 	cfg := defaultConfigWithWrap(false)
 	// It would show in the frames of the tests that a slow machine runs.
 	cfg.cfg["animations"] = map[string]any{"loading_diffview": false}
-	m := newTestWorkspaceManagerHandlerWithDirs(t, cfg, r.root, r.data, nopShutdownShaderConfig())
+	m := newTestWorkspaceManagerHandlerWithDirs(t, cfg, r.root, r.data, nopShutdownShaderConfig(),
+		func(h *workspaceManagerHandler) { h.git = r.f })
 	m.hostRunner = r.script.Run
 	var once sync.Once
 	r.stopped = func() { once.Do(func() { _ = m.Close() }) }
@@ -1217,12 +1165,8 @@ func (r *reviewRig) scriptClone(t *testing.T) string {
 	r.script.Add(hostclitest.Answer{
 		Line: "gh repo clone github.com/acme/widget " + clone + " -- --filter=blob:none --no-checkout",
 		Do: func(args []string) error {
-			out, err := testgit.Command(t, r.data, "clone", "-q", "--filter=blob:none", "--no-checkout",
-				r.f.URL, args[3]).CombinedOutput()
-			if err != nil {
-				return fmt.Errorf("%v: %s", err, out)
-			}
-			return nil
+			_, err := r.f.Clone(r.f.URL, args[3])
+			return err
 		},
 	})
 	return clone
@@ -1244,6 +1188,20 @@ func (r *reviewRig) diffview(t *testing.T, args ...string) {
 		err = e.dispatchCommand(commandDiffview, args...)
 	})
 	require.NoError(t, err)
+}
+
+// press sends the keys of seq at 80x16. It is for keys that start work
+// off the UI goroutine, whose result the next frame may or may not show:
+// wait for the result rather than assert that frame.
+func (r *reviewRig) press(t *testing.T, seq string) {
+	t.Helper()
+	keys, err := term.ParseKeys(seq)
+	require.NoError(t, err)
+	h := newSafeHandler(r.m)
+	h.Resize(80, 16)
+	for _, key := range keys {
+		h.Handle(term.Event{Ch: key.Ch, Mod: key.Mod, Key: key.Key, Type: term.EventKey})
+	}
 }
 
 // waitReviewing waits until the focused workspace shows the review of
@@ -1343,34 +1301,11 @@ func (r *reviewRig) waitUntil(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-func (r *reviewRig) git(t *testing.T, args ...string) string {
-	t.Helper()
-	return strings.TrimSpace(string(testgit.Run(t, r.dir, args...)))
-}
-
-func (r *reviewRig) head(t *testing.T) string {
-	return r.git(t, "rev-parse", "HEAD")
-}
-
-func (r *reviewRig) branch(t *testing.T) string {
-	return r.git(t, "branch", "--show-current")
-}
-
 func (r *reviewRig) read(t *testing.T, rel string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(r.dir, rel))
 	require.NoError(t, err)
 	return string(b)
-}
-
-// refs lists the refs the reviews fetched.
-func (r *reviewRig) refs(t *testing.T) []string {
-	t.Helper()
-	out := r.git(t, "for-each-ref", "--format=%(refname)", "refs/rune/")
-	if out == "" {
-		return nil
-	}
-	return strings.Split(out, "\n")
 }
 
 func (r *reviewRig) write(t *testing.T, rel, content string) {

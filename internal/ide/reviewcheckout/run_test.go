@@ -19,8 +19,6 @@ package reviewcheckout
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,13 +31,13 @@ import (
 
 	"unstable.build/rune/internal/ide/idediff"
 	"unstable.build/rune/internal/ide/vctrl"
-	"unstable.build/rune/internal/ide/vctrl/testgit"
+	"unstable.build/rune/internal/ide/vctrl/fakegit"
 	"unstable.build/rune/internal/ide/vctrl/vctrlcmd"
 )
 
 func TestRunChecksOutInPlace(t *testing.T) {
 	r := newLeaseRepo(t)
-	env := newFakeEnv(t, r.dir)
+	env := newFakeEnv(t, r, r.dir)
 	require.NoError(t, Run(context.Background(), env, fixturePull(r.f)))
 
 	assert.Equal(t, []string{"quiet #12", "review " + r.f.Base + ".." + r.f.Head + " leased"}, env.calls)
@@ -49,13 +47,13 @@ func TestRunChecksOutInPlace(t *testing.T) {
 	s := r.state(t)
 	assert.Equal(t, r.f.Head, s.Head)
 	assert.Empty(t, s.Branch)
-	assert.Empty(t, r.git(t, "branch", "--list", "fix"), "no branch is made")
-	assert.Equal(t, "origin", r.git(t, "remote"), "no remote is added")
+	assert.Equal(t, []string{"refs/heads/main"}, r.wt.Refs("refs/heads/"), "no branch is made")
+	assert.Equal(t, []vctrl.GitRemote{{Name: "origin", URL: r.f.URL}}, r.wt.Remotes(), "no remote is added")
 
 	msg, err := env.lease.Release(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "Back on main.", msg)
-	assert.Empty(t, r.git(t, "for-each-ref", "refs/rune/"))
+	assert.Empty(t, r.wt.Refs("refs/rune/"))
 }
 
 func TestRunWhenBusy(t *testing.T) {
@@ -63,7 +61,7 @@ func TestRunWhenBusy(t *testing.T) {
 	t.Run("stash", func(t *testing.T) {
 		r := newLeaseRepo(t)
 		r.write(t, "alpha.txt", "mine\n")
-		env := newFakeEnv(t, r.dir, "Stash and review here")
+		env := newFakeEnv(t, r, r.dir, "Stash and review here")
 		require.NoError(t, Run(context.Background(), env, fixturePull(r.f)))
 		assert.Equal(t, []string{question}, env.asked)
 		assert.Equal(t, []string{"quiet #12", "review " + r.f.Base + ".." + r.f.Head + " leased"}, env.calls)
@@ -77,42 +75,37 @@ func TestRunWhenBusy(t *testing.T) {
 	t.Run("a new workspace", func(t *testing.T) {
 		r := newLeaseRepo(t)
 		r.write(t, "alpha.txt", "mine\n")
-		env := newFakeEnv(t, r.dir, "Review in a new workspace")
+		env := newFakeEnv(t, r, r.dir, "Review in a new workspace")
 		require.NoError(t, Run(context.Background(), env, fixturePull(r.f)))
 		assert.Equal(t, []string{question}, env.asked)
 		dir := WorktreeDir(env.world.InstallDir, filepath.Join(r.dir, ".git"), "pr-12")
 		assert.Equal(t, []string{"open 1 file://" + dir}, env.calls)
 		assert.Equal(t, []string{"Fetching #12…", "Checking out #12…"}, env.progress)
-		assert.Equal(t, r.f.Head, strings.TrimSpace(string(testgit.Run(t, dir, "rev-parse", "HEAD"))))
+		assert.Equal(t, r.f.Head, r.f.Worktree(t, dir).Head())
 		assert.Equal(t, "main", r.state(t).Branch, "the workspace stays as it was")
 		assert.Equal(t, "mine\n", r.read(t, "alpha.txt"))
 	})
 	t.Run("cancel", func(t *testing.T) {
 		r := newLeaseRepo(t)
 		r.write(t, "alpha.txt", "mine\n")
-		env := newFakeEnv(t, r.dir, "Cancel")
+		env := newFakeEnv(t, r, r.dir, "Cancel")
 		require.NoError(t, Run(context.Background(), env, fixturePull(r.f)))
 		assert.Equal(t, []string{question}, env.asked)
 		assert.Empty(t, env.calls)
 		assert.Equal(t, "main", r.state(t).Branch)
-		assert.Empty(t, r.git(t, "stash", "list"))
+		assert.Empty(t, r.wt.Stashes())
 	})
 }
 
 func TestRunOpensTheWorktreeAtTheSubdirectory(t *testing.T) {
 	r := newLeaseRepo(t)
 	r.write(t, "docs/guide.md", "guide\n")
-	r.git(t, "add", "docs")
-	r.git(t, "commit", "-q", "-m", "docs")
-	r.git(t, "checkout", "-q", "-b", "side")
-	r.write(t, "docs/guide.md", "a better guide\n")
-	r.git(t, "commit", "-q", "-am", "a better guide")
-	r.git(t, "push", "-q", r.f.Bare, "HEAD:refs/pull/15/head")
-	head := r.git(t, "rev-parse", "HEAD")
-	r.git(t, "checkout", "-q", "main")
+	docs := r.wt.Commit(t, "docs/guide.md")
+	head := r.f.Commit(docs, map[string]string{"docs/guide.md": "a better guide\n"})
+	r.f.Serve(r.f.URL, "refs/pull/15/head", head)
 	r.write(t, "alpha.txt", "mine\n")
-	env := newFakeEnv(t, filepath.Join(r.dir, "docs"), "Review in a new workspace")
-	co, fs := checkoutOf(t, r.dir)
+	env := newFakeEnv(t, r, filepath.Join(r.dir, "docs"), "Review in a new workspace")
+	co, fs := r.checkoutOf(t, r.dir)
 	env.co, env.fs = co, fs
 	tgt := fixturePull(r.f)
 	tgt.Head, tgt.HeadRef, tgt.Pull.Number = head, "refs/pull/15/head", 15
@@ -123,18 +116,18 @@ func TestRunOpensTheWorktreeAtTheSubdirectory(t *testing.T) {
 
 func TestRunInTheEmptySlotClones(t *testing.T) {
 	r := newLeaseRepo(t)
-	env := newFakeEnv(t, r.dir)
+	env := newFakeEnv(t, r, r.dir)
 	env.world.Slots[0] = Slot{}
 	require.NoError(t, Run(context.Background(), env, fixturePull(r.f)))
 	dir := filepath.Join(env.world.CloneDir, "github.com", "acme", "widget")
 	assert.Equal(t, []string{"clone " + dir, "open 0 file://" + dir}, env.calls)
 	assert.Equal(t, []string{"Cloning acme/widget…", "Fetching #12…", "Checking out #12…"}, env.progress)
-	assert.Equal(t, r.f.Head, strings.TrimSpace(string(testgit.Run(t, dir, "rev-parse", "HEAD"))))
+	assert.Equal(t, r.f.Head, r.f.Worktree(t, dir).Head())
 }
 
 func TestRunAFork(t *testing.T) {
 	r := newLeaseRepo(t)
-	env := newFakeEnv(t, r.dir, "Check out")
+	env := newFakeEnv(t, r, r.dir, "Check out")
 	tgt := fixturePull(r.f)
 	tgt.Pull.Fork, tgt.Pull.Author = "mallory/widget", "mallory"
 	require.NoError(t, Run(context.Background(), env, tgt))
@@ -145,9 +138,9 @@ func TestRunAFork(t *testing.T) {
 
 func TestRunAtTheHeadAlready(t *testing.T) {
 	r := newLeaseRepo(t)
-	r.git(t, "checkout", "-q", "--detach", r.f.Head)
-	r.git(t, "update-ref", "-d", refs12+"head")
-	env := newFakeEnv(t, r.dir)
+	r.wt.CheckOut(t, r.f.Head, "")
+	r.wt.SetRef(refs12+"head", "")
+	env := newFakeEnv(t, r, r.dir)
 	require.NoError(t, Run(context.Background(), env, fixturePull(r.f)))
 	assert.Equal(t, []string{"review " + r.f.Base + ".." + r.f.Head}, env.calls)
 	assert.Empty(t, env.progress, "nothing is fetched or checked out")
@@ -155,13 +148,11 @@ func TestRunAtTheHeadAlready(t *testing.T) {
 
 func TestRunARange(t *testing.T) {
 	r := newLeaseRepo(t)
-	r.git(t, "checkout", "-q", "-b", "feature", r.f.Base)
+	r.wt.CheckOut(t, r.f.Base, "feature")
 	r.write(t, "gamma.txt", "g\n")
-	r.git(t, "add", "gamma.txt")
-	r.git(t, "commit", "-q", "-m", "gamma")
-	feature := r.git(t, "rev-parse", "HEAD")
-	r.git(t, "checkout", "-q", "main")
-	env := newFakeEnv(t, r.dir)
+	feature := r.wt.Commit(t, "gamma.txt")
+	r.wt.CheckOut(t, r.f.Main, "main")
+	env := newFakeEnv(t, r, r.dir)
 	tgt := Target{Arg: "main...feature", Key: "range", Range: "main...feature", Base: r.f.Base, Head: feature}
 	require.NoError(t, Run(context.Background(), env, tgt))
 	assert.Equal(t, []string{"quiet main...feature", "review " + r.f.Base + ".." + feature + " leased"}, env.calls)
@@ -170,11 +161,6 @@ func TestRunARange(t *testing.T) {
 }
 
 func TestRunFails(t *testing.T) {
-	unauthorized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("WWW-Authenticate", `Basic realm="widget"`)
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	t.Cleanup(unauthorized.Close)
 	tests := []struct {
 		name  string
 		setup func(t *testing.T, r *leaseRepo, tgt *Target, env *fakeEnv)
@@ -189,10 +175,11 @@ func TestRunFails(t *testing.T) {
 		},
 		{
 			name: "credentials to fetch",
-			setup: func(t *testing.T, r *leaseRepo, tgt *Target, env *fakeEnv) {
-				u := unauthorized.URL + "/acme/widget.git"
-				r.git(t, "remote", "set-url", "origin", u)
-				tgt.Pull.CloneURLs = []string{u}
+			setup: func(_ *testing.T, r *leaseRepo, _ *Target, _ *fakeEnv) {
+				r.f.Refuse(r.f.URL, &vctrl.GitError{
+					Args:   []string{"fetch"},
+					Stderr: "fatal: could not read Username for 'http://127.0.0.1': terminal prompts disabled",
+				})
 			},
 			want: "Run gh auth setup-git to fetch acme/widget.",
 		},
@@ -211,7 +198,7 @@ func TestRunFails(t *testing.T) {
 			defer func(d time.Duration) { retryDelay = d }(retryDelay)
 			retryDelay = time.Millisecond
 			r := newLeaseRepo(t)
-			env := newFakeEnv(t, r.dir)
+			env := newFakeEnv(t, r, r.dir)
 			tgt := fixturePull(r.f)
 			tt.setup(t, r, &tgt, env)
 			err := Run(context.Background(), env, tgt)
@@ -227,7 +214,7 @@ func TestWorktreeDir(t *testing.T) {
 	assert.Equal(t, "/data/worktrees/rune-8718/pr-12", WorktreeDir("/data", "/Users/me/src/rune/.git", "pr-12"))
 }
 
-func fixturePull(f *testgit.PullFixture) Target {
+func fixturePull(f *fakegit.PullFixture) Target {
 	p := idediff.Pull{
 		PullRef:   idediff.PullRef{Provider: vctrlcmd.ProviderGitHub, Host: "github.com", Slug: "acme/widget", Number: 12},
 		Title:     "Fix argv quoting",
@@ -247,6 +234,7 @@ func fixturePull(f *testgit.PullFixture) Target {
 // at dir. Ask picks the options labelled answers, in order.
 type fakeEnv struct {
 	t       *testing.T
+	r       *leaseRepo
 	world   World
 	co      vctrl.Checkout
 	fs      workspaceapi.FileSystem
@@ -259,16 +247,16 @@ type fakeEnv struct {
 	progress []string
 }
 
-func newFakeEnv(t *testing.T, dir string, answers ...string) *fakeEnv {
+func newFakeEnv(t *testing.T, r *leaseRepo, dir string, answers ...string) *fakeEnv {
 	t.Helper()
-	co, fs := checkoutOf(t, dir)
+	co, fs := r.checkoutOf(t, dir)
 	s, err := co.State(context.Background())
 	require.NoError(t, err)
 	remotes, err := co.Remotes(context.Background())
 	require.NoError(t, err)
 	w := world(0, Slot{URI: uri("file://" + dir), Name: filepath.Base(s.Root), Git: &Git{State: s, Remotes: remotes}})
 	w.CloneDir, w.InstallDir = t.TempDir(), t.TempDir()
-	return &fakeEnv{t: t, world: w, co: co, fs: fs, answers: answers}
+	return &fakeEnv{t: t, r: r, world: w, co: co, fs: fs, answers: answers}
 }
 
 func (e *fakeEnv) World(ctx context.Context, _ Target) (World, error) {
@@ -320,8 +308,10 @@ func (e *fakeEnv) Clone(_ context.Context, t Target, dir string) (vctrl.Checkout
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return nil, err
 	}
-	testgit.Run(e.t, filepath.Dir(dir), "clone", "-q", "--no-checkout", t.Pull.CloneURLs[0], dir)
-	co, _ := checkoutOf(e.t, dir)
+	if _, err := e.r.f.Clone(t.Pull.CloneURLs[0], dir); err != nil {
+		return nil, err
+	}
+	co, _ := e.r.checkoutOf(e.t, dir)
 	return co, nil
 }
 

@@ -134,13 +134,11 @@ type Editor interface {
 }
 
 // WithDiffview opens reviews in host, as New does, and installs the
-// diffview command on ed. Reviews read the repository holding cwd
-// through exec and fs.
+// diffview command on ed.
 func WithDiffview(
-	ed Editor, host Host,
-	cwd workspaceapi.URI, exec workspaceapi.Executor, fs workspaceapi.FileSystem,
+	ed Editor, host Host, cwd workspaceapi.URI, revs vctrl.Revisions,
 ) (*Diffview, error) {
-	d, err := New(host, cwd, vctrl.NewGitRevisions(cwd, exec, fs))
+	d, err := New(host, cwd, revs)
 	if err != nil {
 		return nil, err
 	}

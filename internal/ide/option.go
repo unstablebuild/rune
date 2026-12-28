@@ -45,6 +45,7 @@ import (
 	"unstable.build/rune/internal/extension/extensionv2"
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/ide/ideauthorizer"
+	"unstable.build/rune/internal/ide/vctrl"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/text"
 )
@@ -207,6 +208,15 @@ func WithShellRCDir(dir string) Option {
 func WithHostDataDir(dir string) Option {
 	return func(opts *options) {
 		opts.hostDataDir = dir
+	}
+}
+
+// WithGit sets the git that reviews read and check out repositories
+// with. Without this option the IDE runs no git for them, and diffview
+// fails with vctrl.ErrNoGit.
+func WithGit(git vctrl.Git) Option {
+	return func(opts *options) {
+		opts.git = git
 	}
 }
 
@@ -644,6 +654,7 @@ type options struct {
 	schemes              map[string]schemeapi.SchemeFunc
 	shellRCDir           string
 	hostDataDir          string
+	git                  vctrl.Git
 	dataDir              string
 	workspaceConfig      string
 	logo                 *Logo

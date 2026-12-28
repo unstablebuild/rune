@@ -235,7 +235,7 @@ func (m *reviewCheckouts) worktreeOf(uri workspaceapi.URI) string {
 // checkLeftover tells the user, once the workspace of e installed, of a
 // checkout a review left behind in it.
 func (m *reviewCheckouts) checkLeftover(e *ex, uri workspaceapi.URI) {
-	co := vctrl.NewGitCheckout(uri, workspaceExecutorAdapter{e: e.executor}, e.workspace)
+	co := m.h.git.Checkout(uri, workspaceExecutorAdapter{e: e.executor}, e.workspace)
 	go debug.CapturePanicReport(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), reviewFocusTimeout)
 		defer cancel()
@@ -364,7 +364,7 @@ func (w *workspaceCheckouts) Restore() error {
 	if w.d == nil {
 		return errNoRepository
 	}
-	co := vctrl.NewGitCheckout(w.uri, w.exec, w.fs)
+	co := w.m.h.git.Checkout(w.uri, w.exec, w.fs)
 	go debug.CapturePanicReport(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
@@ -462,7 +462,7 @@ func (c *checkoutEnv) view() slotView {
 			s.Reviewing = wh.ex.diffview.Reviewing()
 		}
 		v.slots[i] = s
-		v.checkouts[i] = vctrl.NewGitCheckout(wh.uri, workspaceExecutorAdapter{e: wh.ex.executor}, wh.ex.workspace)
+		v.checkouts[i] = h.git.Checkout(wh.uri, workspaceExecutorAdapter{e: wh.ex.executor}, wh.ex.workspace)
 		if wh.ex == c.w.e {
 			v.focused, v.installDir = i, wh.installDir
 		}
@@ -568,7 +568,7 @@ func (c *checkoutEnv) known(ctx context.Context, w reviewcheckout.World) []revie
 		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 			continue
 		}
-		co, closer, err := localCheckout(dir)
+		co, closer, err := c.w.m.localCheckout(dir)
 		if err != nil {
 			continue
 		}
@@ -591,18 +591,18 @@ func localScheme(dir string) (schemeapi.Scheme, error) {
 
 // localCheckout returns the checkout of the repository at dir on this
 // machine, and what closes it.
-func localCheckout(dir string) (vctrl.Checkout, func() error, error) {
+func (m *reviewCheckouts) localCheckout(dir string) (vctrl.Checkout, func() error, error) {
 	scheme, err := localScheme(dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	uri, _ := workspaceapi.ParseURI("file://" + dir)
-	return vctrl.NewGitCheckout(uri, workspaceExecutorAdapter{e: scheme}, scheme), scheme.Close, nil
+	return m.h.git.Checkout(uri, workspaceExecutorAdapter{e: scheme}, scheme), scheme.Close, nil
 }
 
 // Checkout satisfies reviewcheckout.Env.
 func (c *checkoutEnv) Checkout() (vctrl.Checkout, workspaceapi.FileSystem) {
-	return vctrl.NewGitCheckout(c.w.uri, c.w.exec, c.w.fs), c.w.fs
+	return c.w.m.h.git.Checkout(c.w.uri, c.w.exec, c.w.fs), c.w.fs
 }
 
 // Ask satisfies reviewcheckout.Env.
@@ -705,7 +705,7 @@ func (c *checkoutEnv) Clone(ctx context.Context, t reviewcheckout.Target, dir st
 	if err != nil {
 		return nil, err
 	}
-	return vctrl.NewGitCheckout(uri, exec, scheme), nil
+	return c.w.m.h.git.Checkout(uri, exec, scheme), nil
 }
 
 // Trust satisfies reviewcheckout.Env.

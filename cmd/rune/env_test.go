@@ -240,7 +240,7 @@ func newBootstrapForTest(
 		nil /* launchCmd */, ide.FuncExtensionsRunner(testE2EExtensionsRunner),
 		mu, publishEvent, nil, /* cellPixelSize */
 		func(*url.URL) error { return nil }, clipboard.NewInMemory(), soundOutput,
-		installBackupDir, rootCfg, pkgtrust.NewStore(),
+		installBackupDir, rootCfg, pkgtrust.NewStore(), nil, /* git */
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = built.Close() })

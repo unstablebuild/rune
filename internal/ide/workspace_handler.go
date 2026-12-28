@@ -163,6 +163,9 @@ type workspaceManagerHandler struct {
 	// hosts, such as gh, in place of the workspace's executor. Tests
 	// script it.
 	hostRunner hostcli.Runner
+	// git opens the repositories of reviews. init leaves reviews without
+	// git when it is nil.
+	git vctrl.Git
 	// reviews opens the reviews of what the workspaces haven't checked
 	// out.
 	reviews *reviewCheckouts
@@ -871,6 +874,9 @@ func (h *workspaceManagerHandler) init(
 	h.streamingOpen = streamingOpen
 	h.commandObserver = commandObserver
 	h.pending = make(map[string]*pendingWorkspace)
+	if h.git == nil {
+		h.git = vctrl.NoGit{}
+	}
 	h.reviews = newReviewCheckouts(h)
 	h.closing = make(map[string]chan struct{})
 	h.extReadyWait = extensionReadyWait
@@ -2660,8 +2666,9 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 	// The editors of reviews are their own, so that the workspace sees
 	// the panes as the files they show rather than as buffers.
 	reviewEditor := h.newReviewEditor(uri, cfg, vctrlService, statusBars)
+	revs := h.git.Revisions(uri, diffviewExec, ex.workspace)
 	ex.diffview, err = idediff.WithDiffview(
-		ex.Editor(), newDiffviewHost(ex, reviewEditor, diffviewCfg), uri, diffviewExec, ex.workspace,
+		ex.Editor(), newDiffviewHost(ex, reviewEditor, diffviewCfg), uri, revs,
 	)
 	if err != nil {
 		_ = symbolDBCloser.Close()
@@ -2672,7 +2679,6 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 	providers := pullProviders(hostRun)
 	reviews.SetSinks(reviewSinks(providers, diffviewCfg.Remote,
 		func() { h.scheduleNextTick(reviews.RefreshCopy) }))
-	revs := vctrl.NewGitRevisions(uri, diffviewExec, ex.workspace)
 	targets := idediff.MultiSource{
 		Providers: providers, RemoteName: diffviewCfg.Remote,
 		RemoteURL: func(ctx context.Context, name string) (string, error) {

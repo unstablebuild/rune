@@ -53,6 +53,7 @@ import (
 	"unstable.build/rune/internal/ide/idepkg/pkgtrust"
 	"unstable.build/rune/internal/ide/ideupgrade"
 	"unstable.build/rune/internal/ide/keymeta"
+	"unstable.build/rune/internal/ide/vctrl"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/gui"
 	"unstable.build/rune/internal/term/gui/appmenu"
@@ -88,6 +89,7 @@ type bootstrapHandler struct {
 	trust             *pkgtrust.Store
 	mu                *sync.Mutex
 	publishEvent      func(term.Event) bool
+	git               vctrl.Git
 	cellPixelSize     func() (int, int)
 	openBrowser       func(*url.URL) error
 	notifications     browserapi.Notifications
@@ -160,6 +162,7 @@ func newBootstrapHandler(
 	installBackupDir string,
 	rootCfg config.Config,
 	trust *pkgtrust.Store,
+	git vctrl.Git,
 ) (*bootstrapHandler, error) {
 	bh := &bootstrapHandler{
 		dataDir:          dataDir,
@@ -172,6 +175,7 @@ func newBootstrapHandler(
 		launchCmd:        launchCmd,
 		runner:           runner,
 		trust:            trust,
+		git:              git,
 		mu:               mu,
 		publishEvent:     publishEvent,
 		cellPixelSize:    cellPixelSize,
@@ -246,6 +250,7 @@ func (b *bootstrapHandler) buildPreIDE() (*ide.IDE, error) {
 		ide.WithCellPixelSize(b.cellPixelSize),
 		ide.WithShellRCDir(b.shellRCDir),
 		ide.WithHostDataDir(b.dataDir),
+		ide.WithGit(b.git),
 		ide.WithTabsClickCallback(b.handleTabsClick),
 		ide.WithClipboard(b.clip),
 		ide.WithSystemURLOpener(b.openBrowser),
@@ -290,6 +295,7 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 		ide.WithCellPixelSize(b.cellPixelSize),
 		ide.WithShellRCDir(b.shellRCDir),
 		ide.WithHostDataDir(b.dataDir),
+		ide.WithGit(b.git),
 		ide.WithScheme(workspace.DocsScheme, newDocsSchemeFunc(b.configPath)),
 		ide.WithTrustedWorkspaceConfig(docsConfigYAML),
 		ide.WithTabsClickCallback(b.handleTabsClick),

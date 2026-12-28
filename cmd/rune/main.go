@@ -61,6 +61,7 @@ import (
 	"unstable.build/rune/internal/ide/idepkg"
 	"unstable.build/rune/internal/ide/idepkg/pkgrpc"
 	"unstable.build/rune/internal/ide/idepkg/pkgtrust"
+	"unstable.build/rune/internal/ide/vctrl"
 	"unstable.build/rune/internal/llm/llmrpc"
 	"unstable.build/rune/internal/rpc"
 	"unstable.build/rune/internal/term/gui"
@@ -759,6 +760,7 @@ func runTUI(
 		}),
 		ide.WithShellRCDir(shellRCDir),
 		ide.WithHostDataDir(*flagDataPath),
+		ide.WithGit(vctrl.GitCLI{}),
 		ide.WithScheme(workspace.DocsScheme, newDocsSchemeFunc(*flagConfigPath)),
 		ide.WithTrustedWorkspaceConfig(docsConfigYAML),
 		ide.WithStreamingOpen(true),
@@ -958,7 +960,7 @@ func runGUI(
 		*flagDataPath, *flagConfigPath,
 		*flagWorkspace, shellRCDir, host, filenames,
 		launchCmd, runner, mu, publisher.publish, cellPixelSize,
-		browse, clip, soundOutput, os.TempDir(), rootCfg, trust,
+		browse, clip, soundOutput, os.TempDir(), rootCfg, trust, vctrl.GitCLI{},
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ide: %s\n", err)

@@ -27,7 +27,6 @@ import (
 
 	"unstable.build/rune/internal/handler/diffview"
 	"unstable.build/rune/internal/ide/idediff"
-	"unstable.build/rune/internal/ide/vctrl"
 	"unstable.build/rune/internal/ide/vctrl/vctrlcmd"
 )
 
@@ -36,14 +35,14 @@ func TestSourceRefresh(t *testing.T) {
 	open := func(t *testing.T) (*leaseRepo, *Source, *fakePulls, string) {
 		t.Helper()
 		r := newLeaseRepo(t)
-		env := newFakeEnv(t, r.dir)
+		env := newFakeEnv(t, r, r.dir)
 		tgt := fixturePull(r.f)
 		tgt.Pull.URL = &url.URL{Scheme: "https", Host: "github.com", Path: "/acme/widget/pull/12"}
 		require.NoError(t, Run(ctx, env, tgt))
 		pulls := &fakePulls{pull: *tgt.Pull}
 		uri, err := workspaceapi.ParseURI("file://" + r.dir)
 		require.NoError(t, err)
-		revs := vctrl.NewGitRevisions(uri, testExecutor(t), r.fs)
+		revs := r.f.Revisions(uri, nil, r.fs)
 		src := NewSource(SourceConfig{
 			Git:      func(spec string) *idediff.GitSource { return idediff.NewGitSource(revs, uri, spec, tgt.Key) },
 			Target:   tgt,
@@ -52,12 +51,8 @@ func TestSourceRefresh(t *testing.T) {
 			Provider: pulls,
 		})
 		// The author pushes a commit on top of the head.
-		r.git(t, "checkout", "-q", "--detach", r.f.Head)
-		r.write(t, "feature.txt", "f2\n")
-		r.git(t, "commit", "-q", "-am", "f2")
-		pushed := r.git(t, "rev-parse", "HEAD")
-		r.git(t, "push", "-q", r.f.Bare, "HEAD:refs/pull/12/head")
-		r.git(t, "checkout", "-q", "--detach", r.f.Head)
+		pushed := r.f.Commit(r.f.Head, map[string]string{"feature.txt": "f2\n"})
+		r.f.Serve(r.f.URL, "refs/pull/12/head", pushed)
 		pulls.pull.Head = pushed
 		return r, src, pulls, pushed
 	}

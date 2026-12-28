@@ -14,10 +14,14 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+//go:build e2e
+
 package vctrltest
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +36,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 
 	"unstable.build/rune/internal/ide/vctrl"
+	"unstable.build/rune/internal/ide/vctrl/fakegit"
 	"unstable.build/rune/internal/ide/vctrl/testgit"
 	"unstable.build/rune/internal/workspace"
 )
@@ -517,4 +522,129 @@ func readFile(t *testing.T, dir, rel string) string {
 	b, err := os.ReadFile(filepath.Join(dir, rel))
 	require.NoError(t, err)
 	return string(b)
+}
+
+// reviewSteps runs what reviews do on the clone in dir, whose worktrees
+// open opens, and returns what each step gave, with names in place of
+// the commits and of the directory holding dir.
+func reviewSteps(
+	t *testing.T, dir string, co vctrl.Checkout, revs vctrl.Revisions,
+	open func(dir string) vctrl.Checkout, base, main, head string,
+) []string {
+	t.Helper()
+	ctx := context.Background()
+	const ref = "refs/rune/reviews/12/head"
+	names := []string{base, "BASE", main, "MAIN", head, "HEAD12", filepath.Dir(dir), "$root"}
+	var got []string
+	record := func(step string, v any, err error) {
+		outcome := "ok"
+		switch {
+		case errors.Is(err, vctrl.ErrNoStash):
+			outcome = "no stash"
+		case err != nil:
+			outcome = "failed"
+		}
+		got = append(got, strings.NewReplacer(names...).Replace(fmt.Sprintf("%s: %s %+v", step, outcome, v)))
+	}
+	state := func(step string, co vctrl.Checkout) {
+		s, err := co.State(ctx)
+		record(step, s, err)
+	}
+	diff := func(step, spec string) {
+		rng, err := revs.ParseRange(ctx, spec)
+		record(step+" range", rng, err)
+		if err != nil {
+			return
+		}
+		files, err := revs.ChangedFiles(ctx, rng)
+		record(step+" files", files, err)
+		for _, f := range files {
+			d, err := revs.RangeDiff(ctx, rng, f)
+			for i := range d.Hunks {
+				d.Hunks[i].Section = ""
+			}
+			record(step+" diff "+f.Path(), d, err)
+		}
+	}
+	write := func(rel, content string) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o644))
+	}
+
+	state("a clone", co)
+	record("the head before a fetch", co.HasCommit(ctx, head), nil)
+	record("a missing ref", nil, co.Fetch(ctx, "origin", "refs/pull/99/head"))
+	record("fetch", nil, co.Fetch(ctx, "origin", "+refs/pull/12/head:"+ref))
+	record("the head after a fetch", co.HasCommit(ctx, head), nil)
+	mb, err := co.MergeBase(ctx, main, head)
+	record("merge base", mb, err)
+	record("ancestors", []bool{co.IsAncestor(ctx, base, head), co.IsAncestor(ctx, main, head)}, nil)
+	tracked, err := co.Tracked(ctx, head, []string{"feature.txt", "beta.txt", "nope.txt"})
+	record("tracked", tracked, err)
+	diff("a pull request", "main..."+ref)
+	diff("two dots", "main.."+ref)
+	diff("against a revision", "main~1")
+	diff("an unknown revision", "main...nope")
+	for _, p := range []string{"alpha.txt", "nope.txt"} {
+		content, err := revs.FileAt(ctx, head, p)
+		record("file "+p, string(content), err)
+	}
+
+	write("alpha.txt", "mine\n")
+	write("feature.txt", "untracked, and in the pull request\n")
+	write("notes.txt", "untracked\n")
+	state("changes", co)
+	diff("the working tree", "")
+	record("a checkout over changes", nil, co.Detach(ctx, head))
+	state("after it", co)
+
+	stash, err := co.Stash(ctx, "put aside", []string{"feature.txt"})
+	require.NotEmpty(t, stash)
+	names = append(names, stash, "STASH")
+	record("stash", stash, err)
+	state("stashed", co)
+	parent, err := co.Resolve(ctx, stash+"^1")
+	record("the parent of the stash", parent, err)
+	record("detach", nil, co.Detach(ctx, head))
+	state("detached", co)
+	diff("checked out", "main...HEAD")
+	record("alpha.txt", readFile(t, dir, "alpha.txt"), nil)
+	record("switch", nil, co.Switch(ctx, "main"))
+	record("pop", nil, co.PopStash(ctx, stash))
+	state("popped", co)
+	record("alpha.txt", readFile(t, dir, "alpha.txt"), nil)
+	has, err := co.HasStash(ctx, stash)
+	record("the stash is gone", has, err)
+	record("pop again", nil, co.PopStash(ctx, stash))
+
+	for range 2 {
+		wt, err := co.AddWorktree(ctx, filepath.Join(filepath.Dir(dir), "wt"), head)
+		record("add a worktree", wt, err)
+		state("the worktree", open(wt))
+		of, err := open(wt).WorktreeOf(ctx, "main")
+		record("the worktree of main", of, err)
+	}
+	record("delete refs", nil, co.DeleteRefs(ctx, "refs/rune/reviews/12/"))
+	id, err := co.Resolve(ctx, ref)
+	record("a deleted ref", id, err)
+	return got
+}
+
+func TestFakeGitMatchesGit(t *testing.T) {
+	f, dir := cloneFixture(t)
+	want := reviewSteps(t, dir, newCheckout(t, dir), setupGitRevisions(t, dir),
+		func(dir string) vctrl.Checkout { return newCheckout(t, dir) }, f.Base, f.Main, f.Head)
+
+	fake := fakegit.NewPullFixture()
+	dir = filepath.Join(canonicalTempDir(t), "widget")
+	_, err := fake.Clone(fake.URL, dir)
+	require.NoError(t, err)
+	at := func(dir string) workspaceapi.URI {
+		uri, err := workspaceapi.ParseURI("file://" + dir)
+		require.NoError(t, err)
+		return uri
+	}
+	open := func(dir string) vctrl.Checkout { return fake.Checkout(at(dir), nil, nil) }
+	got := reviewSteps(t, dir, open(dir), fake.Revisions(at(dir), nil, nil), open, fake.Base, fake.Main, fake.Head)
+
+	assert.Equal(t, want, got)
 }

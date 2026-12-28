@@ -800,6 +800,7 @@ func (i *IDE) init(
 	i.workspaceHandler.sessionReopenDisabled = op.disableSessionReopen
 	i.workspaceHandler.extensionStartDelay = randomExtensionStartDelay
 	i.workspaceHandler.sponsorsURL = op.sponsorsURL
+	i.workspaceHandler.git = op.git
 	i.workspaceHandler.onboardingActive = func() bool {
 		return op.startingTutorial != "" || i.tutorial.running()
 	}

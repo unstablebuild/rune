@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"syscall"
 
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 )
@@ -164,6 +165,60 @@ func (e *GitError) Error() string {
 func (e *GitError) Unwrap() error {
 	return e.Err
 }
+
+// Git opens the repositories reviews read and check out.
+type Git interface {
+	// Checkout returns the Checkout of the worktree holding dir, on the
+	// host exec and fs reach.
+	Checkout(dir workspaceapi.URI, exec workspaceapi.Executor, fs workspaceapi.FileSystem) Checkout
+	// Revisions returns the Revisions of the repository holding cwd, on
+	// the host exec and fs reach.
+	Revisions(cwd workspaceapi.URI, exec workspaceapi.Executor, fs workspaceapi.FileSystem) Revisions
+}
+
+// GitCLI is the Git of the git command line tool.
+type GitCLI struct{}
+
+// Checkout satisfies Git.
+func (GitCLI) Checkout(dir workspaceapi.URI, exec workspaceapi.Executor, fs workspaceapi.FileSystem) Checkout {
+	return NewGitCheckout(dir, exec, fs)
+}
+
+// Revisions satisfies Git.
+func (GitCLI) Revisions(cwd workspaceapi.URI, exec workspaceapi.Executor, fs workspaceapi.FileSystem) Revisions {
+	return NewGitRevisions(cwd, exec, fs)
+}
+
+// ErrNoGit is what the operations of NoGit fail with.
+var ErrNoGit = errors.New("git is not available")
+
+// NoGit is a Git that starts no process: what needs git fails with
+// ErrNoGit.
+type NoGit struct{}
+
+// Checkout satisfies Git.
+func (NoGit) Checkout(dir workspaceapi.URI, _ workspaceapi.Executor, fs workspaceapi.FileSystem) Checkout {
+	return NewGitCheckout(dir, noGitExecutor{}, fs)
+}
+
+// Revisions satisfies Git.
+func (NoGit) Revisions(cwd workspaceapi.URI, _ workspaceapi.Executor, fs workspaceapi.FileSystem) Revisions {
+	return NewGitRevisions(cwd, noGitExecutor{}, fs)
+}
+
+type noGitExecutor struct{}
+
+func (noGitExecutor) Start(context.Context, workspaceapi.Cmd) (workspaceapi.Pid, error) {
+	return 0, ErrNoGit
+}
+
+func (noGitExecutor) Signal(workspaceapi.Pid, syscall.Signal) error { return ErrNoGit }
+
+func (noGitExecutor) LookPath(context.Context, string, string) (string, error) {
+	return "", ErrNoGit
+}
+
+func (noGitExecutor) Close() error { return nil }
 
 // NewGitCheckout returns the Checkout of the worktree holding dir,
 // powered by the git CLI run through exec.
