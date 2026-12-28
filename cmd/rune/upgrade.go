@@ -75,15 +75,15 @@ func loadUpgradeConfig(i *ide.IDE) upgradeConfig {
 }
 
 // scheduleUpgradeCheck wires up an ideupgrade.Manager and starts its
-// background check loop. When auto-check is disabled the manager is
-// still constructed so the `upgrade` command continues to work.
+// background check loop. When autoCheckUpgrades says no, the manager
+// is still constructed so the `upgrade` command continues to work.
 //
 // Returns the Manager (which may be nil if construction failed or the
 // manifest URL is unavailable) so the caller can register commands
 // that operate on it.
 func scheduleUpgradeCheck(
 	ctx context.Context, i *ide.IDE, manifestBaseURL string,
-	scheduleNextTick func(func()) bool,
+	scheduleNextTick func(func()) bool, automated bool,
 ) *ideupgrade.Manager {
 	if manifestBaseURL == "" {
 		return nil
@@ -107,13 +107,19 @@ func scheduleUpgradeCheck(
 		return nil
 	}
 
-	// An OS-packaged build cannot install its own upgrade, so the
-	// background check is skipped outright: it would only produce a
-	// nag prompt whose action is guaranteed to fail.
-	if upCfg.autoCheckEnabled && debug.OSPackaged != "true" {
+	if autoCheckUpgrades(upCfg, debug.OSPackaged, automated) {
 		mgr.Start(ctx)
 	}
 	return mgr
+}
+
+// autoCheckUpgrades reports whether the background upgrade check runs.
+// An OS-packaged build cannot install its own upgrade, so the check
+// would only produce a prompt whose action is guaranteed to fail. An
+// automated session may have nobody to answer the prompt, which would
+// take the focus from the commands it runs.
+func autoCheckUpgrades(cfg upgradeConfig, osPackaged string, automated bool) bool {
+	return cfg.autoCheckEnabled && osPackaged != "true" && !automated
 }
 
 // consoleUpgradeStarter runs the prompt's upgrade as the `upgrade`

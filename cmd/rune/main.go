@@ -831,7 +831,7 @@ func runTUI(
 	upgradeCtx, upgradeCancel := context.WithCancel(context.Background())
 	defer upgradeCancel()
 	upgradeMgr := scheduleUpgradeCheck(upgradeCtx, i, apiclient.DefaultDownloadsHost,
-		scheduleNextTick)
+		scheduleNextTick, false)
 	if err := registerUpgradeCommand(i, upgradeMgr); err != nil {
 		log.Errorf("register upgrade command: %v", err)
 	}
@@ -1192,6 +1192,15 @@ func waitLoginShellPATH(pathDone <-chan error) error {
 		return fmt.Errorf("resolving your login shell PATH timed out; tools on it " +
 			"(e.g. homebrew, mise) may be unavailable")
 	}
+}
+
+// automatedSession reports whether a script drives this session with
+// --exec, or draws it --offscreen where nobody sees it. Such a session
+// opens no prompt of its own, like the upgrade, crash report and
+// sign-in reminders: nobody may answer it, and it would take the focus
+// from the commands the script runs.
+func automatedSession() bool {
+	return len(*flagExec) > 0 || *flagOffscreen
 }
 
 // sponsorsOption points the sponsors command at the configured API

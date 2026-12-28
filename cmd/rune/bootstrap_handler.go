@@ -312,11 +312,13 @@ func (b *bootstrapHandler) buildConfiguredIDE(
 	}
 	opts = append(opts,
 		ide.WithReleaseManager(releaseManager),
-		nagPromptOption(client),
 		sponsorsOption(),
 		ide.WithWatchedFilesChangeHook(client.RecordWatchedFilesChange),
 		ide.WithCommandDispatchHook(client.RecordCommand),
 	)
+	if !automatedSession() {
+		opts = append(opts, nagPromptOption(client))
+	}
 	opts = append(opts, b.network.completerOptions()...)
 	realIDE, err := ide.New(b.workspace, b.configPath, b.dataDir,
 		b.trust, b.storage, opts...)
@@ -541,7 +543,9 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 	b.mu.Unlock()
 
 	b.client = client
-	scheduleCrashReportCheck(i, client, b.dataDir, b.scheduleNextTick)
+	if !automatedSession() {
+		scheduleCrashReportCheck(i, client, b.dataDir, b.scheduleNextTick)
+	}
 
 	var errs []error
 	// Startup and the end of first-run setup both land here, so the GUI's
@@ -583,7 +587,7 @@ func (b *bootstrapHandler) setupConfiguredIDE(
 	upgradeCtx, upgradeCancel := context.WithCancel(context.Background())
 	b.upgradeCancel = upgradeCancel
 	b.upgradeMgr = scheduleUpgradeCheck(upgradeCtx, i,
-		apiclient.DefaultDownloadsHost, b.scheduleNextTick)
+		apiclient.DefaultDownloadsHost, b.scheduleNextTick, automatedSession())
 	if err := registerUpgradeCommand(i, b.upgradeMgr); err != nil {
 		errs = append(errs, fmt.Errorf("register upgrade command: %w", err))
 	}

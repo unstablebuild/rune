@@ -21,12 +21,57 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"unstable.build/rune/internal/ide/console/upgradeconsole"
 )
 
 func TestRegisterUpgradeCommandWithoutManager(t *testing.T) {
 	require.NoError(t, registerUpgradeCommand(nil, nil))
+}
+
+func TestAutoCheckUpgrades(t *testing.T) {
+	tests := []struct {
+		name       string
+		enabled    bool
+		osPackaged string
+		automated  bool
+		want       bool
+	}{
+		{name: "interactive", enabled: true, want: true},
+		{name: "disabled", enabled: false},
+		{name: "os packaged", enabled: true, osPackaged: "true"},
+		{name: "automated", enabled: true, automated: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultUpgradeConfig()
+			cfg.autoCheckEnabled = tt.enabled
+			assert.Equal(t, tt.want, autoCheckUpgrades(cfg, tt.osPackaged, tt.automated))
+		})
+	}
+}
+
+func TestAutomatedSession(t *testing.T) {
+	tests := []struct {
+		name      string
+		exec      []string
+		offscreen bool
+		want      bool
+	}{
+		{name: "interactive"},
+		{name: "exec", exec: []string{"-"}, want: true},
+		{name: "offscreen exec", exec: []string{"-"}, offscreen: true, want: true},
+		{name: "offscreen", offscreen: true, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exec, offscreen := *flagExec, *flagOffscreen
+			t.Cleanup(func() { *flagExec, *flagOffscreen = exec, offscreen })
+			*flagExec, *flagOffscreen = tt.exec, tt.offscreen
+			assert.Equal(t, tt.want, automatedSession())
+		})
+	}
 }
 
 func TestUpgradeAliasTargetsConsoleCommand(t *testing.T) {
