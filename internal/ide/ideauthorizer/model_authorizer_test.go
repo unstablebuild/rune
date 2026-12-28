@@ -713,7 +713,7 @@ func TestModelAuthorizerRequest(t *testing.T) {
 	require.Len(t, requests, 1)
 	req := requests[0].Request
 	assert.Equal(t, testResolvedModel, requests[0].Model)
-	assert.Equal(t, llmapi.ReasoningEffortLow, req.ReasoningEffort)
+	assert.Empty(t, req.ReasoningEffort, "the authorizer alias sets the effort")
 	assert.Equal(t, judgeMaxOutputTokens, req.MaxOutputTokens)
 	assert.Nil(t, req.ResponseFormat)
 	require.Len(t, req.Messages, 1)

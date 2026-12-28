@@ -121,16 +121,12 @@ config = {
         # When True, the router logs HTTP request/response details.
         "debug_http":            False,
         "openai": {
-            "base_url":            "",
-            # "" lets the model decide; otherwise one of
-            # none, minimal, low, medium, high, xhigh, max.
-            "reasoning_effort":    "",
+            "base_url": "",
         },
         "anthropic": {
-            "base_url":         "",
-            "reasoning_effort": "",
+            "base_url":      "",
             # "ephemeral", "5m", "1h", or "" to disable prompt caching.
-            "cache_control":    "",
+            "cache_control": "",
         },
         "gemini": {
         },
@@ -138,13 +134,12 @@ config = {
             # Named profile from the shared AWS config files. Empty uses
             # the default credential chain. API keys and their regions are
             # stored via `models providers bedrock add <name> <region>`.
-            "profile":          "",
+            "profile":       "",
             # Override the Bedrock runtime endpoint (VPC endpoint or
             # gateway). Empty uses the standard regional endpoint.
-            "base_url":         "",
-            "reasoning_effort": "",
+            "base_url":      "",
             # "default" enables prompt caching, "" disables it.
-            "cache_control":    "",
+            "cache_control": "",
         },
         "codex": {
             # OpenAI models via a ChatGPT Codex subscription (browser

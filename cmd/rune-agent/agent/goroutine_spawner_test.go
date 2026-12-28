@@ -279,6 +279,39 @@ func TestGoroutineSpawner_Run_inherits_context_model_qualified(t *testing.T) {
 		"should qualify the inherited context model with its provider")
 }
 
+func TestGoroutineSpawner_RunOnTheParentModelKeepsItsAliasEffort(t *testing.T) {
+	cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", AllowAny: true}})
+	parent := llmapi.ModelEntry{
+		Name: "gpt-5.5", Provider: "openai", ContextWindow: 400_000,
+		ReasoningEffort: llmapi.ReasoningEffortLow,
+	}
+	for _, tt := range []struct {
+		name     string
+		resolved llmapi.ModelEntry
+		want     llmapi.ReasoningEffort
+	}{
+		{name: "the parent's model", resolved: llmapi.ModelEntry{Name: "gpt-5.5", Provider: "openai", ContextWindow: 400_000}, want: llmapi.ReasoningEffortLow},
+		{name: "another model", resolved: llmapi.ModelEntry{Name: "gpt-5.5-pro", Provider: "openai", ContextWindow: 400_000}, want: llmapi.ReasoningEffortHigh},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &mockService{responses: []mockResponse{stopResponse("ok")}}
+			spawner := NewGoroutineSpawner(
+				newMockStore(),
+				func(string) (llmapi.Service, llmapi.ModelEntry, error) { return svc, tt.resolved, nil },
+				cfg, skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil),
+				NoMemory(), "", "session-1", "agent", workspaceapi.URI{}, noopPrompter{},
+			)
+			handle, err := spawner.Run(WithCurrentModel(context.Background(), parent), RunRequest{
+				AgentID: "agent", Message: "hello",
+			})
+			require.NoError(t, err)
+			consumeReply(t, handle)
+			require.Len(t, svc.requests, 1)
+			assert.Equal(t, tt.want, svc.requests[0].ReasoningEffort)
+		})
+	}
+}
+
 func TestGoroutineSpawner_RunWithCleanup(t *testing.T) {
 	cfg := NewConfig([]Definition{
 		{

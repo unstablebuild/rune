@@ -37,12 +37,13 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/taskstore"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/llm"
 )
 
 const (
 	modelOption  acp.SessionConfigId = "model"
 	effortOption acp.SessionConfigId = "effort"
-	// defaultEffort leaves the reasoning effort to the provider.
+	// defaultEffort leaves the reasoning effort to the model's alias.
 	defaultEffort acp.SessionConfigValueId = "default"
 )
 
@@ -314,7 +315,12 @@ func (s *session) options(ctx context.Context) ([]acp.SessionConfigOption, error
 	model.Select.Name = "Model"
 	model.Select.Category = acp.Ptr(acp.SessionConfigOptionCategoryModel)
 
-	effortChoices := acp.SessionConfigSelectOptionsUngrouped{{Value: defaultEffort, Name: "Default"}}
+	// Default runs at the model alias's effort, which the label names.
+	defaultName := "Default"
+	if e := llm.Effort(current, ""); e != "" {
+		defaultName = fmt.Sprintf("Default (%s)", e)
+	}
+	effortChoices := acp.SessionConfigSelectOptionsUngrouped{{Value: defaultEffort, Name: defaultName}}
 	for _, e := range efforts {
 		effortChoices = append(effortChoices, acp.SessionConfigSelectOption{
 			Value: acp.SessionConfigValueId(e), Name: string(e),

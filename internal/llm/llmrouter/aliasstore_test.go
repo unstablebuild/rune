@@ -59,6 +59,46 @@ func TestAliasStore_SetOverwrites(t *testing.T) {
 	assert.Equal(t, me("anthropic", "claude-opus-4-8"), target)
 }
 
+func TestAliasStore_PersistsEffort(t *testing.T) {
+	ctx := context.Background()
+	storage := storagestub.NewInMemoryService()
+	entry := me("openai", "gpt-5.5")
+	entry.ReasoningEffort = llmapi.ReasoningEffortLow
+	require.NoError(t, newAliasStore(storage).set(ctx, "query", entry))
+
+	got, ok, err := newAliasStore(storage).get(ctx, "query")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, entry, got)
+}
+
+func TestAliasStore_LoadsAliasesStoredWithoutEffort(t *testing.T) {
+	ctx := context.Background()
+	storage := storagestub.NewInMemoryService()
+	// The document as it was stored before aliases had an effort.
+	type oldEntry struct {
+		Name          string
+		Provider      string
+		ContextWindow int
+		BaseURL       string
+	}
+	require.NoError(t, storage.Create(ctx, aliasStoreDocID, &struct {
+		Aliases map[string]oldEntry
+		Version int64
+	}{
+		Aliases: map[string]oldEntry{"default": {Name: "gpt-5.5", Provider: "openai", ContextWindow: 400_000}},
+		Version: 3,
+	}))
+
+	s := newAliasStore(storage)
+	got, ok, err := s.get(ctx, "default")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, llmapi.ModelEntry{Name: "gpt-5.5", Provider: "openai", ContextWindow: 400_000}, got)
+
+	require.NoError(t, s.set(ctx, "query", me("openai", "gpt-5.5")), "an old document takes new aliases")
+}
+
 func TestAliasStore_Remove(t *testing.T) {
 	ctx := context.Background()
 	s := newAliasStore(storagestub.NewInMemoryService())

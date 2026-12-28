@@ -153,20 +153,31 @@ func TestCommandAdapterMaxTokensValidatesCurrentGeminiFlashModels(t *testing.T) 
 	}
 }
 
-func TestCommandAdapterEffortReportsModelDefault(t *testing.T) {
+func TestCommandAdapterEffortReportsTheAliasEffort(t *testing.T) {
 	model := llmapi.ModelEntry{
 		Provider: anthropic.LLMProvider, Name: anthropic.ClaudeFable5, ContextWindow: 1_000_000,
+		ReasoningEffort: llmapi.ReasoningEffortMedium,
 	}
 	a := newMaxTokensAdapter(t, model)
 	require.Empty(t, a.agent.Effort(), "fresh agent must not carry an injected effort")
 
 	res, err := a.handleEffort(nil)
 	require.NoError(t, err)
-	assert.Contains(t, renderDisplay(t, res.Display), "model default")
+	assert.Contains(t, renderDisplay(t, res.Display), "Current effort level: medium, the model alias's")
 
 	_, err = a.handleEffort([]string{"low"})
 	require.NoError(t, err)
 	assert.Equal(t, llmapi.ReasoningEffortLow, a.agent.Effort())
+	res, err = a.handleEffort(nil)
+	require.NoError(t, err)
+	assert.Contains(t, renderDisplay(t, res.Display), "Current effort level: low")
+	assert.NotContains(t, renderDisplay(t, res.Display), "alias")
+
+	a.agent.SwapService(a.llmSvc, llmapi.ModelEntry{Provider: "custom", Name: "my-model"})
+	a.agent.SetEffort("")
+	res, err = a.handleEffort(nil)
+	require.NoError(t, err)
+	assert.Contains(t, renderDisplay(t, res.Display), "model default", "a model that takes no effort")
 }
 
 func TestCommandAdapterSpeed(t *testing.T) {

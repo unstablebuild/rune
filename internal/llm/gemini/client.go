@@ -33,8 +33,6 @@ type Config struct {
 	Temperature     float64
 	TopP            float64
 	MaxOutputTokens int
-	// ReasoningEffort maps to Gemini's ThinkingConfig thinking level.
-	ReasoningEffort string
 	// ResponseFormat, when set, requests structured JSON output.
 	ResponseFormat *llmapi.ResponseFormat
 	// BaseURL overrides the Gemini API endpoint. Intended for tests that
@@ -118,19 +116,12 @@ func (c *client) CreateCompletion(
 		}
 	}
 
-	// Resolve effective effort: request-level takes precedence over config.
-	// Only an explicit per-request effort warrants a warning when the model
-	// cannot honor it; the config value is a standing cross-model preference
-	// and is dropped silently.
-	effort := string(request.ReasoningEffort)
-	explicitEffort := effort != ""
-	if !explicitEffort {
-		effort = c.config.ReasoningEffort
-	}
-	normalized, effortWarn := NormalizeEffort(model.Name, effort)
+	// The request's effort maps to Gemini's thinking level. One the model
+	// cannot honor falls back to the model's default, with a warning.
+	normalized, effortWarn := NormalizeEffort(model.Name, string(request.ReasoningEffort))
 
 	var warnings []llmapi.Event
-	if explicitEffort && effortWarn != "" {
+	if effortWarn != "" {
 		warnings = append(warnings, llmapi.Event{
 			Type:      llmapi.EventRateLimitWarning,
 			RateLimit: &llmapi.RateLimitInfo{Message: effortWarn},

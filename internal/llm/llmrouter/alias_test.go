@@ -37,7 +37,7 @@ import (
 func TestRouter_GetModel_ResolvesAlias(t *testing.T) {
 	r := newTestRouter(t)
 	ctx := context.Background()
-	require.NoError(t, r.SetAlias(ctx, "default", "openai/"+openai.GPT5Dot5))
+	require.NoError(t, r.SetAlias(ctx, "default", "openai/"+openai.GPT5Dot5, ""))
 
 	got, err := r.GetModel(ctx, llmapi.ModelEntry{Name: "default"})
 	require.NoError(t, err)
@@ -48,11 +48,11 @@ func TestRouter_GetModel_ResolvesAlias(t *testing.T) {
 func TestRouter_SetAlias_RejectsUnknownTarget(t *testing.T) {
 	r := newTestRouter(t)
 	ctx := context.Background()
-	err := r.SetAlias(ctx, "default", "openai/does-not-exist")
+	err := r.SetAlias(ctx, "default", "openai/does-not-exist", "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not an available model")
 
-	err = r.SetAlias(ctx, "default", "bare-name")
+	err = r.SetAlias(ctx, "default", "bare-name", "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "provider/name form")
 }
@@ -60,7 +60,7 @@ func TestRouter_SetAlias_RejectsUnknownTarget(t *testing.T) {
 func TestRouter_RemoveAlias(t *testing.T) {
 	r := newTestRouter(t)
 	ctx := context.Background()
-	require.NoError(t, r.SetAlias(ctx, "default", "openai/"+openai.GPT5Dot5))
+	require.NoError(t, r.SetAlias(ctx, "default", "openai/"+openai.GPT5Dot5, ""))
 	require.NoError(t, r.RemoveAlias(ctx, "default"))
 	require.ErrorIs(t, r.RemoveAlias(ctx, "default"), ErrAliasNotFound)
 }
@@ -116,7 +116,7 @@ func TestRouter_Alias_UnknownBareNameStillUnresolved(t *testing.T) {
 func TestRouter_Alias_UnsetReservedDefersToDefault(t *testing.T) {
 	ctx := context.Background()
 	r := newTestRouter(t)
-	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5))
+	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5, ""))
 
 	for _, name := range []string{"query", "compact", "dream", "policy"} {
 		got, err := r.GetModel(ctx, llmapi.ModelEntry{Name: name})
@@ -129,8 +129,8 @@ func TestRouter_Alias_UnsetReservedDefersToDefault(t *testing.T) {
 func TestRouter_Alias_SetReservedOverridesDefault(t *testing.T) {
 	ctx := context.Background()
 	r := newTestRouter(t)
-	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5))
-	require.NoError(t, r.SetAlias(ctx, "compact", "anthropic/"+anthropic.ClaudeOpus4Dot8))
+	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5, ""))
+	require.NoError(t, r.SetAlias(ctx, "compact", "anthropic/"+anthropic.ClaudeOpus4Dot8, ""))
 
 	got, err := r.GetModel(ctx, llmapi.ModelEntry{Name: "compact"})
 	require.NoError(t, err)
@@ -141,7 +141,7 @@ func TestRouter_Alias_SetReservedOverridesDefault(t *testing.T) {
 func TestRouter_Alias_ExplicitProviderBypassesAlias(t *testing.T) {
 	ctx := context.Background()
 	r := newTestRouter(t)
-	require.NoError(t, r.SetAlias(ctx, "default", "openai/"+openai.GPT5Dot5))
+	require.NoError(t, r.SetAlias(ctx, "default", "openai/"+openai.GPT5Dot5, ""))
 
 	// "default" is not a real provider, so a qualified lookup fails
 	// rather than resolving the alias.
@@ -152,7 +152,7 @@ func TestRouter_Alias_ExplicitProviderBypassesAlias(t *testing.T) {
 func TestRouterAlias_SearchDefaultsToEmbeddingModel(t *testing.T) {
 	ctx := context.Background()
 	r := newTestRouter(t)
-	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5))
+	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5, ""))
 
 	_, err := r.GetModel(ctx, llmapi.ModelEntry{Name: SearchAlias})
 	require.ErrorIs(t, err, llmapi.ErrModelNotFound, "an unset search alias never defers to default")
@@ -165,7 +165,7 @@ func TestRouterAlias_SearchDefaultsToEmbeddingModel(t *testing.T) {
 	assert.Equal(t, searchModel, got.Name)
 	assert.NotEmpty(t, got.BaseURL, "the canonical local entry points at the weights")
 
-	require.NoError(t, r.SetAlias(ctx, SearchAlias, "openai/"+openai.GPT5Dot5))
+	require.NoError(t, r.SetAlias(ctx, SearchAlias, "openai/"+openai.GPT5Dot5, ""))
 	got, err = r.GetModel(ctx, llmapi.ModelEntry{Name: SearchAlias})
 	require.NoError(t, err)
 	assert.Equal(t, ProviderOpenAI, got.Provider, "a set search alias wins")
@@ -185,8 +185,8 @@ func newAuthorizerTestRouter(t *testing.T) *Router {
 func TestRouterAlias_AuthorizerSetWins(t *testing.T) {
 	ctx := context.Background()
 	r := newAuthorizerTestRouter(t)
-	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5))
-	require.NoError(t, r.SetAlias(ctx, AuthorizerAlias, "anthropic/"+anthropic.ClaudeOpus4Dot8))
+	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5, ""))
+	require.NoError(t, r.SetAlias(ctx, AuthorizerAlias, "anthropic/"+anthropic.ClaudeOpus4Dot8, ""))
 
 	got, err := r.GetModel(ctx, llmapi.ModelEntry{Name: AuthorizerAlias})
 	require.NoError(t, err)
@@ -322,6 +322,135 @@ func TestRouterAlias_AuthorizerHasNoDefaultForOtherProviders(t *testing.T) {
 			_, err = r.CreateCompletion(ctx, llmapi.ModelEntry{Name: AuthorizerAlias}, llmapi.Request{})
 			require.ErrorIs(t, err, llmapi.ErrModelNotFound, "never falls back to default")
 		})
+	}
+}
+
+func TestRouterAlias_Effort(t *testing.T) {
+	gpt := "openai/" + openai.GPT5Dot5
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, r *Router)
+		alias string
+		want  llmapi.ReasoningEffort
+	}{
+		{
+			name:  "set with an effort",
+			setup: setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortLow),
+			alias: llmapi.DefaultModel,
+			want:  llmapi.ReasoningEffortLow,
+		},
+		{
+			name:  "set without an effort runs at high",
+			setup: setAlias(llmapi.DefaultModel, gpt, ""),
+			alias: llmapi.DefaultModel,
+			want:  llmapi.ReasoningEffortHigh,
+		},
+		{
+			name:  "unset default runs at high",
+			setup: addKey(ProviderOpenAI, ""),
+			alias: llmapi.DefaultModel,
+			want:  llmapi.ReasoningEffortHigh,
+		},
+		{
+			name:  "unset reserved alias inherits the effort of default",
+			setup: setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortLow),
+			alias: "query",
+			want:  llmapi.ReasoningEffortLow,
+		},
+		{
+			name: "set reserved alias overrides default",
+			setup: func(t *testing.T, r *Router) {
+				setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortLow)(t, r)
+				setAlias("query", gpt, llmapi.ReasoningEffortMedium)(t, r)
+			},
+			alias: "query",
+			want:  llmapi.ReasoningEffortMedium,
+		},
+		{
+			name: "set reserved alias without an effort does not inherit",
+			setup: func(t *testing.T, r *Router) {
+				setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortLow)(t, r)
+				setAlias("query", gpt, "")(t, r)
+			},
+			alias: "query",
+			want:  llmapi.ReasoningEffortHigh,
+		},
+		{
+			name:  "unset authorizer runs at low",
+			setup: setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortXHigh),
+			alias: AuthorizerAlias,
+			want:  llmapi.ReasoningEffortLow,
+		},
+		{
+			name:  "set authorizer without an effort runs at low",
+			setup: setAlias(AuthorizerAlias, gpt, ""),
+			alias: AuthorizerAlias,
+			want:  llmapi.ReasoningEffortLow,
+		},
+		{
+			name:  "set authorizer with an effort",
+			setup: setAlias(AuthorizerAlias, gpt, llmapi.ReasoningEffortMedium),
+			alias: AuthorizerAlias,
+			want:  llmapi.ReasoningEffortMedium,
+		},
+		{
+			name:  "set search has no effort",
+			setup: setAlias(SearchAlias, gpt, ""),
+			alias: SearchAlias,
+		},
+		{
+			name:  "unset search has no effort",
+			setup: func(t *testing.T, r *Router) { seedLocalModel(t, r.LocalRegistry(), searchModel) },
+			alias: SearchAlias,
+		},
+		{
+			name:  "a model without effort has none",
+			setup: storeDefault(ProviderCustom, "my-model"),
+			alias: llmapi.DefaultModel,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newAuthorizerTestRouter(t)
+			tt.setup(t, r)
+			got, err := r.GetModel(context.Background(), llmapi.ModelEntry{Name: tt.alias})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.ReasoningEffort)
+		})
+	}
+}
+
+func TestRouter_SetAlias_RejectsEffortTheModelDoesNotTake(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRouter(t)
+	r.customCatalog = []llmapi.ModelEntry{{Provider: ProviderCustom, Name: "my-model", ContextWindow: 4096}}
+	require.NoError(t, r.SetAlias(ctx, llmapi.DefaultModel, "openai/"+openai.GPT5Dot5, llmapi.ReasoningEffortLow))
+
+	err := r.SetAlias(ctx, llmapi.DefaultModel, "anthropic/"+anthropic.ClaudeOpus4Dot8, llmapi.ReasoningEffortUltra)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `does not take effort "ultra"; use one of low, medium, high`)
+
+	err = r.SetAlias(ctx, llmapi.DefaultModel, "custom/my-model", llmapi.ReasoningEffortHigh)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "custom/my-model takes no reasoning effort")
+
+	err = r.SetAlias(ctx, SearchAlias, "openai/"+openai.GPT5Dot5, llmapi.ReasoningEffortHigh)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `alias "search" takes no reasoning effort`)
+
+	got, err := r.GetModel(ctx, llmapi.ModelEntry{Name: llmapi.DefaultModel})
+	require.NoError(t, err)
+	assert.Equal(t, openai.GPT5Dot5, got.Name, "a rejected effort leaves the alias as it was")
+	assert.Equal(t, llmapi.ReasoningEffortLow, got.ReasoningEffort)
+	aliases, err := r.Aliases(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, aliases, SearchAlias)
+}
+
+func setAlias(name, target string, effort llmapi.ReasoningEffort) func(t *testing.T, r *Router) {
+	return func(t *testing.T, r *Router) {
+		t.Helper()
+		require.NoError(t, r.SetAlias(context.Background(), name, target, effort))
 	}
 }
 

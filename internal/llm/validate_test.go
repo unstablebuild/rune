@@ -41,27 +41,6 @@ func TestValidateConfig_RejectsInvalid(t *testing.T) {
 			msg: "reasoning_summary",
 		},
 		{
-			name: "openai effort",
-			mut: func(c *Config) {
-				c.OpenAI.ReasoningEffort = "warp"
-			},
-			msg: "openai.reasoning_effort",
-		},
-		{
-			name: "anthropic effort",
-			mut: func(c *Config) {
-				c.Anthropic.ReasoningEffort = "turbo"
-			},
-			msg: "anthropic.reasoning_effort",
-		},
-		{
-			name: "bedrock effort",
-			mut: func(c *Config) {
-				c.Bedrock.ReasoningEffort = "turbo"
-			},
-			msg: "bedrock.reasoning_effort",
-		},
-		{
 			name: "relative cache dir",
 			mut: func(c *Config) {
 				c.Local.ModelsCacheDir = "relative/path"

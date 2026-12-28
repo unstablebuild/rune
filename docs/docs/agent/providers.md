@@ -180,9 +180,6 @@ models:
 },
 ```
 
-Reasoning effort for Claude-family models is shared with the Anthropic provider,
-so configure it under `models.anthropic.reasoning_effort`.
-
 :::note
 Claude subscription usage in Rune draws from Claude's Agent-SDK credit, which is
 separate from your Claude.ai chat limits. If that credit is exhausted, enable
@@ -216,52 +213,47 @@ commands.
 
 Authentication is managed entirely through the `models providers` commands
 above, so the config file holds no secrets. What you configure under `models`
-is provider **behavior**: which base URL to talk to, how much the model should
-reason, and how reasoning is summarized.
+is provider **behavior**: which base URL to talk to and how reasoning is
+summarized. How much a model reasons is set per model alias (see
+[reasoning effort](#reasoning-effort)).
 
 These settings are optional. With a default install and an authenticated
 provider, every provider works without any `models` block at all.
 
 ### Reasoning effort
 
-OpenAI, Anthropic, Gemini, and Bedrock each take a `reasoning_effort` that
-controls how much the model thinks before answering. Higher effort trades
-latency and token cost for more thorough reasoning. The accepted levels are:
+Reasoning effort controls how much a model thinks before answering. Higher
+effort trades latency and token cost for more thorough reasoning. The levels
+are:
 
 ```
-none  minimal  low  medium  high  xhigh  max
+none  minimal  low  medium  high  xhigh  max  ultra
 ```
 
-Not every model supports every level. `reasoning_effort` is a standing default
-applied to whichever model you are using: models that support the level honor
-it, and models that do not fall back to their own default without warning you.
-Leave it unset to always use the model's default.
+Not every model takes every level, and some take none. Effort is not a config
+file setting: each [model alias](./intro.md#model-aliases) carries one, given
+as the third argument of `models alias set`:
 
-```yaml tab
-models:
-  openai:
-    reasoning_effort: "high"
-  anthropic:
-    reasoning_effort: "high"
-  gemini:
-    reasoning_effort: "medium"
-  bedrock:
-    reasoning_effort: "medium"
+```
+models alias set default anthropic/claude-opus-4-6 xhigh
+models alias set query openai/gpt-6.2-sol low
 ```
 
-```python tab
-"models": {
-    "openai": {"reasoning_effort": "high"},
-    "anthropic": {"reasoning_effort": "high"},
-    "gemini": {"reasoning_effort": "medium"},
-    "bedrock": {"reasoning_effort": "medium"},
-},
-```
+`models alias set` rejects a level the model does not take and lists the ones
+it does; tab completion offers them. A request runs at:
 
-You can also change effort per conversation with `/effort` in a chat, or set
-the session default with `agent effort <level>`. Unlike the config value,
-these are explicit per-session choices, so Rune warns you when the current
-model cannot honor the level you asked for.
+1. The effort you chose for the chat, with `/effort` or `chateffort`, or for
+   every new chat with `agent effort <level>`.
+2. Otherwise the effort of the alias its model came from. An unset `query`,
+   `compact`, `dream` or `policy` alias runs at the model and effort of
+   `default`.
+3. Otherwise `high`, or `low` for the `authorizer` alias, when the model takes
+   it, and the model's own default when it does not.
+
+`models alias` lists the effort of each alias. A change to an alias applies
+to new chats and the next `?` query, and to a chat you reopen when the alias
+still points at its model. Rune warns you when the model cannot honor the
+level a chat asks for.
 
 ### Speed
 
@@ -370,14 +362,10 @@ keep the built-in provider's authentication and known model catalog.
 | --- | --- | --- |
 | `models.reasoning_summary` | string | Reasoning summary level for OpenAI and Codex: `auto`, `concise`, `detailed`, or `disabled`. |
 | `models.openai.base_url` | string | Override the OpenAI API base URL. |
-| `models.openai.reasoning_effort` | string | Reasoning effort for OpenAI models. |
 | `models.anthropic.base_url` | string | Override the Anthropic API base URL. |
-| `models.anthropic.reasoning_effort` | string | Reasoning effort for Anthropic models. |
 | `models.gemini.base_url` | string | Override the Gemini API base URL. |
-| `models.gemini.reasoning_effort` | string | Reasoning effort for Gemini models. |
 | `models.bedrock.profile` | string | Named AWS profile to sign requests with when no Bedrock API key is stored. |
 | `models.bedrock.base_url` | string | Override the Bedrock runtime endpoint, for VPC endpoints and gateways. |
-| `models.bedrock.reasoning_effort` | string | Default reasoning effort for Bedrock models that support extended thinking; individual chats override it with `chateffort` or `/effort`. |
 | `models.bedrock.cache_control` | string | Set to `default` to cache the stable part of each request and cut the cost of repeated context. |
 | `models.codex.base_url` | string | Override the Codex backend base URL. |
 | `models.claude.base_url` | string | Override the Claude subscription backend base URL. |

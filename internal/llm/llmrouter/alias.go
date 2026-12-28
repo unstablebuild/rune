@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"unstable.build/rune/internal/llm"
 	"unstable.build/rune/internal/llm/anthropic"
 	"unstable.build/rune/internal/llm/bedrock"
 	"unstable.build/rune/internal/llm/claude"
@@ -83,7 +84,7 @@ func (r *Router) resolveAlias(
 		return llmapi.ModelEntry{}, false, err
 	}
 	if ok {
-		return entry, true, nil
+		return withAliasEffort(entry, model.Name), true, nil
 	}
 	if !reservedAliases[model.Name] {
 		return llmapi.ModelEntry{}, false, nil
@@ -101,18 +102,45 @@ func (r *Router) resolveAlias(
 		if err != nil {
 			return llmapi.ModelEntry{}, false, err
 		}
-		return entry, true, nil
+		return withAliasEffort(entry, AuthorizerAlias), true, nil
 	}
 	// An unset reserved alias other than `default` defers to `default`,
-	// which is the single knob users set; only `default` itself falls
-	// back to the latest authenticated provider's flagship.
+	// which is the single knob users set, effort included; only `default`
+	// itself falls back to the latest authenticated provider's flagship.
 	if model.Name != llmapi.DefaultModel {
 		return r.resolveAlias(ctx, llmapi.ModelEntry{Name: llmapi.DefaultModel})
 	}
 	if entry, found := r.latestAuthenticatedFlagship(ctx); found {
-		return entry, true, nil
+		return withAliasEffort(entry, llmapi.DefaultModel), true, nil
 	}
 	return llmapi.ModelEntry{}, false, nil
+}
+
+// AliasDefaultEffort is the effort the requests of alias run at when its
+// model takes one and the alias sets none: low for AuthorizerAlias, whose
+// answers are short and hold up a command, none for SearchAlias, which
+// embeds, and high for every other alias.
+func AliasDefaultEffort(alias string) llmapi.ReasoningEffort {
+	switch alias {
+	case SearchAlias:
+		return ""
+	case AuthorizerAlias:
+		return llmapi.ReasoningEffortLow
+	default:
+		return llmapi.ReasoningEffortHigh
+	}
+}
+
+// withAliasEffort gives entry, which alias resolved to, the alias's default
+// effort when it sets none and its model takes that effort.
+func withAliasEffort(entry llmapi.ModelEntry, alias string) llmapi.ModelEntry {
+	if entry.ReasoningEffort != "" {
+		return entry
+	}
+	if effort := AliasDefaultEffort(alias); llm.SupportsEffort(entry, effort) {
+		entry.ReasoningEffort = effort
+	}
+	return entry
 }
 
 // authorizerModel resolves an unset AuthorizerAlias. The provider is taken
@@ -137,7 +165,7 @@ func (r *Router) authorizerModel(ctx context.Context) (llmapi.ModelEntry, error)
 		return r.bedrockSmallModel(ctx, defaultName), nil
 	default:
 		return llmapi.ModelEntry{}, fmt.Errorf(
-			"%w: provider %q has no model for alias %q; run `models alias set %s <provider/model>`",
+			"%w: provider %q has no model for alias %q; run `models alias set %s <provider/model> [effort]`",
 			llmapi.ErrModelNotFound, provider, AuthorizerAlias, AuthorizerAlias)
 	}
 	entry, err := r.GetModel(ctx, llmapi.ModelEntry{Provider: provider, Name: small})
@@ -164,7 +192,7 @@ func (r *Router) defaultProvider(ctx context.Context) (provider, model string, e
 		return entry.Provider, "", nil
 	}
 	return "", "", fmt.Errorf(
-		"%w: no provider for alias %q; run `models alias set %s <provider/model>`",
+		"%w: no provider for alias %q; run `models alias set %s <provider/model> [effort]`",
 		llmapi.ErrModelNotFound, AuthorizerAlias, AuthorizerAlias)
 }
 
@@ -269,8 +297,11 @@ func (r *Router) firstModel(ctx context.Context) (llmapi.ModelEntry, bool) {
 }
 
 // SetAlias resolves target and stores the canonical entry as name's
-// resolution. target must be a `provider/name` string.
-func (r *Router) SetAlias(ctx context.Context, name, target string) error {
+// resolution, with the reasoning effort its requests run at when they set
+// none. target must be a `provider/name` string. An empty effort leaves it
+// to AliasDefaultEffort; one the model does not take is an error, and the
+// alias is left as it was.
+func (r *Router) SetAlias(ctx context.Context, name, target string, effort llmapi.ReasoningEffort) error {
 	provider, modelName, ok := strings.Cut(target, "/")
 	if !ok || provider == "" || modelName == "" {
 		return fmt.Errorf("llmrouter: alias target %q must be in provider/name form", target)
@@ -282,7 +313,33 @@ func (r *Router) SetAlias(ctx context.Context, name, target string) error {
 		}
 		return err
 	}
+	if effort != "" {
+		if err := checkAliasEffort(name, entry, effort); err != nil {
+			return err
+		}
+	}
+	entry.ReasoningEffort = effort
 	return r.aliasStore.set(ctx, name, entry)
+}
+
+func checkAliasEffort(name string, entry llmapi.ModelEntry, effort llmapi.ReasoningEffort) error {
+	if name == SearchAlias {
+		return fmt.Errorf("llmrouter: alias %q takes no reasoning effort", name)
+	}
+	supported := llm.SupportedEfforts(entry)
+	if slices.Contains(supported, effort) {
+		return nil
+	}
+	target := entry.Provider + "/" + entry.Name
+	if len(supported) == 0 {
+		return fmt.Errorf("llmrouter: %s takes no reasoning effort", target)
+	}
+	levels := make([]string, len(supported))
+	for i, e := range supported {
+		levels[i] = string(e)
+	}
+	return fmt.Errorf("llmrouter: %s does not take effort %q; use one of %s",
+		target, effort, strings.Join(levels, ", "))
 }
 
 // RemoveAlias deletes a named alias. It returns ErrAliasNotFound when

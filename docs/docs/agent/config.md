@@ -150,8 +150,9 @@ if you want Rune to prompt for those permissions too.
 
 Models are configured host-side rather than in this block. Point the
 `default`, `query`, `compact`, `dream`, `policy`, and `authorizer` aliases at real models with the
-`models alias` command (see [Model aliases](./intro.md#model-aliases)), and
-set the output token budget with `agent max_tokens`.
+`models alias` command (see [Model aliases](./intro.md#model-aliases)), which
+also sets the [reasoning effort](./providers.md#reasoning-effort) each one runs
+at, and set the output token budget with `agent max_tokens`.
 
 ## Turn policies
 
@@ -206,7 +207,7 @@ guarantees while it runs, whatever the policy returns:
 - The agent is sent back to work at most twice per turn after it tries to
   stop.
 - A policy can lower the reasoning effort but never raise it above the
-  chat's.
+  chat's, the one chosen with `/effort`, else its model alias's.
 - A shortened output keeps at least 500 tokens, and the full output stays
   readable.
 - Below 75% of the window, a chat compacts again only after its context
@@ -586,7 +587,7 @@ the right.
 | `Elapsed` | Time spent in the current turn. |
 | `Model` | The model answering the conversation. |
 | `Provider` | The provider serving that model. |
-| `Effort` | The reasoning effort in use. When the conversation sets none, this names the level the provider applies instead — and reads `default` only for providers that publish no such level. |
+| `Effort` | The reasoning effort in use. When the conversation sets none, this names the effort of its model's alias, `high` unless the alias sets one, and reads `default` only for models that take no effort. |
 | `Speed` | The inference speed the conversation is billed at, `fast` or `ultrafast`. Hidden at standard speed and on models that do not support the chosen speed, so it only appears while the conversation pays for speed. |
 | `MaxTokens` | The per-response output token budget. |
 | `TokensSent` / `TokensReceived` | Input and output tokens for the turn. |

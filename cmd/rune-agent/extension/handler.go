@@ -750,6 +750,8 @@ type aiEditorHandler struct {
 	outputStore         agent.Outputs
 	queryAgent          *agent.Agent
 	queryDefaultModel   string
+	queryMu             sync.Mutex // guards openQueries and rebinding queryAgent (startQuery)
+	openQueries         int        // the queries open on queryAgent
 	toolRegistry        *agent.Registry
 	systemPrompt        string
 	attribution         agent.Attribution
@@ -1131,6 +1133,50 @@ func (h *aiEditorHandler) modelService(ctx context.Context, model string) (
 		svc = audit.NewService(svc, h.auditStore, entry)
 	}
 	return svc, entry, nil
+}
+
+// withDefaultAliasEffort gives entry, which names a model rather than an
+// alias, the effort of the default alias when that alias targets the same
+// model, so that a dialogue, which stores the model it ran on, reopens at
+// the effort of the alias that chose it. An entry resolved from an alias
+// keeps its own.
+func (h *aiEditorHandler) withDefaultAliasEffort(
+	ctx context.Context, entry llmapi.ModelEntry,
+) llmapi.ModelEntry {
+	if entry.ReasoningEffort != "" {
+		return entry
+	}
+	def, err := h.llmSvc.GetModel(ctx, llmapi.ModelEntry{Name: h.defaultModel})
+	if err != nil || def.Provider != entry.Provider || def.Name != entry.Name {
+		return entry
+	}
+	entry.ReasoningEffort = def.ReasoningEffort
+	return entry
+}
+
+// startQuery counts a query that runs on queryAgent until the returned
+// function is called. When no other query is open it first rebinds
+// queryAgent to what queryDefaultModel resolves to now, so that a change to
+// its alias, model or effort, applies from the next query without a
+// restart. It never rebinds while a query is open, since the queries share
+// queryAgent and SwapService may only run between runs. When the alias does
+// not resolve, queryAgent keeps its model.
+func (h *aiEditorHandler) startQuery(ctx context.Context) (done func()) {
+	h.queryMu.Lock()
+	defer h.queryMu.Unlock()
+	if h.openQueries == 0 {
+		if svc, entry, err := h.modelService(ctx, h.queryDefaultModel); err != nil {
+			slog.Warn("query model: keeping the current one", "model", h.queryDefaultModel, "error", err)
+		} else {
+			h.queryAgent.SwapService(svc, entry)
+		}
+	}
+	h.openQueries++
+	return func() {
+		h.queryMu.Lock()
+		defer h.queryMu.Unlock()
+		h.openQueries--
+	}
 }
 
 func (h *aiEditorHandler) getDefaultEffort() llmapi.ReasoningEffort {
@@ -1964,6 +2010,7 @@ func (h *aiEditorHandler) startChat(
 	if err != nil {
 		return nil, fmt.Errorf("new backend: %v", err)
 	}
+	chatEntry = h.withDefaultAliasEffort(h.ctx, chatEntry)
 	if uri == (workspaceapi.URI{}) {
 		uri, err = getModelUri(d.ID, model)
 	} else {
@@ -2349,6 +2396,7 @@ func (h *aiEditorHandler) handleQuery(cmd textapi.Command) error {
 	comp := h.newDialogueComponent(mu)
 	queryID := strconv.Itoa(rand.Int())
 	ctx, cancel := context.WithCancel(h.ctx)
+	queryDone := h.startQuery(ctx)
 	dhandler, tx, rx := dialoguetui.Handler(ctx, mu, comp, h.p)
 
 	query := strings.Join(cmd.Args, " ")
@@ -2410,6 +2458,7 @@ func (h *aiEditorHandler) handleQuery(cmd textapi.Command) error {
 	childEvents := make(chan agent.ChildEvent, 64)
 
 	go debug.CapturePanicReport(func() {
+		defer queryDone()
 		createAgentCompletions(ctx, cancel, tx, msgRx,
 			h.queryAgent, spawner, childEvents, h.skillRegistry, queryID, syncComp, nil, h.dialogueStore)
 	})
@@ -3165,7 +3214,9 @@ func createAgentCompletions(
 						req.ctx, parentStore, id, req.displayText,
 					)
 				}
-				handle, skillErr := spawner.Run(req.ctx, agent.RunRequest{
+				// The chat's model comes with the effort of its alias.
+				skillCtx := agent.WithCurrentModel(req.ctx, ag.ModelEntry())
+				handle, skillErr := spawner.Run(skillCtx, agent.RunRequest{
 					Label:             skill.Name,
 					Skill:             skill.Name,
 					Model:             llmarg.Qualify(ag.ModelEntry()),

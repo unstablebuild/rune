@@ -1332,7 +1332,6 @@ func (s *shell) showConfig() iterator.Iterator[component.Responsive] {
 		"base_url", "default_model",
 		"temperature", "top_p", "frequency_penalty",
 		"presence_penalty", "max_tokens", "max_completion_tokens",
-		"reasoning_effort",
 	}
 	var b strings.Builder
 	b.WriteString("## Configuration\n\n")
@@ -1407,7 +1406,8 @@ func (s *shell) handleEffort(args []string) (iterator.Iterator[component.Respons
 	if len(args) == 0 {
 		current := s.getEffort()
 		if current == "" {
-			return markdownOutput("Current effort level: **model default**"), nil
+			return markdownOutput("Current effort level: **model alias's**: each chat runs at the " +
+				"effort of its model's alias, which `models alias set` sets, else high"), nil
 		}
 		return markdownOutput(fmt.Sprintf("Current effort level: **%s**", current)), nil
 	}

@@ -426,31 +426,38 @@ command from the [Rune console](../learn/console.md):
 
 | Command | What it does |
 | --- | --- |
-| `models alias` | List the aliases and the models they resolve to. |
-| `models alias set <name> <provider/model>` | Point an alias at a model. |
+| `models alias` | List the aliases, the models they resolve to and their reasoning efforts. |
+| `models alias set <name> <provider/model> [<effort>]` | Point an alias at a model, optionally at a reasoning effort. |
 | `models alias remove <name>` | Clear an alias. |
 
 For example, to make chat use Codex's flagship model and route quick
 questions, compaction, and memory consolidation to smaller, cheaper
-models:
+models, with quick questions at low effort:
 
 ```
 models alias set default codex/gpt-6.3-astra
-models alias set query codex/gpt-6-luna
+models alias set query codex/gpt-6-luna low
 models alias set compact codex/gpt-6-luna
 models alias set dream codex/gpt-6-luna
 ```
 
-The `models alias <name> <provider/model>` shorthand (without `set`) does
-the same thing. Run `models` to see every available `provider/model`
-name.
+The `models alias <name> <provider/model> [<effort>]` shorthand (without
+`set`) does the same thing. Run `models` to see every available
+`provider/model` name.
+
+Requests through an alias run at its effort unless the chat chooses one with
+`/effort` or `chateffort`. An alias without an effort runs at `high`, or
+`low` for `authorizer`, when its model takes it. `models alias set` rejects
+an effort the model does not take, and tab completion offers the ones it
+does. A change applies from the next chat or `?` query, without a restart.
+See [reasoning effort](./providers.md#reasoning-effort).
 
 #### When an alias is unset
 
 `default` is the one alias to set if you only set one. Any other alias
 that you leave unset (`query`, `compact`, `dream`, `policy`) falls back to
-`default`, so setting `default` alone gives every kind of work a sensible
-model. Set the others only when you want them to differ.
+`default`, model and effort, so setting `default` alone gives every kind of
+work a sensible model. Set the others only when you want them to differ.
 
 `default` itself, when unset, resolves to the **flagship model of the
 provider you most recently signed in to**. So once you authenticate a
@@ -463,7 +470,7 @@ searching needs an embedding model. Unset, it resolves to the
 
 `authorizer` never falls back to `default` either, because judging a
 command takes a small, fast model. Unset, it resolves to the small model of
-the provider `default` uses:
+the provider `default` uses, at low effort:
 
 | Provider of `default` | `authorizer` |
 | --- | --- |

@@ -45,6 +45,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/idelsp/languages"
+	"unstable.build/rune/internal/llm"
 	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
@@ -226,19 +227,31 @@ func (a *Agent) Workspace() workspaceapi.URI {
 	return a.config.Workspace
 }
 
-// SetEffort sets the session-level reasoning effort. An empty string
-// means use the provider/config default.
+// SetEffort sets the session-level reasoning effort, which the user chose
+// explicitly. An empty string clears it, so that requests run at
+// EffectiveEffort.
 func (a *Agent) SetEffort(effort llmapi.ReasoningEffort) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.effort = effort
 }
 
-// Effort returns the current session-level reasoning effort.
+// Effort returns the session-level reasoning effort the user chose, or the
+// empty string when they chose none.
 func (a *Agent) Effort() llmapi.ReasoningEffort {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.effort
+}
+
+// EffectiveEffort returns the reasoning effort the agent's requests run at:
+// the session-level effort, else the effort of the alias the model was
+// resolved from, else high when the model takes it (llm.Effort). It is
+// empty when the model takes no effort.
+func (a *Agent) EffectiveEffort() llmapi.ReasoningEffort {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return llm.Effort(a.config.Model, a.effort)
 }
 
 // SetSpeed sets the session-level inference speed. It survives model
@@ -898,7 +911,7 @@ func (a *Agent) run(
 			"usage_pct", int(contextUsage*100),
 		)
 		tracker.observeTokens(tokenCount)
-		pol.Fallback.Effort = a.Effort()
+		pol.Fallback.Effort = a.EffectiveEffort()
 
 		// The first request and a just-compacted request have no assistant
 		// history to shrink. This also bounds retries if a summary cannot fit.
@@ -2429,7 +2442,7 @@ func (a *Agent) guardedPolicy(
 	reported := make(map[string]bool)
 	return turnpolicy.Guarded{
 		Program:  program,
-		Fallback: turnpolicy.Default{Ratio: ratio, Effort: a.Effort()},
+		Fallback: turnpolicy.Default{Ratio: ratio, Effort: a.EffectiveEffort()},
 		Observe: func(hook, result string, err error) {
 			d := audit.Decision{At: time.Now(), Hook: hook, Version: version, Result: result}
 			if err != nil {

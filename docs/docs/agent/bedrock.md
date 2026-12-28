@@ -172,8 +172,11 @@ model bedrock/us.anthropic.claude-opus-4-5-20251101-v1:0
 | --- | --- | --- |
 | `models.bedrock.profile` | string | Named AWS profile to resolve credentials from when no Bedrock API key is stored. |
 | `models.bedrock.base_url` | string | Override the Bedrock runtime endpoint, for VPC endpoints and gateways. |
-| `models.bedrock.reasoning_effort` | string | Default reasoning effort for Bedrock models that support extended thinking; individual chats override it with `chateffort` or `/effort`. See [reasoning effort](./providers.md#reasoning-effort). |
 | `models.bedrock.cache_control` | string | Set to `default` to cache the stable part of each request and cut the cost of repeated context. |
+
+The reasoning effort of Bedrock models that support extended thinking is set
+per model alias, like every provider's: see
+[reasoning effort](./providers.md#reasoning-effort).
 
 ## See also
 

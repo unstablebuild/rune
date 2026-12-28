@@ -22,21 +22,6 @@ import (
 	"sort"
 )
 
-// validReasoningEffort enumerates the strings accepted by every
-// provider that supports a reasoning_effort knob. The empty string
-// means "use the provider default".
-var validReasoningEffort = map[string]struct{}{
-	"":        {},
-	"none":    {},
-	"minimal": {},
-	"low":     {},
-	"medium":  {},
-	"high":    {},
-	"xhigh":   {},
-	"max":     {},
-	"ultra":   {},
-}
-
 // validReasoningSummary enumerates the strings accepted by the OpenAI
 // Responses API for the reasoning summary level. Empty defers to the
 // provider default.
@@ -61,30 +46,6 @@ func ValidateConfig(cfg Config) error {
 		return fmt.Errorf(
 			"models.reasoning_summary: %q is not one of auto|concise|detailed|disabled",
 			cfg.ReasoningSummary)
-	}
-	if _, ok := validReasoningEffort[cfg.OpenAI.ReasoningEffort]; !ok {
-		return fmt.Errorf(
-			"models.openai.reasoning_effort: %q is not one of "+
-				"none|minimal|low|medium|high|xhigh|max|ultra",
-			cfg.OpenAI.ReasoningEffort)
-	}
-	if _, ok := validReasoningEffort[cfg.Anthropic.ReasoningEffort]; !ok {
-		return fmt.Errorf(
-			"models.anthropic.reasoning_effort: %q is not one of "+
-				"none|minimal|low|medium|high|xhigh|max|ultra",
-			cfg.Anthropic.ReasoningEffort)
-	}
-	if _, ok := validReasoningEffort[cfg.Gemini.ReasoningEffort]; !ok {
-		return fmt.Errorf(
-			"models.gemini.reasoning_effort: %q is not one of "+
-				"none|minimal|low|medium|high|xhigh|max|ultra",
-			cfg.Gemini.ReasoningEffort)
-	}
-	if _, ok := validReasoningEffort[cfg.Bedrock.ReasoningEffort]; !ok {
-		return fmt.Errorf(
-			"models.bedrock.reasoning_effort: %q is not one of "+
-				"none|minimal|low|medium|high|xhigh|max|ultra",
-			cfg.Bedrock.ReasoningEffort)
 	}
 	// The IDE mints a llamacpp.Registry whose root must not be empty.
 	// It falls back to the models folder of its data directory when

@@ -251,7 +251,9 @@ func (r *Router) GenerateImage(ctx context.Context, model llmapi.ModelEntry, req
 	return svc.GenerateImage(ctx, model, request)
 }
 
-// CreateCompletion implements llmapi.Service.
+// CreateCompletion implements llmapi.Service. A request that sets no
+// reasoning effort runs at the effort of the alias model resolved from,
+// else at high when the model takes it (llm.Effort).
 func (r *Router) CreateCompletion(
 	ctx context.Context,
 	model llmapi.ModelEntry,
@@ -261,6 +263,7 @@ func (r *Router) CreateCompletion(
 	if err != nil {
 		return nil, err
 	}
+	req.ReasoningEffort = llm.Effort(model, req.ReasoningEffort)
 	return svc.CreateCompletion(ctx, model, req)
 }
 
@@ -374,6 +377,8 @@ func (r *Router) GetModel(ctx context.Context, model llmapi.ModelEntry) (llmapi.
 
 // serviceForModel rejects dispatch after Close and returns the canonical model
 // that must accompany calls to the resolved service, rather than its alias.
+// A model with a Provider is returned as given, with the effort of the alias
+// it was resolved from.
 func (r *Router) serviceForModel(ctx context.Context, model llmapi.ModelEntry) (llmapi.Service, llmapi.ModelEntry, error) {
 	r.mu.Lock()
 	closed := r.closed

@@ -263,6 +263,12 @@ func (s *GoroutineSpawner) Run(
 	if err != nil {
 		return RunHandle{}, fmt.Errorf("create service for model %q: %w", model, err)
 	}
+	// A sub-agent on its parent's model, which names it rather than the
+	// alias it was resolved from, runs at that alias's effort too.
+	if parent := CurrentModel(ctx); entry.ReasoningEffort == "" &&
+		entry.Provider == parent.Provider && entry.Name == parent.Name {
+		entry.ReasoningEffort = parent.ReasoningEffort
+	}
 
 	fork := req.DialogueID == "" && req.ForkOf != ""
 	var original dialoguemanager.Dialogue

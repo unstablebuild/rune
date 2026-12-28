@@ -66,8 +66,6 @@ type Config struct {
 	Temperature float64
 	TopP        float64
 
-	// ReasoningEffort maps onto the Claude extended thinking budget.
-	ReasoningEffort string
 	// ResponseFormat, when set, requests structured JSON output. A
 	// request-level format takes precedence.
 	ResponseFormat *llmapi.ResponseFormat
@@ -276,19 +274,13 @@ func (c *client) CreateCompletion(
 		}
 	}
 
-	effort := string(request.ReasoningEffort)
-	// Only an explicit per-request effort warrants a warning when the model
-	// cannot honor it. The config value is a standing cross-model preference,
-	// so it is dropped silently.
-	explicit := effort != ""
-	if !explicit {
-		effort = c.config.ReasoningEffort
-	}
-	normalized, effortWarn := NormalizeEffort(model.Name, effort)
+	// The request's effort maps onto the Claude extended thinking budget.
+	// One the model cannot honor is dropped, with a warning.
+	normalized, effortWarn := NormalizeEffort(model.Name, string(request.ReasoningEffort))
 	request.ReasoningEffort = llmapi.ReasoningEffort(normalized)
 
 	var warnings []llmapi.Event
-	if explicit && effortWarn != "" {
+	if effortWarn != "" {
 		warnings = append(warnings, llmapi.Event{
 			Type:      llmapi.EventRateLimitWarning,
 			RateLimit: &llmapi.RateLimitInfo{Message: effortWarn},

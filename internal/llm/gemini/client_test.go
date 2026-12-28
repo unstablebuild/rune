@@ -321,9 +321,8 @@ func TestCreateCompletionEffortWarningProvenance(t *testing.T) {
 		assert.Equal(t, llmapi.EventRateLimitWarning, events[0].Type)
 	})
 
-	t.Run("config effort is silent", func(t *testing.T) {
+	t.Run("no effort is silent", func(t *testing.T) {
 		_, cfg := sseServer(t, []string{doneChunk})
-		cfg.ReasoningEffort = "xhigh"
 		events := drain(t, NewClient("k", cfg), model, llmapi.Request{
 			Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}},
 		})

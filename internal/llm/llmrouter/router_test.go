@@ -263,6 +263,101 @@ func TestRouter_ImageGeneration_Closed(t *testing.T) {
 	}
 }
 
+// TestRouter_CreateCompletionEffortReachesProvider checks the effort the
+// OpenAI API is sent: the request's, else the alias's, else high.
+func TestRouter_CreateCompletionEffortReachesProvider(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+		}
+		assert.NoError(t, json.NewDecoder(req.Body).Decode(&body))
+		mu.Lock()
+		sent = append(sent, body.Reasoning.Effort)
+		mu.Unlock()
+		http.Error(w, "no completions here", http.StatusBadRequest)
+	}))
+	defer server.Close()
+	gpt := "openai/" + openai.GPT5Dot5
+	tests := []struct {
+		name     string
+		setup    func(t *testing.T, r *Router)
+		model    llmapi.ModelEntry
+		explicit llmapi.ReasoningEffort
+		want     string
+	}{
+		{
+			name:  "the alias's effort",
+			setup: setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortLow),
+			model: llmapi.ModelEntry{Name: llmapi.DefaultModel},
+			want:  "low",
+		},
+		{
+			name:     "the request's effort beats the alias's",
+			setup:    setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortLow),
+			model:    llmapi.ModelEntry{Name: llmapi.DefaultModel},
+			explicit: llmapi.ReasoningEffortMedium,
+			want:     "medium",
+		},
+		{
+			name:  "an alias without effort runs at high",
+			setup: setAlias(llmapi.DefaultModel, gpt, ""),
+			model: llmapi.ModelEntry{Name: llmapi.DefaultModel},
+			want:  "high",
+		},
+		{
+			name:  "an unset reserved alias runs at the effort of default",
+			setup: setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortLow),
+			model: llmapi.ModelEntry{Name: "compact"},
+			want:  "low",
+		},
+		{
+			name:  "a model resolved from an alias keeps its effort",
+			setup: setAlias(llmapi.DefaultModel, gpt, llmapi.ReasoningEffortLow),
+			model: llmapi.ModelEntry{
+				Provider: ProviderOpenAI, Name: openai.GPT5Dot5, ContextWindow: 400_000,
+				ReasoningEffort: llmapi.ReasoningEffortLow,
+			},
+			want: "low",
+		},
+		{
+			name:  "a model named without an alias runs at high",
+			setup: func(*testing.T, *Router) {},
+			model: llmapi.ModelEntry{Provider: ProviderOpenAI, Name: openai.GPT5Dot5, ContextWindow: 400_000},
+			want:  "high",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			sent = nil
+			mu.Unlock()
+			r := newTestRouter(t)
+			r.cfg.OpenAI.BaseURL = server.URL
+			r.cfg.OpenAI.APIKey = "token"
+			tt.setup(t, r)
+			ctx := context.Background()
+			it, err := r.CreateCompletion(ctx, tt.model, llmapi.Request{
+				Messages:        []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}},
+				ReasoningEffort: tt.explicit,
+			})
+			require.NoError(t, err)
+			for {
+				if _, ok := it.Next(ctx); !ok {
+					break
+				}
+			}
+			_ = it.Close()
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, []string{tt.want}, sent)
+		})
+	}
+}
+
 func TestRouter_GenerateImage_ForwardsToConfiguredBaseURL(t *testing.T) {
 	for _, provider := range []string{ProviderCodex, ProviderOpenAI} {
 		t.Run(provider, func(t *testing.T) {
@@ -342,7 +437,7 @@ func TestRouter_ImageDelegation(t *testing.T) {
 			}
 			input := model
 			if useAlias {
-				require.NoError(t, r.SetAlias(ctx, "images", ProviderCustom+"/"+model.Name))
+				require.NoError(t, r.SetAlias(ctx, "images", ProviderCustom+"/"+model.Name, ""))
 				input = llmapi.ModelEntry{Name: "images"}
 			}
 			available, err := r.CanGenerateImages(ctx, input)
@@ -377,7 +472,7 @@ func TestRouter_ServiceForModel(t *testing.T) {
 			r.custom = &fakeLocalService{}
 			r.customCatalog = []llmapi.ModelEntry{canonical}
 			ctx := context.Background()
-			require.NoError(t, r.SetAlias(ctx, "alias", ProviderCustom+"/"+canonical.Name))
+			require.NoError(t, r.SetAlias(ctx, "alias", ProviderCustom+"/"+canonical.Name, ""))
 			if tc.closed {
 				require.NoError(t, r.Close())
 			}
@@ -936,7 +1031,7 @@ func TestRouterResolveSearchModel(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, explicit, got.Model)
 
-	require.NoError(t, r.SetAlias(ctx, SearchAlias, "openai/"+openai.GPT5Dot5))
+	require.NoError(t, r.SetAlias(ctx, SearchAlias, "openai/"+openai.GPT5Dot5, ""))
 	got, err = r.ResolveSearchModel(ctx, searchapi.SemanticRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, ProviderOpenAI, got.Model.Provider)

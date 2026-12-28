@@ -311,12 +311,9 @@ func (a *commandAdapter) syncStatusBarModel() {
 		return
 	}
 	entry := a.agent.ModelEntry()
-	effort := string(a.agent.Effort())
-	if effort == "" {
-		// Name the level the provider will actually apply rather than
-		// leaving the bar reading "default".
-		effort = string(llmarg.DefaultEffort(entry))
-	}
+	// Name the level requests run at, the model alias's when the chat
+	// sets none, rather than leaving the bar reading "default".
+	effort := string(a.agent.EffectiveEffort())
 	// Only show a speed the request is billed at, so a model switch to one
 	// without that speed clears it from the bar.
 	var speed string
@@ -351,11 +348,7 @@ var validEffortLevels = []llmapi.ReasoningEffort{
 // handleEffort shows the current effort level or sets a new one.
 func (a *commandAdapter) handleEffort(args []string) (dialoguetui.CommandResult, error) {
 	if len(args) == 0 {
-		current := string(a.agent.Effort())
-		if current == "" {
-			current = "model default"
-		}
-		md, err := markdown.New(fmt.Sprintf("Current effort level: **%s**", current))
+		md, err := markdown.New(effortLabel(a.agent.Effort(), a.agent.EffectiveEffort()))
 		if err != nil {
 			return dialoguetui.CommandResult{}, err
 		}
@@ -387,6 +380,20 @@ func (a *commandAdapter) handleEffort(args []string) (dialoguetui.CommandResult,
 	return dialoguetui.CommandResult{
 		Display: iterator.FromSlice([]component.Responsive{md}),
 	}, nil
+}
+
+// effortLabel describes the effort a chat runs at: the one it chose, else
+// effective, which its model's alias decides, else the provider's default
+// for a model that takes none.
+func effortLabel(chosen, effective llmapi.ReasoningEffort) string {
+	switch {
+	case chosen != "":
+		return fmt.Sprintf("Current effort level: **%s**", chosen)
+	case effective != "":
+		return fmt.Sprintf("Current effort level: **%s**, the model alias's", effective)
+	default:
+		return "Current effort level: **model default**"
+	}
 }
 
 const policyUsage = "usage: /policy [show | load <name|path> | off | reflect [<name>]]"

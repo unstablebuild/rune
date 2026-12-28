@@ -185,8 +185,8 @@ func TestEffortWarningProvenance(t *testing.T) {
 		assert.Equal(t, llmapi.EventRateLimitWarning, events[0].Type)
 	})
 
-	t.Run("config effort is silent", func(t *testing.T) {
-		events := drain(t, Config{ReasoningEffort: "high"}, llmapi.Request{
+	t.Run("no effort is silent", func(t *testing.T) {
+		events := drain(t, Config{}, llmapi.Request{
 			Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}},
 		})
 		for _, ev := range events {

@@ -163,14 +163,18 @@ var commandManual = textapi.CommandManual{
 				"falls back to `default`; an unset `default` resolves to " +
 				"the latest authenticated provider's flagship model, an " +
 				"unset `search` to the local embedding model, and an unset " +
-				"`authorizer` to the small model of `default`'s provider.",
+				"`authorizer` to the small model of `default`'s provider. " +
+				"An alias may set the reasoning effort its requests run at " +
+				"when the chat sets none; without one they run at high, or " +
+				"low for `authorizer`. An unset alias takes `default`'s.",
 			Synopsis: "(list|set|remove) [<args>]",
 			Commands: []textapi.CommandManual{
-				{Name: "list", Summary: "List aliases and the models they resolve to."},
+				{Name: "list", Summary: "List aliases, the models they resolve to and their efforts."},
 				{
-					Name:     "set",
-					Summary:  "Point an alias at a model. The bare form `alias <name> <provider/name>` also works.",
-					Synopsis: "<name> <provider/name>",
+					Name: "set",
+					Summary: "Point an alias at a model, at an effort the model takes. " +
+						"The bare form `alias <name> <provider/name> [effort]` also works.",
+					Synopsis: "<name> <provider/name> [effort]",
 				},
 				{Name: "remove", Summary: "Delete a named alias.", Synopsis: "<name>"},
 			},
@@ -514,9 +518,10 @@ var commandExamples = map[string]string{
 		"models providers bedrock remove work        # delete the 'work' key\n" +
 		"```",
 	"alias": "```\n" +
-		"models alias                          # list aliases and what they resolve to\n" +
-		"models alias set default openai/gpt-5.5  # point 'default' at a model\n" +
-		"models alias default openai/gpt-5.5      # shorthand for set\n" +
-		"models alias remove default           # clear 'default' (back to auto)\n" +
+		"models alias                                # list aliases and what they resolve to\n" +
+		"models alias set default openai/gpt-5.5     # point 'default' at a model, at high effort\n" +
+		"models alias set query openai/gpt-5.5 low   # answer queries at low effort\n" +
+		"models alias default openai/gpt-5.5 medium  # shorthand for set\n" +
+		"models alias remove default                 # clear 'default' (back to auto)\n" +
 		"```",
 }

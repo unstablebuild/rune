@@ -15,9 +15,9 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 // Package llm holds the top-level Config struct that the rune-side
-// llmrouter consumes. It is intentionally a leaf package: it does not
-// import any of the provider sub-packages directly, only their typed
-// Config values. That keeps the dependency direction one-way (router
+// llmrouter consumes, and the reasoning effort rules every caller shares.
+// It imports the provider sub-packages only for their typed Config values
+// and effort levels. That keeps the dependency direction one-way (router
 // and ide import llm; providers do not).
 package llm
 
@@ -63,24 +63,21 @@ type Config struct {
 // OpenAIConfig wraps openai.Config with the credentials and base URL
 // fields that come from `models.openai.*`.
 type OpenAIConfig struct {
-	APIKey          string
-	BaseURL         string
-	ReasoningEffort string
+	APIKey  string
+	BaseURL string
 }
 
 // AnthropicConfig captures `models.anthropic.*`.
 type AnthropicConfig struct {
-	APIKey          string
-	BaseURL         string
-	ReasoningEffort string
-	CacheControl    string
+	APIKey       string
+	BaseURL      string
+	CacheControl string
 }
 
 // GeminiConfig captures `models.gemini.*`.
 type GeminiConfig struct {
-	APIKey          string
-	BaseURL         string
-	ReasoningEffort string
+	APIKey  string
+	BaseURL string
 }
 
 // BedrockConfig captures `models.bedrock.*`. The API key and region are
@@ -90,10 +87,9 @@ type GeminiConfig struct {
 // the standard AWS credential chain, whose region comes from the AWS
 // environment or the selected profile.
 type BedrockConfig struct {
-	Profile         string
-	BaseURL         string
-	ReasoningEffort string
-	CacheControl    string
+	Profile      string
+	BaseURL      string
+	CacheControl string
 }
 
 // CodexConfig captures `models.codex.*`.
@@ -166,7 +162,6 @@ func DefaultConfig() Config {
 func (c Config) OpenAIClientConfig() openai.Config {
 	return openai.Config{
 		BaseURL:           c.OpenAI.BaseURL,
-		ReasoningEffort:   c.OpenAI.ReasoningEffort,
 		ReasoningSummary:  c.ReasoningSummary,
 		ForceResponsesAPI: true,
 		DebugHTTP:         c.DebugHTTP,
@@ -177,10 +172,9 @@ func (c Config) OpenAIClientConfig() openai.Config {
 // AnthropicClientConfig projects an anthropic.Config view.
 func (c Config) AnthropicClientConfig() anthropic.Config {
 	return anthropic.Config{
-		BaseURL:         c.Anthropic.BaseURL,
-		ReasoningEffort: c.Anthropic.ReasoningEffort,
-		CacheControl:    c.Anthropic.CacheControl,
-		DebugHTTP:       c.DebugHTTP,
+		BaseURL:      c.Anthropic.BaseURL,
+		CacheControl: c.Anthropic.CacheControl,
+		DebugHTTP:    c.DebugHTTP,
 	}
 }
 
@@ -196,7 +190,6 @@ func (c Config) CodexClientConfig() openai.Config {
 	}
 	return openai.Config{
 		BaseURL:           baseURL,
-		ReasoningEffort:   c.OpenAI.ReasoningEffort,
 		ReasoningSummary:  c.ReasoningSummary,
 		ForceResponsesAPI: true,
 		DebugHTTP:         c.DebugHTTP,
@@ -214,9 +207,8 @@ func (c Config) CodexClientConfig() openai.Config {
 // google.golang.org/genai SDK.
 func (c Config) GeminiClientConfig() gemini.Config {
 	return gemini.Config{
-		BaseURL:         c.Gemini.BaseURL,
-		ReasoningEffort: c.Gemini.ReasoningEffort,
-		DebugHTTP:       c.DebugHTTP,
+		BaseURL:   c.Gemini.BaseURL,
+		DebugHTTP: c.DebugHTTP,
 	}
 }
 
@@ -224,11 +216,10 @@ func (c Config) GeminiClientConfig() gemini.Config {
 // provider, which talks to the Amazon Bedrock ConverseStream API.
 func (c Config) BedrockClientConfig() bedrock.Config {
 	return bedrock.Config{
-		Profile:         c.Bedrock.Profile,
-		BaseURL:         c.Bedrock.BaseURL,
-		ReasoningEffort: c.Bedrock.ReasoningEffort,
-		CacheControl:    c.Bedrock.CacheControl,
-		DebugHTTP:       c.DebugHTTP,
+		Profile:      c.Bedrock.Profile,
+		BaseURL:      c.Bedrock.BaseURL,
+		CacheControl: c.Bedrock.CacheControl,
+		DebugHTTP:    c.DebugHTTP,
 	}
 }
 
@@ -239,7 +230,6 @@ func (c Config) BedrockClientConfig() bedrock.Config {
 func (c Config) ClaudeClientConfig() anthropic.Config {
 	return anthropic.Config{
 		BaseURL:         c.Claude.BaseURL,
-		ReasoningEffort: c.Anthropic.ReasoningEffort,
 		CacheControl:    c.Anthropic.CacheControl,
 		DebugHTTP:       c.DebugHTTP,
 		ClaudeCodeSpoof: true,

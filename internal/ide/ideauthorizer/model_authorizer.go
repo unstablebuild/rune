@@ -392,12 +392,11 @@ func (m *ModelAuthorizer) ask(ctx context.Context, prompt, dir string) judgement
 	messages := []llmapi.Message{{Role: llmapi.RoleUser, Content: prompt}}
 	for range judgeMaxTurns {
 		// TokenCount spares anthropic and bedrock a token counting call, which
-		// they would make on a context that is not cancelled. Effort none is
-		// dropped for Anthropic models, whose default effort then applies.
+		// they would make on a context that is not cancelled. The effort is
+		// the authorizer alias's, which is low unless the user sets one.
 		it, err := m.llm.CreateCompletion(ctx, model, llmapi.Request{
 			Messages:        messages,
 			Tools:           []llmapi.Tool{readFileDefinition()},
-			ReasoningEffort: llmapi.ReasoningEffortLow,
 			MaxOutputTokens: judgeMaxOutputTokens,
 			TokenCount:      estimateTokens(messages),
 		})

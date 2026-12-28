@@ -201,7 +201,7 @@ func TestLiveCreateCompletion(t *testing.T) {
 		// the tool call, then that feeding the captured call back round-trips.
 		// Thinking must be enabled (as the agent runs it) for Gemini 3 to emit
 		// signatures, so request high effort explicitly.
-		c := NewClient(token, Config{ReasoningEffort: "high", DebugHTTP: true})
+		c := NewClient(token, Config{DebugHTTP: true})
 		m3, err := c.GetModel(context.Background(), llmapi.ModelEntry{Name: Gemini_3_Flash_Preview})
 		require.NoError(t, err)
 		tools := []llmapi.Tool{{
@@ -251,7 +251,8 @@ func TestLiveCreateCompletion(t *testing.T) {
 			Content:    `{"output":"72F and sunny"}`,
 		}
 		text, done2 := collect(t, c, m3, llmapi.Request{
-			Tools: tools,
+			Tools:           tools,
+			ReasoningEffort: llmapi.ReasoningEffortHigh,
 			Messages: []llmapi.Message{
 				{Role: llmapi.RoleUser, Content: "What's the weather in San Francisco? Use the tool."},
 				done.Message,

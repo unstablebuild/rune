@@ -192,9 +192,9 @@ func TestClient_CreateCompletion_WarnsOnUnsupportedEffort(t *testing.T) {
 	assert.Nil(t, api.lastInput.AdditionalModelRequestFields)
 }
 
-func TestClient_CreateCompletion_ConfigEffortDropsSilently(t *testing.T) {
+func TestClient_CreateCompletion_NoEffortWarnsNothing(t *testing.T) {
 	api := &stubAPI{}
-	c := testClient(t, api, Config{ReasoningEffort: "high"})
+	c := testClient(t, api, Config{})
 
 	it, err := c.CreateCompletion(t.Context(),
 		llmapi.ModelEntry{Name: NovaPro, Provider: LLMProvider},
@@ -213,13 +213,16 @@ func TestClient_CreateCompletion_ConfigEffortDropsSilently(t *testing.T) {
 	assert.Nil(t, api.lastInput.AdditionalModelRequestFields)
 }
 
-func TestClient_CreateCompletion_ConfigEffortAppliesToClaude(t *testing.T) {
+func TestClient_CreateCompletion_EffortAppliesToClaude(t *testing.T) {
 	api := &stubAPI{}
-	c := testClient(t, api, Config{ReasoningEffort: "low"})
+	c := testClient(t, api, Config{})
 
 	it, err := c.CreateCompletion(t.Context(),
 		llmapi.ModelEntry{Name: ClaudeOpus45, Provider: LLMProvider},
-		llmapi.Request{Messages: []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}}})
+		llmapi.Request{
+			Messages:        []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}},
+			ReasoningEffort: llmapi.ReasoningEffortLow,
+		})
 	require.NoError(t, err)
 	defer func() { _ = it.Close() }()
 

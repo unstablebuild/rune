@@ -26,10 +26,9 @@ func TestLLMConfig_BedrockBlock(t *testing.T) {
 	c := ideConfig{cfg: map[string]any{
 		"models": map[string]any{
 			"bedrock": map[string]any{
-				"profile":          "work",
-				"base_url":         "https://bedrock-gw.internal",
-				"reasoning_effort": "medium",
-				"cache_control":    "default",
+				"profile":       "work",
+				"base_url":      "https://bedrock-gw.internal",
+				"cache_control": "default",
 			},
 		},
 	}, errors: map[string]error{}}
@@ -37,12 +36,31 @@ func TestLLMConfig_BedrockBlock(t *testing.T) {
 	got := c.llmConfig()
 	assert.Equal(t, "work", got.Bedrock.Profile)
 	assert.Equal(t, "https://bedrock-gw.internal", got.Bedrock.BaseURL)
-	assert.Equal(t, "medium", got.Bedrock.ReasoningEffort)
 	assert.Equal(t, "default", got.Bedrock.CacheControl)
 
 	client := got.BedrockClientConfig()
 	assert.Equal(t, "work", client.Profile)
 	assert.Equal(t, "https://bedrock-gw.internal", client.BaseURL)
-	assert.Equal(t, "medium", client.ReasoningEffort)
 	assert.Equal(t, "default", client.CacheControl)
+	assert.Empty(t, c.errors)
+}
+
+func TestLLMConfig_RemovedReasoningEffortIsReported(t *testing.T) {
+	providers := []string{"openai", "anthropic", "gemini", "bedrock"}
+	models := map[string]any{}
+	for _, p := range providers {
+		models[p] = map[string]any{"base_url": "https://" + p + ".internal", "reasoning_effort": "high"}
+	}
+	c := ideConfig{cfg: map[string]any{"models": models}, errors: map[string]error{}}
+
+	got := c.llmConfig()
+	assert.Equal(t, "https://openai.internal", got.OpenAI.BaseURL, "the rest of the block still applies")
+	assert.Equal(t, "https://bedrock.internal", got.Bedrock.BaseURL)
+	assert.Len(t, c.errors, len(providers))
+	for _, p := range providers {
+		err := c.errors["models."+p+".reasoning_effort"]
+		if assert.Error(t, err, p) {
+			assert.Contains(t, err.Error(), "models alias set <name> <provider/model> <effort>")
+		}
+	}
 }

@@ -534,23 +534,23 @@ func (c ideConfig) llmConfig() llm.Config {
 	if openai, ok := c.getConfig(models, "openai"); ok {
 		overrideString(openai, "api_key", &out.OpenAI.APIKey)
 		overrideString(openai, "base_url", &out.OpenAI.BaseURL)
-		overrideString(openai, "reasoning_effort", &out.OpenAI.ReasoningEffort)
+		c.reportRemovedReasoningEffort("openai", openai)
 	}
 	if anthropic, ok := c.getConfig(models, "anthropic"); ok {
 		overrideString(anthropic, "api_key", &out.Anthropic.APIKey)
 		overrideString(anthropic, "base_url", &out.Anthropic.BaseURL)
-		overrideString(anthropic, "reasoning_effort", &out.Anthropic.ReasoningEffort)
+		c.reportRemovedReasoningEffort("anthropic", anthropic)
 		overrideString(anthropic, "cache_control", &out.Anthropic.CacheControl)
 	}
 	if gemini, ok := c.getConfig(models, "gemini"); ok {
 		overrideString(gemini, "api_key", &out.Gemini.APIKey)
 		overrideString(gemini, "base_url", &out.Gemini.BaseURL)
-		overrideString(gemini, "reasoning_effort", &out.Gemini.ReasoningEffort)
+		c.reportRemovedReasoningEffort("gemini", gemini)
 	}
 	if bedrock, ok := c.getConfig(models, "bedrock"); ok {
 		overrideString(bedrock, "profile", &out.Bedrock.Profile)
 		overrideString(bedrock, "base_url", &out.Bedrock.BaseURL)
-		overrideString(bedrock, "reasoning_effort", &out.Bedrock.ReasoningEffort)
+		c.reportRemovedReasoningEffort("bedrock", bedrock)
 		overrideString(bedrock, "cache_control", &out.Bedrock.CacheControl)
 	}
 	if codex, ok := c.getConfig(models, "codex"); ok {
@@ -692,6 +692,18 @@ func (c ideConfig) recordLLMValidationError(err error) {
 		return
 	}
 	c.errors["models"] = err
+}
+
+// reportRemovedReasoningEffort reports a models.<provider>.reasoning_effort
+// in cfg, the provider's block, which the effort of model aliases replaced.
+// It is otherwise ignored.
+func (c ideConfig) reportRemovedReasoningEffort(provider string, cfg config.Config) {
+	cfg.Iterate(func(key string, _ any) {
+		if key == "reasoning_effort" {
+			c.errors["models."+provider+".reasoning_effort"] = errors.New(
+				"removed; set the effort per alias with `models alias set <name> <provider/model> <effort>`")
+		}
+	})
 }
 
 // overrideString sets *dst to the string value at key in cfg when the

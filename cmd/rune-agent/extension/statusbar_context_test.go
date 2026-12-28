@@ -192,7 +192,7 @@ func TestTurnWithoutTabSkipsStatus(t *testing.T) {
 	assert.Empty(t, wm.tabStatuses())
 }
 
-func TestSyncStatusBarModelResolvesProviderDefaultEffort(t *testing.T) {
+func TestSyncStatusBarModelShowsEffectiveEffort(t *testing.T) {
 	tests := []struct {
 		name    string
 		entry   llmapi.ModelEntry
@@ -200,9 +200,17 @@ func TestSyncStatusBarModelResolvesProviderDefaultEffort(t *testing.T) {
 		want    string
 	}{
 		{
-			name: "provider default named",
+			name: "the alias's effort",
 			entry: llmapi.ModelEntry{
-				Provider: anthropic.LLMProvider, Name: anthropic.ClaudeOpus5,
+				Provider: anthropic.LLMProvider, Name: anthropic.ClaudeOpus5Dot5,
+				ContextWindow: 1_000_000, ReasoningEffort: llmapi.ReasoningEffortLow,
+			},
+			want: "low",
+		},
+		{
+			name: "high when no alias sets one, whatever the provider's default",
+			entry: llmapi.ModelEntry{
+				Provider: anthropic.LLMProvider, Name: anthropic.ClaudeOpus5Dot5,
 				ContextWindow: 1_000_000,
 			},
 			want: "high",
@@ -211,12 +219,13 @@ func TestSyncStatusBarModelResolvesProviderDefaultEffort(t *testing.T) {
 			name: "session override wins",
 			entry: llmapi.ModelEntry{
 				Provider: anthropic.LLMProvider, Name: anthropic.ClaudeOpus5,
+				ReasoningEffort: llmapi.ReasoningEffortMedium,
 			},
 			session: llmapi.ReasoningEffortLow,
 			want:    "low",
 		},
 		{
-			name: "no published default",
+			name: "a model that takes no effort",
 			entry: llmapi.ModelEntry{
 				Provider: "whatever", Name: "some-model",
 			},

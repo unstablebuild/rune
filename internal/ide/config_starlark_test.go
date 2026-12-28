@@ -570,7 +570,10 @@ func TestRuneStarModelsConfig(t *testing.T) {
 
 	openai := models["openai"].(map[string]any)
 	assert.Contains(t, openai, "base_url")
-	assert.Contains(t, openai, "reasoning_effort")
+	for _, prov := range []string{"openai", "anthropic", "gemini", "bedrock"} {
+		assert.NotContainsf(t, models[prov], "reasoning_effort",
+			"models.%s.reasoning_effort was removed: a default would be reported as a config error", prov)
+	}
 
 	local := models["local"].(map[string]any)
 	assert.Contains(t, local, "models_cache_dir")

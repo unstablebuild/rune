@@ -62,8 +62,6 @@ type Config struct {
 	// An alternative to sampling with temperature, called nucleus sampling.
 	TopP float64
 
-	// ReasoningEffort controls reasoning effort for reasoning models.
-	ReasoningEffort string
 	// ReasoningSummary controls the level of reasoning summary output
 	// for models using the Responses API (e.g. "auto", "concise", "detailed").
 	ReasoningSummary string
@@ -459,16 +457,6 @@ func (a *client) CreateCompletion(
 		return nil, &llmapi.ErrContextWindowExceeded{Count: count, Max: max}
 	}
 
-	// Resolve effective effort: request-level takes precedence over config-level.
-	// Only an explicit per-request effort warrants a warning when the model
-	// cannot honor it; the config value is a standing cross-model preference
-	// and is dropped silently.
-	effort := string(request.ReasoningEffort)
-	explicitEffort := effort != ""
-	if !explicitEffort {
-		effort = a.config.ReasoningEffort
-	}
-
 	// Fall back to a provider-level default prompt cache key when the
 	// caller does not supply one. The codex provider seeds this with a
 	// per-service UUID so the ChatGPT Codex backend always sees the
@@ -478,11 +466,12 @@ func (a *client) CreateCompletion(
 	}
 
 	// Normalize effort against model capabilities. Unsupported levels are
-	// dropped (empty string) so the provider default applies.
+	// dropped (empty string) so the provider default applies, with a
+	// warning.
 	var effortWarning *llmapi.Event
-	normalized, warning := NormalizeEffort(model.Name, effort)
+	normalized, warning := NormalizeEffort(model.Name, string(request.ReasoningEffort))
 	request.ReasoningEffort = llmapi.ReasoningEffort(normalized)
-	if explicitEffort && warning != "" {
+	if warning != "" {
 		effortWarning = &llmapi.Event{
 			Type: llmapi.EventRateLimitWarning,
 			RateLimit: &llmapi.RateLimitInfo{

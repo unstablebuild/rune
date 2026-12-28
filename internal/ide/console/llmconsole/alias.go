@@ -27,6 +27,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler/repl"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/internal/llm"
 	"unstable.build/rune/internal/llm/llmrouter"
 )
 
@@ -65,7 +66,7 @@ func (h *aliasHandler) HandleCommand(
 	case "remove":
 		return h.handleRemove(ctx, cmd.Args[1:])
 	default:
-		if len(cmd.Args) == 2 {
+		if len(cmd.Args) == 2 || len(cmd.Args) == 3 {
 			return h.handleSet(ctx, cmd.Args)
 		}
 		return nil, fmt.Errorf("unknown alias subcommand: %s", cmd.Args[0])
@@ -85,13 +86,20 @@ func (h *aliasHandler) Complete(
 		if args[0] == "remove" || args[0] == "set" {
 			return iterator.FromSlice(h.completeAliasNames(ctx, args[1])), nil
 		}
-		// Bare `models alias <name> <provider/model>` form: the second
-		// token is the target, not a subcommand.
+		// Bare `models alias <name> <provider/model> [effort]` form: the
+		// second token is the target, not a subcommand.
 		return iterator.FromSlice(h.completeModelTargets(ctx, args[1])), nil
 	case 3:
-		// `models alias set <name> <provider/model>`.
+		// `models alias set <name> <provider/model> [effort]`.
 		if args[0] == "set" {
 			return iterator.FromSlice(h.completeModelTargets(ctx, args[2])), nil
+		}
+		if args[0] != "remove" && args[0] != "list" {
+			return iterator.FromSlice(h.completeEfforts(ctx, args[0], args[1], args[2])), nil
+		}
+	case 4:
+		if args[0] == "set" {
+			return iterator.FromSlice(h.completeEfforts(ctx, args[1], args[2], args[3])), nil
 		}
 	}
 	return iterator.FromSlice[string](nil), nil
@@ -100,14 +108,21 @@ func (h *aliasHandler) Complete(
 func (h *aliasHandler) handleSet(
 	ctx context.Context, args []string,
 ) (iterator.Iterator[component.Responsive], error) {
-	if len(args) != 2 {
-		return nil, errors.New("usage: models alias set <name> <provider/name>")
+	if len(args) != 2 && len(args) != 3 {
+		return nil, errors.New("usage: models alias set <name> <provider/name> [effort]")
 	}
 	name, target := args[0], args[1]
-	if err := h.router.SetAlias(ctx, name, target); err != nil {
+	var effort llmapi.ReasoningEffort
+	if len(args) == 3 {
+		effort = llmapi.ReasoningEffort(args[2])
+	}
+	if err := h.router.SetAlias(ctx, name, target, effort); err != nil {
 		return nil, err
 	}
-	return markdownOutput(fmt.Sprintf("Set alias `%s` → `%s`", name, target)), nil
+	if effort == "" {
+		return markdownOutput(fmt.Sprintf("Set alias `%s` → `%s`", name, target)), nil
+	}
+	return markdownOutput(fmt.Sprintf("Set alias `%s` → `%s` at effort **%s**", name, target, effort)), nil
 }
 
 func (h *aliasHandler) handleRemove(
@@ -159,12 +174,67 @@ func (h *aliasHandler) formatAlias(
 	ctx context.Context, name string, stored llmapi.ModelEntry, ok bool,
 ) string {
 	if ok {
-		return fmt.Sprintf("- **%s** → `%s/%s`\n", name, stored.Provider, stored.Name)
+		return fmt.Sprintf("- **%s** → `%s/%s`%s\n", name, stored.Provider, stored.Name,
+			storedEffortLabel(name, stored))
 	}
 	if entry, err := h.router.GetModel(ctx, llmapi.ModelEntry{Name: name}); err == nil {
-		return fmt.Sprintf("- **%s** → `%s/%s` *(auto)*\n", name, entry.Provider, entry.Name)
+		return fmt.Sprintf("- **%s** → `%s/%s` *(auto)*%s\n", name, entry.Provider, entry.Name,
+			unsetEffortLabel(name, entry))
 	}
 	return fmt.Sprintf("- **%s** → *(unset)*\n", name)
+}
+
+// storedEffortLabel names the effort the requests of the stored alias name
+// run at, and marks it when the alias does not set it.
+func storedEffortLabel(name string, stored llmapi.ModelEntry) string {
+	if stored.ReasoningEffort != "" {
+		return effortLabel(stored.ReasoningEffort, "")
+	}
+	if def := llmrouter.AliasDefaultEffort(name); llm.SupportsEffort(stored, def) {
+		return effortLabel(def, "default")
+	}
+	return ""
+}
+
+// unsetEffortLabel names the effort the requests of the unset alias name,
+// which resolves to entry, run at: that of `default` when name defers to
+// it, else the alias's default.
+func unsetEffortLabel(name string, entry llmapi.ModelEntry) string {
+	if entry.ReasoningEffort == "" {
+		return ""
+	}
+	switch name {
+	case llmapi.DefaultModel, llmrouter.SearchAlias, llmrouter.AuthorizerAlias:
+		return effortLabel(entry.ReasoningEffort, "default")
+	default:
+		return effortLabel(entry.ReasoningEffort, "from default")
+	}
+}
+
+func effortLabel(effort llmapi.ReasoningEffort, source string) string {
+	if source == "" {
+		return fmt.Sprintf(", effort **%s**", effort)
+	}
+	return fmt.Sprintf(", effort **%s** *(%s)*", effort, source)
+}
+
+// completeEfforts completes the effort of `models alias set name target`
+// with the efforts target's model takes.
+func (h *aliasHandler) completeEfforts(ctx context.Context, name, target, prefix string) []string {
+	provider, model, ok := strings.Cut(target, "/")
+	if !ok || name == llmrouter.SearchAlias {
+		return nil
+	}
+	entry, err := h.router.GetModel(ctx, llmapi.ModelEntry{Provider: provider, Name: model})
+	if err != nil {
+		return nil
+	}
+	efforts := llm.SupportedEfforts(entry)
+	levels := make([]string, len(efforts))
+	for i, e := range efforts {
+		levels[i] = string(e)
+	}
+	return filterNames(levels, prefix)
 }
 
 func (h *aliasHandler) completeAliasNames(ctx context.Context, prefix string) []string {

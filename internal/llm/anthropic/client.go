@@ -42,10 +42,6 @@ type Config struct {
 	// BaseURL overrides the default Anthropic API endpoint.
 	BaseURL string
 
-	// ReasoningEffort maps to Anthropic's OutputConfig.Effort.
-	// Valid values: "none", "minimal", "low", "medium", "high", "xhigh" (OpenAI),
-	// "max" (Anthropic Opus 4.6 only).
-	ReasoningEffort string
 	// EnableThinking enables adaptive extended thinking. Claude decides
 	// dynamically when and how much to think. Recommended for 4.6 models.
 	EnableThinking bool
@@ -123,22 +119,13 @@ func (c *client) CreateCompletion(
 		}
 	}
 
-	// Resolve effective effort: request-level takes precedence over config-level.
-	// Only an explicit per-request effort warrants a warning when the model
-	// cannot honor it; the config value is a standing cross-model preference
-	// and is dropped silently.
-	effort := string(request.ReasoningEffort)
-	explicitEffort := effort != ""
-	if !explicitEffort {
-		effort = c.config.ReasoningEffort
-	}
-
 	// Normalize effort against model capabilities. Unsupported levels are
-	// dropped (empty string) so the provider default applies.
+	// dropped (empty string) so the provider default applies, with a
+	// warning.
 	var effortWarnings []llmapi.Event
-	normalized, effortWarn := NormalizeEffort(model.Name, effort)
+	normalized, effortWarn := NormalizeEffort(model.Name, string(request.ReasoningEffort))
 	request.ReasoningEffort = llmapi.ReasoningEffort(normalized)
-	if explicitEffort && effortWarn != "" {
+	if effortWarn != "" {
 		effortWarnings = append(effortWarnings, llmapi.Event{
 			Type: llmapi.EventRateLimitWarning,
 			RateLimit: &llmapi.RateLimitInfo{
