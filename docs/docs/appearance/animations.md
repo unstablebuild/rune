@@ -176,38 +176,34 @@ config["animations"]["loading_diffview"]["shader"] = "pulse"
 
 ### While a tab waits for its extension
 
-`animations.pending_tab` plays over a tab that an extension opens, such as a
-Rune Agent chat, while it waits for the extension to show it: when you open
-the tab, and when Rune restores your tabs before the extension starts. The tab
-says what it's waiting for. The animation starts only once the tab has waited
-more than a moment, and stops when the extension shows the tab or fails to.
+`animations.pending_tab` plays while Rune waits for an extension to open a
+tab, for example when it restores a chat before Rune Agent starts. The message
+appears immediately. The animation starts after 200 ms and stops when the tab
+opens or shows an error. Set `pending_tab` to `false` to keep just the message.
 
-- `shader`: one of `blaze`, `burn`, `inferno`, `pulse` or `shine`, or the path
-  of a [Kage shader](#kage-shaders), to play over the tab's window, a loop at a
-  time. `pulse` plays in its place in a terminal, unless `fallback` names
-  another of them, or is `false`.
-- `fps`: how many frames it plays per second.
-- `loop`: how long one loop of the shader lasts, such as `"1600ms"`.
-
-The cell shaders color the text the tab shows, and leave the empty cells
-around it as they are; a Kage shader can draw the whole window. They take the
-same settings as they do [over working tabs](#over-working-tabs), under a key
-named after each.
+In the GUI, the built-in `water` shader shows the message under clear water.
+Light catches the ripples as waves reflect off the edges of the tab's window.
+Run `shaderrun water` to preview one 24-second loop over the whole screen.
+To slow down the waves in waiting tabs, increase `loop`:
 
 ```yaml tab
 animations:
   pending_tab:
-    shader: pulse
-    loop: 2s
-    pulse:
-      color: "#7aa2f7"
+    shader: water
+    loop: 36s
+    fps: 30
 ```
 
 ```python tab
-config["animations"]["pending_tab"]["shader"] = "pulse"
-config["animations"]["pending_tab"]["loop"] = "2s"
-config["animations"]["pending_tab"]["pulse"] = {"color": "#7aa2f7"}
+config["animations"]["pending_tab"]["loop"] = "36s"
 ```
+
+A terminal plays `shine` over the text instead, at 15 fps in a 1600 ms loop.
+You can also set `shader` to any of the [working tab effects](#over-working-tabs)
+(`blaze`, `burn`, `inferno`, `pulse` or `shine`) or the path of a
+[Kage shader](#kage-shaders). `water` falls back to `shine` where it
+cannot run, and a custom shader to `pulse`. Set `fallback` to another cell
+effect or `false` for none.
 
 ### Over the command prompt
 
@@ -369,7 +365,7 @@ can also set:
 | --- | --- |
 | `uniforms` | Values for the uniforms the shader declares: a number for a `float` or an `int`, a list of numbers for a vector, a matrix or an array, and a color, such as `"blue"` or `"#D34728"`, for a `vec4`. Colors follow the theme. |
 | `images` | The paths of PNGs for the inputs that the animation leaves to you, which the shader reads at their own size, as a [wallpaper shader](./wallpaper.md#use-images-in-a-shader) reads its images. |
-| `fallback` | The cell shader to play in its place in a terminal, or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, working tabs, a review that loads and a tab that waits for its extension to `pulse` or another of [their effects](#over-working-tabs), the command prompt to its radar sweep alone, and the screensaver to none, which leaves the screen as it is. |
+| `fallback` | The cell shader to play in a terminal or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, the command prompt to its radar sweep and the screensaver to none. Tabs and the review card take the [working tab effects](#over-working-tabs), defaulting to `pulse` for a file and `shine` for `water`. |
 
 ```yaml tab
 animations:

@@ -562,6 +562,7 @@ func drawHUDStyle(s hudStyle) drawnHUDStyle {
 	d.browser.Wallpaper = browser.Wallpaper{}
 	d.hudStyle = s
 	d.hudStyle.browser = browser.Style{}
+	d.pendingTab.OnError = nil // The reporting closure is not part of the appearance.
 	return d
 }
 

@@ -20,7 +20,7 @@ alpha; see [shaders](shaders.md) for premultiplication and image-slot states.
 | `loading_workspace` | Live image 0, `duration`, then holds `Progress=1` | End on a calm hold. Disabling loading also disables opening. |
 | `open_workspace` | New workspace 0, previous screen as loading left it 1, `duration` | Start at 1's image, finish exactly on 0's image. No last-frame jump. |
 | `loading_diffview` | Live card 0, frame included, `loop`, `fps`, `frames` (ASCII, one or more lines) | Keep the message legible. Run `diffview` on a slow or huge diff; it shows after a moment. Off in `rune_gui` unless you turn it on. |
-| `pending_tab` | Live window content 0 of a tab waiting for its extension, `loop`, `fps` | Keep the message legible. Shows on a restored chat before Rune Agent starts, after a moment. Off in `rune_gui` unless you turn it on. |
+| `pending_tab` | Live window content 0, `loop`, `fps`. GUI: `water` (24 s, 30 fps). Terminal: `shine`. | Keep the message legible. Starts after 200 ms waiting for an extension. Off in `rune_gui` by default. `shaderrun water` previews it over the whole screen. |
 | `command_prompt` | Live prompt 0, frame included, `loop` | Keep help, results and typing legible. Clip to the actual frame. |
 | `active_content_tab`, `active_workspace_tab` | Working tab and neighbouring cells 0, `loop`, `fps`, `outset` | Trigger a working program, not just a selected tab. Test both rows. |
 | `screensaver` | Live GUI 0, `shaders`, `duration`, `idle_timeout`, `fps`, `time_shader` | Different from empty-window wallpaper. Leave the user in control of their idle policy. |

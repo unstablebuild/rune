@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -428,7 +429,18 @@ func TestRuneStarFixture(t *testing.T) {
 			assert.Greater(t, loading.effect.Params.Shine.Intensity, 0.5, "the card shines plainly")
 			pending := ide.pendingTab()
 			assert.Equal(t, "shine", pending.Shader)
-			assert.Equal(t, 15, pending.FPS)
+			if c.params["tui"].(bool) {
+				assert.Nil(t, pending.Kage)
+				assert.Equal(t, 15, pending.FPS)
+				assert.Equal(t, 1600*time.Millisecond, pending.Loop)
+			} else {
+				section, ok := ide.animationsDict(animPendingTab)
+				require.True(t, ok)
+				assert.Equal(t, "water", section["shader"])
+				assert.NotNil(t, pending.Kage)
+				assert.Equal(t, 30, pending.FPS)
+				assert.Equal(t, waterShaderLoop, pending.Loop)
+			}
 			assert.Greater(t, pending.Params.Shine.Intensity, 0.5, "the waiting tab shines plainly")
 			inbox, want := ide.statusInboxStyle(), idestatus.DefaultInboxStyle()
 			want.MarkerAttr = term.Attributes{Fg: ide.highlightTabAttr().Fg, Attrs: ide.highlightTabAttr().Attrs}

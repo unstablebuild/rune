@@ -885,6 +885,15 @@ func TestAnimationsPendingTab(t *testing.T) {
 			shader: "shine", fps: 8, loop: 2 * time.Second,
 		},
 		{
+			name: "water", src: `config = {"animations": {"pending_tab": {"shader": "water"}}}`,
+			shader: "shine", kage: true, fps: shaderloop.DefaultFPS, loop: waterShaderLoop,
+		},
+		{
+			name: "water with a custom loop and no fallback",
+			src:  `config = {"animations": {"pending_tab": {"shader": "water", "loop": "15s", "fallback": False}}}`,
+			kage: true, fps: shaderloop.DefaultFPS, loop: 15 * time.Second,
+		},
+		{
 			name: "a Kage shader",
 			src: `config = {"animations": {"pending_tab": {
 				"shader": "testdata/animation_reveal.kage", "fallback": "blaze",
@@ -922,6 +931,19 @@ func TestAnimationsPendingTab(t *testing.T) {
 			assert.ElementsMatch(t, tt.errors, slices.Collect(maps.Keys(c.errors)))
 		})
 	}
+	t.Run("water reads only the pending window", func(t *testing.T) {
+		c := newAnimConfig(t, `config = {"animations": {"pending_tab": {
+			"shader": "water", "fallback": "pulse",
+		}}}`)
+		got := c.pendingTab()
+		require.Empty(t, c.errors)
+		assert.Equal(t, "pulse", got.Shader)
+		require.NotNil(t, got.Kage)
+		run := got.Kage.Shade(0, 240, gshader.Source()).(gshader.RunNode)
+		assert.Equal(t, "water.kage", run.Program.Name())
+		assert.Equal(t, []gshader.Node{gshader.Source()}, run.Inputs)
+		assert.Empty(t, c.shaderFiles(), "the built-in shader needs no external file")
+	})
 	t.Run("the settings of each shader", func(t *testing.T) {
 		c := newAnimConfig(t, `config = {"animations": {"pending_tab": {
 			"shader": "shine", "shine": {"intensity": 0.6, "direction": "left_to_right"},

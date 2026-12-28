@@ -811,8 +811,8 @@ var (
 
 	runShaderCmdManual = textapi.CommandManual{
 		Name: "shaderrun",
-		Summary: "Run a shader from the library of shaders. " +
-			"The default duration is 1s and the default FPS is 30.",
+		Summary: "Play a shader by name or .kage path at 30 fps by default. " +
+			"The default duration is 1s, or 24s for the GUI's water effect.",
 		Synopsis: "<name> [<duration>] [<fps>]",
 	}
 

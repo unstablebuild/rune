@@ -37,6 +37,136 @@ var filters = []struct {
 	{name: "vignette", sh: kageshader.Vignette(kageshader.DefaultVignetteParams())},
 	{name: "scanlines", sh: kageshader.Scanlines(kageshader.ScanlinesParams{Strength: 0.25, Spacing: 3, Speed: 2})},
 	{name: "shine", sh: kageshader.Shine(kageshader.DefaultShineParams())},
+	{name: "water", sh: gshader.FromProgram(kageshader.WaterProgram(), nil)},
+}
+
+func TestWaterGlintsMoveAcrossOpenWater(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	h := shaderdevicetest.New(t)
+	sh := gshader.FromProgram(kageshader.WaterProgram(), nil)
+	cells := make([][]term.Cell, 48)
+	for i := range cells {
+		cells[i] = make([]term.Cell, 128)
+	}
+	// A bright rim alone doesn't light the surface.
+	var last *image.RGBA
+	for _, frame := range []int{0, 240, 480} {
+		img, err := h.RenderOver(sh, frame, 720, cells)
+		require.NoError(t, err)
+		interior := img.Rect.Inset(16)
+		var bright, moved int
+		for y := interior.Min.Y; y < interior.Max.Y; y++ {
+			for x := interior.Min.X; x < interior.Max.X; x++ {
+				if img.RGBAAt(x, y).R > 90 {
+					bright++
+					if last != nil && last.RGBAAt(x, y).R < 45 {
+						moved++
+					}
+				}
+			}
+		}
+		assert.Greater(t, bright, 8, "no highlights at frame %d", frame)
+		assert.Less(t, bright, interior.Dx()*interior.Dy()/40, "too much glare at frame %d", frame)
+		if last != nil {
+			assert.Greater(t, moved, bright/2, "highlights repeated after eight seconds")
+		}
+		last = img
+	}
+}
+
+func TestWaterDoesNotOutlineThePane(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	h := shaderdevicetest.New(t)
+	sh := gshader.FromProgram(kageshader.WaterProgram(), nil)
+	cells := make([][]term.Cell, 48)
+	for i := range cells {
+		cells[i] = make([]term.Cell, 128)
+	}
+	for _, frame := range []int{0, 240, 480} {
+		img, err := h.RenderOver(sh, frame, 720, cells)
+		require.NoError(t, err)
+		// A glint can cross any edge, but the first few pixels shouldn't
+		// be brighter than the nearby water along most of the perimeter.
+		var lit, total int
+		check := func(x, y, dx, dy int) {
+			var peak uint8
+			for i := range 4 {
+				peak = max(peak, img.RGBAAt(x+i*dx, y+i*dy).R)
+			}
+			if int(peak)-int(img.RGBAAt(x+10*dx, y+10*dy).R) > 12 {
+				lit++
+			}
+			total++
+		}
+		for x := range img.Rect.Dx() {
+			check(x, 0, 0, 1)
+			check(x, img.Rect.Dy()-1, 0, -1)
+		}
+		for y := range img.Rect.Dy() {
+			check(0, y, 1, 0)
+			check(img.Rect.Dx()-1, y, -1, 0)
+		}
+		assert.Less(t, lit, total/2, "frame %d has a bright outline", frame)
+	}
+}
+
+func TestWaterRefractsTheMessage(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	black, white := color.RGBA{A: 255}, color.RGBA{255, 255, 255, 255}
+	sh := gshader.FromProgram(kageshader.WaterProgram(), nil)
+	for _, tc := range []struct {
+		name   string
+		bg, fg color.RGBA
+	}{
+		{"dark", black, white},
+		{"light", white, black},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := shaderdevicetest.New(t)
+			h.Theme.Background, h.Theme.Foreground = tc.bg, tc.fg
+			// The harness paints solid cells rather than glyphs. Alternate
+			// ink and gaps across the two rows occupied by the message.
+			cells := make([][]term.Cell, 40)
+			for y := range cells {
+				cells[y] = make([]term.Cell, 80)
+			}
+			ink := term.NewRGBColor(int32(tc.fg.R), int32(tc.fg.G), int32(tc.fg.B))
+			for x := 20; x < 60; x += 2 {
+				cells[19][x].Bg, cells[20][x].Bg = ink, ink
+			}
+			first, err := h.RenderOver(sh, 0, 240, cells)
+			require.NoError(t, err)
+			later, err := h.RenderOver(sh, 90, 240, cells)
+			require.NoError(t, err)
+			message := h.PixelSize.Pixels(image.Rect(20, 19, 60, 21))
+			var refracted, inkPixels int
+			var left, right, top, bottom bool
+			for y := range first.Rect.Dy() {
+				for x := range first.Rect.Dx() {
+					a, b := first.RGBAAt(x, y), later.RGBAAt(x, y)
+					if a.R != a.G || a.G != a.B || a.A != 255 || b.R != b.G || b.G != b.B || b.A != 255 {
+						t.Fatalf("water tinted a neutral pane or changed its opacity at (%d,%d): %v, %v", x, y, a, b)
+					}
+					if image.Pt(x, y).In(message) {
+						if (a.R > 127) == (tc.fg.R > 127) {
+							inkPixels++
+						}
+						if (a.R > 127) != (b.R > 127) {
+							refracted++
+						}
+					} else if max(a.R, b.R)-min(a.R, b.R) > 5 {
+						left = left || x < 4
+						right = right || x >= first.Rect.Dx()-4
+						top = top || y < 4
+						bottom = bottom || y >= first.Rect.Dy()-4
+					}
+				}
+			}
+			assert.InDelta(t, message.Dx()*message.Dy()/2, inkPixels, float64(message.Dx()*message.Dy())*0.1)
+			assert.Positive(t, refracted, "the strokes must move, not just change brightness")
+			assert.True(t, left && right && top && bottom, "the water must reach all four walls")
+		})
+	}
 }
 
 // picture is a shader that draws a picture of every colour, for filters to

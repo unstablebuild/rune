@@ -1,0 +1,221 @@
+// Copyright (C) 2017-2026 The Rune Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at
+// your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//kage:unit pixels
+
+package main
+
+var Progress float
+var Resolution, CellSize vec2
+var Background vec4
+
+const (
+	tau = 6.28318530718
+	gravity = 9.81
+	tension = 0.0000728 // surface tension divided by density, in m³/s²
+	depth = 0.032
+	eta = 1.0/1.333
+	period = 1.18 // seconds of wave travel in one packet's lifetime
+	cycles = 3.0
+)
+
+// For finite depth, w² = (gk + σk³) tanh(kh). The first two derivatives
+// of w set how fast a packet travels and how quickly it spreads.
+func dispersion(k float) (float, float, float) {
+	e := exp(-2*k*depth)
+	b := (1-e)/(1+e)
+	db := depth*(1-b*b)
+	f := k*(gravity+tension*k*k)
+	df := gravity+3*tension*k*k
+	w := sqrt(f*b)
+	v := (df*b+f*db)/(2*w)
+	return w, v, (3*tension*k*b + (df-f*depth*b)*db - v*v)/w
+}
+
+func random3(p vec2) vec3 {
+	h := fract(p.xyx*vec3(0.1031,0.1030,0.0973))
+	h += dot(h,h.yxz+33.33)
+	return fract((h.xxy+h.yzz)*h.zyx)
+}
+
+// Expanding w to second order around a carrier lets us integrate a
+// Gaussian band of waves without keeping the last frame. Each packet
+// gets a new bearing and origin only while its envelope is zero.
+func packet(p, box vec2, id, t float) vec3 {
+	clock := cycles*t + id/12
+	u := fract(clock)-0.5
+	if abs(u) >= 0.48 {
+		return vec3(0)
+	}
+	seed := vec2(id+1,mod(floor(clock),cycles))
+	start := random3(seed)
+	band := random3(seed+17.7)
+	centre := mix(start.xy,fract(vec2(0.43,0.72)*id+0.23),0.32)
+	lambda := 0.045+0.105*(mod(id,3)+band.x)/3
+	steep := 0.083+0.064*band.y
+	angle := tau*start.z
+	k := tau/lambda
+	w, vg, curvature := dispersion(k)
+	dt := period*u
+	n := vec2(cos(angle),sin(angle))
+	b := vec2(-n.y,n.x)
+	width := vec2(0.040+0.188*lambda,0.074+0.035*lambda)
+	q := dt*vec2(curvature,vg/k)/(width*width)
+	den := 1+q*q
+	inv := 1/(den*width*width)
+	phase := tau*band.z+(k*vg-w)*dt - 0.5*(atan(q.x)+atan(q.y))
+	amp := steep/k * (1-smoothstep(0.24,0.48,abs(u)))/sqrt(sqrt(den.x*den.y))
+	centre = centre*box + n*(vg*dt)
+	// Mirror both axes so the wall-normal velocity cancels at each
+	// edge, including when a packet reaches a corner.
+	field := vec3(0)
+	for i:=0; i<4; i++ {
+		side := vec2(1-2*float(i%2),1-2*float(i/2))
+		d := mod(p*side-centre+box,2*box)-box
+		z := vec2(dot(d,n),dot(d,b))
+		g := inv*z
+		fall := dot(g,z)
+		if fall<16 {
+			phi := phase + k*z.x + 0.5*dot(z,q*g)
+			c := cos(phi)
+			slope := -(vec2(k,0)+q*g)*sin(phi)-g*c
+			field += vec3(side*(n*slope.x+b*slope.y),c)*exp(-0.5*fall)*(1-smoothstep(12,16,fall))
+		}
+	}
+	return field*amp
+}
+
+// Vary the direction and wavelength locally to avoid a standing grid.
+// The envelope and its slope must vanish before the patch drops out of
+// the neighbourhood. xy is slope, z is elevation.
+func ripples(p vec2, radius, t, unit float) vec3 {
+	uv := p/radius
+	h := vec3(0)
+	for i:=0; i<9; i++ {
+		cell := floor(uv)+vec2(float(i%3),float(i/3))-1
+		r := random3(cell+radius*191)
+		drift := tau*(t+2*r.x)
+		d := uv-cell-0.36-0.28*r.xy-0.16*vec2(cos(drift),sin(drift))
+		window := 1-dot(d,d)/1.44
+		if window>0 {
+			angle := 0.57+2.10*r.z+0.43*sin(drift+tau*r.y)
+			freq := (8.5+5*r.x)/radius
+			k := freq*vec2(cos(angle),sin(angle))
+			w, _, _ := dispersion(freq)
+			phase := dot(d,k)*radius+tau*(r.y-floor(cycles*period*w/tau+0.5)*t)
+			grad := -k*sin(phase)*window-6*d*cos(phase)/(1.44*radius)
+			h += vec3(grad,window*cos(phase))*(window*window/freq)*(1-smoothstep(0.45,1.4,freq*unit))
+		}
+	}
+	return h
+}
+
+func surface(p, box vec2, t, unit float) (vec3, vec2) {
+	h := vec3(0)
+	for i:=0; i<12; i++ {
+		h += packet(p,box,float(i),t)
+	}
+	// Each shorter band rides on the longer ones. Suppress only the
+	// normal component of the small ripples at a wall, not the tangent.
+	current := vec2(cos(tau*t),sin(2*tau*t+0.37))
+	q := p-0.020*h.xy+vec2(0.054,0.021)*current
+	a := ripples(q,0.093,t,unit)
+	q -= 0.0032*a.xy+0.019*current.yx
+	b := ripples(q,0.048,t,unit)
+	q -= 0.0014*b.xy
+	c := ripples(q,0.019,t,unit)
+	wall := smoothstep(vec2(0),vec2(0.010),min(p,box-p))
+	strength := 0.75+0.58*smoothstep(-0.001,0.002,h.z)
+	// The finite light source averages out the shortest waves on the
+	// bed. Keep them in the reflection, where they break up long glints.
+	top := 0.068*a+0.047*b
+	top.xy *= wall
+	return h+top*strength,0.032*strength*wall*c.xy
+}
+
+// The eye and the light source see the same surface from different
+// directions. A single ray for all three channels keeps the water clear.
+func offset(ray, n vec3, height float) vec2 {
+	ci := max(0,-dot(ray,n))
+	ct := sqrt(1-eta*eta*(1-ci*ci))
+	through := eta*ray+(eta*ci-ct)*n
+	return -height*through.xy/through.z
+}
+
+// A finite light source keeps intersecting rays from producing a
+// singular, flickering highlight where their projected area vanishes.
+func focus(shift vec2) float {
+	u := vec2(1,0)+dfdx(shift)
+	v := vec2(0,1)+dfdy(shift)
+	area := u.x*v.y-u.y*v.x
+	return 1.03/sqrt(0.061+area*area)
+}
+
+// Spread the light over the footprint of the reflected pixel, keeping
+// its integral fixed so a subpixel reflection doesn't flash at full strength.
+func glint(delta, radius vec2) float {
+	u := dfdx(delta)
+	v := dfdy(delta)
+	width := sqrt(radius*radius+(u*u+v*v)/6)
+	d := delta/width
+	return exp(-dot(d,d))*(radius.x*radius.y)/(width.x*width.y)
+}
+
+func sampleBed(p vec2) vec4 {
+	// Linear filtering keeps strokes thinner than the displacement from
+	// snapping by a whole pixel as they move.
+	p = clamp(p,imageSrc0Origin()+0.5,imageSrc0Origin()+imageSrc0Size()-0.5)
+	f := fract(p-0.5)
+	p -= f
+	x := vec2(1,0)
+	y := vec2(0,1)
+	return mix(mix(imageSrc0At(p),imageSrc0At(p+x),f.x),mix(imageSrc0At(p+y),imageSrc0At(p+1),f.x),f.y)
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	px := dstPos.xy-imageDstOrigin()
+	unit := 0.32/max(1,min(Resolution.x,Resolution.y))
+	p := px*unit
+	box := Resolution*unit
+	h, fine := surface(p,box,fract(Progress),unit)
+	n := normalize(vec3(-h.xy,1))
+	height := (depth+h.z)/unit
+	off := offset(vec3(0,0,-1),n,height)
+	// Limit the displacement by font size, even in a very large pane.
+	limit := max(1,0.23*CellSize.y)
+	off /= sqrt(1+dot(off,off)/(limit*limit))
+	foot := Resolution-abs(Resolution-abs(px+off))
+	c := sampleBed(srcPos+foot-px)
+	base := c.rgb/max(c.a,0.0001)
+	beam := offset(normalize(vec3(0.34,0.88,-0.43)),n,height)
+	caustic := focus(beam)
+	n = normalize(vec3(-h.xy-fine,1))
+	view := 2*n.z*n.xy
+	// A crest only catches the sun when both angles line up. Using
+	// slope alone would outline the entire wave in silver.
+	delta := view+vec2(0.082,0.245)+(p-0.5*box)/max(vec2(1.6),box*2.7)
+	sky := exp(-8*dot(delta,delta))
+	sun := glint(delta,vec2(0.027,0.020))
+	halo := glint(delta,vec2(0.105,0.060))
+	fresnel := 0.0204+0.9796*pow(max(0,1-n.z),5)
+	reflection := fresnel*(sky*(0.65+1.62*length(view))+6.5*halo+31*sun)
+	// The water has no pigment. Put the highlights in the headroom
+	// above the pane's background, or cast shadows on a light theme.
+	bg := dot(Background.rgb,vec3(0.2126,0.7152,0.0722))
+	day := step(0.55,bg)
+	energy := 0.037*(caustic-1)+reflection+0.012
+	return vec4(clamp(mix(base,vec3(1-day),energy),vec3(0),vec3(1))*c.a,c.a)
+}

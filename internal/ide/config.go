@@ -1837,6 +1837,13 @@ func (c ideConfig) animationShaderNamed(
 	if err != nil {
 		return animationShaderSpec{}, err
 	}
+	return c.animationKage(section, errKey, reserved, cells, program), nil
+}
+
+// animationKage resolves the inputs and fallback of an embedded or file-backed shader.
+func (c ideConfig) animationKage(
+	section config.Config, errKey string, reserved int, cells []string, program *gshader.Program,
+) animationShaderSpec {
 	uniforms := gshader.Uniforms{}
 	c.shaderUniforms(section, errKey, program, uniforms)
 	srcs, _ := c.shaderImages(section, errKey, program, reserved)
@@ -1847,7 +1854,7 @@ func (c ideConfig) animationShaderNamed(
 		onError:  c.shaderErrors(errKey),
 	}}
 	spec.fallback, spec.noFallback = c.animationFallback(section, errKey, cells)
-	return spec, nil
+	return spec
 }
 
 // animationFallback returns the cell shader, one of cells, that the
@@ -2046,12 +2053,8 @@ func (s activeTabShader) kageShader() (gshader.Shader, func(error)) {
 	return s.kage.shader(), s.kage.onError
 }
 
-// animationsActiveTabShader returns what runs over active tabs as
-// animations.<key> sets it, where key is animActiveContentTab or
-// animActiveWorkspaceTab: nothing when the animation is disabled. An
-// unknown shader is recorded as a soft error and falls back to the
-// default effect, which also plays in place of a Kage program unless its
-// fallback names another effect or is false.
+// animationsActiveTabShader reads the looping effect of a tab or loading
+// card. An unknown shader records a soft error and falls back to pulse.
 func (c ideConfig) animationsActiveTabShader(key string) activeTabShader {
 	if !c.animationsBool(key) {
 		return activeTabShader{}
@@ -2060,20 +2063,28 @@ func (c ideConfig) animationsActiveTabShader(key string) activeTabShader {
 	if !ok {
 		return activeTabShader{name: defaultActiveTabShader}
 	}
-	spec, ok := c.animationShader(config.MapConfig(d), "animations."+key, activeTabInputs, shaderloop.Names())
+	section, path := config.MapConfig(d), "animations."+key
+	fallback := defaultActiveTabShader
+	var spec animationShaderSpec
+	if key == animPendingTab && d["shader"] == waterShaderName {
+		spec = c.animationKage(section, path, activeTabInputs, shaderloop.Names(), kageshader.WaterProgram())
+		fallback = "shine"
+	} else {
+		spec, ok = c.animationShader(section, path, activeTabInputs, shaderloop.Names())
+		if !ok {
+			return activeTabShader{name: defaultActiveTabShader}
+		}
+	}
 	switch {
-	case !ok:
-		return activeTabShader{name: defaultActiveTabShader}
 	case spec.kage == nil:
 		return activeTabShader{name: spec.name}
 	case spec.noFallback:
 		return activeTabShader{kage: spec.kage}
 	}
-	return activeTabShader{name: cmp.Or(spec.fallback, defaultActiveTabShader), kage: spec.kage}
+	return activeTabShader{name: cmp.Or(spec.fallback, fallback), kage: spec.kage}
 }
 
-// activeTabEffect reads the effect that animations.<key> runs over working
-// tabs, where key is animActiveContentTab or animActiveWorkspaceTab.
+// activeTabEffect reads the effect and timing of animations.<key>.
 func (c ideConfig) activeTabEffect(key string) handler.TabEffect {
 	s := c.animationsActiveTabShader(key)
 	kage, onError := s.kageShader()
@@ -2188,30 +2199,32 @@ func (c ideConfig) animationsActiveTabOutset(key string) int {
 	return outset
 }
 
-// animationsLoop returns how long one visual loop of the continuous
-// effect configured under animations.<key> lasts, shaderloop.DefaultLoop
-// unless its loop sets another.
+// animationsLoop returns the configured loop or the effect's own duration.
 func (c ideConfig) animationsLoop(key string) time.Duration {
 	d, ok := c.animationsDict(key)
 	if !ok {
 		return shaderloop.DefaultLoop
+	}
+	def := shaderloop.DefaultLoop
+	if key == animPendingTab && d["shader"] == waterShaderName {
+		def = waterShaderLoop
 	}
 	s, err := config.MapConfig(d).GetString("loop")
 	if err != nil {
 		if err != config.ErrNotFound {
 			c.errors["animations."+key+".loop"] = err
 		}
-		return shaderloop.DefaultLoop
+		return def
 	}
 	loop, err := time.ParseDuration(s)
 	if err != nil {
 		c.errors["animations."+key+".loop"] = err
-		return shaderloop.DefaultLoop
+		return def
 	}
 	if loop <= 0 {
 		c.errors["animations."+key+".loop"] = fmt.Errorf(
 			"expected a positive duration, got %s", s)
-		return shaderloop.DefaultLoop
+		return def
 	}
 	return loop
 }

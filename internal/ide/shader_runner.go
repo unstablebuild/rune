@@ -32,6 +32,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/kageshader"
 	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/component/shader/glslshader"
 	"unstable.build/rune/internal/component/shader/shaderloop"
@@ -55,6 +56,8 @@ const (
 	// introShaderName plays the intro of the wallpaper from :shaderrun,
 	// even when animations.intro keeps it from playing at startup.
 	introShaderName = "intro"
+	waterShaderName = "water"
+	waterShaderLoop = 24 * time.Second
 )
 
 type initShaderConfig struct {
@@ -467,6 +470,9 @@ func (r *shaderRunner) HandleCommand(ctx context.Context, cmd textapi.Command) (
 	}
 
 	d := defaultShaderDuration
+	if cmd.Args[0] == waterShaderName {
+		d = waterShaderLoop
+	}
 	if len(cmd.Args) > 1 {
 		d, err = time.ParseDuration(cmd.Args[1])
 		if err != nil {
@@ -488,11 +494,17 @@ func (r *shaderRunner) HandleCommand(ctx context.Context, cmd textapi.Command) (
 	if err != nil {
 		return err
 	}
-	if isFile {
-		program, err := shaderProgramFile(path)
+	var program *gshader.Program
+	switch {
+	case cmd.Args[0] == waterShaderName:
+		program = kageshader.WaterProgram()
+	case isFile:
+		program, err = shaderProgramFile(path)
 		if err != nil {
 			return err
 		}
+	}
+	if program != nil {
 		var onError func(error)
 		if notify := r.notifyError; notify != nil {
 			onError = func(err error) { notify(fmt.Errorf("shaderrun %s: %w", cmd.Args[0], err)) }
@@ -515,7 +527,7 @@ func (r *shaderRunner) Complete(ctx context.Context, cmd textapi.Command) (
 	iterator.Iterator[string], string, error,
 ) {
 	if len(cmd.Args) <= 1 {
-		names := namedShaderNames()
+		names := append(namedShaderNames(), waterShaderName)
 		if r.initShaderCfg.plays() {
 			names = append([]string{introShaderName}, names...)
 		}

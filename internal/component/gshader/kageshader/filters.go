@@ -32,12 +32,19 @@ var (
 	scanlinesKage []byte
 	//go:embed shine.kage
 	shineKage []byte
+	//go:embed water.kage
+	waterKage []byte
 
 	desaturateProgram = program("desaturate.kage", desaturateKage)
 	vignetteProgram   = program("vignette.kage", vignetteKage)
 	scanlinesProgram  = program("scanlines.kage", scanlinesKage)
 	shineProgram      = program("shine.kage", shineKage)
+	waterProgram      = program("water.kage", waterKage)
 )
+
+// WaterProgram refracts imageSrc0 through one loop of clear water. Its
+// walls are the edges of the input, not the edges of the screen.
+func WaterProgram() *gshader.Program { return waterProgram }
 
 // DesaturateParams are the parameters of Desaturate.
 type DesaturateParams struct {

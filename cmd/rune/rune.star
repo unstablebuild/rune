@@ -319,17 +319,16 @@ config = {
                 "direction":  "left_to_right",
             },
         },
-        # Plays over the content of a tab that waits for its extension
-        # to open it, as a chat restored before Rune Agent starts.
-        # "shader" is one of blaze, burn, inferno, pulse or shine, or the
-        # path of a .kage file, and takes the settings of
-        # active_content_tab below. See "While a tab waits for its
-        # extension" in the Animations guide.
+        # While a tab waits for its extension the GUI shows the message
+        # under clear water. A terminal shines over the text instead.
+        # Set "shader" to water, a cell effect from active_content_tab
+        # below, or the path of a .kage file. See "While a tab waits for
+        # its extension" in the Animations guide.
         "pending_tab": {
             "enabled": True,
-            "shader":  "shine",
-            "fps":     15,
-            "loop":    "1600ms",
+            "shader":  "shine" if tui else "water",
+            "fps":     15 if tui else 30,
+            "loop":    "1600ms" if tui else "24s",
             "shine": {
                 "color":      "#ffffff",
                 "intensity":  0.6,

@@ -759,6 +759,35 @@ func TestShaderRunnerKageScreensaver(t *testing.T) {
 	}
 }
 
+func TestShaderRunnerPreviewsWater(t *testing.T) {
+	r := newKageRunner(t, &filled{ch: 'a'}, loadingShaderConfig{}, openShaderConfig{})
+	r.Resize(4, 2)
+	ctx := t.Context()
+	cmd := textapi.Command{Name: "shaderrun"}
+	it, _, err := r.Complete(ctx, cmd)
+	require.NoError(t, err)
+	names, err := iterator.ToSlice(ctx, it)
+	require.NoError(t, err)
+	assert.Contains(t, names, "water")
+	for _, tc := range []struct {
+		args  []string
+		total float32
+	}{
+		{[]string{"water"}, 720},
+		{[]string{"water", "2s", "10"}, 20},
+	} {
+		cmd.Args = tc.args
+		require.NoError(t, r.HandleCommand(ctx, cmd))
+		dev := &gshadertest.Device{}
+		r.Draw(&gshadertest.Writer{Ctx: dev.Context(ctx)})
+		require.Len(t, dev.Calls, 1)
+		run := dev.Calls[0].Node.(gshader.RunNode)
+		assert.Equal(t, "water.kage", run.Program.Name())
+		assert.Equal(t, tc.total, run.Uniforms[gshader.UniformTotal])
+		assert.Equal(t, 'a', dev.Calls[0].Src.Cells[0][0].Ch)
+	}
+}
+
 func TestShaderRunnerShaderrunPlaysAKageFile(t *testing.T) {
 	reveal, err := filepath.Abs("testdata/animation_reveal.kage")
 	require.NoError(t, err)
