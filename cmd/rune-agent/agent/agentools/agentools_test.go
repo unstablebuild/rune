@@ -2319,6 +2319,18 @@ func TestApplyPatch_notifiesLSP(t *testing.T) {
 	assert.Contains(t, received[0].URI, "hello.txt")
 }
 
+func TestApplyPatch_withoutLSP(t *testing.T) {
+	dir := setupWorkspace(t)
+	tool := newApplyPatch(localFS{}, dirURI(dir), NewFileTracker(), nil)
+
+	result := tool.Execute(context.Background(),
+		`{"patch": "*** Begin Patch\n*** Update File: hello.txt\n@@\n hello world\n-second line\n+SECOND LINE\n*** End Patch"}`)
+	require.False(t, result.IsError, result.Content)
+	data, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "SECOND LINE", "a host without a language server still applies patches")
+}
+
 func TestApplyPatch_notifiesLSP_addAndDelete(t *testing.T) {
 	dir := setupWorkspace(t)
 

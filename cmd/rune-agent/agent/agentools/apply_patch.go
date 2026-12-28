@@ -301,6 +301,9 @@ func summarizePatchPaths(patch applypatch.Patch) string {
 // the Manager records pending state before any subsequent Diagnostic
 // call.
 func (t *applyPatchTool) notifyFileChanges(ctx context.Context, patch applypatch.Patch) {
+	if t.lsp == nil {
+		return
+	}
 	var events []semanticapi.FileEvent
 	for _, op := range patch.Ops {
 		uri, err := fileURI(t.fs, t.cwd, op.Path)

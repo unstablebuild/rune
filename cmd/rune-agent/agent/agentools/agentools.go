@@ -39,7 +39,8 @@ type Config struct {
 
 // DefaultTools returns all available tools pre-configured with the
 // workspace working directory and the shared FileTracker that should
-// be passed to LSPTools and SyntaxTools.
+// be passed to LSPTools and SyntaxTools. lsp, which may be nil for a
+// host without language servers, hears of the files apply_patch writes.
 //
 // cfg is mandatory: the bash tool reads force_builtin_tools from it to
 // decide whether to reject bare grep invocations. Tests that have no
