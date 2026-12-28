@@ -33,7 +33,6 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
-	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/internal/ide/idedebug"
 	"unstable.build/rune/internal/workspace"
 )
@@ -72,13 +71,9 @@ func newDelveHarness(t *testing.T) *delveHarness {
 
 	d := NewDebugger(mgr, scheme, uri, []string{"go"}, "chat")
 	t.Cleanup(d.Close)
-	p := &fixedPrompter{answer: "chat"}
 	return &delveHarness{
-		debuggerHarness: &debuggerHarness{
-			t: t, root: root, d: d, prompter: p,
-			ctx: agent.WithPrompter(context.Background(), p),
-		},
-		mgr: mgr,
+		debuggerHarness: &debuggerHarness{t: t, root: root, d: d, ctx: context.Background()},
+		mgr:             mgr,
 	}
 }
 

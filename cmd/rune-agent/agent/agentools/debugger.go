@@ -105,12 +105,9 @@ type Debugger struct {
 	dialogueID  string
 	description string
 
-	mu    sync.Mutex
-	chats map[string]*debugChat
-	// approvals holds the programs the user allowed for the rest of
-	// the chat, by launchSpec.approvalKey.
-	approvals map[string]bool
-	closed    bool
+	mu     sync.Mutex
+	chats  map[string]*debugChat
+	closed bool
 }
 
 var _ agent.Tool = (*Debugger)(nil)
@@ -136,7 +133,6 @@ func NewDebugger(
 		dialogueID:  dialogueID,
 		description: debuggerDescription(languages),
 		chats:       make(map[string]*debugChat),
-		approvals:   make(map[string]bool),
 	}
 }
 
@@ -216,13 +212,8 @@ func (t *Debugger) Execute(ctx context.Context, arguments string) agent.ToolResu
 	defer c.cmdMu.Unlock()
 
 	call := &debuggerCall{name: name, c: c, p: p, yield: debuggerYield(args.YieldTimeMs)}
-	// Commands that start a program bound their requests themselves,
-	// after the user approves it.
-	if !cmd.approves {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, call.yield+debuggerCommandTimeout)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(ctx, call.yield+debuggerCommandTimeout)
+	defer cancel()
 	out, err := cmd.run(t, ctx, call)
 	if err != nil {
 		return debuggerError(name, err)
@@ -351,48 +342,6 @@ func baseName(path string) string {
 	return filepath.Base(path)
 }
 
-// approve asks the user to allow starting spec, unless they already
-// allowed it for the rest of the chat. The debug adapter starts
-// programs with the IDE's own executor, so they skip the approval that
-// shell commands go through.
-func (t *Debugger) approve(ctx context.Context, spec launchSpec) error {
-	key := spec.approvalKey()
-	t.mu.Lock()
-	ok := t.approvals[key]
-	t.mu.Unlock()
-	if ok {
-		return nil
-	}
-	prompter := agent.PrompterFromContext(ctx)
-	if prompter == nil {
-		return errors.New("starting a program under the debugger needs the user's approval, and there is no one to ask")
-	}
-	resp, err := prompter.Prompt(ctx, agent.PromptRequest{
-		Title:  spec.promptTitle(),
-		Header: "debugger",
-		Body:   spec.promptBody(),
-		Kind:   agent.PromptKindPermission,
-		Options: []agent.PromptOption{
-			{Value: "once", Label: "Allow once", Description: "Allow it this time"},
-			{Value: "chat", Label: "Allow in this chat",
-				Description: "Don't ask again for this program until the chat ends"},
-			{Value: "deny", Label: "Deny", Description: "Don't start it"},
-		},
-	})
-	if err == nil && len(resp.Values) > 0 {
-		switch resp.Values[0] {
-		case "once":
-			return nil
-		case "chat":
-			t.mu.Lock()
-			t.approvals[key] = true
-			t.mu.Unlock()
-			return nil
-		}
-	}
-	return errors.New("the user did not allow it; ask them how to proceed")
-}
-
 // launchSpec is what a launch or attach command asked for, kept to
 // restart it.
 type launchSpec struct {
@@ -412,65 +361,6 @@ type launchSpec struct {
 }
 
 func (l launchSpec) label() string { return l.title }
-
-// approvalKey identifies what the user allows for the rest of a chat:
-// the program, and the environment and adapter arguments that can
-// change what runs, but not the program's arguments.
-func (l launchSpec) approvalKey() string {
-	sets := slices.Sorted(slices.Values(l.sets))
-	switch {
-	case l.addr != "":
-		return strings.Join(append([]string{l.lang, "connect:" + l.addr}, sets...), "\x00")
-	case l.mode == "attach":
-		return strings.Join(append([]string{l.lang, "pid:" + strconv.Itoa(l.pid)}, sets...), "\x00")
-	}
-	env := slices.Sorted(slices.Values(l.env))
-	key := append([]string{l.lang, "launch", l.program}, env...)
-	return strings.Join(append(append(key, "\x01"), sets...), "\x00")
-}
-
-func (l launchSpec) promptTitle() string {
-	switch {
-	case l.addr != "":
-		return "Connect the debugger to " + l.addr + "?"
-	case l.mode == "attach":
-		return fmt.Sprintf("Attach the debugger to process %d?", l.pid)
-	}
-	return "Run a program under the debugger?"
-}
-
-func (l launchSpec) promptBody() string {
-	shell := func(words ...string) string { return agent.CodeSpan(agent.CommandLine(words)) }
-	var b strings.Builder
-	switch {
-	case l.addr != "":
-		fmt.Fprintf(&b, "The agent asks to connect the **%s** debugger to the debug adapter "+
-			"listening at %s and control the program it debugs.\n\n", l.lang, shell(l.addr))
-	case l.mode == "attach":
-		fmt.Fprintf(&b, "The agent asks to attach the **%s** debugger to process %d "+
-			"and control it.\n\n", l.lang, l.pid)
-	default:
-		fmt.Fprintf(&b, "The agent asks to run a program under the **%s** debugger. "+
-			"The debugger starts it directly, without the approval shell commands "+
-			"go through.\n\n", l.lang)
-	}
-	if l.program != "" {
-		fmt.Fprintf(&b, "- Program: %s\n", shell(l.program))
-	}
-	if len(l.args) > 0 {
-		fmt.Fprintf(&b, "- Arguments: %s\n", shell(l.args...))
-	}
-	if len(l.env) > 0 {
-		fmt.Fprintf(&b, "- Environment: %s\n", shell(l.env...))
-	}
-	if l.cwd != "" {
-		fmt.Fprintf(&b, "- Working directory: %s\n", shell(l.cwd))
-	}
-	if len(l.sets) > 0 {
-		fmt.Fprintf(&b, "- Debugger arguments: %s\n", shell(l.sets...))
-	}
-	return strings.TrimRight(b.String(), "\n")
-}
 
 func (l launchSpec) launchArgs() debugapi.LaunchRequestArguments {
 	var env map[string]string
@@ -762,10 +652,7 @@ type debuggerCmd struct {
 	// stopAfter, when positive, makes every argument after that many
 	// positional ones positional too.
 	stopAfter int
-	// approves marks commands that ask the user before running a
-	// program, so their wait for the answer is not bounded.
-	approves bool
-	run      func(t *Debugger, ctx context.Context, call *debuggerCall) (string, error)
+	run       func(t *Debugger, ctx context.Context, call *debuggerCall) (string, error)
 }
 
 const clearBreakpointUsage = "clear-breakpoint <file:line> | <file> | --function <name> | --all"
@@ -774,17 +661,17 @@ var debuggerCommands = map[string]debuggerCmd{
 	"launch": {
 		usage:  "launch <lang> [-e K=V]... [--cwd dir] [--stop-on-entry] [--set key=value]... [--] <program> [args...]",
 		flags:  flagSet{"e": flagList, "cwd": flagValue, "stop-on-entry": flagBool, "set": flagList},
-		minPos: 2, maxPos: -1, stopAfter: 2, approves: true,
+		minPos: 2, maxPos: -1, stopAfter: 2,
 		run: (*Debugger).cmdLaunch,
 	},
 	"attach": {
 		usage:  "attach <lang> <pid> [--set key=value]... | attach <lang> --connect host:port [program]",
 		flags:  flagSet{"connect": flagValue, "set": flagList},
-		minPos: 1, maxPos: 2, approves: true,
+		minPos: 1, maxPos: 2,
 		run: (*Debugger).cmdAttach,
 	},
 	"restart": {
-		usage: "restart", maxPos: 0, approves: true,
+		usage: "restart", maxPos: 0,
 		run: (*Debugger).cmdRestart,
 	},
 	"terminate": {
@@ -942,16 +829,11 @@ func (t *Debugger) cmdAttach(ctx context.Context, call *debuggerCall) (string, e
 	return t.begin(ctx, call, spec)
 }
 
-// begin starts a session for spec once the user allows it.
+// begin starts a session for spec.
 func (t *Debugger) begin(ctx context.Context, call *debuggerCall, spec launchSpec) (string, error) {
 	if s := call.c.current(); s != nil && s.active() {
 		return "", fmt.Errorf("a session is already active (%s); terminate it or use restart", s.brief())
 	}
-	if err := t.approve(ctx, spec); err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithTimeout(ctx, call.yield+debuggerCommandTimeout)
-	defer cancel()
 	return t.start(ctx, call.c, spec, call.yield)
 }
 
@@ -963,11 +845,6 @@ func (t *Debugger) cmdRestart(ctx context.Context, call *debuggerCall) (string, 
 	if !ok {
 		return "", errors.New("nothing to restart; run launch or attach")
 	}
-	if err := t.approve(ctx, spec); err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithTimeout(ctx, call.yield+debuggerCommandTimeout)
-	defer cancel()
 	if s := call.c.current(); s != nil {
 		s.teardown()
 	}
@@ -2574,7 +2451,7 @@ right after one. Terminate the session when you are done.
 
 Session:
   launch <lang> [-e K=V]... [--cwd dir] [--stop-on-entry] [--set key=value]... [--] <program> [args...]
-                         Run program under the debugger (the user approves it).
+                         Run program under the debugger.
                          Options go before the program; what follows it are
                          the program's arguments
   attach <lang> <pid> [--set key=value]...

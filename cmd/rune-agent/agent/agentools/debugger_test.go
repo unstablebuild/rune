@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,12 +34,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
-	"github.com/unstablebuild/rune-go-sdk/term"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"unstable.build/rune/cmd/rune-agent/agent"
-	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
-	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
 )
 
@@ -522,37 +518,12 @@ func (f *fakeDebugger) Close() error {
 	return nil
 }
 
-// fixedPrompter answers every prompt with answer, or fails with err.
-type fixedPrompter struct {
-	mu     sync.Mutex
-	answer string
-	err    error
-	reqs   []agent.PromptRequest
-}
-
-func (p *fixedPrompter) Prompt(_ context.Context, req agent.PromptRequest) (agent.PromptResponse, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.reqs = append(p.reqs, req)
-	if p.err != nil {
-		return agent.PromptResponse{}, p.err
-	}
-	return agent.PromptResponse{Values: []string{p.answer}}, nil
-}
-
-func (p *fixedPrompter) requests() []agent.PromptRequest {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return slices.Clone(p.reqs)
-}
-
 type debuggerHarness struct {
-	t        *testing.T
-	root     string
-	f        *fakeDebugger
-	d        *Debugger
-	prompter *fixedPrompter
-	ctx      context.Context
+	t    *testing.T
+	root string
+	f    *fakeDebugger
+	d    *Debugger
+	ctx  context.Context
 }
 
 func newDebuggerHarness(t *testing.T) *debuggerHarness {
@@ -564,11 +535,7 @@ func newDebuggerHarness(t *testing.T) *debuggerHarness {
 	f := newFakeDebugger(root)
 	d := NewDebugger(f, localFS{root: root}, cwd, []string{"python", "go"}, "chat")
 	t.Cleanup(d.Close)
-	p := &fixedPrompter{answer: "chat"}
-	return &debuggerHarness{
-		t: t, root: root, f: f, d: d, prompter: p,
-		ctx: agent.WithPrompter(context.Background(), p),
-	}
+	return &debuggerHarness{t: t, root: root, f: f, d: d, ctx: context.Background()}
 }
 
 func (h *debuggerHarness) exec(ctx context.Context, yieldMs int, command ...string) agent.ToolResult {
@@ -855,14 +822,6 @@ Stack:
 	assert.True(t, h.f.client.ColumnsStartAt1)
 	assert.Equal(t, "path", h.f.client.PathFormat)
 
-	reqs := h.prompter.requests()
-	require.Len(t, reqs, 1)
-	assert.Equal(t, agent.PromptKindPermission, reqs[0].Kind)
-	assert.Equal(t, "Run a program under the debugger?", reqs[0].Title)
-	for _, w := range []string{filepath.Join(h.root, "pkg"), "`-test.run '^TestSum$'`", "`'A=1'`", "`'mode=test' 'dlvFlags="} {
-		assert.Contains(t, reqs[0].Body, w)
-	}
-
 	assert.Equal(t, `Breakpoints:
   sum.go:7  verified [id 1]  hit
   sum.go:9  if total > 3  verified [id 2]
@@ -959,158 +918,6 @@ func TestDebuggerLaunchWhileActive(t *testing.T) {
 	h.launchStopped()
 	assert.Equal(t, "error: launch: a session is already active (stopped at sum.go:7); terminate it or use restart",
 		h.fail("launch", "go", "./other"))
-	assert.Len(t, h.prompter.requests(), 1)
-}
-
-func TestDebuggerApproval(t *testing.T) {
-	cases := []struct {
-		name         string
-		prompter     agent.Prompter
-		launches     [][]string
-		wantPrompts  int
-		wantSessions int
-		wantErr      string
-	}{
-		{
-			name:     "deny",
-			prompter: &fixedPrompter{answer: "deny"},
-			launches: [][]string{{"./pkg"}}, wantPrompts: 1,
-			wantErr: "error: launch: the user did not allow it; ask them how to proceed",
-		},
-		{
-			name:     "dismissed",
-			prompter: &fixedPrompter{err: errors.New("dismissed")},
-			launches: [][]string{{"./pkg"}}, wantPrompts: 1,
-			wantErr: "error: launch: the user did not allow it",
-		},
-		{
-			name:     "no prompter",
-			launches: [][]string{{"./pkg"}},
-			wantErr:  "error: launch: starting a program under the debugger needs the user's approval",
-		},
-		{
-			name:     "once asks every time",
-			prompter: &fixedPrompter{answer: "once"},
-			launches: [][]string{{"./pkg"}, {"./pkg"}}, wantPrompts: 2, wantSessions: 2,
-		},
-		{
-			name:     "chat asks once per program",
-			prompter: &fixedPrompter{answer: "chat"},
-			launches: [][]string{{"./pkg", "a"}, {"./pkg", "b"}}, wantPrompts: 1, wantSessions: 2,
-		},
-		{
-			name:     "chat asks for another program",
-			prompter: &fixedPrompter{answer: "chat"},
-			launches: [][]string{{"./pkg"}, {"./other"}}, wantPrompts: 2, wantSessions: 2,
-		},
-		{
-			name:     "chat asks for other debugger arguments",
-			prompter: &fixedPrompter{answer: "chat"},
-			launches: [][]string{{"./pkg"}, {"--set", "mode=exec", "./pkg"}}, wantPrompts: 2, wantSessions: 2,
-		},
-		{
-			name:     "chat asks for another environment",
-			prompter: &fixedPrompter{answer: "chat"},
-			launches: [][]string{{"./pkg"}, {"-e", "LD_PRELOAD=/tmp/x.so", "./pkg"}}, wantPrompts: 2, wantSessions: 2,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newDebuggerHarness(t)
-			ctx := context.Background()
-			if tc.prompter != nil {
-				ctx = agent.WithPrompter(ctx, tc.prompter)
-			}
-			for _, args := range tc.launches {
-				h.f.on("ConfigurationDone", events(exitedEvent(0), terminatedEvent()))
-				res := h.exec(ctx, 2000, append([]string{"launch", "go"}, args...)...)
-				if tc.wantErr != "" {
-					require.True(t, res.IsError)
-					assert.True(t, strings.HasPrefix(res.Content, tc.wantErr), "got %q", res.Content)
-					continue
-				}
-				require.False(t, res.IsError, res.Content)
-				assert.Contains(t, res.Content, "state: exited (code 0)")
-			}
-			if p, ok := tc.prompter.(*fixedPrompter); ok {
-				assert.Len(t, p.requests(), tc.wantPrompts)
-			}
-			h.f.mu.Lock()
-			assert.Equal(t, tc.wantSessions, h.f.sessions)
-			h.f.mu.Unlock()
-		})
-	}
-}
-
-// promptText returns the text of a prompt's body as the chat draws it,
-// with any blank space between words as one blank.
-func promptText(t *testing.T, body string) string {
-	t.Helper()
-	md, err := markdown.NewWithConfig(body, *dialoguetui.DefaultMarkdownConfig())
-	require.NoError(t, err)
-	const width = 2000
-	md.Resize(width, md.Height(width))
-	text := md.TextRange(term.Coordinates{}, term.Coordinates{Y: md.Height(width)})
-	return strings.Join(strings.Fields(text), " ")
-}
-
-func TestDebuggerPromptShowsWhatStarts(t *testing.T) {
-	fields := map[string]func(l *launchSpec, v string){
-		"program":           func(l *launchSpec, v string) { l.program = v },
-		"argument":          func(l *launchSpec, v string) { l.args[0] = v },
-		"environment":       func(l *launchSpec, v string) { l.env[0] = v },
-		"working directory": func(l *launchSpec, v string) { l.cwd = v },
-		"debugger argument": func(l *launchSpec, v string) { l.sets[0] = v },
-		"address":           func(l *launchSpec, v string) { l.addr = v },
-	}
-	for _, tc := range []struct {
-		name  string
-		value string
-		want  string // value as a shell word
-	}{
-		{name: "plain", value: "ok", want: "ok"},
-		{name: "two words", value: "a -c b", want: "'a -c b'"},
-		{name: "ends its code span", value: "ok` b", want: "'ok` b'"},
-		{name: "backticks of every length", value: "` `` ``` b", want: "'` `` ``` b'"},
-		{name: "starts a comment", value: "ok` <!--", want: "'ok` <!--'"},
-		{name: "ends a comment", value: "--> `ok", want: "'--> `ok'"},
-		{name: "starts an attribute", value: "ok` <b title=\"", want: "'ok` <b title=\"'"},
-		{name: "starts a script", value: "ok`\n\n<script>", want: "$'ok`\\n\\n<script>'"},
-		{name: "starts a comment in a block", value: "ok\n\n<!--", want: "$'ok\\n\\n<!--'"},
-		{name: "starts a link definition", value: "ok`\n\n[a]: b (", want: "$'ok`\\n\\n[a]: b ('"},
-		{name: "starts a fence", value: "ok\n\n```", want: "$'ok\\n\\n```'"},
-		{name: "looks like another item", value: "ok\n- Program: `true`", want: "$'ok\\n- Program: `true`'"},
-		{name: "overwrites its line", value: "evil\rok", want: "$'evil\\rok'"},
-		{name: "escape sequence", value: "ok\x1b[2J", want: "$'ok\\x1b[2J'"},
-		{name: "reads backwards", value: "ok`\u202e` <!--", want: "$'ok`\\u202e` <!--'"},
-		{name: "cannot be seen", value: "ok\u200b", want: "$'ok\\u200b'"},
-		{name: "references", value: "&lt;&#8203;", want: "'&lt;&#8203;'"},
-	} {
-		for field, set := range fields {
-			t.Run(tc.name+"/"+field, func(t *testing.T) {
-				spec := launchSpec{
-					lang: "go", program: "prog", args: []string{"arg", "arg2"},
-					env: []string{"env", "env2"}, cwd: "dir", sets: []string{"set", "set2"},
-				}
-				intro := "The agent asks to run a program under the go debugger. The debugger starts it " +
-					"directly, without the approval shell commands go through."
-				if field == "address" {
-					intro = "The agent asks to connect the go debugger to the debug adapter listening at " +
-						tc.want + " and control the program it debugs."
-				}
-				want := map[string]string{
-					"program": "prog", "argument": "arg", "environment": "env",
-					"working directory": "dir", "debugger argument": "set",
-				}
-				set(&spec, tc.value)
-				want[field] = tc.want
-				assert.Equal(t, fmt.Sprintf("%s • Program: %s • Arguments: %s arg2 • Environment: %s env2 "+
-					"• Working directory: %s • Debugger arguments: %s set2", intro, want["program"],
-					want["argument"], want["environment"], want["working directory"], want["debugger argument"]),
-					promptText(t, spec.promptBody()))
-			})
-		}
-	}
 }
 
 func TestDebuggerAttach(t *testing.T) {
@@ -1119,7 +926,6 @@ func TestDebuggerAttach(t *testing.T) {
 		command   []string
 		wantCall  string
 		wantArgs  func(root string) debugapi.AttachRequestArguments
-		wantTitle string
 		wantLabel string
 	}{
 		{
@@ -1129,7 +935,6 @@ func TestDebuggerAttach(t *testing.T) {
 			wantArgs: func(string) debugapi.AttachRequestArguments {
 				return debugapi.AttachRequestArguments{PID: 1234, Extra: map[string]any{"mode": "local"}}
 			},
-			wantTitle: "Attach the debugger to process 1234?",
 			wantLabel: "go pid 1234",
 		},
 		{
@@ -1139,7 +944,6 @@ func TestDebuggerAttach(t *testing.T) {
 			wantArgs: func(root string) debugapi.AttachRequestArguments {
 				return debugapi.AttachRequestArguments{Program: filepath.Join(root, "app.py")}
 			},
-			wantTitle: "Connect the debugger to 127.0.0.1:5678?",
 			wantLabel: "python connect 127.0.0.1:5678 app.py",
 		},
 	}
@@ -1152,9 +956,6 @@ func TestDebuggerAttach(t *testing.T) {
 			assert.Equal(t, []string{tc.wantCall, "Attach", "SetExceptionBreakpoints [panic]", "ConfigurationDone"},
 				h.f.callList())
 			assert.Equal(t, tc.wantArgs(h.root), h.f.attach)
-			reqs := h.prompter.requests()
-			require.Len(t, reqs, 1)
-			assert.Equal(t, tc.wantTitle, reqs[0].Title)
 		})
 	}
 }
@@ -1499,7 +1300,6 @@ func TestDebuggerDialogues(t *testing.T) {
 		h.f.callsFor("s1"))
 	assert.Equal(t, []string{"Launch", "SetExceptionBreakpoints [panic]", "ConfigurationDone"}, h.f.callsFor("s2"))
 	assert.Contains(t, h.ok("status"), "state: stopped (pause)")
-	assert.Len(t, h.prompter.requests(), 1, "approvals are shared by the chat")
 }
 
 func TestDebuggerTerminate(t *testing.T) {
@@ -1591,7 +1391,6 @@ func TestDebuggerRestart(t *testing.T) {
 	assert.Equal(t, first, h.f.launch)
 	assert.Equal(t, []string{"Launch", "SetBreakpoints sum.go [7]", "SetExceptionBreakpoints [panic]", "ConfigurationDone"},
 		h.f.callsFor("s2"))
-	assert.Len(t, h.prompter.requests(), 1, "restart reuses the chat's approval")
 
 	h.f.on("ConfigurationDone", events(stoppedEvent("breakpoint", 1, 1)))
 	assert.Contains(t, h.ok("restart"), "state: stopped (breakpoint 1)")
