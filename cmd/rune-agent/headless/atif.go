@@ -143,9 +143,17 @@ type Builder struct {
 	steps    []Step
 	open     *openStep
 	callStep map[string]int
-	prev     llmapi.DialogueUsage
-	status   string
-	now      func() time.Time
+	// prev is the cumulative usage the steps account for, and last the
+	// latest the agent reported, after unaccounted completions that
+	// produced no step.
+	prev, last  llmapi.DialogueUsage
+	unaccounted int
+	status      string
+	// unrecovered are the errors since the last EventDone, and recovered
+	// those an EventDone followed.
+	unrecovered []string
+	recovered   []string
+	now         func() time.Time
 }
 
 // openStep accumulates the agent turn currently being assembled.
@@ -196,23 +204,39 @@ func (b *Builder) AddEvent(ev agent.Event) {
 	case agent.EventToolResult:
 		b.addObservation(ev)
 	case agent.EventUsageUpdate:
-		b.closeStep(b.stepMetrics(ev.Usage))
+		// An empty completion has no step to close, so the next step
+		// carries its usage.
+		b.last = ev.Usage
+		b.unaccounted++
+		b.closeStep()
 	case agent.EventRefusal:
-		b.closeStep(nil)
+		b.closeStep()
 		b.addSystemStep("refused", "the model refused to continue")
 	case agent.EventError:
-		b.closeStep(nil)
+		b.closeStep()
 		msg := "the agent loop terminated with an error"
 		if ev.Error != nil {
 			msg = ev.Error.Error()
 		}
+		b.unrecovered = append(b.unrecovered, msg)
 		b.addSystemStep("error", msg)
+	case agent.EventDone:
+		// The loop finished after the errors before it, which it
+		// recovered from, such as failing to persist messages.
+		if b.status == "error" {
+			b.status = ""
+		}
+		b.recovered = append(b.recovered, b.unrecovered...)
+		b.unrecovered = nil
 	}
 }
 
 // Finish closes any open step and returns the complete trajectory.
+// final_metrics accounts for every completion the agent reported usage
+// for, including those that produced no text, reasoning or tool call.
 func (b *Builder) Finish() Trajectory {
-	b.closeStep(nil)
+	b.closeStep()
+	b.addUnaccountedStep()
 
 	steps := b.steps
 	if steps == nil {
@@ -223,11 +247,16 @@ func (b *Builder) Finish() Trajectory {
 	}
 
 	extra := b.cfg.Extra
-	if b.status != "" {
+	if b.status != "" || len(b.recovered) > 0 {
 		if extra == nil {
-			extra = make(map[string]any, 1)
+			extra = make(map[string]any, 2)
 		}
+	}
+	if b.status != "" {
 		extra["status"] = b.status
+	}
+	if len(b.recovered) > 0 {
+		extra["recovered_errors"] = b.recovered
 	}
 
 	return Trajectory{
@@ -276,15 +305,17 @@ func (b *Builder) addObservation(ev agent.Event) {
 	step.Observation.Results = append(step.Observation.Results, res)
 }
 
-// closeStep materializes the open agent turn. metrics may be nil when
-// the turn is closed by termination rather than by a completion.
-func (b *Builder) closeStep(metrics *Metrics) {
+// closeStep materializes the open agent turn with the usage of the
+// completions since the last step. It has none when the turn is closed
+// by termination rather than by a completion.
+func (b *Builder) closeStep() {
 	open := b.open
 	if open == nil {
 		return
 	}
 	b.open = nil
 
+	metrics, calls := b.takeMetrics()
 	step := Step{
 		Timestamp:        open.timestamp.UTC().Format(time.RFC3339Nano),
 		Source:           SourceAgent,
@@ -294,19 +325,35 @@ func (b *Builder) closeStep(metrics *Metrics) {
 		ReasoningContent: open.reasoning.String(),
 		ToolCalls:        open.toolCalls,
 		Metrics:          metrics,
+		LLMCallCount:     calls,
 	}
 	if len(open.observation) > 0 {
 		step.Observation = &Observation{Results: open.observation}
 	}
-	if metrics != nil {
-		step.LLMCallCount = 1
-	}
 	b.steps = append(b.steps, step)
+}
+
+// addUnaccountedStep records the usage of completions that no step
+// carries yet, since no agent turn follows them.
+func (b *Builder) addUnaccountedStep() {
+	metrics, calls := b.takeMetrics()
+	if metrics == nil {
+		return
+	}
+	b.steps = append(b.steps, Step{
+		Timestamp:       b.timestamp(),
+		Source:          SourceAgent,
+		ModelName:       b.cfg.ModelName,
+		ReasoningEffort: b.cfg.ReasoningEffort,
+		Metrics:         metrics,
+		LLMCallCount:    calls,
+	})
 }
 
 // addSystemStep records a terminal condition. ATIF forbids agent-only
 // fields on system steps, so only the message is carried.
 func (b *Builder) addSystemStep(status, message string) {
+	b.addUnaccountedStep()
 	b.status = status
 	b.steps = append(b.steps, Step{
 		Source:    SourceSystem,
@@ -315,9 +362,14 @@ func (b *Builder) addSystemStep(status, message string) {
 	})
 }
 
-// stepMetrics differences the agent's cumulative dialogue usage into the
-// per-step deltas ATIF expects.
-func (b *Builder) stepMetrics(cur llmapi.DialogueUsage) *Metrics {
+// takeMetrics differences the agent's cumulative dialogue usage into the
+// per-step deltas ATIF expects, for the completions no step accounts
+// for yet. It returns nil when there are none.
+func (b *Builder) takeMetrics() (*Metrics, int) {
+	if b.unaccounted == 0 {
+		return nil, 0
+	}
+	cur := b.last
 	// TokensSent already includes cache reads and cache creation for
 	// every provider, which is exactly how atifact computes
 	// prompt_tokens for the other harnesses.
@@ -330,7 +382,9 @@ func (b *Builder) stepMetrics(cur llmapi.DialogueUsage) *Metrics {
 		m.Extra = map[string]any{"cache_creation_input_tokens": created}
 	}
 	b.prev = cur
-	return m
+	calls := b.unaccounted
+	b.unaccounted = 0
+	return m, calls
 }
 
 func (b *Builder) timestamp() string {

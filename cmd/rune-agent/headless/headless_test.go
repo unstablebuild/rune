@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -30,6 +31,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/cmd/rune-agent/agent"
 )
 
 func TestRunRequiresInstructionsFile(t *testing.T) {
@@ -80,6 +83,73 @@ func TestRunLeavesWorkspaceUnmodified(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, before, treeDigest(t, workspace))
 	assert.Empty(t, out.String())
+}
+
+func TestDrive(t *testing.T) {
+	persist := agent.Event{Type: agent.EventError, Error: errors.New("persist messages: disk full")}
+	text := agent.Event{Type: agent.EventText, Text: "working"}
+	usage := agent.Event{Type: agent.EventUsageUpdate}
+	done := agent.Event{Type: agent.EventDone}
+
+	tests := []struct {
+		name    string
+		events  []agent.Event
+		iterErr error
+		wantErr string
+	}{
+		{name: "done", events: []agent.Event{text, usage, done}},
+		{
+			name:   "a recovered error succeeds",
+			events: []agent.Event{text, usage, persist, text, usage, persist, done},
+		},
+		{
+			name:    "an error that ends the loop fails",
+			events:  []agent.Event{text, usage, persist},
+			wantErr: "persist messages: disk full",
+		},
+		{
+			name: "an error after a recovery fails",
+			events: []agent.Event{persist, done,
+				{Type: agent.EventError, Error: errors.New("boom")}},
+			wantErr: "boom",
+		},
+		{
+			name:    "an error without a cause fails",
+			events:  []agent.Event{text, {Type: agent.EventError}},
+			wantErr: "the agent loop terminated with an error",
+		},
+		{
+			name:    "the stream failing fails",
+			events:  []agent.Event{text, usage},
+			iterErr: errors.New("stream broke"),
+			wantErr: "stream broke",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			it := iterator.FromSlice(tt.events)
+			if tt.iterErr != nil {
+				it = iterator.Aggregate(it, iterator.Error[agent.Event](tt.iterErr))
+			}
+			var out strings.Builder
+			builder := NewBuilder(BuilderConfig{})
+			stream := newStreamer(&out, builder)
+
+			err := drive(context.Background(), it, stream)
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+			traj := builder.Finish()
+			if tt.wantErr == "" {
+				assert.NotContains(t, traj.Extra, "status")
+			}
+			assert.Equal(t, len(tt.events), strings.Count(out.String(), "\n"),
+				"every event is streamed")
+		})
+	}
 }
 
 func chdir(t *testing.T, dir string) {

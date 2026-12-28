@@ -28,6 +28,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/internal/debug"
 )
@@ -114,7 +115,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err := stream.instructions(string(instructions)); err != nil {
 		return res, fmt.Errorf("write instructions event: %w", err)
 	}
-	res.AgentError = drive(ctx, sess.agent, runID, string(instructions), stream)
+	res.AgentError = drive(ctx, sess.agent.Run(ctx, runID, string(instructions)), stream)
 
 	builder.cfg.Extra["ended_at"] = time.Now().UTC().Format(time.RFC3339Nano)
 	traj, err := stream.finish()
@@ -126,12 +127,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 }
 
 // drive consumes the agent event stream to completion, forwarding every
-// event to the JSONL stream and the ATIF builder.
-func drive(
-	ctx context.Context, ag *agent.Agent,
-	dialogueID, message string, stream *streamer,
-) error {
-	it := ag.Run(ctx, dialogueID, message)
+// event to the JSONL stream and the ATIF builder. It returns the error
+// that ended the loop: the first EventError that no EventDone followed,
+// or the failure of the stream itself. The loop goes on after some
+// errors, such as failing to persist messages, and finishes its task.
+func drive(ctx context.Context, it iterator.Iterator[agent.Event], stream *streamer) error {
 	defer func() { _ = it.Close() }()
 
 	var agentErr error
@@ -143,12 +143,23 @@ func drive(
 		if err := stream.event(ev); err != nil {
 			return fmt.Errorf("write event: %w", err)
 		}
-		if ev.Type == agent.EventError && agentErr == nil {
-			agentErr = ev.Error
+		switch {
+		case ev.Type == agent.EventDone:
+			agentErr = nil
+		case ev.Type == agent.EventError && agentErr == nil:
+			agentErr = eventError(ev)
 		}
 	}
 	if err := it.Err(); err != nil && agentErr == nil {
 		agentErr = err
 	}
 	return agentErr
+}
+
+// eventError returns the error of an EventError, which may carry none.
+func eventError(ev agent.Event) error {
+	if ev.Error != nil {
+		return ev.Error
+	}
+	return errors.New("the agent loop terminated with an error")
 }

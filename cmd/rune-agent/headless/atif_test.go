@@ -182,6 +182,154 @@ func TestBuilderReasoningAndToolCalls(t *testing.T) {
 		map[string]any{"path": "main.go"}, step.ToolCalls[0].Arguments)
 }
 
+func TestBuilderCountsUsageWithoutAnOpenStep(t *testing.T) {
+	first := llmapi.DialogueUsage{TokensSent: 100, TokensReceived: 10, TokensCached: 40}
+	// An empty completion: no text, reasoning or tool call before its usage.
+	empty := llmapi.DialogueUsage{TokensSent: 250, TokensReceived: 15, TokensCached: 90,
+		TokensCacheCreated: 30}
+	last := llmapi.DialogueUsage{TokensSent: 400, TokensReceived: 30, TokensCached: 150,
+		TokensCacheCreated: 30}
+	usage := func(u llmapi.DialogueUsage) agent.Event {
+		return agent.Event{Type: agent.EventUsageUpdate, Usage: u}
+	}
+
+	tests := []struct {
+		name   string
+		events []agent.Event
+		total  llmapi.DialogueUsage
+		// want are the agent steps' messages, metrics and LLM call counts.
+		want []Step
+	}{
+		{
+			name: "the next step carries it",
+			events: []agent.Event{
+				{Type: agent.EventText, Text: "a"}, usage(first),
+				usage(empty),
+				{Type: agent.EventText, Text: "b"}, usage(last),
+			},
+			total: last,
+			want: []Step{
+				{Message: "a", LLMCallCount: 1, Metrics: &Metrics{
+					PromptTokens: 100, CompletionTokens: 10, CachedTokens: 40}},
+				{Message: "b", LLMCallCount: 2, Metrics: &Metrics{
+					PromptTokens: 300, CompletionTokens: 20, CachedTokens: 110,
+					Extra: map[string]any{"cache_creation_input_tokens": 30}}},
+			},
+		},
+		{
+			name: "a step of its own ends the run",
+			events: []agent.Event{
+				{Type: agent.EventText, Text: "a"}, usage(first),
+				usage(empty),
+			},
+			total: empty,
+			want: []Step{
+				{Message: "a", LLMCallCount: 1, Metrics: &Metrics{
+					PromptTokens: 100, CompletionTokens: 10, CachedTokens: 40}},
+				{LLMCallCount: 1, Metrics: &Metrics{
+					PromptTokens: 150, CompletionTokens: 5, CachedTokens: 50,
+					Extra: map[string]any{"cache_creation_input_tokens": 30}}},
+			},
+		},
+		{
+			name: "a step of its own comes before an error",
+			events: []agent.Event{
+				{Type: agent.EventText, Text: "a"}, usage(first),
+				usage(empty),
+				{Type: agent.EventError, Error: errors.New("boom")},
+			},
+			total: empty,
+			want: []Step{
+				{Message: "a", LLMCallCount: 1, Metrics: &Metrics{
+					PromptTokens: 100, CompletionTokens: 10, CachedTokens: 40}},
+				{LLMCallCount: 1, Metrics: &Metrics{
+					PromptTokens: 150, CompletionTokens: 5, CachedTokens: 50,
+					Extra: map[string]any{"cache_creation_input_tokens": 30}}},
+				{Source: SourceSystem, Message: "boom"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBuilder(t)
+			for _, ev := range tt.events {
+				b.AddEvent(ev)
+			}
+
+			traj := b.Finish()
+
+			require.Len(t, traj.Steps, len(tt.want))
+			for i, want := range tt.want {
+				got := traj.Steps[i]
+				if want.Source == "" {
+					want.Source = SourceAgent
+				}
+				assert.Equal(t, want.Source, got.Source, "step %d", i)
+				assert.Equal(t, want.Message, got.Message, "step %d", i)
+				assert.Equal(t, want.Metrics, got.Metrics, "step %d", i)
+				assert.Equal(t, want.LLMCallCount, got.LLMCallCount, "step %d", i)
+			}
+			assert.Equal(t, tt.total.TokensSent, traj.FinalMetrics.TotalPromptTokens)
+			assert.Equal(t, tt.total.TokensReceived, traj.FinalMetrics.TotalCompletionTokens)
+			assert.Equal(t, tt.total.TokensCached, traj.FinalMetrics.TotalCachedTokens)
+		})
+	}
+}
+
+func TestBuilderRecoveredErrors(t *testing.T) {
+	persist := agent.Event{Type: agent.EventError, Error: errors.New("persist messages: disk full")}
+	done := agent.Event{Type: agent.EventDone}
+	text := agent.Event{Type: agent.EventText, Text: "working"}
+
+	tests := []struct {
+		name      string
+		events    []agent.Event
+		status    any
+		recovered any
+	}{
+		{
+			name:      "an error the run recovered from",
+			events:    []agent.Event{text, persist, text, done},
+			recovered: []string{"persist messages: disk full"},
+		},
+		{
+			name:   "an error that ended the run",
+			events: []agent.Event{text, persist},
+			status: "error",
+		},
+		{
+			name: "an error after a recovery",
+			events: []agent.Event{
+				persist, done,
+				{Type: agent.EventError, Error: errors.New("boom")},
+			},
+			status:    "error",
+			recovered: []string{"persist messages: disk full"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBuilder(t)
+			for _, ev := range tt.events {
+				b.AddEvent(ev)
+			}
+
+			traj := b.Finish()
+
+			assert.Equal(t, tt.status, traj.Extra["status"])
+			assert.Equal(t, tt.recovered, traj.Extra["recovered_errors"])
+			var messages []string
+			for _, s := range traj.Steps {
+				if s.Source == SourceSystem {
+					messages = append(messages, s.Message)
+				}
+			}
+			assert.Contains(t, messages, "persist messages: disk full",
+				"every error keeps its system step")
+		})
+	}
+}
+
 func TestBuilderGolden(t *testing.T) {
 	b := NewBuilder(BuilderConfig{
 		AgentVersion:    "v1.2.3",
