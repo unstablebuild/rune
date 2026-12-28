@@ -172,3 +172,23 @@ func TestDebuggerDelveTerminate(t *testing.T) {
 	_, err = h.mgr.Threads(context.Background(), id)
 	assert.ErrorIs(t, err, debugapi.ErrSessionNotFound)
 }
+
+func TestDebuggerDelveRestart(t *testing.T) {
+	h := newDelveHarness(t)
+	loc := h.lineOf("sum.go", "total += i")
+	h.ok("set-breakpoint", loc)
+	assert.Contains(t, h.okYield(60000, "launch", "go", "--", "."), "at "+loc)
+	c, err := h.d.chat(context.Background())
+	require.NoError(t, err)
+	old := c.current().id
+
+	assert.Contains(t, h.okYield(60000, "restart"), "at "+loc)
+	assert.NotEqual(t, old, c.current().id)
+	_, err = h.mgr.Threads(context.Background(), old)
+	assert.ErrorIs(t, err, debugapi.ErrSessionNotFound)
+
+	h.ok("clear-breakpoint", "--all")
+	got := h.okYield(30000, "continue")
+	assert.Contains(t, got, "state: exited (code 0)")
+	assert.Contains(t, got, "sum=21")
+}

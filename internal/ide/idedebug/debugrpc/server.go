@@ -17,20 +17,29 @@
 package debugrpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/go-dap"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi/debugrpc"
+	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/joincontext"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"unstable.build/rune/internal/workspace/workspacerpc"
 )
 
 var _ debugrpc.DebuggerServer = (*Server)(nil)
@@ -40,6 +49,15 @@ var _ io.Closer = (*Server)(nil)
 // before the session did.
 const releaseTimeout = 5 * time.Second
 
+const (
+	// processTimeout bounds how long the command line of a process to
+	// attach to is looked up for.
+	processTimeout = 2 * time.Second
+	// maxProcessRunes bounds that command line, which for some programs,
+	// such as those of a JVM, runs to many pages.
+	maxProcessRunes = 1000
+)
+
 // Server implements DebuggerServer by wrapping a debugapi.Debugger.
 //
 // gRPC dispatches each request on grpc-go's goroutine pool without the host
@@ -47,16 +65,37 @@ const releaseTimeout = 5 * time.Second
 // concurrent use.
 type Server struct {
 	debugrpc.UnimplementedDebuggerServer
-	debugger  debugapi.Debugger
-	ctx       context.Context
-	cancelCtx func()
+	debugger   debugapi.Debugger
+	exec       schemeapi.Executor
+	authorizer workspacerpc.CommandAuthorizer
+	ctx        context.Context
+	cancelCtx  func()
+
+	mu sync.Mutex // guards targets
+	// targets holds, by session ID, the words that tell what the open
+	// sessions debug with, since Launch and Attach only carry the ID.
+	targets map[string][]string
 }
 
 // NewServer creates a new Server wrapping the given Debugger. d must be safe
 // for concurrent use; see the Server doc comment.
-func NewServer(d debugapi.Debugger) *Server {
+//
+// Launch and Attach only reach d once authorizer allows them. The debug
+// adapter starts and controls programs itself, where no executor sees it, so
+// authorizer gets a command that describes the request instead of one that
+// is started. exec runs on the host of d, and is used to tell which process
+// an Attach is for.
+func NewServer(
+	d debugapi.Debugger, exec schemeapi.Executor, authorizer workspacerpc.CommandAuthorizer,
+) *Server {
+	if authorizer == nil {
+		panic("debugrpc: CommandAuthorizer is required")
+	}
 	ctx, cancelCtx := context.WithCancel(context.Background())
-	return &Server{ctx: ctx, cancelCtx: cancelCtx, debugger: d}
+	return &Server{
+		ctx: ctx, cancelCtx: cancelCtx, debugger: d, exec: exec, authorizer: authorizer,
+		targets: make(map[string][]string),
+	}
 }
 
 // Register registers this server with the given gRPC server.
@@ -74,7 +113,7 @@ func (s *Server) CreateSession(
 	req *debugrpc.CreateSessionRequest,
 	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
 ) error {
-	return s.serveSession(stream, func(
+	return s.serveSession(stream, []string{req.GetLangId()}, func(
 		ctx context.Context, sub debugapi.EventSubscriber,
 	) (string, *dap.Capabilities, error) {
 		return s.debugger.CreateSession(ctx, req.GetLangId(),
@@ -84,12 +123,14 @@ func (s *Server) CreateSession(
 
 // CreateSessionConnect implements DebuggerServer. It is
 // CreateSession against an adapter already listening at the
-// requested address.
+// requested address. The address is authorized with the Launch
+// or Attach that follows, so that one session asks once.
 func (s *Server) CreateSessionConnect(
 	req *debugrpc.CreateSessionConnectRequest,
 	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
 ) error {
-	return s.serveSession(stream, func(
+	target := []string{req.GetLangId(), "--connect", req.GetAddress()}
+	return s.serveSession(stream, target, func(
 		ctx context.Context, sub debugapi.EventSubscriber,
 	) (string, *dap.Capabilities, error) {
 		return s.debugger.CreateSessionConnect(ctx, req.GetLangId(),
@@ -101,9 +142,11 @@ func (s *Server) CreateSessionConnect(
 // SessionEvents to the client until the session closes, the stream
 // is cancelled or the server shuts down. A session whose stream ends
 // first is disconnected, so a closed or restarted extension does not
-// leave its adapter and debuggee running.
+// leave its adapter and debuggee running. target tells what the
+// session debugs with.
 func (s *Server) serveSession(
 	stream grpc.ServerStreamingServer[debugrpc.SessionEvent],
+	target []string,
 	create func(ctx context.Context, sub debugapi.EventSubscriber) (string, *dap.Capabilities, error),
 ) error {
 	ctx, cancel := joincontext.New(stream.Context(), s.ctx)
@@ -115,6 +158,14 @@ func (s *Server) serveSession(
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.targets[sessionID] = target
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.targets, sessionID)
+	}()
 
 	err = sub.send(&debugrpc.SessionEvent{
 		Payload: &debugrpc.SessionEvent_Opened{Opened: &debugrpc.SessionOpened{
@@ -308,6 +359,113 @@ func clientCapabilitiesFromProto(c *debugrpc.ClientCapabilities) debugapi.Client
 	}
 }
 
+// authorize returns an error unless the request cmd describes is
+// allowed. It may wait for the user, for as long as ctx lasts.
+func (s *Server) authorize(ctx context.Context, cmd workspaceapi.Cmd) error {
+	if err := s.authorizer.AuthorizeCommand(ctx, cmd); err != nil {
+		return fmt.Errorf("authorize debugger: %w", err)
+	}
+	return nil
+}
+
+// describe returns the command that tells an authorizer, and the user,
+// what a request does. Its syntax is the one of the agent's debugger
+// tool, with every argument of the request in it: what is left out is
+// allowed unseen.
+func (s *Server) describe(verb, sessionID string, words ...string) workspaceapi.Cmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return workspaceapi.Cmd{
+		Path: "debugger",
+		Args: slices.Concat([]string{verb}, s.targets[sessionID], words),
+	}
+}
+
+func (s *Server) describeLaunch(sessionID string, args debugapi.LaunchRequestArguments) workspaceapi.Cmd {
+	var words []string
+	for _, name := range slices.Sorted(maps.Keys(args.Env)) {
+		words = append(words, "-e", name+"="+args.Env[name])
+	}
+	if args.StopOnEntry {
+		words = append(words, "--stop-on-entry")
+	}
+	if args.NoDebug {
+		words = append(words, "--no-debug")
+	}
+	words = append(words, setFlags(args.Extra)...)
+	words = append(words, "--", args.Program)
+	cmd := s.describe("launch", sessionID, append(words, args.Args...)...)
+	cmd.Dir = args.Cwd
+	return cmd
+}
+
+func (s *Server) describeAttach(
+	ctx context.Context, sessionID string, args debugapi.AttachRequestArguments,
+) workspaceapi.Cmd {
+	var words []string
+	if args.PID != 0 {
+		words = append(words, strconv.Itoa(args.PID))
+		if process := s.processCommand(ctx, args.PID); process != "" {
+			words = append(words, "--process", process)
+		}
+	}
+	words = append(words, setFlags(args.Extra)...)
+	if args.Program != "" {
+		words = append(words, "--", args.Program)
+	}
+	return s.describe("attach", sessionID, words...)
+}
+
+// setFlags renders the adapter arguments of a request as --set flags,
+// whose values are JSON when they parse as JSON and strings otherwise.
+func setFlags(extra map[string]any) []string {
+	var flags []string
+	for _, key := range slices.Sorted(maps.Keys(extra)) {
+		value, ok := extra[key].(string)
+		if !ok || json.Valid([]byte(value)) {
+			var b bytes.Buffer
+			enc := json.NewEncoder(&b)
+			enc.SetEscapeHTML(false)
+			// extra was decoded from JSON, so it encodes.
+			_ = enc.Encode(extra[key])
+			value = strings.TrimSuffix(b.String(), "\n")
+		}
+		flags = append(flags, "--set", key+"="+value)
+	}
+	return flags
+}
+
+// processCommand returns the command line of the process pid of the
+// debugger's host, or "" when it cannot tell.
+func (s *Server) processCommand(ctx context.Context, pid int) string {
+	ctx, cancel := context.WithTimeout(ctx, processTimeout)
+	defer cancel()
+	var out bytes.Buffer
+	exited := make(chan error, 1)
+	_, err := s.exec.StartCommand(ctx, workspaceapi.Cmd{
+		Path:    "ps",
+		Args:    []string{"-ww", "-o", "command=", "-p", strconv.Itoa(pid)},
+		Stdout:  &out,
+		Watcher: workspaceapi.ChanProcessWatcher(exited),
+	})
+	if err == nil {
+		select {
+		case err = <-exited:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
+		slog.Debug("look up process to attach to", "pid", pid, "error", err)
+		return ""
+	}
+	line := []rune(strings.TrimSpace(out.String()))
+	if len(line) > maxProcessRunes {
+		return string(line[:maxProcessRunes]) + "…"
+	}
+	return string(line)
+}
+
 // Launch implements DebuggerServer.
 func (s *Server) Launch(ctx context.Context, req *debugrpc.LaunchRequest) (*debugrpc.LaunchResponse, error) {
 	extra, err := decodeExtra(req.GetExtra())
@@ -326,6 +484,9 @@ func (s *Server) Launch(ctx context.Context, req *debugrpc.LaunchRequest) (*debu
 		Extra:       extra,
 	}
 
+	if err := s.authorize(ctx, s.describeLaunch(req.GetSessionId(), args)); err != nil {
+		return nil, err
+	}
 	if err := s.debugger.Launch(ctx, req.GetSessionId(), args); err != nil {
 		return nil, err
 	}
@@ -347,6 +508,9 @@ func (s *Server) Attach(ctx context.Context, req *debugrpc.AttachRequest) (*debu
 		Extra:   extra,
 	}
 
+	if err := s.authorize(ctx, s.describeAttach(ctx, req.GetSessionId(), args)); err != nil {
+		return nil, err
+	}
 	if err := s.debugger.Attach(ctx, req.GetSessionId(), args); err != nil {
 		return nil, err
 	}

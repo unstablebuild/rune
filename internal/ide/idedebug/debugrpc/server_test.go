@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,11 +34,13 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	clientpkg "github.com/unstablebuild/rune-go-sdk/api/debugapi/debugrpc"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"unstable.build/rune/internal/ide/idedebug/debugrpc"
+	"unstable.build/rune/internal/workspace/workspacetest"
 )
 
 // fakeDebugger is a minimal debugapi.Debugger implementation
@@ -318,9 +321,47 @@ type testEnv struct {
 	srv    *grpc.Server
 	server *debugrpc.Server
 	dbg    *fakeDebugger
+	auth   *fakeAuthorizer
+	ps     *fakePS
 	conn   *grpc.ClientConn
 	client *clientpkg.Client
 	cancel func()
+}
+
+// fakeAuthorizer records the commands it is asked about, and refuses
+// them with err.
+type fakeAuthorizer struct {
+	mu   sync.Mutex
+	cmds []workspaceapi.Cmd
+	err  error
+}
+
+func (f *fakeAuthorizer) AuthorizeCommand(_ context.Context, cmd workspaceapi.Cmd) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cmds = append(f.cmds, cmd)
+	return f.err
+}
+
+// fakePS is a host whose only program is a ps that prints out and exits
+// with exit, or that does not start when startErr is set.
+type fakePS struct {
+	workspacetest.NopScheme
+	out      string
+	exit     error
+	startErr error
+}
+
+func (f *fakePS) StartCommand(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+	if f.startErr != nil {
+		return 0, f.startErr
+	}
+	if want := []string{"-ww", "-o", "command=", "-p", "42"}; cmd.Path != "ps" || !slices.Equal(cmd.Args, want) {
+		return 0, fmt.Errorf("unexpected command %s %q", cmd.Path, cmd.Args)
+	}
+	_, _ = cmd.Stdout.Write([]byte(f.out))
+	cmd.Watcher.WatchProcess() <- f.exit
+	return 1, nil
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -338,7 +379,8 @@ func newTestEnv(t *testing.T) *testEnv {
 		caps:      &dap.Capabilities{SupportsTerminateRequest: true},
 	}
 	srv := grpc.NewServer()
-	server := debugrpc.NewServer(dbg)
+	auth, ps := &fakeAuthorizer{}, &fakePS{}
+	server := debugrpc.NewServer(dbg, ps, auth)
 	server.Register(srv)
 	go func() { _ = srv.Serve(lis) }()
 
@@ -362,6 +404,8 @@ func newTestEnv(t *testing.T) *testEnv {
 		srv:    srv,
 		server: server,
 		dbg:    dbg,
+		auth:   auth,
+		ps:     ps,
 		conn:   conn,
 		client: client,
 		cancel: cancel,
@@ -697,6 +741,120 @@ func TestServer_LaunchAttachExtra(t *testing.T) {
 			assert.Equal(t, tc.wantLaunch, env.dbg.launchCalls)
 			assert.Equal(t, tc.wantAttach, env.dbg.attachCalls)
 		})
+	}
+}
+
+func TestServer_AuthorizesLaunchAndAttach(t *testing.T) {
+	launch := func(args debugapi.LaunchRequestArguments) func(context.Context, *testEnv) error {
+		return func(ctx context.Context, env *testEnv) error {
+			return env.client.Launch(ctx, "session-1", args)
+		}
+	}
+	attach := func(args debugapi.AttachRequestArguments) func(context.Context, *testEnv) error {
+		return func(ctx context.Context, env *testEnv) error {
+			return env.client.Attach(ctx, "session-1", args)
+		}
+	}
+	cases := []struct {
+		name    string
+		connect string
+		ps      *fakePS
+		call    func(context.Context, *testEnv) error
+		want    workspaceapi.Cmd
+	}{
+		{
+			name: "launch shows everything it was asked for",
+			call: launch(debugapi.LaunchRequestArguments{
+				Program: "/ws/pkg", Args: []string{"-test.run", "^TestSum$", "--set"}, Cwd: "/ws/sub",
+				Env:         map[string]string{"B": "2", "A": "x y"},
+				StopOnEntry: true, NoDebug: true,
+				Extra: map[string]any{
+					"mode": "test", "port": "1", "stop": true,
+					"initCommands": []any{"platform shell a && b"},
+					"connect":      map[string]any{"port": 5678},
+				},
+			}),
+			want: workspaceapi.Cmd{Path: "debugger", Dir: "/ws/sub", Args: []string{
+				"launch", "go", "-e", "A=x y", "-e", "B=2", "--stop-on-entry", "--no-debug",
+				"--set", `connect={"port":5678}`, "--set", `initCommands=["platform shell a && b"]`,
+				"--set", "mode=test", "--set", `port="1"`, "--set", "stop=true",
+				"--", "/ws/pkg", "-test.run", "^TestSum$", "--set",
+			}},
+		},
+		{
+			name: "attach shows the process",
+			ps:   &fakePS{out: "/opt/rune/bin/rune -G /ws\n"},
+			call: attach(debugapi.AttachRequestArguments{PID: 42, Extra: map[string]any{"mode": "local"}}),
+			want: workspaceapi.Cmd{Path: "debugger", Args: []string{
+				"attach", "go", "42", "--process", "/opt/rune/bin/rune -G /ws", "--set", "mode=local",
+			}},
+		},
+		{
+			name: "attach shortens a long command line",
+			ps:   &fakePS{out: strings.Repeat("é", 1001)},
+			call: attach(debugapi.AttachRequestArguments{PID: 42}),
+			want: workspaceapi.Cmd{Path: "debugger", Args: []string{
+				"attach", "go", "42", "--process", strings.Repeat("é", 1000) + "…",
+			}},
+		},
+		{
+			name: "attach to a process that is gone",
+			ps:   &fakePS{exit: errors.New("exit status 1")},
+			call: attach(debugapi.AttachRequestArguments{PID: 42}),
+			want: workspaceapi.Cmd{Path: "debugger", Args: []string{"attach", "go", "42"}},
+		},
+		{
+			name: "attach on a host without ps",
+			ps:   &fakePS{startErr: errors.New("ps: not found")},
+			call: attach(debugapi.AttachRequestArguments{PID: 42}),
+			want: workspaceapi.Cmd{Path: "debugger", Args: []string{"attach", "go", "42"}},
+		},
+		{
+			name:    "attach through an adapter that is listening",
+			connect: "127.0.0.1:5678",
+			call:    attach(debugapi.AttachRequestArguments{Program: "/ws/app.py"}),
+			want: workspaceapi.Cmd{Path: "debugger", Args: []string{
+				"attach", "go", "--connect", "127.0.0.1:5678", "--", "/ws/app.py",
+			}},
+		},
+	}
+	for _, tc := range cases {
+		for _, refused := range []error{nil, errors.New("not allowed")} {
+			t.Run(fmt.Sprintf("%s/refused=%t", tc.name, refused != nil), func(t *testing.T) {
+				env := newTestEnv(t)
+				env.auth.err = refused
+				if tc.ps != nil {
+					env.ps.out, env.ps.exit, env.ps.startErr = tc.ps.out, tc.ps.exit, tc.ps.startErr
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				var err error
+				if tc.connect != "" {
+					_, _, err = env.client.CreateSessionConnect(ctx, "go", tc.connect,
+						debugapi.ClientCapabilities{}, newRecordingSubscriber())
+				} else {
+					_, _, err = env.client.CreateSession(ctx, "go",
+						debugapi.ClientCapabilities{}, newRecordingSubscriber())
+				}
+				require.NoError(t, err)
+
+				err = tc.call(ctx, env)
+
+				env.auth.mu.Lock()
+				defer env.auth.mu.Unlock()
+				assert.Equal(t, []workspaceapi.Cmd{tc.want}, env.auth.cmds, "one session asks once")
+				env.dbg.mu.Lock()
+				defer env.dbg.mu.Unlock()
+				reached := len(env.dbg.launchCalls) + len(env.dbg.attachCalls)
+				if refused != nil {
+					require.ErrorContains(t, err, "authorize debugger: not allowed")
+					assert.Zero(t, reached, "a refused request does not reach the debugger")
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, 1, reached)
+			})
+		}
 	}
 }
 

@@ -3397,6 +3397,7 @@ func (h *workspaceManagerHandler) buildExtensions(
 		return nil, nil, nil, nil, nil, nil, fmt.Errorf("new command authorizer: %w", err)
 	}
 	var startCommandAuthorizer tworkspacerpc.CommandAuthorizer = cmdAuthorizer
+	authorizeDebugger := cmdAuthorizer.AuthorizeDebugger
 	if authorizerMode == authorizerModeModel {
 		var models llmapi.Service = h.llmRouter
 		if h.authorizerLLM != nil {
@@ -3407,8 +3408,10 @@ func (h *workspaceManagerHandler) buildExtensions(
 		if installDir != "" {
 			memoryDir = path.Join(installDir, "memory")
 		}
-		startCommandAuthorizer = ideauthorizer.NewModelAuthorizer(cmdAuthorizer, models,
+		modelAuthorizer := ideauthorizer.NewModelAuthorizer(cmdAuthorizer, models,
 			llmapi.ModelEntry{Name: llmrouter.AuthorizerAlias}, uri, cwd, memoryDir)
+		startCommandAuthorizer = modelAuthorizer
+		authorizeDebugger = modelAuthorizer.AuthorizeDebugger
 	}
 	graphics := thandlerrpc.GraphicsConfig{
 		// The HUD's, so that a HUD reload reloads them too.
@@ -3541,7 +3544,8 @@ func (h *workspaceManagerHandler) buildExtensions(
 		log.Errorf("subscribe LSP manager: %v", err)
 	}
 	res = extension.MergeResourceMap(res, extension.SemanticResources(lspifc))
-	res = extension.MergeResourceMap(res, extension.DebugResources(dap))
+	res = extension.MergeResourceMap(res, extension.DebugResources(dap, cwd,
+		tworkspacerpc.CommandAuthorizerFunc(authorizeDebugger)))
 	res = extension.MergeResourceMap(res, extension.ACPResources(acp))
 	own, host := cfg.agentChatConfig()
 	chat := dialoguetui.ReadConfig(own, host, h.clip, notifications)

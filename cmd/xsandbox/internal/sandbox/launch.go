@@ -127,7 +127,7 @@ func (s *sandbox) launch() error {
 		extension.ConfigResources(extension.NewLiveConfig(s.cfg)))
 	res = extension.MergeResourceMap(res, extension.SyntaxResources(stubParser{}))
 	res = extension.MergeResourceMap(res, extension.SemanticResources(stubLSP{}))
-	res = extension.MergeResourceMap(res, extension.DebugResources(stubDebugger{}))
+	res = extension.MergeResourceMap(res, extension.DebugResources(stubDebugger{}, cwd, authorizer))
 	res = extension.MergeResourceMap(res, extension.LLMResources(stubLLM{}))
 
 	runnerOpts := []extensionv2.Option{

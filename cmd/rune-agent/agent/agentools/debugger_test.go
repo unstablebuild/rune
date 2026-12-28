@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -96,6 +97,8 @@ type fakeDebugger struct {
 	frames  []dap.StackFrame
 	scopes  map[int][]dap.Scope
 	vars    map[int][]dap.Variable
+	// bounded reports that the last Launch or Attach had a deadline.
+	bounded bool
 }
 
 func newFakeDebugger(root string) *fakeDebugger {
@@ -280,16 +283,18 @@ func (f *fakeDebugger) CreateSessionConnect(
 	return f.newSession("CreateSessionConnect "+lang+" "+addr, client, sub)
 }
 
-func (f *fakeDebugger) Launch(_ context.Context, id string, args debugapi.LaunchRequestArguments) error {
+func (f *fakeDebugger) Launch(ctx context.Context, id string, args debugapi.LaunchRequestArguments) error {
 	f.mu.Lock()
 	f.launch = args
+	_, f.bounded = ctx.Deadline()
 	f.mu.Unlock()
 	return f.call(id, "Launch", "Launch")
 }
 
-func (f *fakeDebugger) Attach(_ context.Context, id string, args debugapi.AttachRequestArguments) error {
+func (f *fakeDebugger) Attach(ctx context.Context, id string, args debugapi.AttachRequestArguments) error {
 	f.mu.Lock()
 	f.attach = args
+	_, f.bounded = ctx.Deadline()
 	f.mu.Unlock()
 	return f.call(id, "Attach", "Attach")
 }
@@ -1377,6 +1382,33 @@ func TestDebuggerDisconnectThatTheAdapterReportsAsTerminated(t *testing.T) {
 		"a disconnect that leaves the program running is not followed by one that terminates it")
 }
 
+func TestDebuggerWaitsForAuthorization(t *testing.T) {
+	for _, command := range [][]string{
+		{"launch", "go", "./pkg"},
+		{"attach", "go", "1234"},
+		{"attach", "python", "--connect", "127.0.0.1:5678"},
+	} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			h := newDebuggerHarness(t)
+			for _, c := range [][]string{command, {"restart"}} {
+				h.f.on("ConfigurationDone", events(exitedEvent(0), terminatedEvent()))
+				h.f.bounded = true
+				h.ok(c...)
+				assert.False(t, h.f.bounded, "the user may take any time to decide on %s", c[0])
+			}
+		})
+	}
+}
+
+func TestDebuggerRefusedLaunchEndsSession(t *testing.T) {
+	h := newDebuggerHarness(t)
+	h.f.errs["Launch"] = status.Error(codes.Unknown, "authorize debugger: forbidden")
+	assert.Equal(t, "error: launch: launch: authorize debugger: forbidden", h.fail("launch", "go", "./pkg"))
+	require.Eventually(t, func() bool {
+		return slices.Contains(h.f.callList(), "Disconnect terminate=true")
+	}, 2*time.Second, 10*time.Millisecond, "the adapter does not outlive the refusal")
+}
+
 func TestDebuggerRestart(t *testing.T) {
 	h := newDebuggerHarness(t)
 	h.ok("set-breakpoint", "sum.go:7")
@@ -1395,6 +1427,100 @@ func TestDebuggerRestart(t *testing.T) {
 	h.f.on("ConfigurationDone", events(stoppedEvent("breakpoint", 1, 1)))
 	assert.Contains(t, h.ok("restart"), "state: stopped (breakpoint 1)")
 	assert.Contains(t, h.f.callsFor("s2"), "Disconnect terminate=true", "restart ends the active session")
+}
+
+func TestDebuggerRestartOrder(t *testing.T) {
+	cases := []struct {
+		name    string
+		command []string
+		want    []string
+	}{
+		{
+			name:    "the launched program runs once the old one ended",
+			command: []string{"launch", "go", "./pkg"},
+			want: []string{"CreateSession go", "Launch", "Disconnect terminate=true",
+				"SetExceptionBreakpoints [panic]", "ConfigurationDone"},
+		},
+		{
+			name:    "a process is detached from and left running before attaching again",
+			command: []string{"attach", "go", "1234"},
+			want: []string{"Disconnect terminate=false", "CreateSession go", "Attach",
+				"SetExceptionBreakpoints [panic]", "ConfigurationDone"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDebuggerHarness(t)
+			h.f.on("ConfigurationDone", events(stoppedEvent("pause", 1)), events(stoppedEvent("pause", 2)))
+			h.ok(tc.command...)
+			before := len(h.f.callList())
+			assert.Contains(t, h.ok("restart"), "state: stopped (pause) · thread 2")
+			assert.Equal(t, tc.want, h.f.callList()[before:])
+		})
+	}
+}
+
+func TestDebuggerRestartThatDoesNotStart(t *testing.T) {
+	cases := []struct {
+		name    string
+		command []string
+		// fails is the request that fails.
+		fails      string
+		wantErr    string
+		wantStatus string
+		// wantOld and wantNew are how the two sessions were ended.
+		wantOld, wantNew []string
+	}{
+		{
+			name: "launch refused", command: []string{"launch", "go", "./pkg"}, fails: "Launch",
+			wantErr:    "error: restart: launch: forbidden",
+			wantStatus: "state: stopped (pause) · thread 1",
+			wantNew:    []string{"Disconnect terminate=true"},
+		},
+		{
+			name: "launch without an adapter", command: []string{"launch", "go", "./pkg"}, fails: "CreateSession",
+			wantErr:    "error: restart: start the go debugger: forbidden",
+			wantStatus: "state: stopped (pause) · thread 1",
+		},
+		{
+			name: "attach refused", command: []string{"attach", "go", "1234"}, fails: "Attach",
+			wantErr:    "error: restart: attach: forbidden",
+			wantStatus: "state: ended (disconnected)",
+			wantOld:    []string{"Disconnect terminate=false"},
+			wantNew:    []string{"Disconnect terminate=false"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDebuggerHarness(t)
+			ended := func(id string) []string {
+				return slices.DeleteFunc(h.f.callsFor(id), func(call string) bool {
+					return !strings.HasPrefix(call, "Disconnect") && call != "Terminate"
+				})
+			}
+			setErr := func(err error) {
+				h.f.mu.Lock()
+				defer h.f.mu.Unlock()
+				h.f.errs[tc.fails] = err
+			}
+			h.f.caps.SupportsTerminateRequest = true
+			h.f.on("ConfigurationDone", events(stoppedEvent("pause", 1)))
+			h.ok(tc.command...)
+
+			setErr(status.Error(codes.Unknown, "forbidden"))
+			assert.Equal(t, tc.wantErr, h.fail("restart"))
+
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.ElementsMatch(c, tc.wantNew, ended("s2"))
+			}, 5*time.Second, 10*time.Millisecond, "the new adapter is ended")
+			assert.ElementsMatch(t, tc.wantOld, ended("s1"))
+			assert.Contains(t, h.ok("status"), tc.wantStatus)
+
+			setErr(nil)
+			h.f.on("ConfigurationDone", events(stoppedEvent("pause", 3)))
+			assert.Contains(t, h.ok("restart"), "state: stopped (pause) · thread 3", "it can be tried again")
+		})
+	}
 }
 
 func TestDebuggerClose(t *testing.T) {
@@ -1416,4 +1542,60 @@ func TestDebuggerClose(t *testing.T) {
 
 	var nilDebugger *Debugger
 	nilDebugger.Close()
+}
+
+func TestDebuggerLeavesAttachedProcessesRunning(t *testing.T) {
+	attach := []string{"attach", "go", "1234"}
+	cases := []struct {
+		name    string
+		command []string
+		setup   func(f *fakeDebugger)
+		end     func(h *debuggerHarness)
+		want    []string
+	}{
+		{
+			name: "the chat closes", command: attach,
+			end:  func(h *debuggerHarness) { h.d.Close() },
+			want: []string{"Disconnect terminate=false"},
+		},
+		{
+			name: "the chat closes while connected", command: []string{"attach", "python", "--connect", "127.0.0.1:5678"},
+			end:  func(h *debuggerHarness) { h.d.Close() },
+			want: []string{"Disconnect terminate=false"},
+		},
+		{
+			name: "attaching fails", command: attach,
+			setup: func(f *fakeDebugger) { f.errs["ConfigurationDone"] = errors.New("no") },
+			want:  []string{"Disconnect terminate=false"},
+		},
+		{
+			name: "the adapter ends the session", command: attach,
+			end:  func(h *debuggerHarness) { h.f.emit("s1", terminatedEvent()) },
+			want: []string{"Disconnect terminate=false"},
+		},
+		{
+			name: "terminate is asked for", command: attach,
+			end:  func(h *debuggerHarness) { h.ok("terminate") },
+			want: []string{"Terminate", "Disconnect terminate=true"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDebuggerHarness(t)
+			h.f.caps.SupportsTerminateRequest = true
+			h.f.on("ConfigurationDone", events(stoppedEvent("pause", 1)))
+			if tc.setup != nil {
+				tc.setup(h.f)
+			}
+			h.ok(tc.command...)
+			if tc.end != nil {
+				tc.end(h)
+			}
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.Equal(c, tc.want, slices.DeleteFunc(h.f.callsFor("s1"), func(call string) bool {
+					return !strings.HasPrefix(call, "Disconnect") && call != "Terminate"
+				}))
+			}, 2*time.Second, 10*time.Millisecond)
+		})
+	}
 }

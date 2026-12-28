@@ -399,6 +399,117 @@ func TestAuthorizerAutoAuthorizeStartCommandGrantsWithoutPrompt(t *testing.T) {
 	assert.Empty(t, storedCommandDecisions(t, storage))
 }
 
+func TestAuthorizerDebugger(t *testing.T) {
+	t.Parallel()
+
+	debugging := extensionapi.NewPermissions(extensionapi.PermissionDebugger)
+	executing := extensionapi.NewPermissions(extensionapi.PermissionExecute)
+	both := extensionapi.NewPermissions(extensionapi.PermissionDebugger, extensionapi.PermissionExecute)
+	launch := workspaceapi.Cmd{
+		Path: "debugger", Args: []string{"launch", "go", "--", "/ws/pkg"}, Dir: "/ws",
+	}
+	other := workspaceapi.Cmd{
+		Path: "debugger", Args: []string{"launch", "go", "--set", "mode=exec", "--", "/ws/pkg"}, Dir: "/ws",
+	}
+	tests := []struct {
+		name     string
+		perms    extensionapi.Permissions
+		verified bool
+		modeOff  bool
+		decision PermissionDecision
+		cmds     []workspaceapi.Cmd
+		// setup runs before cmds, and its prompts are not counted.
+		setup       func(t *testing.T, a *Authorizer, opener *stubPromptOpener, ctx context.Context)
+		wantErr     error
+		wantPrompts int
+		wantSource  commandSource
+	}{
+		{
+			name: "asks", perms: debugging, decision: PermissionAllowOnce,
+			cmds: []workspaceapi.Cmd{launch}, wantPrompts: 1, wantSource: commandSourceUser,
+		},
+		{
+			name: "refused", perms: debugging, decision: PermissionDenyOnce,
+			cmds: []workspaceapi.Cmd{launch}, wantErr: blueauth.ErrForbidden, wantPrompts: 1,
+			wantSource: commandSourceUser,
+		},
+		{
+			name: "the same request again", perms: debugging, decision: PermissionAllowOnce,
+			cmds: []workspaceapi.Cmd{launch, launch}, wantPrompts: 1, wantSource: commandSourceRecent,
+		},
+		{
+			name: "another adapter argument", perms: debugging, decision: PermissionAllowOnce,
+			cmds: []workspaceapi.Cmd{launch, other}, wantPrompts: 2, wantSource: commandSourceUser,
+		},
+		{
+			name: "without the debugger permission", perms: executing, decision: PermissionAllowOnce,
+			cmds: []workspaceapi.Cmd{launch}, wantErr: blueauth.ErrForbidden,
+			wantSource: commandSourcePermissions,
+		},
+		{
+			name: "mode off", perms: debugging, verified: true, modeOff: true,
+			cmds: []workspaceapi.Cmd{launch}, wantSource: commandSourceModeOff,
+		},
+		{
+			name: "an always for a program named debugger", perms: both, decision: PermissionAllowOnce,
+			setup: func(t *testing.T, a *Authorizer, opener *stubPromptOpener, ctx context.Context) {
+				opener.decision, opener.picks = PermissionAllowAlways, []string{"debugger *"}
+				require.NoError(t, a.AuthorizeCommand(ctx, launch))
+				require.NoError(t, a.AuthorizeCommand(ctx, other), "the always covers the shell command")
+				require.Equal(t, 1, opener.calls)
+			},
+			cmds: []workspaceapi.Cmd{launch}, wantPrompts: 1, wantSource: commandSourceUser,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			opener := &stubPromptOpener{}
+			storage := storagestub.NewInMemoryService()
+			a, err := NewAuthorizer(texttest.NopEditor(), opener, storage,
+				syncScheduleNextTick, &capturingStatus{}, testTrustStore(t), newFakeHost(), testWorkspace, Config{
+					AutoAuthorizeCommands:          tt.modeOff,
+					AutoAuthorizeVerifiedPublisher: true,
+					CommandLog:                     storagestub.NewInMemoryService(),
+				})
+			require.NoError(t, err)
+			ext := testRegularExtension(tt.perms)
+			if tt.verified {
+				ext.VerifiedPublisher = testVerifiedPublisher
+			}
+			ctx := claimsContext(ext)
+			if tt.setup != nil {
+				tt.setup(t, a, opener, ctx)
+			}
+			saved, prompts := len(storedCommandDecisions(t, storage)), opener.calls
+			opener.decision = tt.decision
+
+			for _, cmd := range tt.cmds {
+				err = a.AuthorizeDebugger(ctx, cmd)
+			}
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantPrompts, opener.calls-prompts)
+			assert.Len(t, storedCommandDecisions(t, storage), saved, "no decision for good covers a request")
+			records := loggedCommands(t, a.commands)
+			require.NotEmpty(t, records)
+			assert.Equal(t, tt.wantSource, records[0].Source)
+			assert.Contains(t, records[0].Command, "debugger launch go")
+			if tt.wantPrompts > 0 {
+				message := opener.messages[len(opener.messages)-1]
+				assert.Contains(t, message, "run **debugger** with args")
+				assert.Contains(t, message, "/ws/pkg")
+				assert.Contains(t, message,
+					"Rune asks every time because the debugger can run any code in the programs it controls.")
+			}
+		})
+	}
+}
+
 func TestAuthorizerAutoAuthorizeHonorsPersistedDeny(t *testing.T) {
 	t.Parallel()
 

@@ -428,8 +428,28 @@ func (s *debugSession) disconnectAsync() {
 	go debug.CapturePanicReport(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
 		defer cancel()
-		_ = s.t.dbg.Disconnect(ctx, s.id, &dap.DisconnectArguments{TerminateDebuggee: true})
+		_ = s.t.dbg.Disconnect(ctx, s.id, &dap.DisconnectArguments{TerminateDebuggee: s.launched()})
 	})
+}
+
+// launched reports whether the session started its program. One it
+// attached to is not the session's to stop unless the agent asks for it.
+func (s *debugSession) launched() bool { return s.spec.mode == "launch" }
+
+// end ends a session nobody asked to terminate: it stops a program the
+// session launched, and leaves one it attached to running. Like teardown,
+// it is bounded by its own timeouts.
+func (s *debugSession) end() {
+	if s.launched() {
+		s.teardown()
+		return
+	}
+	if !s.isClosed() {
+		ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+		defer cancel()
+		_ = s.disconnect(ctx, false)
+	}
+	s.abandon("disconnected")
 }
 
 // teardown stops the debuggee and ends the session, giving the adapter
@@ -458,6 +478,29 @@ func (s *debugSession) teardown() {
 			s.waitClosed(teardownTimeout)
 		}
 	}
+	s.abandon("terminated")
+}
+
+// disconnect ends the session. Unless terminate is set, it leaves a
+// process the session attached to running.
+func (s *debugSession) disconnect(ctx context.Context, terminate bool) error {
+	s.ending("disconnected")
+	err := s.t.dbg.Disconnect(ctx, s.id, &dap.DisconnectArguments{TerminateDebuggee: terminate})
+	if err != nil {
+		return err
+	}
+	s.waitClosed(teardownTimeout)
+	s.abandon("disconnected")
+	return nil
+}
+
+// discard ends a session that never became the chat's, whose worker did
+// not start. It never terminates a process that was running before it: the
+// user may just have refused to let the agent attach to it.
+func (s *debugSession) discard() {
+	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
+	defer cancel()
+	_ = s.t.dbg.Disconnect(ctx, s.id, &dap.DisconnectArguments{TerminateDebuggee: s.launched()})
 	s.abandon("terminated")
 }
 

@@ -118,8 +118,11 @@ func newFakeAsker() *fakeAsker {
 	return &fakeAsker{}
 }
 
-func (f *fakeAsker) decideCommand(_ context.Context, cmd workspaceapi.Cmd) (*undecidedCommand, error) {
+func (f *fakeAsker) decideCommand(
+	_ context.Context, cmd workspaceapi.Cmd, perm extensionapi.Permission,
+) (*undecidedCommand, error) {
 	u := f.undecided
+	u.perm = perm
 	u.command = pluginPermissionCommandDetail{Path: cmd.Path, Args: cmd.Args, Dir: cmd.Dir}
 	u.check = &commandCheck{}
 	return &u, nil
@@ -411,6 +414,68 @@ func TestModelAuthorizerAsksThroughAuthorizer(t *testing.T) {
 			assert.Equal(t, tt.wantPrompts, f.opener.calls)
 			assert.Equal(t, 1, f.llm.CallCount())
 			assert.Empty(t, storedCommandDecisions(t, f.storage), "the model never saves a decision")
+		})
+	}
+}
+
+func TestModelAuthorizerDebugger(t *testing.T) {
+	t.Parallel()
+
+	extension := testRegularExtension(extensionapi.NewPermissions(extensionapi.PermissionDebugger))
+	attach := workspaceapi.Cmd{Path: "debugger", Args: []string{
+		"attach", "go", "42", "--process", "/opt/rune/bin/rune -G", "--set", "mode=local",
+	}}
+	tests := []struct {
+		name        string
+		ext         Extension
+		cmd         workspaceapi.Cmd
+		reply       string
+		wantErr     error
+		wantPrompts int
+		wantCalls   int
+	}{
+		{name: "run allows it without a prompt", ext: extension, cmd: attach, reply: "run", wantCalls: 1},
+		{
+			name: "ask leaves it to the user", ext: extension, cmd: attach, reply: "ask: It pauses your editor.",
+			wantErr: blueauth.ErrForbidden, wantPrompts: 1, wantCalls: 1,
+		},
+		{
+			name: "over 16 KiB", ext: extension, reply: "run",
+			cmd: workspaceapi.Cmd{Path: "debugger", Args: []string{
+				"launch", "go", "--", "/ws/pkg", strings.Repeat("a", maxJudgedScript),
+			}},
+			wantErr: blueauth.ErrForbidden, wantPrompts: 1,
+		},
+		{
+			name: "of a program that is no extension", ext: testPluginExtension(nil), cmd: attach, reply: "run",
+			wantErr: blueauth.ErrForbidden, wantPrompts: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := newModelAuthorizerFixture(t, llmtest.Response{Chunks: []string{tt.reply}})
+			f.opener.decision = PermissionDenyOnce
+
+			err := f.model.AuthorizeDebugger(claimsContext(tt.ext), tt.cmd)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantPrompts, f.opener.calls)
+			require.Equal(t, tt.wantCalls, f.llm.CallCount())
+			if tt.wantCalls == 0 {
+				return
+			}
+			prompt := f.llm.Requests()[0].Request.Messages[0].Content
+			assert.Contains(t, prompt,
+				`"command": "debugger attach go 42 --process '/opt/rune/bin/rune -G' --set 'mode=local'"`)
+			assert.Contains(t, prompt, debuggerNote)
+			assert.NotContains(t, prompt, "unresolved")
+			if tt.wantPrompts > 0 {
+				assert.Contains(t, f.opener.messages[0], "It pauses your editor.")
+			}
 		})
 	}
 }

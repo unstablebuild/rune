@@ -97,8 +97,9 @@ In `model` mode:
   to be mindful of destructive changes, of what leaves this machine and of
   credentials, and that the memories in `$RUNE_DATADIR/memory` are the
   agent's own to add, merge and delete, as its dreams do.
-- Only the agent's own shell commands go to the model. MCP servers, their
-  `headersHelper` and hooks still ask.
+- Only the agent's own shell commands, and the programs it starts or attaches
+  to with the [debugger](../learn/debugger.md#debugging-with-rune-agent), go
+  to the model. MCP servers, their `headersHelper` and hooks still ask.
 - When a file that approved commands run changes, the model decides whether
   the change looks legitimate, such as a rebuild or an upgrade, instead of
   Rune asking you to renew the approval at once. It sees where the file is

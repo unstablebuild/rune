@@ -24,32 +24,34 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
 	"github.com/unstablebuild/rune-go-sdk/api/debugapi/debugrpc"
 	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
+	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	tdebugrpc "unstable.build/rune/internal/ide/idedebug/debugrpc"
 	"unstable.build/rune/internal/rpc"
+	tworkspacerpc "unstable.build/rune/internal/workspace/workspacerpc"
 )
 
 // DebugResources returns a map of Permission to a ResourceServer
-// capable of serving each of the b DebugTree's resources.
-func DebugResources(b debugapi.Debugger) map[extensionapi.Permission]ResourceRegistrar {
-	s := newDebugTreeResourceServer(b)
+// capable of serving each of the b DebugTree's resources. authorizer
+// decides which programs b may start or attach to; exec runs commands
+// on the host of b.
+func DebugResources(
+	b debugapi.Debugger, exec schemeapi.Executor, authorizer tworkspacerpc.CommandAuthorizer,
+) map[extensionapi.Permission]ResourceRegistrar {
+	s := &debugResourceServer{b: b, exec: exec, authorizer: authorizer}
 	return map[extensionapi.Permission]ResourceRegistrar{
 		extensionapi.PermissionDebugger: s.forPermission(extensionapi.PermissionDebugger),
 	}
 }
 
 type debugResourceServer struct {
-	b debugapi.Debugger
+	b          debugapi.Debugger
+	exec       schemeapi.Executor
+	authorizer tworkspacerpc.CommandAuthorizer
 }
 
 type debugResourcePermissionServer struct {
 	p extensionapi.Permission
 	*debugResourceServer
-}
-
-func newDebugTreeResourceServer(b debugapi.Debugger) *debugResourceServer {
-	ret := new(debugResourceServer)
-	ret.b = b
-	return ret
 }
 
 func (s *debugResourceServer) forPermission(p extensionapi.Permission) ResourceRegistrar {
@@ -59,7 +61,7 @@ func (s *debugResourceServer) forPermission(p extensionapi.Permission) ResourceR
 func (s debugResourcePermissionServer) Register(
 	registrar rpc.ServiceRegistrar, lock sync.Locker,
 ) (io.Closer, error) {
-	server := tdebugrpc.NewServer(s.b)
+	server := tdebugrpc.NewServer(s.b, s.exec, s.authorizer)
 	switch s.p {
 	case extensionapi.PermissionDebugger:
 		debugrpc.RegisterDebuggerServer(registrar, server)

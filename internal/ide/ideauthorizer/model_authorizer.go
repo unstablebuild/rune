@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
@@ -88,6 +89,9 @@ Reply with run alone, or with ask: followed by at most 20 words of plain text th
 // changed.
 const changedNote = `The files under "changed" run in commands the user approved, and changed since, as a rebuild or an upgrade does.`
 
+// debuggerNote follows a request to the debugger in judgePrompt.
+const debuggerNote = `This is a request to the editor's debugger, not a shell command. launch starts the program after --, or builds and starts it when it is a package. attach takes control of a process that is already running, whose command line --process shows, and with --connect, of what the debug adapter listening there debugs. -e sets variables of the program's environment. --set passes arguments to the debug adapter, and some of those run commands. Debugging is part of the everyday work. Once this is allowed, the agent can pause the program, change its memory and run code in it without being asked about again.`
+
 // renewPrompt asks about a command the user already approved, of which
 // only executables changed. Judged as a new command, an approved git push
 // would be asked about after every upgrade of git.
@@ -105,9 +109,11 @@ Reply with run alone, or with ask: followed by at most 20 words of plain text th
 // asks the user about the commands they do not settle. *Authorizer is
 // one.
 type commandAsker interface {
-	// decideCommand returns nil, nil when cmd may run, an error when it
-	// may not, and the command when somebody has to decide.
-	decideCommand(ctx context.Context, cmd workspaceapi.Cmd) (*undecidedCommand, error)
+	// decideCommand returns nil, nil when cmd may run under perm, an
+	// error when it may not, and the command when somebody has to decide.
+	decideCommand(
+		ctx context.Context, cmd workspaceapi.Cmd, perm extensionapi.Permission,
+	) (*undecidedCommand, error)
 	// askCommand asks the user about u, unless judge, which may be nil,
 	// allows it first.
 	askCommand(ctx context.Context, u *undecidedCommand, judge func(context.Context) judgement) error
@@ -157,7 +163,19 @@ func NewModelAuthorizer(
 // decisions apply as they do for the Authorizer, before the model is
 // asked.
 func (m *ModelAuthorizer) AuthorizeCommand(ctx context.Context, cmd workspaceapi.Cmd) error {
-	u, err := m.asker.decideCommand(ctx, cmd)
+	return m.authorize(ctx, cmd, extensionapi.PermissionExecute)
+}
+
+// AuthorizeDebugger returns whether a request to the debugger may go
+// ahead, as Authorizer.AuthorizeDebugger does, once the model was asked.
+func (m *ModelAuthorizer) AuthorizeDebugger(ctx context.Context, cmd workspaceapi.Cmd) error {
+	return m.authorize(ctx, cmd, extensionapi.PermissionDebugger)
+}
+
+func (m *ModelAuthorizer) authorize(
+	ctx context.Context, cmd workspaceapi.Cmd, perm extensionapi.Permission,
+) error {
+	u, err := m.asker.decideCommand(ctx, cmd, perm)
 	if u == nil || err != nil {
 		return err
 	}
@@ -175,6 +193,13 @@ func (m *ModelAuthorizer) AuthorizeCommand(ctx context.Context, cmd workspaceapi
 func (m *ModelAuthorizer) judgedScript(cmd workspaceapi.Cmd, u *undecidedCommand) (script, notJudged string) {
 	if u.ext.Plugin {
 		return "", "it is not from an extension"
+	}
+	if u.perm == extensionapi.PermissionDebugger {
+		script = shellJoin(cmd.Path, cmd.Args)
+		if len(script) > maxJudgedScript {
+			return "", "it is longer than 16 KiB"
+		}
+		return script, ""
 	}
 	if len(cmd.Args) != 2 || cmd.Args[0] != "-c" || !judgedShells[path.Base(cmd.Path)] {
 		return "", "it is not a shell script"
@@ -255,7 +280,8 @@ func (m *ModelAuthorizer) judgePromptFor(u *undecidedCommand, script string) (st
 		}
 		cmd.Programs = append(cmd.Programs, judgedProgram{Name: p.inv.Name, File: file})
 	}
-	if c.plan.Opaque {
+	debugger := u.perm == extensionapi.PermissionDebugger
+	if c.plan.Opaque && !debugger {
 		cmd.Unresolved = c.plan.Reason
 	}
 	for _, change := range c.executableChanges(u.changed) {
@@ -284,6 +310,8 @@ func (m *ModelAuthorizer) judgePromptFor(u *undecidedCommand, script string) (st
 	switch {
 	case u.renew:
 		return fmt.Sprintf(renewPrompt, described), nil
+	case debugger:
+		return fmt.Sprintf(judgePrompt, described+"\n\n"+debuggerNote), nil
 	case len(cmd.Changed) > 0:
 		return fmt.Sprintf(judgePrompt, described+"\n\n"+changedNote), nil
 	default:

@@ -223,16 +223,19 @@ language, as installing the `go` package does, every new chat gets a
 and reads the variables and the call stack where it stops, much as you
 would from the console.
 
-Before the agent starts a program or attaches to one, Rune asks you to
-approve it and shows the program, its arguments, its environment and any
-adapter arguments. The debug adapter starts programs directly, not through
-the shell, so this is the only check they go through. **Allow in this
-chat** lets the agent run the same program again, with other arguments,
-without asking; a different program, environment or adapter arguments
-asks again.
+Starting a program or attaching to one goes through the same check as the
+agent's shell commands: by default a model lets it go ahead or leaves it to
+you, as [`authorizer.mode`](../agent/config.md#too-many-permission-prompts)
+sets. The prompt shows the program, its arguments, its environment and any
+adapter arguments, or the command line of the process to attach to. A
+request that is allowed holds for the same request for 10 minutes. There is
+no **Always**, because the debugger can run any code in the programs it
+controls. That also means that what the agent then does in the session, such
+as evaluating an expression, is not checked again.
 
 The agent's sessions are its own: they don't show in the editor gutter or
-the console, and they end when the chat does. Each chat, and each
+the console, and they end when the chat does, which stops the programs the
+agent started and leaves those it attached to running. Each chat, and each
 sub-agent in it, has one session at a time and its own breakpoints.
 
 To debug a Go test, the agent passes Delve's arguments with `--set`, so

@@ -150,6 +150,16 @@ func envPATH(env []string) ([]string, bool) {
 	return nil, false
 }
 
+// debuggerCheck returns the check of a request to the debugger. Its
+// program may be a package to build, and its arguments may run commands
+// of their own, so there is no executable to bind a decision for good to
+// and no scope that would describe what it covers.
+func debuggerCheck(command pluginPermissionCommandDetail) *commandCheck {
+	return &commandCheck{command: command, plan: shellplan.Plan{
+		Opaque: true, Reason: "the debugger can run any code in the programs it controls",
+	}}
+}
+
 // checkCommand plans command, resolves and fingerprints the executables
 // it runs, and looks up the decisions under prefix that cover it. env is
 // the environment the command is started with.

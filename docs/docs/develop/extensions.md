@@ -197,10 +197,11 @@ saved decision covers: the `authorizer` model and then you, with `model`, the
 default; you, with `prompt`; or nobody, with `off`, and the command runs when
 the extension is from a [verified publisher](#verified-publishers). The model
 can only let a command run once, never saves a decision, and only judges
-shell commands; Rune asks you whenever it does not allow one. A **Never** you
-saved is refused and an **Always** runs in every mode. When a file it runs
-changed, the model can let the command run once, but only you can renew the
-approval.
+shell commands and requests to the debugger to start a program or attach to
+one; Rune asks you whenever it does not allow one. A **Never** you saved is
+refused and an **Always** runs in every mode. When a file it runs changed,
+the model can let the command run once, but only you can renew the approval.
+Requests to the debugger are never saved.
 See [Too many permission prompts?](../agent/config.md#too-many-permission-prompts).
 
 You can review and undo the answers Rune has remembered from the

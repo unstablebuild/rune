@@ -34,6 +34,7 @@ import (
 	blueauth "github.com/unstablebuild/blue/auth"
 	"github.com/unstablebuild/blue/auth/grpcauth"
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
+	"github.com/unstablebuild/rune-go-sdk/api/debugapi/debugrpc"
 	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
@@ -412,7 +413,22 @@ func (a *Authorizer) authorizePlugin(
 func (a *Authorizer) AuthorizeCommand(
 	ctx context.Context, cmd workspaceapi.Cmd,
 ) error {
-	u, err := a.decideCommand(ctx, cmd)
+	return a.authorize(ctx, cmd, extensionapi.PermissionExecute)
+}
+
+// AuthorizeDebugger returns whether a request to the debugger may go
+// ahead. cmd describes the request and is never started, so all of it
+// must be in its Path, Args and Dir, which are what prompts show. No
+// decision for good covers one: the debugger can run any code in the
+// programs it controls.
+func (a *Authorizer) AuthorizeDebugger(ctx context.Context, cmd workspaceapi.Cmd) error {
+	return a.authorize(ctx, cmd, extensionapi.PermissionDebugger)
+}
+
+func (a *Authorizer) authorize(
+	ctx context.Context, cmd workspaceapi.Cmd, perm extensionapi.Permission,
+) error {
+	u, err := a.decideCommand(ctx, cmd, perm)
 	if u == nil || err != nil {
 		return err
 	}
@@ -436,10 +452,11 @@ type undecidedCommand struct {
 	notJudged string
 }
 
-// decideCommand returns nil, nil when cmd may run, an error when it may
-// not, and the command when somebody has to decide.
+// decideCommand returns nil, nil when cmd may run under perm, an error
+// when it may not, and the command when somebody has to decide. cmd is a
+// request to the debugger when perm is PermissionDebugger.
 func (a *Authorizer) decideCommand(
-	ctx context.Context, cmd workspaceapi.Cmd,
+	ctx context.Context, cmd workspaceapi.Cmd, perm extensionapi.Permission,
 ) (*undecidedCommand, error) {
 	claims, ok := blueauth.ClaimsFromContext[Extension](ctx)
 	if !ok {
@@ -451,8 +468,10 @@ func (a *Authorizer) decideCommand(
 		Dir:  cmd.Dir,
 		Env:  envOverrides(cmd.Env),
 	}
-	perm := extensionapi.PermissionExecute
 	resource := workspacerpc.Executor_StartCommand_FullMethodName
+	if perm == extensionapi.PermissionDebugger {
+		resource = debugrpc.Debugger_Launch_FullMethodName
+	}
 	var identity pluginPermissionIdentity
 	var prefix, onceKey string
 	if claims.Extra.Plugin {
@@ -469,7 +488,13 @@ func (a *Authorizer) decideCommand(
 		prefix = extensionPermissionStorageKey(claims.Extra, perm)
 		onceKey = stablePermissionOnceKey(identity, perm, &command)
 	}
-	c, err := a.checkCommand(ctx, prefix, command, cmd.Env)
+	var c *commandCheck
+	var err error
+	if perm == extensionapi.PermissionDebugger {
+		c = debuggerCheck(command)
+	} else {
+		c, err = a.checkCommand(ctx, prefix, command, cmd.Env)
+	}
 	if err != nil {
 		r := newCommandRecord(claims.Extra, identity, command, false, commandSourceError)
 		r.Note = truncateRunes(err.Error(), 120)

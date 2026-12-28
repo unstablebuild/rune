@@ -58,6 +58,8 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/config/configrpc"
+	"github.com/unstablebuild/rune-go-sdk/api/debugapi"
+	sdkdebugrpc "github.com/unstablebuild/rune-go-sdk/api/debugapi/debugrpc"
 	"github.com/unstablebuild/rune-go-sdk/api/extensionapi"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
@@ -10899,16 +10901,30 @@ func testCommandExtension() ideauthorizer.Extension {
 // claims stand in for the extension runner's authentication.
 func (a commandAuthorizerTest) executor(t *testing.T, ext ideauthorizer.Extension) *sdkworkspacerpc.Client {
 	t.Helper()
+	client := sdkworkspacerpc.NewClient(context.Background(), a.dial(t, extensionapi.PermissionExecute, ext))
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+// dial connects to the workspace's resource for perm as ext.
+func (a commandAuthorizerTest) dial(
+	t *testing.T, perm extensionapi.Permission, ext ideauthorizer.Extension,
+) *grpc.ClientConn {
+	t.Helper()
 	a.runner.mu.Lock()
-	res := a.runner.resources[a.uri.String()][extensionapi.PermissionExecute]
+	res := a.runner.resources[a.uri.String()][perm]
 	a.runner.mu.Unlock()
-	require.NotNil(t, res, "the workspace's extensions may execute commands")
+	require.NotNil(t, res, "the workspace serves its extensions %s", perm)
 	claims := blueauth.UserClaims[ideauthorizer.Extension]{Extra: ext}
 	server := grpc.NewServer(grpc.StreamInterceptor(func(
 		srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler,
 	) error {
 		return handler(srv, claimsServerStream{ServerStream: ss,
 			ctx: blueauth.ContextWithClaims(ss.Context(), claims)})
+	}), grpc.UnaryInterceptor(func(
+		ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
+	) (any, error) {
+		return handler(blueauth.ContextWithClaims(ctx, claims), req)
 	}))
 	closer, err := res.Register(server, new(sync.Mutex))
 	require.NoError(t, err)
@@ -10918,14 +10934,12 @@ func (a commandAuthorizerTest) executor(t *testing.T, ext ideauthorizer.Extensio
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }))
 	require.NoError(t, err)
-	client := sdkworkspacerpc.NewClient(context.Background(), conn)
 	t.Cleanup(func() {
-		_ = client.Close()
 		_ = conn.Close()
 		server.Stop()
 		_ = closer.Close()
 	})
-	return client
+	return conn
 }
 
 // commandLog returns what authorizer log shows in the workspace.
@@ -11069,6 +11083,54 @@ func TestBuildExtensionsModelAuthorizerStartsCommands(t *testing.T) {
 			assert.Contains(t, prompt, `"file": "`+filepath.Join(a.dir, "bin", "tool")+`"`)
 			assert.NotContains(t, prompt, "secret-token")
 			assert.NotContains(t, prompt, cmd.Description)
+		})
+	}
+}
+
+func TestBuildExtensionsAuthorizesDebugger(t *testing.T) {
+	ext := testCommandExtension()
+	ext.Permissions = extensionapi.NewPermissions(extensionapi.PermissionDebugger)
+	const prompt = "Rune asks every time because the debugger can run any"
+	for _, tt := range []struct {
+		name       string
+		mode       string
+		reply      string
+		wantPrompt bool
+		wantCalls  int
+		wantLog    string
+	}{
+		{name: "the model allows", mode: authorizerModeModel, reply: "run", wantCalls: 1,
+			wantLog: "allowed by the model (anthropic/claude-haiku-5-5: run in "},
+		{name: "the model asks", mode: authorizerModeModel, reply: "ask: It runs app.",
+			wantPrompt: true, wantCalls: 1,
+			wantLog: "refused by you, after the model (anthropic/claude-haiku-5-5: ask in "},
+		{name: "prompt mode", mode: authorizerModePrompt, reply: "run", wantPrompt: true,
+			wantLog: "refused by you — debugger launch"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			llm := llmtest.New(nil, llmtest.Response{Chunks: []string{tt.reply}})
+			llm.SetAlias(llmrouter.AuthorizerAlias,
+				llmapi.ModelEntry{Provider: "anthropic", Name: "claude-haiku-5-5", ContextWindow: 200000})
+			a := newCommandAuthorizerTest(t, tt.mode, llm)
+			dbg := sdkdebugrpc.NewClient(context.Background(), a.dial(t, extensionapi.PermissionDebugger, ext))
+			t.Cleanup(func() { _ = dbg.Close() })
+
+			done := make(chan error, 1)
+			go debug.CapturePanicReport(func() {
+				done <- dbg.Launch(context.Background(), "no-such-session",
+					debugapi.LaunchRequestArguments{Program: "/ws/app"})
+			})
+			if tt.wantPrompt {
+				a.waitFor(prompt)
+				a.h.Handle(term.Event{Type: term.EventKey, Ch: 'N'})
+				require.ErrorContains(t, a.await(done), "authorize debugger")
+			} else {
+				err := a.await(done)
+				require.ErrorContains(t, err, "debug session not found", "the debugger got the request")
+				assert.NotContains(t, a.screen(), prompt)
+			}
+			assert.Equal(t, tt.wantCalls, llm.CallCount())
+			assert.Contains(t, a.commandLog(t), tt.wantLog)
 		})
 	}
 }

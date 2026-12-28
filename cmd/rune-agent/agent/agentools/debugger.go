@@ -212,8 +212,11 @@ func (t *Debugger) Execute(ctx context.Context, arguments string) agent.ToolResu
 	defer c.cmdMu.Unlock()
 
 	call := &debuggerCall{name: name, c: c, p: p, yield: debuggerYield(args.YieldTimeMs)}
-	ctx, cancel := context.WithTimeout(ctx, call.yield+debuggerCommandTimeout)
-	defer cancel()
+	if !cmd.asks {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, call.yield+debuggerCommandTimeout)
+		defer cancel()
+	}
 	out, err := cmd.run(t, ctx, call)
 	if err != nil {
 		return debuggerError(name, err)
@@ -223,7 +226,9 @@ func (t *Debugger) Execute(ctx context.Context, arguments string) agent.ToolResu
 
 // Close ends every session the tool started and then closes its
 // debugger client. It returns without waiting for them to end, and
-// later calls fail. It is safe to call more than once.
+// later calls fail. Programs the sessions launched are stopped, and
+// those they attached to are left running. It is safe to call more than
+// once.
 func (t *Debugger) Close() {
 	if t == nil {
 		return
@@ -247,12 +252,12 @@ func (t *Debugger) Close() {
 			wg.Add(1)
 			go debug.CapturePanicReport(func() {
 				defer wg.Done()
-				s.teardown()
+				s.end()
 			})
 		}
 		wg.Wait()
 		// Closing the client also ends, on the host, any session whose
-		// teardown did not get through.
+		// disconnect did not get through.
 		if closer, ok := t.dbg.(io.Closer); ok {
 			_ = closer.Close()
 		}
@@ -504,18 +509,22 @@ func parseSets(sets []string) (map[string]any, error) {
 }
 
 // start creates a session for spec, launches or attaches, and waits
-// for the program as a command that runs it does.
+// for the program as a command that runs it does. Rune may ask the user
+// whether to allow the launch or attach, so only ctx bounds that request.
+// The chat keeps its session unless the request is allowed.
 func (t *Debugger) start(ctx context.Context, c *debugChat, spec launchSpec, yield time.Duration) (string, error) {
 	s := newDebugSession(t, c, spec)
+	createCtx, cancel := context.WithTimeout(ctx, debuggerCommandTimeout)
+	defer cancel()
 	var (
 		id   string
 		caps *dap.Capabilities
 		err  error
 	)
 	if spec.addr != "" {
-		id, caps, err = t.dbg.CreateSessionConnect(ctx, spec.lang, spec.addr, debuggerClientCapabilities, s)
+		id, caps, err = t.dbg.CreateSessionConnect(createCtx, spec.lang, spec.addr, debuggerClientCapabilities, s)
 	} else {
-		id, caps, err = t.dbg.CreateSession(ctx, spec.lang, debuggerClientCapabilities, s)
+		id, caps, err = t.dbg.CreateSession(createCtx, spec.lang, debuggerClientCapabilities, s)
 	}
 	if err != nil {
 		s.cancel()
@@ -525,6 +534,20 @@ func (t *Debugger) start(ctx context.Context, c *debugChat, spec launchSpec, yie
 	if caps != nil {
 		s.caps = *caps
 	}
+	if spec.mode == "attach" {
+		err = t.dbg.Attach(ctx, id, spec.attachArgs())
+	} else {
+		err = t.dbg.Launch(ctx, id, spec.launchArgs())
+	}
+	if err != nil {
+		go debug.CapturePanicReport(s.discard)
+		return "", fmt.Errorf("%s: %s", spec.mode, adapterMessage(err))
+	}
+	// The new program runs once s starts and configures its adapter. Until
+	// then the old one may hold what it needs, such as a port.
+	if old := c.current(); old != nil && old.active() {
+		old.end()
+	}
 	t.mu.Lock()
 	closed := t.closed
 	var old *debugSession
@@ -532,25 +555,18 @@ func (t *Debugger) start(ctx context.Context, c *debugChat, spec launchSpec, yie
 		old = c.replace(s, spec)
 	}
 	t.mu.Unlock()
-	s.start()
 	if closed {
-		go debug.CapturePanicReport(s.teardown)
+		go debug.CapturePanicReport(s.discard)
 		return "", errDebuggerClosed
 	}
 	if old != nil && !old.isClosed() {
-		go debug.CapturePanicReport(old.teardown)
+		go debug.CapturePanicReport(old.end)
 	}
 
 	since := s.settledSeq()
-	if spec.mode == "attach" {
-		err = t.dbg.Attach(ctx, id, spec.attachArgs())
-	} else {
-		err = t.dbg.Launch(ctx, id, spec.launchArgs())
-	}
-	if err != nil {
-		go debug.CapturePanicReport(s.teardown)
-		return "", fmt.Errorf("%s: %s", spec.mode, adapterMessage(err))
-	}
+	s.start()
+	ctx, cancelAwait := context.WithTimeout(ctx, yield+debuggerCommandTimeout)
+	defer cancelAwait()
 	return capabilitySummary(s.capsSnapshot()) + t.await(ctx, s, since, yield), nil
 }
 
@@ -652,7 +668,10 @@ type debuggerCmd struct {
 	// stopAfter, when positive, makes every argument after that many
 	// positional ones positional too.
 	stopAfter int
-	run       func(t *Debugger, ctx context.Context, call *debuggerCall) (string, error)
+	// asks marks commands that may wait for the user to allow them, and
+	// so bound their other requests themselves.
+	asks bool
+	run  func(t *Debugger, ctx context.Context, call *debuggerCall) (string, error)
 }
 
 const clearBreakpointUsage = "clear-breakpoint <file:line> | <file> | --function <name> | --all"
@@ -661,17 +680,17 @@ var debuggerCommands = map[string]debuggerCmd{
 	"launch": {
 		usage:  "launch <lang> [-e K=V]... [--cwd dir] [--stop-on-entry] [--set key=value]... [--] <program> [args...]",
 		flags:  flagSet{"e": flagList, "cwd": flagValue, "stop-on-entry": flagBool, "set": flagList},
-		minPos: 2, maxPos: -1, stopAfter: 2,
+		minPos: 2, maxPos: -1, stopAfter: 2, asks: true,
 		run: (*Debugger).cmdLaunch,
 	},
 	"attach": {
 		usage:  "attach <lang> <pid> [--set key=value]... | attach <lang> --connect host:port [program]",
 		flags:  flagSet{"connect": flagValue, "set": flagList},
-		minPos: 1, maxPos: 2,
+		minPos: 1, maxPos: 2, asks: true,
 		run: (*Debugger).cmdAttach,
 	},
 	"restart": {
-		usage: "restart", maxPos: 0,
+		usage: "restart", maxPos: 0, asks: true,
 		run: (*Debugger).cmdRestart,
 	},
 	"terminate": {
@@ -845,8 +864,14 @@ func (t *Debugger) cmdRestart(ctx context.Context, call *debuggerCall) (string, 
 	if !ok {
 		return "", errors.New("nothing to restart; run launch or attach")
 	}
-	if s := call.c.current(); s != nil {
-		s.teardown()
+	// A process takes one debugger at a time, so the session cannot be
+	// kept until Rune allows attaching again, as start does for a launch.
+	if s := call.c.current(); s != nil && s.active() && spec.mode == "attach" {
+		disconnectCtx, cancel := context.WithTimeout(ctx, debuggerCommandTimeout)
+		defer cancel()
+		if err := s.disconnect(disconnectCtx, false); err != nil {
+			return "", err
+		}
 	}
 	return t.start(ctx, call.c, spec, call.yield)
 }
@@ -868,13 +893,9 @@ func (t *Debugger) cmdDisconnect(ctx context.Context, call *debuggerCall) (strin
 	if s == nil || s.isClosed() {
 		return "", errNoSession
 	}
-	s.ending("disconnected")
-	err := t.dbg.Disconnect(ctx, s.id, &dap.DisconnectArguments{TerminateDebuggee: call.p.has("terminate")})
-	if err != nil {
+	if err := s.disconnect(ctx, call.p.has("terminate")); err != nil {
 		return "", err
 	}
-	s.waitClosed(teardownTimeout)
-	s.abandon("disconnected")
 	return s.report(ctx), nil
 }
 
@@ -2457,7 +2478,8 @@ Session:
   attach <lang> <pid> [--set key=value]...
   attach <lang> --connect host:port [program]
                          Connect to an adapter already listening (e.g. debugpy --listen)
-  restart                Terminate and launch again with the same arguments
+  restart                Terminate and launch again with the same arguments, or
+                         detach and attach again, leaving the process running
   terminate              Stop the program and end the session
   disconnect [--terminate]
                          End the session; without --terminate the adapter
