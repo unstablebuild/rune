@@ -35,6 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // --- mock LSP ---
@@ -797,6 +798,98 @@ func TestSearchSymbols(t *testing.T) {
 		assert.False(t, result.IsError)
 		assert.Contains(t, result.Content, "handler.go:16:function:HandleRequest")
 		assert.Contains(t, result.Content, "errors.go:31:function:HandleError")
+	})
+
+	t.Run("containers and signatures from outlines", func(t *testing.T) {
+		uri := "file:///workspace/server.go"
+		lsp := &stubLSP{
+			workspaceSymbolFn: func(semanticapi.WorkspaceSymbolParams) ([]semanticapi.SymbolInformation, error) {
+				return []semanticapi.SymbolInformation{
+					{Name: "Handle", Kind: semanticapi.SymbolKindMethod, Location: semanticapi.Location{URI: uri, Range: span(4, 17, 4, 23)}},
+					{Name: "local", Kind: semanticapi.SymbolKindVariable, Location: semanticapi.Location{URI: uri, Range: span(5, 1, 5, 6)}},
+				}, nil
+			},
+			documentSymbolFn: func(semanticapi.DocumentSymbolParams) (semanticapi.DocumentSymbolResult, error) {
+				return semanticapi.DocumentSymbolResult{DocumentSymbols: []semanticapi.DocumentSymbol{{
+					Name: "Server", Kind: semanticapi.SymbolKindClass, Range: span(2, 0, 7, 1), SelectionRange: span(2, 6, 2, 12),
+					Children: []semanticapi.DocumentSymbol{{
+						Name: "Handle", Detail: "func(r *Request) error", Kind: semanticapi.SymbolKindMethod,
+						Range: span(4, 1, 6, 2), SelectionRange: span(4, 17, 4, 23),
+					}},
+				}}}, nil
+			},
+		}
+		tool := &searchSymbolsTool{lsp: lsp, cwd: dirURI(root)}
+		result := tool.Execute(context.Background(), `{"query":"Handle"}`)
+
+		require.False(t, result.IsError, result.Content)
+		method, variable := symbolKindName(semanticapi.SymbolKindMethod), symbolKindName(semanticapi.SymbolKindVariable)
+		assert.Contains(t, result.Content, "server.go:5:"+method+":Server.Handle · func(r *Request) error\n")
+		assert.Contains(t, result.Content, "server.go:6:"+variable+":Server.Handle.local\n",
+			"a symbol the outline leaves out is placed in what holds it, without a signature")
+		require.NotNil(t, result.Document)
+		assert.Equal(t, []any{
+			agentenv.SymbolInfo{Kind: method, Name: "Handle", Container: "Server", Signature: "func(r *Request) error",
+				Path: "server.go", Line: 5, EndLine: 7},
+			agentenv.SymbolInfo{Kind: variable, Name: "local", Container: "Server.Handle", Path: "server.go", Line: 6},
+		}, result.Document.Items)
+	})
+
+	t.Run("containers from flat outlines", func(t *testing.T) {
+		uri := "file:///workspace/server.py"
+		method, class := symbolKindName(semanticapi.SymbolKindMethod), symbolKindName(semanticapi.SymbolKindClass)
+		flat := func(name string, kind semanticapi.SymbolKind, r semanticapi.Range) semanticapi.SymbolInformation {
+			return semanticapi.SymbolInformation{Name: name, Kind: kind, Location: semanticapi.Location{URI: uri, Range: r}}
+		}
+		for _, tc := range []struct {
+			name    string
+			outline []semanticapi.SymbolInformation
+			found   semanticapi.SymbolInformation
+			want    string
+			item    agentenv.SymbolInfo
+		}{
+			{
+				name: "each symbol, nested in what holds it, as pyright lists them",
+				outline: []semanticapi.SymbolInformation{
+					flat("handle", semanticapi.SymbolKindMethod, span(4, 4, 6, 20)),
+					flat("Server", semanticapi.SymbolKindClass, span(2, 0, 7, 0)),
+				},
+				found: flat("handle", semanticapi.SymbolKindMethod, span(4, 8, 4, 14)),
+				want:  "server.py:5:" + method + ":Server.handle\n",
+				item: agentenv.SymbolInfo{Kind: method, Name: "handle", Container: "Server", Path: "server.py",
+					Line: 5, EndLine: 7},
+			},
+			{
+				name:    "a method named with its receiver, as gopls lists it",
+				outline: []semanticapi.SymbolInformation{flat("(*Server).Handle", semanticapi.SymbolKindMethod, span(4, 0, 6, 1))},
+				found:   flat("Server.Handle", semanticapi.SymbolKindMethod, span(4, 18, 4, 24)),
+				want:    "server.py:5:" + method + ":Server.Handle\n",
+				item:    agentenv.SymbolInfo{Kind: method, Name: "Server.Handle", Path: "server.py", Line: 5, EndLine: 7},
+			},
+			{
+				name:    "a symbol the outline leaves out",
+				outline: []semanticapi.SymbolInformation{flat("Server", semanticapi.SymbolKindClass, span(2, 0, 7, 0))},
+				found:   flat("PORT", semanticapi.SymbolKindClass, span(3, 4, 3, 8)),
+				want:    "server.py:4:" + class + ":Server.PORT\n",
+				item:    agentenv.SymbolInfo{Kind: class, Name: "PORT", Container: "Server", Path: "server.py", Line: 4},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lsp := &stubLSP{
+					workspaceSymbolFn: func(semanticapi.WorkspaceSymbolParams) ([]semanticapi.SymbolInformation, error) {
+						return []semanticapi.SymbolInformation{tc.found}, nil
+					},
+					documentSymbolFn: func(semanticapi.DocumentSymbolParams) (semanticapi.DocumentSymbolResult, error) {
+						return semanticapi.DocumentSymbolResult{SymbolInformation: tc.outline}, nil
+					},
+				}
+				result := (&searchSymbolsTool{lsp: lsp, cwd: dirURI(root)}).Execute(context.Background(), `{"query":"x"}`)
+				require.False(t, result.IsError, result.Content)
+				assert.Equal(t, tc.want, result.Content)
+				require.NotNil(t, result.Document)
+				assert.Equal(t, []any{tc.item}, result.Document.Items)
+			})
+		}
 	})
 
 	t.Run("no results", func(t *testing.T) {

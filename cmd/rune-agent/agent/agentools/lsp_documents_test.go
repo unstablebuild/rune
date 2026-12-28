@@ -147,6 +147,11 @@ func definitionWithAHandle(t *testing.T, flat bool) {
 	r = run(t, ctx, refs, map[string]any{"symbol": "@s9"})
 	assert.True(t, r.IsError)
 	assert.Contains(t, r.Content, "no symbol handle @s9")
+
+	elsewhere := &findReferencesTool{lsp: lsp, fs: fs, parser: &fakeParser{}, cwd: dirURI(t.TempDir()), tracker: NewFileTracker()}
+	r = run(t, ctx, elsewhere, map[string]any{"symbol": "@s1"})
+	assert.True(t, r.IsError, "a path of another workspace names another file")
+	assert.Contains(t, r.Content, "@s1 names Foo as resolved in another workspace")
 }
 
 func TestFindDefinitionOfManyShowsNoBody(t *testing.T) {

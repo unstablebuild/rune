@@ -37,6 +37,11 @@ const handlePrefix = "@"
 // for to name what encloses each reference.
 const maxEnclosingFiles = 50
 
+// maxSignatureFiles bounds the files whose outline search_symbols asks
+// for to give its matches their containers and signatures: it is asked
+// often, and its first matches are those that matter most.
+const maxSignatureFiles = 20
+
 // parseHandle returns the handle ID of a symbol argument such as "@s7".
 func parseHandle(symbol string) (string, bool) {
 	id, ok := strings.CutPrefix(strings.TrimSpace(symbol), handlePrefix)
@@ -50,7 +55,8 @@ func parseHandle(symbol string) (string, bool) {
 // resolveTarget resolves the symbol argument of an LSP tool: a handle of
 // this conversation to the place it names, when its file has not changed
 // since, and a name as resolveSymbol resolves it. A handle whose file
-// changed is resolved again by its name, and note says so.
+// changed is resolved again by its name, and note says so; one resolved
+// in another workspace is an error, since its path means another file.
 func resolveTarget(
 	ctx context.Context, lsp semanticapi.LSP, parser syntaxapi.Parser, fs workspaceapi.FileSystem,
 	cwd workspaceapi.URI, symbol string,
@@ -67,6 +73,10 @@ func resolveTarget(
 	sym, err := env.Documents.Symbol(env.Dialogue, id)
 	if err != nil {
 		return nil, false, "", "", fmt.Errorf("this conversation has no symbol handle %s", symbol)
+	}
+	if sym.Workspace != "" && sym.Workspace != cwd.Path() {
+		return nil, false, sym.Name, "", fmt.Errorf("%s names %s as resolved in another workspace, %s; "+
+			"look it up by name here", symbol, sym.Name, sym.Workspace)
 	}
 	path := resolvePath(cwd, sym.Path)
 	data, err := readFile(fs, path)
@@ -105,14 +115,15 @@ func locationsOf(result semanticapi.LocationResult) []semanticapi.Location {
 }
 
 // outlines caches the document symbols of files, so that one call asks
-// for each outline once.
+// for each outline once, and for at most max of them.
 type outlines struct {
 	lsp   semanticapi.LSP
+	max   int
 	cache map[string][]semanticapi.DocumentSymbol
 }
 
 func newOutlines(lsp semanticapi.LSP) *outlines {
-	return &outlines{lsp: lsp, cache: make(map[string][]semanticapi.DocumentSymbol)}
+	return &outlines{lsp: lsp, max: maxEnclosingFiles, cache: make(map[string][]semanticapi.DocumentSymbol)}
 }
 
 // enclosing returns the innermost symbol of uri whose range holds pos,
@@ -145,7 +156,7 @@ func (o *outlines) innermost(
 	}
 	syms, ok := o.cache[uri]
 	if !ok {
-		if len(o.cache) >= maxEnclosingFiles {
+		if len(o.cache) >= o.max {
 			return semanticapi.DocumentSymbol{}, "", false
 		}
 		res, err := o.lsp.DocumentSymbol(ctx, semanticapi.DocumentSymbolParams{
@@ -234,6 +245,28 @@ func nameAt(sym semanticapi.DocumentSymbol, loc semanticapi.Location) semanticap
 		return sym.SelectionRange.Start
 	}
 	return loc.Range.Start
+}
+
+// lastName is the last part of a qualified name, without the receiver
+// or container that servers write it with: "Handle" of "(*Server).Handle"
+// and of "Server.Handle".
+func lastName(name string) string {
+	return name[strings.LastIndex(name, ".")+1:]
+}
+
+// outlineContext tells what an outline says of the symbol name at pos,
+// given the innermost symbol of the outline around pos and its qualified
+// name: the names of the symbols that contain it, and its signature and
+// last line when the outline has the symbol itself rather than only what
+// holds it.
+func outlineContext(
+	found semanticapi.DocumentSymbol, qualified, name string, pos semanticapi.Position,
+) (container, signature string, endLine int) {
+	if lastName(found.Name) != lastName(name) && !contains(found.SelectionRange, pos) {
+		return qualified, "", 0
+	}
+	container = strings.TrimSuffix(strings.TrimSuffix(qualified, found.Name), ".")
+	return container, found.Detail, int(found.Range.End.Line) + 1
 }
 
 // definitionBody returns the document of the definition at loc, the

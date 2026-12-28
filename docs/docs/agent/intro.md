@@ -132,7 +132,8 @@ When the agent finds a definition, it shows it whole with a handle such as
 `@s7`, which it can pass to `find_references`, `find_implementations` and
 `describe_symbol` instead of the name. A handle names that very symbol, as
 long as its file has not changed; once it has, the agent says so and looks
-the name up again.
+the name up again. When it searches symbols by name, it gets where each is,
+what holds it and its signature, not its body.
 
 The agent also keeps track of the files it changes. `changes` shows what
 its edits did, and, apart from them, changes it did not make, such as yours

@@ -1162,8 +1162,9 @@ func (t *searchSymbolsTool) Definition() llmapi.Tool {
 		Function: llmapi.FunctionDefinition{
 			Name: "search_symbols",
 			Description: `Search for symbols by name across the entire workspace. Returns matching
-symbol names with their kind and location (e.g. "handler.go:42:function:HandleRequest"),
-capped at 200 results.
+symbol names with their kind and location (e.g. "handler.go:42:method:Server.HandleRequest"),
+and, where the language server outlines the file, the symbols that contain
+them and their signatures, but not their bodies. Capped at 200 results.
 
 Use to locate a function or type when you know its name but not its
 file. Matches against the symbol's own name in any language, so query
@@ -1216,14 +1217,29 @@ func (t *searchSymbolsTool) Execute(ctx context.Context, arguments string) agent
 		truncated = true
 	}
 	doc := &agentenv.Document{Kind: agentenv.KindSymbols, Title: fmt.Sprintf("symbols matching %q", args.Query)}
+	o := newOutlines(t.lsp)
+	o.max = maxSignatureFiles
 	for i := 0; i < limit; i++ {
 		sym := syms[i]
 		rel := uriToRelPath(sym.Location.URI, t.cwd)
 		line := sym.Location.Range.Start.Line + 1
-		fmt.Fprintf(&sb, "%s:%d:%s:%s\n", rel, line, symbolKindName(sym.Kind), sym.Name)
-		doc.Items = append(doc.Items, agentenv.SymbolInfo{
-			Kind: symbolKindName(sym.Kind), Name: sym.Name, Path: rel, Line: int(line),
-		})
+		info := agentenv.SymbolInfo{Kind: symbolKindName(sym.Kind), Name: sym.Name, Path: rel, Line: int(line)}
+		pos := sym.Location.Range.Start
+		if found, qualified, ok := o.enclosing(ctx, sym.Location.URI, pos); ok {
+			info.Container, info.Signature, info.EndLine = outlineContext(found, qualified, sym.Name, pos)
+		}
+		// A name with a dot is qualified already, as gopls qualifies
+		// methods.
+		name := sym.Name
+		if info.Container != "" && !strings.Contains(name, ".") {
+			name = info.Container + "." + name
+		}
+		fmt.Fprintf(&sb, "%s:%d:%s:%s", rel, line, info.Kind, name)
+		if info.Signature != "" {
+			fmt.Fprintf(&sb, " · %s", info.Signature)
+		}
+		sb.WriteByte('\n')
+		doc.Items = append(doc.Items, info)
 	}
 	if truncated {
 		fmt.Fprintf(&sb, "\n(results truncated at %d matches)", maxSearchResults)

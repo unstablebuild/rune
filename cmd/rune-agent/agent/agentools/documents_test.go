@@ -128,6 +128,29 @@ func TestDocumentRead(t *testing.T) {
 	}
 }
 
+func TestReadingADocumentIsNoReadOfItsFile(t *testing.T) {
+	ctx, store := docsEnv(t)
+	dir := t.TempDir()
+	fs, cwd, tracker := localFS{root: dir}, dirURI(dir), NewFileTracker()
+	writeTestFile(t, dir, "a.txt", "one\n")
+	r := run(t, ctx, newReadFile(fs, cwd, tracker, 0), map[string]any{"path": "a.txt"})
+	require.False(t, r.IsError, r.Content)
+	read := keep(t, store, "read_file", r)
+	writeTestFile(t, dir, "a.txt", "two\n")
+
+	r = run(t, ctx, documentReadTool{}, map[string]any{"id": read.ID})
+	require.False(t, r.IsError, r.Content)
+	assert.Contains(t, r.Content, "one")
+	r = run(t, ctx, documentSearchTool{}, map[string]any{"pattern": "one"})
+	require.False(t, r.IsError, r.Content)
+
+	r = run(t, ctx, newApplyPatch(fs, cwd, tracker, &stubLSP{}), map[string]any{
+		"patch": "*** Begin Patch\n*** Update File: a.txt\n@@\n-two\n+2\n*** End Patch"})
+	assert.True(t, r.IsError, "the document holds the file as it was, so an edit still needs a fresh read")
+	assert.Contains(t, r.Content, "has changed since it was last read")
+	assert.Equal(t, "two\n", readTestFile(t, dir, "a.txt"))
+}
+
 func TestDocumentReadPages(t *testing.T) {
 	ctx, store := docsEnv(t)
 	d := putDoc(t, store, agentenv.Document{Text: numberedText(3000)})
