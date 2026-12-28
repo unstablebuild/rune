@@ -27,9 +27,11 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
+	"unstable.build/rune/internal/agentenv"
 )
 
-// ToolResult is the result of executing a tool.
+// ToolResult is the result of executing a tool: Content is how the model
+// reads it, and Document, when the tool builds one, what it is.
 type ToolResult struct {
 	Content      string
 	MultiContent []llmapi.ContentPart // Image/multi-modal content for user-message injection.
@@ -46,6 +48,23 @@ type ToolResult struct {
 	// EndTurn ends the turn once the batch's results are stored, without
 	// another request, as if the model had stopped.
 	EndTurn bool
+
+	// Document is the structured result, for a tool that builds one: the
+	// typed rows and provenance that the conversation stores and that a
+	// script reads without parsing Content. Its empty Text is Content.
+	// Without it, the agent stores Content as a text document, unless the
+	// tool's ResultKind says that its results are not stored.
+	Document *agentenv.Document
+	// ContentLine is the line of the document that Content's first line
+	// shows, when Content shows the document's lines one per line and in
+	// order, as numbered from Descriptor.FirstLine; it is below FirstLine,
+	// or negative, when Content starts with lines of its own. Zero means
+	// it does not show them, so that a shortened Content cannot name the
+	// lines it omits.
+	ContentLine int
+	// Descriptor names the document the agent stored for the result. The
+	// agent loop sets it; nil means none was stored.
+	Descriptor *agentenv.Descriptor
 }
 
 // ReadObservation identifies the full file version and the zero-based,
@@ -82,6 +101,26 @@ type Tool interface {
 type PolicyTool interface {
 	// WithPolicy returns a copy of the tool restricted by p.
 	WithPolicy(p toolpolicy.Policy) Tool
+}
+
+// ResultKinder is a Tool that declares what its results hold, so that
+// it is known, before it runs, which of its results become documents.
+type ResultKinder interface {
+	// ResultKind returns the kind of the documents the tool produces,
+	// agentenv.KindControl for a tool whose results only acknowledge
+	// it, or agentenv.KindView for one that reads documents already
+	// stored.
+	ResultKind() agentenv.Kind
+}
+
+// ResultKindOf returns the kind t declares, and agentenv.KindText for a
+// tool that declares none, such as an MCP server's: its results are
+// stored as text.
+func ResultKindOf(t Tool) agentenv.Kind {
+	if k, ok := t.(ResultKinder); ok {
+		return k.ResultKind()
+	}
+	return agentenv.KindText
 }
 
 // Registry holds available tools and provides lookup.

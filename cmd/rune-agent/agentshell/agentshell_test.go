@@ -38,6 +38,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/mcp"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/handler/handlertest"
 )
 
@@ -615,4 +616,38 @@ func TestForkDialogueKeepsPrivateAndOverrides(t *testing.T) {
 			assert.Len(t, forked.Messages, 1)
 		})
 	}
+}
+
+func TestForkDialogueInheritsTheDocumentsBeforeItsForkPoint(t *testing.T) {
+	sessions := t.TempDir()
+	store := dialoguemanager.NewStore(storagestub.NewInMemoryService(), sessions)
+	docs := dialoguemanager.NewOutputStore(sessions)
+	call := func(id string) []llmapi.Message {
+		return []llmapi.Message{
+			{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{{ID: id, Function: llmapi.FunctionCall{Name: "bash"}}}},
+			{Role: llmapi.RoleTool, ToolCallID: id, Content: "out"},
+		}
+	}
+	// The chat was compacted after "before" ran, so only its summary
+	// names that result.
+	messages := []llmapi.Message{{Role: llmapi.RoleUser, Content: agent.CompactSummaryPrefix + " the run is d1."}}
+	messages = append(messages, call("kept")...)
+	messages = append(messages, call("after")...)
+	d := dialoguemanager.Dialogue{ID: "fox", Messages: messages}
+	require.NoError(t, store.Create(t.Context(), d))
+	for _, c := range []string{"before", "kept", "after"} {
+		_, err := docs.Put("fox", agentenv.Document{Text: "out of " + c, Origin: agentenv.Origin{CallID: c}})
+		require.NoError(t, err)
+	}
+
+	id, err := (&shell{store: store}).forkDialogue(t.Context(), d, 2)
+	require.NoError(t, err)
+	got, err := docs.List(id)
+	require.NoError(t, err)
+	var calls []string
+	for _, doc := range got {
+		calls = append(calls, doc.Origin.CallID)
+	}
+	assert.ElementsMatch(t, []string{"before", "kept"}, calls,
+		"the fork reads what its summary names, and nothing of what came after its fork point")
 }

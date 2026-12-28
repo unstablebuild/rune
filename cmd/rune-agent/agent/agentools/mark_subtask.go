@@ -24,6 +24,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 type markSubtaskTool struct{}
@@ -35,6 +36,9 @@ type markSubtaskArgs struct {
 func newMarkSubtask() agent.Tool { return markSubtaskTool{} }
 
 func (markSubtaskTool) NeedsDeterministicOrder() bool { return true }
+
+// ResultKind implements agent.ResultKinder.
+func (markSubtaskTool) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 func (markSubtaskTool) Definition() llmapi.Tool {
 	return llmapi.Tool{

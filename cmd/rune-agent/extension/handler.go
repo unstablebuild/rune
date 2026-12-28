@@ -78,6 +78,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/memory"
 	"unstable.build/rune/cmd/rune-agent/memory/dream"
 	"unstable.build/rune/cmd/rune-agent/memory/retro"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
@@ -237,6 +238,7 @@ func newCommandEventHandler(
 	parser := w.Parser(ctx)
 	tools = append(tools, agentools.LSPTools(lsp, fs, parser, cwd, tracker)...)
 	tools = append(tools, agentools.SyntaxTools(parser, fs, cwd, tracker)...)
+	tools = append(tools, agentools.ChangeTools(fs, cwd, tracker)...)
 
 	// Discover skills from config dirs.
 	var skillDirs []string
@@ -475,7 +477,7 @@ func newCommandEventHandler(
 			Workspace:           ret.cwd,
 			Hooks:               ret.hookRunner,
 			Audit:               ret.auditStore,
-			Outputs:             ret.outputStore,
+			Documents:           ret.outputStore,
 			Policy:              ret.policies.starting(),
 			Rules:               policyCfg.rules,
 			PolicyAuthor:        policyCfg.author,
@@ -747,7 +749,7 @@ type aiEditorHandler struct {
 	// bars.
 	images              *imageuri.Cache
 	dialogueStore       dialoguemanager.Store
-	outputStore         agent.Outputs
+	outputStore         agentenv.Store
 	queryAgent          *agent.Agent
 	queryDefaultModel   string
 	queryMu             sync.Mutex // guards openQueries and rebinding queryAgent (startQuery)
@@ -2160,7 +2162,7 @@ func (h *aiEditorHandler) startChat(
 	spawner.SetChildTools(agentools.NewListPeers(spawner))
 	spawner.SetHooks(h.hookRunner)
 	spawner.SetAttribution(h.attribution)
-	spawner.SetOutputs(h.outputStore)
+	spawner.SetDocuments(h.outputStore)
 
 	chatAgent = agent.NewAgent(
 		backendService, chatRegistry, h.skillRegistry,
@@ -2177,7 +2179,7 @@ func (h *aiEditorHandler) startChat(
 			Hooks:               h.hookRunner,
 			Prompter:            prompter,
 			Audit:               h.auditStore,
-			Outputs:             h.outputStore,
+			Documents:           h.outputStore,
 			Policy:              h.policies.starting(),
 			Rules:               h.policies.rules(),
 			PolicyAuthor:        h.policies.author(),

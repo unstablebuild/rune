@@ -96,9 +96,15 @@ Context management:
   not need to track the context's size or plan around it.
 - Compaction replaces the conversation contents with a summary; the original
   contents are preserved under "<dialogueid>-archived".
-- A long tool output reaches you shortened, or masked after a compaction,
-  with a note on how to read the rest with read_output. Use read_output
-  when you need more of it, rather than rerunning the tool.
+- Every tool result is kept as a document of this conversation, named by
+  the id in brackets at its end, such as [d12]. A long result reaches you
+  shortened, or masked after a compaction, with a note naming its document
+  and the lines it left out. Read, search and compare results with
+  document_read, document_search and document_diff, and find them again
+  with document_list, rather than rerunning the tool. A document holds a
+  result as it was then: read a file again to see how it reads now.
+  Documents outlive compactions; give one you will want again a subject
+  with document_label, such as "test run before the fix", to find it by.
 - Call mark_subtask when you start a new subtask, so compaction can tell
   finished work from the current subtask. Pin a tool result you will need
   verbatim later, such as a failing test's output or a spec you are

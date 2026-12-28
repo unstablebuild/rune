@@ -34,6 +34,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/utf8validate"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/workspace/walkdir"
 )
 
@@ -169,7 +170,8 @@ func (t *grepFilesTool) Execute(ctx context.Context, arguments string) agent.Too
 	}
 
 	if len(relPaths) == 0 {
-		return agent.ToolResult{Content: "No matches found."}
+		const none = "No matches found."
+		return agent.ToolResult{Content: none, Document: filesDocument(fmt.Sprintf("files matching %q", args.Pattern), none, nil, "")}
 	}
 
 	matches := make([]grepFileMatch, len(relPaths))
@@ -202,14 +204,24 @@ func (t *grepFilesTool) Execute(ctx context.Context, arguments string) agent.Too
 	t.tracker.TrackDiscovery(ctx, discoveredPaths)
 
 	output := strings.Join(results, "\n")
+	partial := ""
 	if truncated {
 		output += fmt.Sprintf("\n\n(results truncated at %d files)", limit)
+		partial = fmt.Sprintf("the listing stopped at %d files", limit)
 	}
 	if warning != "" {
 		output += "\n\n" + warning
+		partial = agentenv.JoinReasons(partial, warning)
 	}
-	return agent.ToolResult{Content: output}
+	return agent.ToolResult{
+		Content:     output,
+		Document:    filesDocument(fmt.Sprintf("files matching %q", args.Pattern), output, results, partial),
+		ContentLine: 1,
+	}
 }
+
+// ResultKind implements agent.ResultKinder.
+func (t *grepFilesTool) ResultKind() agentenv.Kind { return agentenv.KindFiles }
 
 // searchIndex reports answered false when the index cannot serve the
 // search, so Execute walks the files instead.

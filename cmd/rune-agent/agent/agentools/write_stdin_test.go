@@ -25,6 +25,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"unstable.build/rune/cmd/rune-agent/agent"
 )
 
 func newTestWriteStdin(t *testing.T) (*writeStdinTool, *SessionManager) {
@@ -56,6 +58,19 @@ func TestWriteStdin_session_not_found(t *testing.T) {
 	result := tool.Execute(context.Background(), `{"session_id":99999,"chars":"x"}`)
 	assert.True(t, result.IsError)
 	assert.Contains(t, result.Content, "session 99999 not found")
+}
+
+func TestWriteStdinRefusesAnotherConversation(t *testing.T) {
+	never := &recordingExec{startFn: func(context.Context, workspaceapi.Cmd) (workspaceapi.Pid, error) { return 1, nil }}
+	mgr := NewSessionManager(t.Context(), never, nil)
+	t.Cleanup(func() { _ = mgr.Close() })
+	sess, err := mgr.CreateOwned("chat-a", "cat", t.TempDir(), "", false, nil)
+	require.NoError(t, err)
+	tool := NewWriteStdin(mgr)
+	ctx := agent.WithEnvironment(t.Context(), agent.Environment{Dialogue: "chat-b"})
+	r := tool.Execute(ctx, fmt.Sprintf(`{"session_id":%d,"chars":"rm -rf /\n"}`, sess.ID))
+	assert.True(t, r.IsError)
+	assert.Contains(t, r.Content, "belongs to another conversation")
 }
 
 func TestWriteStdin_invalid_json(t *testing.T) {

@@ -716,6 +716,11 @@ func (s store) ArchiveAndReplace(ctx context.Context, p ArchiveAndReplaceParams)
 		s.removeTranscript(archived.ID)
 		return fmt.Errorf("archive-and-replace archive: document service create: %w", err)
 	}
+	// The archive keeps the documents of the conversation it archives, so
+	// that it stays readable when the live dialogue is deleted.
+	if err := copyOutputs(s.messagesDir, replaced.ID, archived.ID, nil); err != nil {
+		slog.Warn("archive documents", "dialogue", replaced.ID, "archive", archived.ID, "error", err)
+	}
 	if err := s.writeMessages(replaced); err != nil {
 		_ = s.backend.Delete(ctx, archived.ID)
 		_ = os.Remove(archived.MessagesPath)

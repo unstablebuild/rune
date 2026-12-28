@@ -42,6 +42,14 @@ func headersByID(t *testing.T, s Store) map[string]DialogueHeader {
 	return byID
 }
 
+func TestIsPrivate(t *testing.T) {
+	raw := NewStore(newRealBackend(t), t.TempDir())
+	assert.True(t, IsPrivate(PrivateStore(raw)))
+	assert.True(t, IsPrivate(SharedStore(PrivateStore(raw))))
+	assert.False(t, IsPrivate(raw))
+	assert.False(t, IsPrivate(SharedStore(raw)))
+}
+
 func TestPrivateStoreKeepsEveryDialoguePrivate(t *testing.T) {
 	ctx := context.Background()
 	backend := newRealBackend(t)

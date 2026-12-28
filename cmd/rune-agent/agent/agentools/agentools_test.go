@@ -34,6 +34,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,6 +49,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	sdkiterator "github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/cmd/rune-agent/agent/taskstore"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/configedit"
 	builtins "unstable.build/rune/cmd/rune-agent/skills"
@@ -186,6 +188,39 @@ func TestSessionTools(t *testing.T) {
 	def := tools[0].Definition()
 	assert.Equal(t, llmapi.ToolTypeFunction, def.Type)
 	assert.Equal(t, "agent", def.Function.Name)
+}
+
+// textTools are the built-in tools whose results are text by design, with
+// no structure to keep beyond it.
+var textTools = map[string]bool{
+	"ask_user_question": true, "debugger": true, "describe_symbol": true, "exit_plan_mode": true,
+	"list_conversations": true, "list_peers": true, "policy": true, "recall_conversation": true,
+	"remember": true, "remember_deeply": true, "request_user_input": true, "rune_gui": true,
+	"search_conversations": true, "skill": true, "TaskGet": true, "TaskList": true,
+	"web_browser": true, "web_search": true, "generate_image": true,
+}
+
+func TestEveryToolDeclaresItsResults(t *testing.T) {
+	fs, cwd := localFS{}, dirURI("/workspace")
+	tools, tracker := DefaultTools(fs, localExec{}, cwd, nil, NoIndex(), Config{}, configedit.NopConfig())
+	tools = append(tools, LSPTools(nil, fs, nil, cwd, tracker)...)
+	tools = append(tools, SyntaxTools(nil, fs, cwd, tracker)...)
+	tools = append(tools, ChangeTools(fs, cwd, tracker)...)
+	tools = append(tools, TurnTools(agent.PolicyAuthorTool)...)
+	tools = append(tools, SessionTools(&mockSpawner{}, nil, nil, nil)...)
+	tools = append(tools, NewTaskTools(taskstore.New(), nil)...)
+	mgr := NewSessionManager(t.Context(), localExec{}, nil)
+	t.Cleanup(func() { _ = mgr.Close() })
+	tools = append(tools, NewExecCommand(mgr, cwd, configedit.NopConfig()), NewWriteStdin(mgr),
+		NewListDir(fs, cwd), NewGrepFiles(fs, cwd, tracker, NoIndex()))
+	for _, tool := range tools {
+		name := tool.Definition().Function.Name
+		t.Run(name, func(t *testing.T) {
+			_, declared := tool.(agent.ResultKinder)
+			assert.True(t, declared || textTools[name],
+				"%s neither declares what its results hold nor is listed as a text tool", name)
+		})
+	}
 }
 
 func TestDefinitions(t *testing.T) {
@@ -2333,8 +2368,12 @@ func TestTurnTools(t *testing.T) {
 		}
 		return got
 	}
-	assert.Equal(t, []string{"read_output", "pin", "mark_subtask", "policy"}, names(agent.PolicyAuthorTool))
-	assert.Equal(t, []string{"read_output", "pin", "mark_subtask", "policy"}, names(""))
-	assert.Equal(t, []string{"read_output", "pin", "mark_subtask"}, names(agent.PolicyAuthorSide))
-	assert.Equal(t, []string{"read_output", "pin", "mark_subtask"}, names(agent.PolicyAuthorOff))
+	base := []string{
+		"pin", "mark_subtask",
+		"document_list", "document_read", "document_search", "document_sections", "document_diff", "document_label",
+	}
+	assert.Equal(t, append(slices.Clone(base), "policy"), names(agent.PolicyAuthorTool))
+	assert.Equal(t, append(slices.Clone(base), "policy"), names(""))
+	assert.Equal(t, base, names(agent.PolicyAuthorSide))
+	assert.Equal(t, base, names(agent.PolicyAuthorOff))
 }

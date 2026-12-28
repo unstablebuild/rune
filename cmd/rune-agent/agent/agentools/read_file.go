@@ -38,6 +38,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/agent/utf8validate"
 	builtins "unstable.build/rune/cmd/rune-agent/skills"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // maxImageBytes is the maximum raw file size for image reads. The image
@@ -190,9 +191,19 @@ func (t *readFileTool) Execute(ctx context.Context, arguments string) agent.Tool
 	if utf8validate.IsBinary(data) {
 		staleIDs := t.tracker.TrackRead(ctx, "read_file", path, variant)
 		staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(path)...)
+		stub := utf8validate.BinaryStub(filepath.Base(path), len(data), sha256.Sum256(data))
 		return agent.ToolResult{
-			Content:           utf8validate.BinaryStub(filepath.Base(path), len(data), sha256.Sum256(data)),
+			Content:           stub,
 			DropToolResultIDs: staleIDs,
+			Document: &agentenv.Document{
+				Kind:  agentenv.KindText,
+				Title: docPath(t.cwd, path),
+				Text:  stub,
+				Media: []agentenv.Media{{
+					Name: docPath(t.cwd, path), MIME: "application/octet-stream",
+					Bytes: int64(len(data)), Hash: agentenv.HashOf(data),
+				}},
+			},
 		}
 	}
 
@@ -208,7 +219,54 @@ func (t *readFileTool) Execute(ctx context.Context, arguments string) agent.Tool
 			StartLine:   start,
 			EndLine:     end,
 		},
+		Document:    sourceDocument(docPath(t.cwd, path), data, args.Offset, args.Limit, start, end),
+		ContentLine: start + 1,
 	}
+}
+
+// ResultKind implements agent.ResultKinder.
+func (t *readFileTool) ResultKind() agentenv.Kind { return agentenv.KindSource }
+
+// sourceDocument returns the document of a read of the zero-based lines
+// [start, end) of data, the whole file at path, as asked for from the
+// 1-based line offset, limit lines long. Its text holds the lines as the
+// file has them, before any presentation cuts them.
+func sourceDocument(path string, data []byte, offset, limit, start, end int) *agentenv.Document {
+	lines := strings.Split(string(data), "\n")
+	if strings.HasSuffix(string(data), "\n") {
+		lines = lines[:len(lines)-1]
+	}
+	start = min(start, len(lines))
+	end = max(min(end, len(lines)), start)
+	text := strings.Join(lines[start:end], "\n")
+	if end > start {
+		text += "\n"
+	}
+	src := &agentenv.Source{
+		Path:        path,
+		ContentHash: agentenv.HashOf(data),
+		FileLines:   len(lines),
+		FileBytes:   int64(len(data)),
+		StartLine:   start + 1,
+		EndLine:     end,
+	}
+	if offset > 0 {
+		src.RequestedStart = offset
+	}
+	if limit > 0 {
+		src.RequestedEnd = max(offset, 1) + limit - 1
+	}
+	return &agentenv.Document{Kind: agentenv.KindSource, Title: path, Text: text, Source: src}
+}
+
+// docPath names path in a document: relative to cwd inside the
+// workspace, absolute outside it.
+func docPath(cwd workspaceapi.URI, path string) string {
+	abs := resolvePath(cwd, path)
+	if rel, err := filepath.Rel(cwd.Path(), abs); err == nil && !strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(rel)
+	}
+	return abs
 }
 
 func (t *readFileTool) textSlice(data []byte, args readFileArgs) (string, int, int) {

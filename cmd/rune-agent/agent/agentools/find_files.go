@@ -28,6 +28,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/workspace/walkdir"
 )
 
@@ -169,7 +170,8 @@ func (t *findFilesTool) Execute(ctx context.Context, arguments string) agent.Too
 	}
 
 	if len(results) == 0 {
-		return agent.ToolResult{Content: "no files found"}
+		const none = "no files found"
+		return agent.ToolResult{Content: none, Document: filesDocument(t.title(args), none, nil, "")}
 	}
 
 	// Track discovered paths so file-reading tools can consume them.
@@ -180,13 +182,31 @@ func (t *findFilesTool) Execute(ctx context.Context, arguments string) agent.Too
 	t.tracker.TrackDiscovery(ctx, discoveredPaths)
 
 	output := strings.Join(results, "\n")
+	partial := ""
 	if truncated {
 		output += fmt.Sprintf("\n\n(results truncated at %d files)", maxFindResults)
+		partial = fmt.Sprintf("the listing stopped at %d files", maxFindResults)
 	}
 	if warning != "" {
 		output += "\n\n" + warning
+		partial = agentenv.JoinReasons(partial, warning)
 	}
-	return agent.ToolResult{Content: output}
+	return agent.ToolResult{
+		Content:     output,
+		Document:    filesDocument(t.title(args), output, results, partial),
+		ContentLine: 1,
+	}
+}
+
+// ResultKind implements agent.ResultKinder.
+func (t *findFilesTool) ResultKind() agentenv.Kind { return agentenv.KindFiles }
+
+func (t *findFilesTool) title(args findFilesArgs) string {
+	where := summaryPath(t.cwd, args.Path)
+	if where == "" {
+		where = "the workspace"
+	}
+	return fmt.Sprintf("%q in %s", args.Pattern, where)
 }
 
 func (t *findFilesTool) listFiles(

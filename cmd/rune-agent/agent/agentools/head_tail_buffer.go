@@ -132,6 +132,13 @@ func (b *HeadTailBuffer) Len() int64 {
 	return b.written
 }
 
+// Truncated returns how many written bytes the buffer dropped.
+func (b *HeadTailBuffer) Truncated() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return max(b.written-int64(len(b.head))-int64(len(b.tail)), 0)
+}
+
 // Reset clears all buffered data and the byte counter.
 func (b *HeadTailBuffer) Reset() {
 	b.mu.Lock()

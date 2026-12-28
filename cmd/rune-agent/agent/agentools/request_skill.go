@@ -23,6 +23,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 type requestSkillTool struct {
@@ -43,6 +44,9 @@ func NewRequestSkill(prompter agent.Prompter) agent.Tool {
 }
 
 func (t *requestSkillTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *requestSkillTool) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 func (t *requestSkillTool) Definition() llmapi.Tool {
 	return llmapi.Tool{

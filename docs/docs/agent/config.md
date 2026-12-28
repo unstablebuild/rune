@@ -180,9 +180,11 @@ def output_action(o, s):
 Set `policy.author` to `tool` to let the agent write and revise its own with
 its `policy` tool, which also gives it the reference for every hook.
 
-A shortened tool output ends with a note that names its call, and the agent
-reads the rest with its `read_output` tool. It can also `pin` a tool call that a
-compaction must keep, and `mark_subtask` to tell finished work apart.
+Shortening loses nothing: every tool output is also kept whole as a
+[document](intro.md#documents) of the chat. A shortened output ends with a
+note that names its document, and the agent reads the rest with
+`document_read`. It can also `pin` a tool call that a compaction must keep,
+and `mark_subtask` to tell finished work apart.
 
 ### Commands
 

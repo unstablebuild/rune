@@ -25,6 +25,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/taskstore"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // updatePlanTool is a Codex-style checklist/progress tool. It updates the
@@ -57,6 +58,9 @@ func NewUpdatePlan(updater agent.ProgressUpdater) agent.Tool {
 }
 
 func (t *updatePlanTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *updatePlanTool) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 func (t *updatePlanTool) Definition() llmapi.Tool {
 	return llmapi.Tool{

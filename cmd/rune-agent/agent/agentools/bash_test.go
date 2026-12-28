@@ -19,6 +19,7 @@ package agentools
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,6 +28,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/configedit"
+	"unstable.build/rune/internal/agentenv"
 )
 
 func mustPolicy(t *testing.T, allowed, denied []string) toolpolicy.Policy {
@@ -45,6 +47,27 @@ func countingExec(started *int) *recordingExec {
 		}
 		return 1, nil
 	}}
+}
+
+func TestBashKeepsWholeOutput(t *testing.T) {
+	big := strings.Repeat("0123456789\n", (maxCommandOutput/11)+500)
+	exec := &recordingExec{startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+		_, _ = cmd.Stdout.Write([]byte(big))
+		cmd.Watcher.WatchProcess() <- exitError(1)
+		return 1, nil
+	}}
+	tool := newBash(exec, dirURI("/workspace"), configedit.NopConfig())
+	r := run(t, t.Context(), tool, bashArgs{Command: "go test ./...", Description: "test"})
+	require.True(t, r.IsError)
+	assert.Contains(t, r.Content, "(output truncated at")
+	require.NotNil(t, r.Document)
+	assert.Equal(t, big, r.Document.Text, "the document keeps what the command wrote, before the cut")
+	assert.Equal(t, agentenv.ProcessExited, r.Document.Process.State)
+	require.NotNil(t, r.Document.Process.ExitCode)
+	assert.Equal(t, 1, *r.Document.Process.ExitCode)
+	assert.Equal(t, "go test ./...", r.Document.Process.Command)
+	assert.Equal(t, "test", r.Document.Subject, "the command's description is the agent's subject")
+	assert.Equal(t, 1, r.ContentLine)
 }
 
 func TestBashWithPolicy(t *testing.T) {

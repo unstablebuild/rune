@@ -24,6 +24,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 type pinTool struct{}
@@ -35,6 +36,9 @@ type pinArgs struct {
 func newPin() agent.Tool { return pinTool{} }
 
 func (pinTool) NeedsDeterministicOrder() bool { return true }
+
+// ResultKind implements agent.ResultKinder.
+func (pinTool) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 func (pinTool) Definition() llmapi.Tool {
 	return llmapi.Tool{

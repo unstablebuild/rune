@@ -35,6 +35,21 @@ type privateStore struct {
 	Store
 }
 
+// IsPrivate reports whether s makes every dialogue created in it private,
+// as PrivateStore does, so that a dialogue not created yet is known to be.
+func IsPrivate(s Store) bool {
+	for {
+		switch w := s.(type) {
+		case privateStore:
+			return true
+		case sharedStore:
+			s = w.Store
+		default:
+			return false
+		}
+	}
+}
+
 func (s privateStore) Create(ctx context.Context, d Dialogue) error {
 	d.Private = true
 	return s.Store.Create(ctx, d)

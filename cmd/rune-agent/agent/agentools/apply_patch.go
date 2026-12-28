@@ -17,6 +17,7 @@
 package agentools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/agentools/applypatch"
+	"unstable.build/rune/internal/agentenv"
 )
 
 type applyPatchTool struct {
@@ -116,6 +118,9 @@ func (t *applyPatchTool) Summary(arguments string) string {
 
 func (t *applyPatchTool) NeedsDeterministicOrder() bool { return true }
 
+// ResultKind implements agent.ResultKinder.
+func (t *applyPatchTool) ResultKind() agentenv.Kind { return agentenv.KindChangeset }
+
 func (t *applyPatchTool) Execute(ctx context.Context, arguments string) agent.ToolResult {
 	var args applyPatchArgs
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
@@ -143,7 +148,9 @@ func (t *applyPatchTool) Execute(ctx context.Context, arguments string) agent.To
 		}
 	}
 
+	before := t.snapshot(patch)
 	result := applypatch.Apply(t.fs, t.cwd, patch)
+	changes := t.changeset(ctx, patch, before, t.snapshot(patch))
 
 	// Collect stale read IDs and consumed discovery IDs, and clear
 	// tracked hashes for affected files so the agent re-reads before
@@ -182,6 +189,7 @@ func (t *applyPatchTool) Execute(ctx context.Context, arguments string) agent.To
 				result.Applied, result.Total, strings.Join(result.Errors, "\n")),
 			IsError:           true,
 			DropToolResultIDs: staleIDs,
+			Document:          changes,
 		}
 	}
 
@@ -193,7 +201,99 @@ func (t *applyPatchTool) Execute(ctx context.Context, arguments string) agent.To
 		Content:           fmt.Sprintf("applied %d/%d operations successfully", result.Applied, result.Total),
 		DropToolResultIDs: staleIDs,
 		TouchedFiles:      touchedFiles,
+		Document:          changes,
 	}
+}
+
+// snapshot reads the files the operations of patch touch, by absolute
+// path. A file that does not exist is left out.
+func (t *applyPatchTool) snapshot(patch applypatch.Patch) map[string][]byte {
+	files := make(map[string][]byte)
+	for _, op := range patch.Ops {
+		for _, p := range []string{op.Path, op.MoveTo} {
+			if p == "" {
+				continue
+			}
+			abs := resolvePath(t.cwd, p)
+			if data, err := readFile(t.fs, abs); err == nil {
+				files[abs] = append([]byte{}, data...)
+			}
+		}
+	}
+	return files
+}
+
+// changeset is the document of what a patch did to each file it names,
+// from the files before and after it. An operation that left its file as
+// it was did not happen, and says so. It is nil when the conversation
+// keeps no documents.
+func (t *applyPatchTool) changeset(
+	ctx context.Context, patch applypatch.Patch, before, after map[string][]byte,
+) *agentenv.Document {
+	env := agent.EnvironmentFromContext(ctx)
+	if env.Documents == nil {
+		return nil
+	}
+	changes := make([]agentenv.FileChange, 0, len(patch.Ops))
+	for _, op := range patch.Ops {
+		src := resolvePath(t.cwd, op.Path)
+		dst, moveTo := src, ""
+		if op.MoveTo != "" {
+			dst = resolvePath(t.cwd, op.MoveTo)
+			moveTo = docPath(t.cwd, dst)
+		}
+		pre, existed := before[src]
+		var made bool
+		var postImage []byte
+		intended := agentenv.ChangeUpdate
+		switch op.Type {
+		case applypatch.OpAdd:
+			intended = agentenv.ChangeAdd
+			post, exists := after[src]
+			made = exists && (!existed || !bytes.Equal(pre, post))
+			postImage = post
+		case applypatch.OpDelete:
+			intended = agentenv.ChangeDelete
+			_, still := after[src]
+			made = existed && !still
+		default:
+			if moveTo != "" {
+				intended = agentenv.ChangeMove
+			}
+			post, exists := after[dst]
+			_, srcLeft := after[src]
+			made = exists && (!bytes.Equal(pre, post) || (moveTo != "" && !srcLeft))
+			postImage = post
+		}
+		preImage := pre
+		if !existed {
+			preImage = nil
+		}
+		if !made {
+			// The file is as it was before the patch.
+			postImage, moveTo = preImage, ""
+		}
+		c, err := agentenv.NewFileChange(env.Documents, env.Dialogue, docPath(t.cwd, src), moveTo,
+			preImage, postImage, agentenv.ByAgent)
+		if err != nil {
+			slog.Warn("apply_patch: record change", "path", op.Path, "error", err)
+			continue
+		}
+		if !made {
+			c.Op, c.Error = intended, "the operation failed, so the file is as it was"
+		}
+		changes = append(changes, c)
+	}
+	doc := agentenv.ChangesetDocument("apply_patch "+summarizePatchPaths(patch), changes)
+	return &doc
+}
+
+func summarizePatchPaths(patch applypatch.Patch) string {
+	paths := make([]string, 0, len(patch.Ops))
+	for _, op := range patch.Ops {
+		paths = append(paths, op.Path)
+	}
+	return strings.Join(paths, ", ")
 }
 
 // notifyFileChanges sends workspace/didChangeWatchedFiles for each

@@ -43,6 +43,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/hooks"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/idelsp/languages"
 	"unstable.build/rune/internal/llm"
@@ -97,10 +98,11 @@ type Config struct {
 	// Audit, when non-nil, records the turn policy's decisions.
 	Audit *audit.Store
 
-	// Outputs, when non-nil, saves the full output of tool calls before
-	// the turn policy shortens them, so that the read_output tool can read them
-	// back. Without it, outputs are only bounded by MaxToolOutputBytes.
-	Outputs Outputs
+	// Documents, when non-nil, stores the result of each tool call as a
+	// document before the turn policy shortens it, so that the document
+	// tools can read and search it later, after compaction and reopening
+	// too. Without it, outputs are only bounded by MaxToolOutputBytes.
+	Documents agentenv.Store
 
 	// Rules are the operator's rules a turn policy must satisfy, besides
 	// turnpolicy.Invariants, before it loads.
@@ -387,7 +389,6 @@ type executedToolCall struct {
 	info     toolCallInfo
 	result   ToolResult
 	duration time.Duration
-	saved    bool // the full output was saved to Config.Outputs
 }
 
 // emptyToolResultPlaceholder stands in for a tool result that produced no
@@ -793,6 +794,12 @@ func (a *Agent) run(
 	// over a map, so calling it per-iteration would produce
 	// non-deterministic ordering that busts the tools cache.
 	tools := a.registry.Tools(a.provider())
+	env := Environment{
+		Workspace: a.config.Workspace,
+		Dialogue:  dialogueID,
+		Documents: a.config.Documents,
+		Private:   dialogue.Private || dialoguemanager.IsPrivate(a.store),
+	}
 
 	var transient []llmapi.Message
 	var reads readCoverage
@@ -1334,7 +1341,7 @@ func (a *Agent) run(
 							toolCtx = WithConversation(toolCtx, toolConversation)
 							toolCtx = WithPrompter(toolCtx, a.config.Prompter)
 							toolCtx = WithToolPolicy(toolCtx, a.config.Tools)
-							toolCtx = WithOutputs(toolCtx, a.config.Outputs)
+							toolCtx = WithEnvironment(toolCtx, env)
 							toolCtx = WithPolicyHost(toolCtx, tracker)
 							toolStart := time.Now()
 							result = info.tool.Execute(toolCtx, info.call.Function.Arguments)
@@ -1366,20 +1373,10 @@ func (a *Agent) run(
 						// marshaller downstream.
 						result.Content = utf8validate.Sanitize(result.Content)
 						capToolImages(&result)
-						// I5: an output is saved before the policy may shape
-						// it at fan-in. One the smallest budget cannot
-						// shorten is not worth saving, and a read_output page
-						// is already saved; shaping it would trim every page.
-						saved := false
-						if a.config.Outputs != nil && len(result.Content) > minShapeBytes &&
-							info.call.Function.Name != readOutputToolName {
-							if err := a.config.Outputs.Put(dialogueID, info.call.ID, result.Content); err != nil {
-								log.Warn("save tool output", "tool", info.call.Function.Name, "error", err)
-							} else {
-								saved = true
-							}
-						}
-						results <- executedToolCall{index: i, info: info, result: result, duration: dur, saved: saved}
+						// I5: a result is stored before the policy may shape
+						// it at fan-in, so that the document holds all of it.
+						a.storeDocument(env, info, &result)
+						results <- executedToolCall{index: i, info: info, result: result, duration: dur}
 					}(i, info)
 				}
 				if serialize {
@@ -1422,7 +1419,10 @@ func (a *Agent) run(
 			for tr := range results {
 				result := tr.result
 				outAction, outTokens := turnpolicy.OutputKeep, 0
-				if tr.saved {
+				// A result can be shortened only once its document holds
+				// all of it, and one the smallest budget cannot shorten is
+				// not worth asking about.
+				if result.Descriptor != nil && len(result.Content) > minShapeBytes {
 					outAction, outTokens = pol.OutputAction(turnpolicy.Output{
 						ID:      tr.info.call.ID,
 						Tool:    tr.info.call.Function.Name,
@@ -1430,7 +1430,7 @@ func (a *Agent) run(
 						IsError: result.IsError,
 					}, tracker.state())
 				}
-				shapeToolResult(&result, tr.info.call.ID, outAction, outTokens, maxOutput)
+				shapeToolResult(&result, outAction, outTokens, maxOutput)
 				// Track successful apply_patch calls with touched files for auto-diagnostics.
 				if !result.IsError && len(result.TouchedFiles) == 1 &&
 					tr.info.call.Function.Name == "apply_patch" {
@@ -2149,6 +2149,7 @@ func (a *Agent) compact(
 			WithMaxOutputTokens(SummarizeMaxOutputTokens(a.MaxOutputTokens(), model)),
 			WithCompactInstructions(instructions),
 			WithStepActions(actions),
+			WithMaskedOutputs(a.maskedOutput(d.ID)),
 			WithTokenCount(tokenCount),
 			WithCompactNote(note),
 			WithRecoveryTip(canTalk))
@@ -2220,11 +2221,11 @@ func (a *Agent) refit(
 	pol turnpolicy.Policy, t *turnTracker, d dialoguemanager.Dialogue,
 	actions map[string]turnpolicy.Action, instructions string, window int, rejection error,
 ) (map[string]turnpolicy.Action, int, error) {
-	if a.config.Outputs == nil {
-		return nil, 0, errors.New("no tool output can be masked: tool outputs are not saved")
+	if a.config.Documents == nil {
+		return nil, 0, errors.New("no tool output can be masked: tool outputs are not stored as documents")
 	}
 	s := t.state()
-	summarized, _ := splitSteps(d.Messages, actions)
+	summarized, _ := splitSteps(d.Messages, actions, nil)
 	s.CompactExcess = compactExcess(
 		estimateMessages(summaryMessages(summarized, instructions)), rejection, s.CtxTokens, window)
 	refit := a.stepActions(pol, t, d.ID, d.Messages, s)
@@ -2323,7 +2324,8 @@ func compactFallbackNote(compact, chat llmapi.ModelEntry, first error, masked in
 	}
 	switch {
 	case masked > 0:
-		fmt.Fprintf(&b, " with %s masked. read_output reads masked outputs back.", toolOutputs(masked))
+		fmt.Fprintf(&b, " with %s masked. Their documents keep them: document_read reads them back.",
+			toolOutputs(masked))
 	case refit:
 		b.WriteString(" with fewer tool outputs.")
 	default:
@@ -2427,7 +2429,7 @@ func (a *Agent) stepActions(
 	actions := make(map[string]turnpolicy.Action)
 	for _, b := range t.steps(messages) {
 		act := pol.CompactAction(b, s)
-		if act == turnpolicy.Mask && a.config.Outputs == nil {
+		if act == turnpolicy.Mask && a.config.Documents == nil {
 			act = turnpolicy.Keep
 		}
 		if act != turnpolicy.Summarize {
@@ -2438,21 +2440,90 @@ func (a *Agent) stepActions(
 	return actions
 }
 
-// saveMasked saves the output of each step actions masks that is not saved
-// yet, so that it can be recalled. A step whose output cannot be saved is
-// kept instead.
+// saveMasked makes sure that a document holds the output of each step
+// actions masks, so that it can be read back: a result that has none,
+// such as a page of a document, gets one of what the conversation shows.
+// A step whose output cannot be stored is kept instead.
 func (a *Agent) saveMasked(dialogueID string, messages []llmapi.Message, actions map[string]turnpolicy.Action) {
+	docs := a.config.Documents
 	for _, m := range messages {
 		if m.Role != llmapi.RoleTool || actions[m.ToolCallID] != turnpolicy.Mask {
 			continue
 		}
-		if _, _, err := a.config.Outputs.Read(dialogueID, m.ToolCallID, 0, 1); err == nil {
+		if _, ok := resultDocument(docs, dialogueID, m); ok {
 			continue
 		}
-		if err := a.config.Outputs.Put(dialogueID, m.ToolCallID, m.Content); err != nil {
+		_, err := docs.Put(dialogueID, agentenv.Document{
+			Kind:   agentenv.KindText,
+			Text:   m.Content,
+			Origin: agentenv.Origin{Tool: m.Name, CallID: m.ToolCallID, Operation: "stored when a compaction masked it"},
+		})
+		if err != nil {
 			actions[m.ToolCallID] = turnpolicy.Keep
 		}
 	}
+}
+
+// maskedOutput returns what a compaction of dialogueID leaves of a tool
+// result it masks: the document that holds it and how to read it.
+func (a *Agent) maskedOutput(dialogueID string) func(llmapi.Message) string {
+	return func(m llmapi.Message) string {
+		tokens := turnpolicy.EstimateTokens(m.Content)
+		if d, ok := resultDocument(a.config.Documents, dialogueID, m); ok {
+			return agentenv.Masked(d, tokens)
+		}
+		return fmt.Sprintf("[output masked: %d tokens]", tokens)
+	}
+}
+
+// storeDocument stores the result of a tool call as a document of env's
+// dialogue and sets its Descriptor, unless the tool's results are not
+// stored or the result holds nothing. A result without a Document of its
+// own is stored as text, its Content line for line.
+func (a *Agent) storeDocument(env Environment, info toolCallInfo, r *ToolResult) {
+	if env.Documents == nil || !info.found {
+		return
+	}
+	kind := ResultKindOf(info.tool)
+	if !kind.Indexed() {
+		return
+	}
+	var doc agentenv.Document
+	if r.Document != nil {
+		doc = *r.Document
+	} else if r.Content != "" || len(r.MultiContent) > 0 {
+		// A tool that did not build a document, as when it fails, has
+		// only text to keep, whatever its results hold otherwise.
+		doc = agentenv.Document{Kind: agentenv.KindText}
+		r.ContentLine = 1
+	} else {
+		return
+	}
+	if !doc.Kind.Indexed() || doc.Kind == "" {
+		doc.Kind = kind
+	}
+	if doc.Text == "" && len(doc.Items) == 0 {
+		doc.Text = r.Content
+	}
+	for _, p := range r.MultiContent {
+		if p.Type == llmapi.ContentPartTypeImageURL && p.ImageURL != "" {
+			doc.Media = append(doc.Media, imageMedia(p.ImageURL))
+		}
+	}
+	doc.IsError = doc.IsError || r.IsError
+	doc.Private = doc.Private || env.Private
+	doc.Origin.Tool = info.call.Function.Name
+	doc.Origin.Operation = info.summary
+	doc.Origin.Arguments = info.call.Function.Arguments
+	doc.Origin.CallID = info.call.ID
+	doc.Origin.Workspace = safeWorkspace(env.Workspace)
+	d, err := env.Documents.Put(env.Dialogue, doc)
+	if err != nil {
+		slog.Warn("store tool result", "tool", info.call.Function.Name, "error", err)
+		r.ContentLine = 0
+		return
+	}
+	r.Descriptor = &d
 }
 
 // guardedPolicy returns the tracker's active policy behind the built-in
@@ -2832,6 +2903,8 @@ Before providing your final summary, wrap your analysis in <analysis> tags to or
    - Pay special attention to specific user feedback that you received, especially if the user told you to do something differently.
 2. Double-check for technical accuracy and completeness, addressing each required element thoroughly.
 
+Each tool result in the conversation ends with the id of the document that keeps it whole, such as [d12], and a masked result names its document too. The documents outlive this summary, but their ids do not unless you write them: wherever the summary mentions a result, such as a file read, a command's output, test results, search matches or an edit, cite its document id next to it, so that it can be read back with document_read.
+
 Your summary should include the following sections:
 
 1. Primary Request and Intent: Capture all of the user's explicit requests and intents in detail
@@ -3011,7 +3084,7 @@ func CompactDialogue(
 		return nil, "", errors.New(reason)
 	}
 
-	summarized, carried := splitSteps(d.Messages, copts.stepActions)
+	summarized, carried := splitSteps(d.Messages, copts.stepActions, copts.maskedOutput)
 	summaryText, recap, err := Summarize(ctx, svc, model, summarized,
 		copts.maxOutputTokens, copts.instructions, copts.tokenCount)
 	if err != nil {
@@ -3098,17 +3171,18 @@ func compactedTurnState(ts dialoguemanager.TurnState, actions map[string]turnpol
 // Being a user turn, it also closes their tool loop, so the model answers
 // in a turn of its own.
 const CompactStepsNote = "The tool calls above were kept from before the compaction; " +
-	"a masked output can be read back with the read_output tool. Continue the task."
+	"a masked output names the document that keeps it, which document_read reads. Continue the task."
 
 // splitSteps divides messages by the compaction action of each tool step,
 // keyed by tool call ID. It returns the messages to summarize, which lack
 // the kept, masked and dropped steps, and the kept and masked steps to carry
 // after the summary, in their original order. Each carried step group is an
 // assistant message that holds only its tool calls, followed by their
-// results, a masked result reduced to a placeholder. Without actions it
-// returns messages unchanged.
+// results, a masked result reduced to what masked returns for it, or to a
+// placeholder when masked is nil. Without actions it returns messages
+// unchanged.
 func splitSteps(
-	messages []llmapi.Message, actions map[string]turnpolicy.Action,
+	messages []llmapi.Message, actions map[string]turnpolicy.Action, masked func(llmapi.Message) string,
 ) (summarized, carried []llmapi.Message) {
 	if len(actions) == 0 {
 		return messages, nil
@@ -3146,8 +3220,11 @@ func splitSteps(
 			case turnpolicy.Keep:
 				carried = append(carried, m)
 			case turnpolicy.Mask:
-				m.Content = fmt.Sprintf("[output masked: %d tokens; call read_output with id=%s to read it]",
-					turnpolicy.EstimateTokens(m.Content), m.ToolCallID)
+				if masked != nil {
+					m.Content = masked(m)
+				} else {
+					m.Content = fmt.Sprintf("[output masked: %d tokens]", turnpolicy.EstimateTokens(m.Content))
+				}
 				carried = append(carried, m)
 			}
 		default:
@@ -3183,6 +3260,7 @@ type compactOptions struct {
 	maxOutputTokens int
 	instructions    string
 	stepActions     map[string]turnpolicy.Action
+	maskedOutput    func(llmapi.Message) string
 	tokenCount      int
 	note            string
 	recoveryTip     bool
@@ -3220,6 +3298,12 @@ func WithRecoveryTip(tip bool) CompactOption {
 // without this option.
 func WithStepActions(actions map[string]turnpolicy.Action) CompactOption {
 	return func(o *compactOptions) { o.stepActions = actions }
+}
+
+// WithMaskedOutputs sets what a masked step's result becomes, given the
+// result. Without it, a placeholder says only how large the result was.
+func WithMaskedOutputs(f func(llmapi.Message) string) CompactOption {
+	return func(o *compactOptions) { o.maskedOutput = f }
 }
 
 // WithTokenCount sets the size of the summarize request as the provider

@@ -35,6 +35,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/hooks"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // ServiceFactory resolves an LLM service for the given model name.
@@ -60,7 +61,7 @@ type GoroutineSpawner struct {
 	hookRunner          *hooks.Runner
 	prompter            Prompter
 	attribution         Attribution
-	outputs             Outputs
+	documents           agentenv.Store
 	childTools          []Tool
 
 	mu sync.Mutex
@@ -143,9 +144,10 @@ func (s *GoroutineSpawner) SetAttribution(attribution Attribution) {
 	s.attribution = attribution
 }
 
-// SetOutputs sets the output store child agents save tool outputs to.
-func (s *GoroutineSpawner) SetOutputs(o Outputs) {
-	s.outputs = o
+// SetDocuments sets the store child agents keep the documents of their
+// tool results in.
+func (s *GoroutineSpawner) SetDocuments(d agentenv.Store) {
+	s.documents = d
 }
 
 // SetChildTools sets tools that the sub-agents get on top of those of the
@@ -309,6 +311,9 @@ func (s *GoroutineSpawner) Run(
 	if label == "" {
 		label = sessionKey
 	}
+	if len(req.Documents) > 0 && s.documents == nil {
+		return RunHandle{}, errors.New("share documents: this session keeps no documents")
+	}
 
 	registry := s.registry
 	if registry == nil {
@@ -351,7 +356,7 @@ func (s *GoroutineSpawner) Run(
 		Workspace:           s.workspace,
 		Prompter:            s.prompter,
 		Tools:               policy,
-		Outputs:             s.outputs,
+		Documents:           s.documents,
 	})
 	if req.Effort != "" {
 		ag.SetEffort(req.Effort)
@@ -404,7 +409,23 @@ func (s *GoroutineSpawner) Run(
 			}
 			slog.Warn("spawner: seed child dialogue",
 				"error", createErr, "dialogueID", dialogueID)
+		} else if fork {
+			// The copy knows the original's conversation as it is now,
+			// so it reads the documents of all its results as its own.
+			if err := dialoguemanager.CopyDocuments(s.store, req.ForkOf, dialogueID, nil); err != nil {
+				slog.Warn("spawner: copy documents", "error", err, "dialogueID", dialogueID)
+			}
 		}
+	}
+	// Shared documents come after those a copy inherits, whose IDs they
+	// must not take.
+	if len(req.Documents) > 0 {
+		granted, err := s.documents.Import(dialogueID, req.GrantFrom, "", req.Documents)
+		if err != nil {
+			cancel()
+			return RunHandle{}, fmt.Errorf("share documents: %w", err)
+		}
+		req.Message = grantNote(granted) + req.Message
 	}
 
 	var runOpts []RunOption

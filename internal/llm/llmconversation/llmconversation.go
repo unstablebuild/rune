@@ -58,7 +58,7 @@ const (
 // CompactStepsNote is the user message that follows the steps a compaction
 // kept. It is a copy of Rune Agent's, which a test there keeps equal.
 const CompactStepsNote = "The tool calls above were kept from before the compaction; " +
-	"a masked output can be read back with the read_output tool. Continue the task."
+	"a masked output names the document that keeps it, which document_read reads. Continue the task."
 
 // toolArgKeys are the tool call arguments worth showing, in the order they
 // are shown. A call with none of them shows its first arguments instead.

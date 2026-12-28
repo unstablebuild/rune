@@ -44,6 +44,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/hooks"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/llm/anthropic"
 	"unstable.build/rune/internal/llm/llmconversation"
 	"unstable.build/rune/internal/llm/openai"
@@ -3424,9 +3425,10 @@ func TestDefaultSystemPrompt(t *testing.T) {
 	// watching its size.
 	assert.Contains(t, prompt, "You do\n  not need to track the context's size")
 	assert.NotContains(t, prompt, "Consider compaction")
-	for _, tool := range []string{readOutputToolName, pinToolName, markSubtaskTool, policyToolName} {
+	for _, tool := range []string{"document_read", "document_search", "document_list", pinToolName, markSubtaskTool, policyToolName} {
 		assert.Contains(t, strings.ToLower(prompt), tool)
 	}
+	assert.NotContains(t, prompt, "read_output", "results are read as documents")
 }
 
 func TestSkillsInjectedPerTurn(t *testing.T) {
@@ -6716,22 +6718,21 @@ def output_tokens(o, s):
 `
 	for _, tc := range []struct {
 		name      string
-		outputs   bool
+		documents bool
 		wantTrim  bool
-		wantSaved bool
 	}{
-		{"trimmed with a read_output footer", true, true, true},
-		{"kept without an output store", false, false, false},
+		{"trimmed with a footer naming its document", true, true},
+		{"kept without a document store", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := &mockService{responses: []mockResponse{
 				toolCallResponse("dump", `{}`, "c1"),
 				stopResponse("done"),
 			}}
-			outputs := dialoguemanager.NewOutputStore(t.TempDir())
+			docs := dialoguemanager.NewOutputStore(t.TempDir())
 			cfg := Config{SystemPrompt: "sys", Policy: mustTurnPolicy(t, trim)}
-			if tc.outputs {
-				cfg.Outputs = outputs
+			if tc.documents {
+				cfg.Documents = docs
 			}
 			tool := &mockTool{name: "dump", result: ToolResult{Content: big}}
 			ag := NewAgent(svc, NewRegistry(tool), noSkills(), newMockStore(), NoMemory(), cfg)
@@ -6743,58 +6744,84 @@ def output_tokens(o, s):
 			sent := svc.requests[1].Messages[len(svc.requests[1].Messages)-1]
 			require.Equal(t, llmapi.RoleTool, sent.Role)
 			assert.Equal(t, results[0].ToolOutput, sent.Content, "the chat shows what the model sees")
+			stored, err := docs.ByCall("d", "c1")
+			require.NoError(t, err)
 			if tc.wantTrim {
+				require.Len(t, stored, 1)
+				d := stored[0]
 				assert.LessOrEqual(t, len(sent.Content), 600*4+60)
 				assert.True(t, strings.HasSuffix(sent.Content,
-					fmt.Sprintf("[shortened from %d tokens, 2000 lines; call read_output with id=c1 to read the rest]", len(big)/4)))
+					agentenv.ShortenedFooter(d, len(big)/4, 2000)), sent.Content)
+				assert.Regexp(t, `\n…\[lines \d+–\d+ omitted; document_read id=`+d.ID+` start_line=\d+ end_line=\d+ reads them\]…\n`, sent.Content)
+				text, total, err := docs.ReadBytes("d", d.ID, 0, 0)
+				require.NoError(t, err)
+				assert.Equal(t, big, text)
+				assert.Equal(t, int64(len(big)), total)
 			} else {
 				assert.Equal(t, TruncateMiddle(big, DefaultMaxToolOutputBytes), sent.Content)
-			}
-			saved, total, err := outputs.Read("d", "c1", 0, 0)
-			if tc.wantSaved {
-				require.NoError(t, err)
-				assert.Equal(t, big, saved)
-				assert.Equal(t, len(big), total)
-			} else {
-				assert.Error(t, err)
+				assert.Empty(t, stored)
 			}
 		})
 	}
 }
 
-func TestOutputsSavedOnlyWhenShapeable(t *testing.T) {
+// kindTool is a mockTool that declares the kind of its results.
+type kindTool struct {
+	*mockTool
+	kind agentenv.Kind
+}
+
+func (t kindTool) ResultKind() agentenv.Kind { return t.kind }
+
+func TestEveryInformativeResultIsStored(t *testing.T) {
 	svc := &mockService{responses: []mockResponse{
 		toolCallsResponse(
 			llmapi.ToolCall{ID: "small", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "small"}},
 			llmapi.ToolCall{ID: "large", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "large"}},
-			llmapi.ToolCall{ID: "page", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: readOutputToolName}},
+			llmapi.ToolCall{ID: "page", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "page"}},
+			llmapi.ToolCall{ID: "ack", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "ack"}},
+			llmapi.ToolCall{ID: "failed", Type: llmapi.ToolTypeFunction, Function: llmapi.FunctionCall{Name: "failed"}},
 		),
 		stopResponse("done"),
 	}}
-	outputs := dialoguemanager.NewOutputStore(t.TempDir())
-	small := &mockTool{name: "small", result: ToolResult{Content: strings.Repeat("s", minShapeBytes)}}
+	docs := dialoguemanager.NewOutputStore(t.TempDir())
+	small := &mockTool{name: "small", result: ToolResult{Content: "short"}}
 	large := &mockTool{name: "large", result: ToolResult{Content: strings.Repeat("l", minShapeBytes+1)}}
-	page := &mockTool{name: readOutputToolName, result: ToolResult{Content: strings.Repeat("p", 16_000)}}
-	ag := NewAgent(svc, NewRegistry(small, large, page), noSkills(), newMockStore(), NoMemory(), Config{
-		SystemPrompt: "sys", Outputs: outputs,
+	page := kindTool{&mockTool{name: "page", result: ToolResult{Content: strings.Repeat("p", 16_000)}}, agentenv.KindView}
+	ack := kindTool{&mockTool{name: "ack", result: ToolResult{Content: "done"}}, agentenv.KindControl}
+	failed := &mockTool{name: "failed", result: ToolResult{Content: "error: boom", IsError: true}}
+	ag := NewAgent(svc, NewRegistry(small, large, page, ack, failed), noSkills(), newMockStore(), NoMemory(), Config{
+		SystemPrompt: "sys", Documents: docs,
 	})
 	events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
 
-	_, _, err := outputs.Read("d", "small", 0, 0)
-	assert.Error(t, err)
-	got, _, err := outputs.Read("d", "large", 0, 0)
-	require.NoError(t, err)
-	assert.Equal(t, large.result.Content, got)
-	_, _, err = outputs.Read("d", "page", 0, 0)
-	assert.Error(t, err, "a read_output page is not saved again")
-	var pageOutputs int
-	for _, ev := range eventsByType(events, EventToolResult) {
-		if ev.ToolName == readOutputToolName {
-			pageOutputs++
-			assert.Equal(t, page.result.Content, ev.ToolOutput, "the default policy does not trim a page")
-		}
+	byCall := func(id string) []agentenv.Descriptor {
+		ds, err := docs.ByCall("d", id)
+		require.NoError(t, err)
+		return ds
 	}
-	assert.Equal(t, 1, pageOutputs)
+	for _, id := range []string{"small", "large", "failed"} {
+		require.Len(t, byCall(id), 1, "%s is stored", id)
+	}
+	assert.True(t, byCall("failed")[0].IsError)
+	assert.Empty(t, byCall("page"), "a page of a document is not stored again")
+	assert.Empty(t, byCall("ack"), "an acknowledgement needs no document")
+	for _, tool := range []*mockTool{small, large, page.mockTool, ack.mockTool, failed} {
+		assert.Equal(t, int32(1), tool.execCount.Load(), "%s ran once", tool.name)
+	}
+	outputs := make(map[string]string)
+	for _, ev := range eventsByType(events, EventToolResult) {
+		outputs[ev.ToolName] = ev.ToolOutput
+	}
+	d := byCall("small")[0]
+	assert.Equal(t, "short\n"+agentenv.Trailer(d), outputs["small"], "a whole result names its document")
+	assert.Equal(t, page.result.Content, outputs["page"], "the default policy does not trim a page")
+	assert.Equal(t, "done", outputs["ack"])
+	text, _, err := docs.ReadBytes("d", d.ID, 0, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "short", text)
+	assert.Equal(t, "small", d.Origin.Tool)
+	assert.Equal(t, "small", d.Origin.CallID)
 }
 
 func call(id, name string) llmapi.ToolCall {
@@ -6839,7 +6866,7 @@ func TestCompactDialogueStepActions(t *testing.T) {
 			wantSummarize: []string{"c3"},
 			wantCarried: []llmapi.Message{
 				{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{call("c1", "read_file"), call("c2", "bash")}},
-				{Role: llmapi.RoleTool, ToolCallID: "c1", Name: "read_file", Content: "[output masked: 1000 tokens; call read_output with id=c1 to read it]"},
+				{Role: llmapi.RoleTool, ToolCallID: "c1", Name: "read_file", Content: "[output masked: 1000 tokens]"},
 				{Role: llmapi.RoleTool, ToolCallID: "c2", Name: "bash", Content: "PASS"},
 				{Role: llmapi.RoleUser, Content: CompactStepsNote},
 			},
@@ -6892,7 +6919,7 @@ func TestSplitStepsWithoutActions(t *testing.T) {
 		{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{call("c1", "bash")}},
 		{Role: llmapi.RoleTool, ToolCallID: "c1", Content: "out"},
 	}
-	summarized, carried := splitSteps(msgs, nil)
+	summarized, carried := splitSteps(msgs, nil, nil)
 	assert.Equal(t, msgs, summarized)
 	assert.Nil(t, carried)
 }
@@ -6931,8 +6958,9 @@ def output_action(o, s):
 	}}
 	store := newMockStore()
 	dump := &mockTool{name: "dump", result: ToolResult{Content: big}}
+	docs := dialoguemanager.NewOutputStore(t.TempDir())
 	ag := NewAgent(svc, NewRegistry(proposeTool{source: src}, dump), noSkills(), store, NoMemory(), Config{
-		SystemPrompt: "sys", Outputs: dialoguemanager.NewOutputStore(t.TempDir()),
+		SystemPrompt: "sys", Documents: docs,
 	})
 	ag.SetEffort(llmapi.ReasoningEffortHigh)
 	events := collectEvents(t, ag.Run(t.Context(), "d", "go"))
@@ -6948,8 +6976,11 @@ def output_action(o, s):
 	assert.Equal(t, llmapi.ReasoningEffortLow, svc.requests[1].ReasoningEffort, "the staged policy applies after the batch")
 	last := svc.requests[1].Messages[len(svc.requests[1].Messages)-1]
 	require.Equal(t, "c2", last.ToolCallID)
-	shaped := ToolResult{Content: big}
-	shapeToolResult(&shaped, "c2", turnpolicy.OutputTrim, turnpolicy.DefaultOutputTokens, DefaultMaxToolOutputBytes)
+	stored, err := docs.ByCall("d", "c2")
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	shaped := ToolResult{Content: big, Descriptor: &stored[0], ContentLine: 1}
+	shapeToolResult(&shaped, turnpolicy.OutputTrim, turnpolicy.DefaultOutputTokens, DefaultMaxToolOutputBytes)
 	assert.Equal(t, shaped.Content, last.Content,
 		"the batch that staged the policy is shaped by the policy it ran under, not PREVIEW")
 	assert.True(t, slices.ContainsFunc(svc.requests[1].Messages, func(m llmapi.Message) bool {

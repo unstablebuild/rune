@@ -33,6 +33,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/vctrl/gitenv"
 )
@@ -128,6 +129,9 @@ func NewReviewComment(ctx context.Context, svc ReviewService, repo ReviewRepo) *
 
 // NeedsDeterministicOrder satisfies agent.Tool.
 func (t *ReviewComment) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *ReviewComment) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 // Definition satisfies agent.Tool.
 func (t *ReviewComment) Definition() llmapi.Tool {

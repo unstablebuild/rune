@@ -27,6 +27,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // SyntaxTools returns all syntax (tree-sitter) backed agent tools.
@@ -120,6 +121,22 @@ func formatSyntaxResults(results []syntaxapi.Result, truncated bool, cwd workspa
 	return sb.String()
 }
 
+// syntaxToolResult is the result of a syntax search: results as
+// formatSyntaxResults shows them, kept as matches.
+func syntaxToolResult(title string, results []syntaxapi.Result, truncated bool, cwd workspaceapi.URI) agent.ToolResult {
+	text := formatSyntaxResults(results, truncated, cwd)
+	doc := &agentenv.Document{Kind: agentenv.KindMatches, Title: title, Text: text}
+	for _, r := range results {
+		doc.Items = append(doc.Items, agentenv.Match{
+			Path: workspaceapi.RelPath(cwd, r.File), Line: r.From.Y + 1, Column: r.From.X + 1, Text: r.Text,
+		})
+	}
+	if truncated {
+		doc.Partial = fmt.Sprintf("the search stopped at %d matches", maxSearchResults)
+	}
+	return agent.ToolResult{Content: text, Document: doc, ContentLine: 1}
+}
+
 // pathsFromSyntaxResults extracts unique absolute file paths from syntax results.
 func pathsFromSyntaxResults(results []syntaxapi.Result) []string {
 	seen := make(map[string]struct{})
@@ -147,6 +164,9 @@ type nodeTypesArgs struct {
 }
 
 func (t *listSymbolsTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *listSymbolsTool) ResultKind() agentenv.Kind { return agentenv.KindMatches }
 
 func (t *listSymbolsTool) Definition() llmapi.Tool {
 	return llmapi.Tool{
@@ -199,7 +219,7 @@ func (t *listSymbolsTool) Execute(ctx context.Context, arguments string) agent.T
 	}
 	results, truncated := collectResults(ctx, it, maxSearchResults)
 	t.tracker.TrackDiscovery(ctx, pathsFromSyntaxResults(results))
-	return agent.ToolResult{Content: formatSyntaxResults(results, truncated, t.cwd)}
+	return syntaxToolResult("symbols", results, truncated, t.cwd)
 }
 
 // --- list_file_symbols ---
@@ -217,6 +237,9 @@ type fileNodeTypesArgs struct {
 }
 
 func (t *listFileSymbolsTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *listFileSymbolsTool) ResultKind() agentenv.Kind { return agentenv.KindMatches }
 
 func (t *listFileSymbolsTool) Definition() llmapi.Tool {
 	return llmapi.Tool{
@@ -282,10 +305,9 @@ func (t *listFileSymbolsTool) Execute(ctx context.Context, arguments string) age
 	absPath := resolvePath(t.cwd, fp)
 	staleIDs := t.tracker.TrackRead(ctx, "list_file_symbols", absPath, "")
 	staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(absPath)...)
-	return agent.ToolResult{
-		Content:           formatSyntaxResults(results, truncated, t.cwd),
-		DropToolResultIDs: staleIDs,
-	}
+	res := syntaxToolResult("symbols of "+fp, results, truncated, t.cwd)
+	res.DropToolResultIDs = staleIDs
+	return res
 }
 
 // --- query_ast ---
@@ -302,6 +324,9 @@ type queryASTArgs struct {
 }
 
 func (t *queryASTTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *queryASTTool) ResultKind() agentenv.Kind { return agentenv.KindMatches }
 
 func (t *queryASTTool) Definition() llmapi.Tool {
 	return llmapi.Tool{
@@ -363,7 +388,7 @@ func (t *queryASTTool) Execute(ctx context.Context, arguments string) agent.Tool
 	}
 	results, truncated := collectResults(ctx, it, maxSearchResults)
 	t.tracker.TrackDiscovery(ctx, pathsFromSyntaxResults(results))
-	return agent.ToolResult{Content: formatSyntaxResults(results, truncated, t.cwd)}
+	return syntaxToolResult("syntax matches", results, truncated, t.cwd)
 }
 
 // --- query_file_ast ---
@@ -382,6 +407,9 @@ type queryFileASTArgs struct {
 }
 
 func (t *queryFileASTTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *queryFileASTTool) ResultKind() agentenv.Kind { return agentenv.KindMatches }
 
 func (t *queryFileASTTool) Definition() llmapi.Tool {
 	return llmapi.Tool{
@@ -447,8 +475,7 @@ func (t *queryFileASTTool) Execute(ctx context.Context, arguments string) agent.
 	absPath := resolvePath(t.cwd, fp)
 	staleIDs := t.tracker.TrackRead(ctx, "query_file_ast", absPath, "")
 	staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(absPath)...)
-	return agent.ToolResult{
-		Content:           formatSyntaxResults(results, truncated, t.cwd),
-		DropToolResultIDs: staleIDs,
-	}
+	res := syntaxToolResult("syntax matches in "+fp, results, truncated, t.cwd)
+	res.DropToolResultIDs = staleIDs
+	return res
 }

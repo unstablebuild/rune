@@ -31,6 +31,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	sdkiterator "github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/workspace/walkdir"
 )
 
@@ -239,7 +240,8 @@ func (t *searchTool) Execute(ctx context.Context, arguments string) agent.ToolRe
 	}
 
 	if len(results) == 0 {
-		return agent.ToolResult{Content: "no matches found"}
+		const none = "no matches found"
+		return agent.ToolResult{Content: none, Document: matchesDocument(t.title(args), none, nil, "")}
 	}
 
 	// Collect unique absolute paths for discovery tracking.
@@ -257,13 +259,34 @@ func (t *searchTool) Execute(ctx context.Context, arguments string) agent.ToolRe
 	t.tracker.TrackDiscovery(ctx, discoveredPaths)
 
 	output := strings.Join(results, "\n")
+	partial := ""
 	if truncated {
 		output += fmt.Sprintf("\n\n(results truncated at %d matches)", maxSearchResults)
+		partial = fmt.Sprintf("the search stopped at %d matches", maxSearchResults)
 	}
 	if warning != "" {
 		output += "\n\n" + warning
+		partial = agentenv.JoinReasons(partial, warning)
 	}
-	return agent.ToolResult{Content: output}
+	return agent.ToolResult{
+		Content:     output,
+		Document:    matchesDocument(t.title(args), output, results, partial),
+		ContentLine: 1,
+	}
+}
+
+// ResultKind implements agent.ResultKinder.
+func (t *searchTool) ResultKind() agentenv.Kind { return agentenv.KindMatches }
+
+func (t *searchTool) title(args searchArgs) string {
+	where := summaryPath(t.cwd, args.Path)
+	if where == "" {
+		where = "the workspace"
+	}
+	if args.Include != "" {
+		where += " (" + args.Include + ")"
+	}
+	return fmt.Sprintf("%q in %s", args.Pattern, where)
 }
 
 // searchIndex reports answered false when the index cannot serve the

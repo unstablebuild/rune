@@ -50,13 +50,17 @@ func TestHostAgentWritesNoTurnPolicy(t *testing.T) {
 	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 1000}
 	svc := llmtest.New([]llmapi.ModelEntry{model}, llmtest.Response{Chunks: []string{"done"}})
 	built := Host{FS: emptyFS{}, Search: agentools.NoIndex(), LLM: svc}.NewAgent(AgentConfig{
-		Cwd:     cwd,
-		Store:   dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir()),
-		Model:   model,
-		Outputs: dialoguemanager.NewOutputStore(t.TempDir()),
+		Cwd:       cwd,
+		Store:     dialoguemanager.NewStore(storagestub.NewInMemoryService(), t.TempDir()),
+		Model:     model,
+		Documents: dialoguemanager.NewOutputStore(t.TempDir()),
 	})
+	for _, name := range []string{"pin", "document_read", "document_search"} {
+		_, ok := built.Registry.Get(name, model.Provider)
+		assert.True(t, ok, "the other turn tools stay: %s", name)
+	}
 	_, ok := built.Registry.Get("read_output", model.Provider)
-	assert.True(t, ok, "the other turn tools stay")
+	assert.False(t, ok, "documents replace read_output")
 	_, ok = built.Registry.Get("policy", model.Provider)
 	assert.False(t, ok)
 }

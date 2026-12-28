@@ -30,7 +30,8 @@ Don't add aliases, bindings, sounds or app icons unless requested.
 Use `read_file` on the paths below, prefixed with the skill directory, e.g.
 `<builtin>/rune-hud/references/shaders.md`. Built-ins need no checkout.
 Read configuration and verification for edits; otherwise load only relevant
-sections. Use offset/limit or read_output for shortened results.
+sections. Use offset/limit, or document_read on the document a shortened
+result names, for the rest of it.
 
 - [Files, versions and overrides](references/configuration.md)
 - [Art direction and theme checklist](references/art-direction.md)

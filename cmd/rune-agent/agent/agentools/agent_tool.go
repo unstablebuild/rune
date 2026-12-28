@@ -17,6 +17,7 @@
 package agentools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/hooks"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // NewAgentTool creates an "agent" tool backed by the given
@@ -69,11 +71,12 @@ func (t *agentTool) WithPolicy(p toolpolicy.Policy) agent.Tool {
 }
 
 type agentArgs struct {
-	Description  string `json:"description"`
-	Prompt       string `json:"prompt"`
-	SubagentType string `json:"subagent_type"`
-	Model        string `json:"model"`
-	Cleanup      string `json:"cleanup"`
+	Description  string   `json:"description"`
+	Prompt       string   `json:"prompt"`
+	SubagentType string   `json:"subagent_type"`
+	Model        string   `json:"model"`
+	Cleanup      string   `json:"cleanup"`
+	Documents    []string `json:"documents"`
 }
 
 func (t *agentTool) Definition() llmapi.Tool {
@@ -105,6 +108,12 @@ func (t *agentTool) Definition() llmapi.Tool {
 						"type":        []string{"string", "null"},
 						"enum":        []any{"delete", "keep", nil},
 						"description": "Whether to delete or keep the dialogue after completion.",
+					},
+					"documents": map[string]any{
+						"type":  []string{"array", "null"},
+						"items": map[string]any{"type": "string"},
+						"description": "Documents of this conversation to give the agent, by id, such as " +
+							"[\"d12\"]: it gets copies of these and of nothing else of this conversation.",
 					},
 				},
 				"required":             []string{"description", "prompt"},
@@ -186,6 +195,9 @@ func (t *agentTool) Summary(arguments string) string {
 
 func (t *agentTool) NeedsDeterministicOrder() bool { return false }
 
+// ResultKind implements agent.ResultKinder.
+func (t *agentTool) ResultKind() agentenv.Kind { return agentenv.KindReply }
+
 func (t *agentTool) Execute(
 	ctx context.Context, arguments string,
 ) agent.ToolResult {
@@ -221,12 +233,15 @@ func (t *agentTool) Execute(
 		}
 	}
 
+	env := agent.EnvironmentFromContext(ctx)
 	handle, err := t.spawner.Run(ctx, agent.RunRequest{
-		Message: args.Prompt,
-		Label:   args.Description,
-		AgentID: args.SubagentType,
-		Model:   args.Model,
-		Cleanup: args.Cleanup,
+		Message:   args.Prompt,
+		Label:     args.Description,
+		AgentID:   args.SubagentType,
+		Model:     args.Model,
+		Cleanup:   args.Cleanup,
+		Documents: args.Documents,
+		GrantFrom: env.Dialogue,
 	})
 	if err != nil {
 		return agent.ToolResult{
@@ -235,7 +250,13 @@ func (t *agentTool) Execute(
 		}
 	}
 
-	tr := consumeSubAgent(ctx, handle.Events, t.childEvents)
+	// The sub-agent's records of its edits are copied before its dialogue
+	// may be deleted, which closing its events does.
+	var linked []agentenv.Descriptor
+	callID := agent.ParentToolCallID(ctx)
+	events := &beforeClose{Iterator: handle.Events, fn: func() { linked = agent.LinkResults(env, handle.DialogueID, callID) }}
+	tr := consumeSubAgent(ctx, events, t.childEvents)
+	tr = replyResult(tr, args, linked)
 
 	// SubagentStop hook: parent's hook runner observes (and may
 	// block) sub-agent completion. A blocked decision turns into an
@@ -253,6 +274,43 @@ func (t *agentTool) Execute(
 		tr = agent.ToolResult{Content: reason, IsError: true}
 	}
 	return tr
+}
+
+// replyResult is the result of a sub-agent's reply, kept as a reply
+// document about the task the agent described, which names the records
+// of the edits the sub-agent made.
+func replyResult(tr agent.ToolResult, args agentArgs, linked []agentenv.Descriptor) agent.ToolResult {
+	doc := &agentenv.Document{
+		Kind: agentenv.KindReply, Title: "of " + cmp.Or(args.SubagentType, "a sub-agent"),
+		Subject: args.Description, Text: tr.Content,
+	}
+	if len(linked) > 0 {
+		var b strings.Builder
+		b.WriteString("\n\n[the sub-agent's edits, which changes covers and revert_changes undoes:")
+		for _, d := range linked {
+			doc.Parents = append(doc.Parents, d.ID)
+			fmt.Fprintf(&b, " %s", d.ID)
+		}
+		b.WriteString("]")
+		tr.Content += b.String()
+	}
+	tr.Document, tr.ContentLine = doc, 1
+	return tr
+}
+
+// beforeClose runs fn once before it closes its iterator.
+type beforeClose struct {
+	iterator.Iterator[agent.Event]
+	fn   func()
+	done bool
+}
+
+func (b *beforeClose) Close() error {
+	if !b.done {
+		b.done = true
+		b.fn()
+	}
+	return b.Iterator.Close()
 }
 
 // consumeSubAgent drains a sub-agent event iterator, forwarding

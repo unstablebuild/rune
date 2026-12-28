@@ -37,6 +37,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/configedit"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // Host is what rune-agent builds agents from when it does not run as an
@@ -80,9 +81,9 @@ type AgentConfig struct {
 	// Progress receives the task tools' updates. Nil leaves the task tools
 	// out.
 	Progress agent.ProgressUpdater
-	// Outputs saves full tool outputs for the read_output tool. Nil leaves the
-	// turn tools out.
-	Outputs agent.Outputs
+	// Documents keeps the results of tool calls as documents, which the
+	// turn tools read. Nil leaves the turn tools out.
+	Documents agentenv.Store
 }
 
 // Built is an agent and the registries it runs with.
@@ -112,8 +113,9 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 	if cfg.Progress != nil {
 		tools = append(tools, agentools.NewTaskTools(taskstore.New(), cfg.Progress)...)
 	}
-	if cfg.Outputs != nil {
+	if cfg.Documents != nil {
 		tools = append(tools, agentools.TurnTools(agent.PolicyAuthorOff)...)
+		tools = append(tools, agentools.ChangeTools(h.FS, cfg.Cwd, tracker)...)
 	}
 	registry := agent.NewRegistry(tools...)
 	if cfg.Progress != nil {
@@ -135,7 +137,7 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 			AgentID:             cfg.AgentID,
 			SessionKey:          cfg.SessionKey,
 			Prompter:            cfg.Prompter,
-			Outputs:             cfg.Outputs,
+			Documents:           cfg.Documents,
 			PolicyAuthor:        agent.PolicyAuthorOff,
 		})
 	return Built{Agent: ag, Registry: registry, Skills: skillRegistry}
@@ -179,7 +181,7 @@ func bootstrap(
 		AgentID:    ExtensionID,
 		SessionKey: runID,
 		Model:      model,
-		Outputs:    dialoguemanager.NewOutputStore(sessionsDir),
+		Documents:  dialoguemanager.NewOutputStore(sessionsDir),
 	})
 	built.Agent.SetEffort(llmapi.ReasoningEffort(opts.Effort))
 

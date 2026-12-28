@@ -69,6 +69,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
 	runemcp "unstable.build/rune/cmd/rune-agent/mcp"
 	"unstable.build/rune/cmd/rune-agent/memory/retro"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/browser/browsertest"
 	"unstable.build/rune/internal/component/asciiart"
 	"unstable.build/rune/internal/component/imageuri"
@@ -1911,8 +1912,6 @@ func TestAgentCommandCompactMasksToFit(t *testing.T) {
 	c3 := masksToFitSteps[2]
 	require.Less(t, historyWords(masksToFitSteps...)+summaryPromptWords-c3.words+20, model.ContextWindow,
 		"masking c3 fits the summary request")
-	placeholder := fmt.Sprintf("[output masked: %d tokens; call read_output with id=c3 to read it]",
-		len(stepOutput(c3))/4)
 	for _, tc := range []struct {
 		name          string
 		compactWindow int // 0 compacts with the chat model
@@ -1950,13 +1949,18 @@ func TestAgentCommandCompactMasksToFit(t *testing.T) {
 				ID: id, Model: model.Name, Messages: toolHistory(masksToFitSteps...),
 			}))
 			h, wm := newChatTestHandler(t, svc, store)
-			outputs := dialoguemanager.NewOutputStore(t.TempDir())
-			h.outputStore = outputs
+			docs := dialoguemanager.NewOutputStore(t.TempDir())
+			h.outputStore = docs
 			c := runAgentCommand(t, h, wm, id, width, height)
 			typeInto(t, c, "Finish the follow-up<enter>")
 			screen := awaitScreen(t, c, width, height, "1 tool output masked", "Conversation compacted.", answer)
 			assert.NotContains(t, screen, "agent:", "a compaction that fell back is not an error")
 
+			// The history is older than documents: masking c3 stores it.
+			masked, err := docs.ByCall(id, "c3")
+			require.NoError(t, err)
+			require.Len(t, masked, 1)
+			placeholder := agentenv.Masked(masked[0], len(stepOutput(c3))/4)
 			assert.Equal(t, tc.want, svc.outcomes())
 			attempts := svc.attempts()
 			refit := attempts[len(attempts)-2].req
@@ -1969,7 +1973,7 @@ func TestAgentCommandCompactMasksToFit(t *testing.T) {
 			got := conversation(awaitPersistedAnswer(t, store, id, answer).Messages)
 			require.Len(t, got, 5)
 			assert.True(t, strings.HasPrefix(got[0].Content, agent.CompactSummaryPrefix), got[0].Content)
-			assert.True(t, strings.HasSuffix(got[0].Content, "read_output reads masked outputs back."), got[0].Content)
+			assert.True(t, strings.HasSuffix(got[0].Content, "document_read reads them back."), got[0].Content)
 			assert.Equal(t, llmapi.RoleAssistant, got[1].Role)
 			assert.Equal(t, []llmapi.ToolCall{toolCall("c3", "read_file", "{}")}, got[1].ToolCalls)
 			assert.Equal(t, llmapi.RoleTool, got[2].Role)
@@ -1978,7 +1982,7 @@ func TestAgentCommandCompactMasksToFit(t *testing.T) {
 			assert.Equal(t, llmapi.Message{Role: llmapi.RoleUser, Content: agent.CompactStepsNote}, got[3])
 			assert.Equal(t, answer, got[4].Content)
 
-			saved, _, err := outputs.Read(id, "c3", 0, 0)
+			saved, _, err := docs.ReadBytes(id, masked[0].ID, 0, 0)
 			require.NoError(t, err)
 			assert.Equal(t, stepOutput(c3), saved, "the masked output reads back")
 		})

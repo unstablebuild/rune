@@ -30,6 +30,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
+	"unstable.build/rune/internal/agentenv"
 )
 
 func TestAgentTool(t *testing.T) {
@@ -369,6 +370,37 @@ func TestAgentTool(t *testing.T) {
 }
 
 var _ agent.Tool = (*agentTool)(nil)
+
+func TestAgentToolSharesDocumentsAndLinksEdits(t *testing.T) {
+	ctx, store := docsEnv(t)
+	putDoc(t, store, agentenv.Document{Text: "evidence"})
+	_, err := store.Put("child", agentenv.Document{Text: "a read of the sub-agent's"})
+	require.NoError(t, err)
+	_, err = store.Put("child", agentenv.Document{
+		Kind: agentenv.KindChangeset, Title: "apply_patch a.go", Text: "diff", Origin: agentenv.Origin{Tool: "apply_patch"},
+	})
+	require.NoError(t, err, "the sub-agent edited a file")
+	spawner := &mockSpawner{handle: agent.RunHandle{
+		DialogueID: "child",
+		Events:     newMockEventIterator(agent.Event{Type: agent.EventText, Text: "done"}),
+	}}
+	tool := NewAgentTool(spawner, nil, make(chan agent.ChildEvent, 64), nil)
+
+	r := run(t, ctx, tool, map[string]any{"description": "fix", "prompt": "fix it", "documents": []string{"d1"}})
+	require.False(t, r.IsError, r.Content)
+	assert.Equal(t, []string{"d1"}, spawner.lastRunReq.Documents)
+	assert.Equal(t, "chat", spawner.lastRunReq.GrantFrom)
+	assert.Equal(t, "done\n\n[the sub-agent's edits, which changes covers and revert_changes undoes: d2]", r.Content)
+	linked, err := store.Get("chat", "d2")
+	require.NoError(t, err)
+	assert.Equal(t, agentenv.KindChangeset, linked.Kind)
+	assert.Equal(t, "child/d2", linked.Origin.ImportedFrom, "only the record of the edit comes back")
+	require.NotNil(t, r.Document)
+	assert.Equal(t, agentenv.KindReply, r.Document.Kind)
+	assert.Equal(t, "fix", r.Document.Subject, "the task's description is the agent's subject")
+	assert.Equal(t, "of a sub-agent", r.Document.Title)
+	assert.Equal(t, []string{"d2"}, r.Document.Parents)
+}
 
 type mockSpawner struct {
 	handle     agent.RunHandle

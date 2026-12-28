@@ -24,6 +24,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 const (
@@ -95,7 +96,10 @@ func (t *writeStdinTool) Summary(arguments string) string {
 
 func (t *writeStdinTool) NeedsDeterministicOrder() bool { return true }
 
-func (t *writeStdinTool) Execute(_ context.Context, arguments string) agent.ToolResult {
+// ResultKind implements agent.ResultKinder.
+func (t *writeStdinTool) ResultKind() agentenv.Kind { return agentenv.KindProcess }
+
+func (t *writeStdinTool) Execute(ctx context.Context, arguments string) agent.ToolResult {
 	var args writeStdinArgs
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
@@ -104,7 +108,16 @@ func (t *writeStdinTool) Execute(_ context.Context, arguments string) agent.Tool
 	sess, ok := t.mgr.Get(args.SessionID)
 	if !ok {
 		return agent.ToolResult{
-			Content: fmt.Sprintf("error: session %d not found", args.SessionID),
+			Content: fmt.Sprintf("error: session %d not found: it ended and was let go, or it ran "+
+				"before Rune restarted. Its earlier output stays in this conversation's documents; "+
+				"a command is never restarted for it.", args.SessionID),
+			IsError: true,
+		}
+	}
+	// A session takes input only from the conversation that started it.
+	if owner := sess.Owner(); owner != "" && owner != agent.EnvironmentFromContext(ctx).Dialogue {
+		return agent.ToolResult{
+			Content: fmt.Sprintf("error: session %d belongs to another conversation", args.SessionID),
 			IsError: true,
 		}
 	}
@@ -133,23 +146,5 @@ func (t *writeStdinTool) Execute(_ context.Context, arguments string) agent.Tool
 	// Wait for process exit or yield timeout.
 	yieldDuration := time.Duration(yieldMs) * time.Millisecond
 	sess.Wait(yieldDuration)
-
-	out := execCommandOutput{
-		Output:          sess.Output(),
-		WallTimeSeconds: sess.WallTime(),
-	}
-	if sess.Exited() {
-		code := sess.ExitCode()
-		out.ExitCode = &code
-	} else {
-		out.SessionID = sess.ID
-	}
-
-	data, err := json.Marshal(out)
-	if err != nil {
-		return agent.ToolResult{Content: fmt.Sprintf("error: marshal output: %v", err), IsError: true}
-	}
-
-	isError := out.ExitCode != nil && *out.ExitCode != 0
-	return agent.ToolResult{Content: string(data), IsError: isError}
+	return sessionResult(sess)
 }

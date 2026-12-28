@@ -89,6 +89,59 @@ it stops at a line, reads variables and the call stack, and steps through
 the code, once you approve starting the program. See
 [Debugging with Rune Agent](../learn/debugger.md#debugging-with-rune-agent).
 
+## Documents
+
+Every result the agent gets from a tool is kept as a document of the chat:
+a file it read, a command's output, search matches, a diff it made. The
+id at the end of a result, such as `[d12]`, names its document, so the
+agent never needs to run a command again to see more of what it printed.
+A result too long for the conversation reaches the agent shortened, with
+the lines it left out and the document that keeps them. After a
+compaction, the results it masks keep their ids too, and the summary cites
+the ids of the results it mentions. Documents are kept across compactions.
+
+The agent reads documents with `document_read`, searches them with
+`document_search`, lists their sections, such as the files and hunks of a
+diff, with `document_sections`, and compares two of them, such as two test
+runs, with `document_diff`. A document holds a result as it was: a file
+read an hour ago reads as it did then, and the agent reads the file again
+to see it now.
+
+`document_list` finds documents again. Each line shows the document's
+subject, what it holds, when its call ran and the call that made it, for
+example:
+
+```
+d14 · "Run the agent tests" · process "go test ./agent/..." exit 1 · 212 lines · error · Dec 28 14:32:05 · by bash
+```
+
+The subject is the agent's own words: the description it gives a command
+or a sub-agent's task, or one it gives a document later with
+`document_label`, such as "test run before the fix".
+
+When the agent finds a definition, it shows it whole with a handle such as
+`@s7`, which it can pass to `find_references`, `find_implementations` and
+`describe_symbol` instead of the name. A handle names that very symbol, as
+long as its file has not changed; once it has, the agent says so and looks
+the name up again.
+
+The agent also keeps track of the files it changes. `changes` shows what
+its edits did, and, apart from them, changes it did not make, such as yours
+or a command's, in the files it edited or recorded with `checkpoint`.
+`revert_changes` undoes its own changes: it shows a preview first, skips
+any hunk that changed since, and never undoes a change it did not make. It
+does not reset, stash or check out anything.
+
+A sub-agent gets copies of the documents the agent gives it, and nothing
+else of the chat; the records of what it changed come back with its reply.
+
+Documents live with their chat. A fork keeps those made before the
+message it forks at, the ones a compaction's summary names too; an
+archived conversation keeps all of its chat's, and deleting a chat
+deletes them. A [private chat](#private-chats) shares none. Each chat
+keeps up to 512 MB of documents; past that, the oldest lose their content,
+and the agent is told so when it asks for one.
+
 ## Memory
 
 Rune Agent remembers what it learns across conversations: your

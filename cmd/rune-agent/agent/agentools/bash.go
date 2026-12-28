@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"time"
 	"unicode/utf8"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
@@ -30,6 +31,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/agent/utf8validate"
 	"unstable.build/rune/cmd/rune-agent/configedit"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/term/shellplan"
 )
 
@@ -190,6 +192,7 @@ func (t *bashTool) Execute(ctx context.Context, arguments string) agent.ToolResu
 		Description: args.Description,
 	}
 
+	started := time.Now()
 	_, err := t.exec.Start(ctx, cmd)
 	if err != nil {
 		return agent.ToolResult{
@@ -200,13 +203,19 @@ func (t *bashTool) Execute(ctx context.Context, arguments string) agent.ToolResu
 
 	// Wait for process to finish or context cancellation.
 	var procErr error
+	cancelled := false
 	select {
 	case procErr = <-watcher.WatchProcess():
 	case <-ctx.Done():
 		procErr = ctx.Err()
+		cancelled = true
 	}
 
 	output := buf.Bytes()
+	// The document keeps what the command wrote, before the cut below.
+	doc := processDocument(args.Command, workDir, string(output), outcomeOf(procErr, cancelled),
+		time.Since(started), 0, 0, false)
+	doc.Subject = args.Description
 
 	// Truncate if too large. Snap the cut to a UTF-8 rune boundary
 	// so we don't slice through a multi-byte character and produce
@@ -227,12 +236,21 @@ func (t *bashTool) Execute(ctx context.Context, arguments string) agent.ToolResu
 				utf8validate.Sanitize(fmt.Sprintf("%s\nerror: %v", string(output), procErr)),
 				hints,
 			),
-			IsError: true,
+			IsError:     true,
+			Document:    doc,
+			ContentLine: 1,
 		}
 	}
 
-	return agent.ToolResult{Content: appendHints(utf8validate.Sanitize(string(output)), hints)}
+	return agent.ToolResult{
+		Content:     appendHints(utf8validate.Sanitize(string(output)), hints),
+		Document:    doc,
+		ContentLine: 1,
+	}
 }
+
+// ResultKind implements agent.ResultKinder.
+func (t *bashTool) ResultKind() agentenv.Kind { return agentenv.KindProcess }
 
 func appendHints(content string, hints []string) string {
 	for _, hint := range hints {

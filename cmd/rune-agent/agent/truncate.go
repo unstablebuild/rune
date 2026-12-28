@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
@@ -69,37 +70,67 @@ func capToolImages(r *ToolResult) {
 const minShapeBytes = turnpolicy.MinOutputTokens * 4
 
 // shapeToolResult applies a turn policy's output decision to the textual
-// content of a tool result, then caps it to maxOutput. The read observation
-// is dropped when the content changes, since it no longer covers what the
-// model sees.
-func shapeToolResult(r *ToolResult, callID string, action turnpolicy.OutputAction, tokens, maxOutput int) {
+// content of a tool result, then caps it to maxOutput. A result with a
+// document ends with a line that names it: whole, as a trailer, and
+// shortened, as a footer that says how to read the rest. The read
+// observation is dropped when the content is cut, since it no longer
+// covers what the model sees.
+func shapeToolResult(r *ToolResult, action turnpolicy.OutputAction, tokens, maxOutput int) {
 	full := r.Content
-	if budget := tokens * 4; action != turnpolicy.OutputKeep && len(r.Content) > budget {
-		r.Content = shortenOutput(r.Content, callID, action == turnpolicy.OutputPreview, min(budget, maxOutput))
+	cut := false
+	if d := r.Descriptor; d != nil {
+		trailer := agentenv.Trailer(*d)
+		switch budget := tokens * 4; {
+		case action != turnpolicy.OutputKeep && len(r.Content) > budget:
+			r.Content = shortenOutput(r.Content, *d, r.ContentLine, action == turnpolicy.OutputPreview, min(budget, maxOutput))
+			cut = true
+		case len(r.Content)+len(trailer)+1 > maxOutput:
+			r.Content = shortenOutput(r.Content, *d, r.ContentLine, false, maxOutput)
+			cut = true
+		case r.Content == "":
+			r.Content = trailer
+		default:
+			r.Content += "\n" + trailer
+		}
 	}
 	capToolResult(r, maxOutput)
-	if r.Content != full {
+	if cut || (r.Descriptor == nil && r.Content != full) {
 		r.ReadObservation = nil
 	}
 }
 
-// shortenOutput fits s, the output saved for callID, in about budget bytes:
-// its head, or its head and tail. The marker in place of the omitted bytes
-// names their range in s, so that read_output can read exactly them, and the
-// footer tells the model how. Fitting the budget, including maxOutput, keeps
-// the cap from cutting the marker out.
-func shortenOutput(s, callID string, headOnly bool, budget int) string {
+// shortenOutput fits s, the content of a result whose document is d, in
+// about budget bytes: its head, or its head and tail. The marker in place
+// of what it omits names the lines of d they show when contentLine, the
+// line of d that s starts with, is known, so that document_read can read
+// exactly them, and the footer tells the model how to read the rest.
+// Fitting the budget, including maxOutput, keeps the cap from cutting the
+// marker out.
+func shortenOutput(s string, d agentenv.Descriptor, contentLine int, headOnly bool, budget int) string {
 	lines := strings.Count(s, "\n")
 	if !strings.HasSuffix(s, "\n") {
 		lines++
 	}
-	footer := fmt.Sprintf("\n[shortened from %d tokens, %d lines; call read_output with id=%s to read the rest]",
-		turnpolicy.EstimateTokens(s), lines, callID)
+	footer := "\n" + agentenv.ShortenedFooter(d, turnpolicy.EstimateTokens(s), lines)
+	// The omitted lines are those after the head's last line break and
+	// before the tail's first line, numbered as d numbers them. Lines s
+	// shows past the document's, such as a command's exit status, are
+	// not the document's to name.
 	marker := func(from, to int) string {
-		return fmt.Sprintf("\n…[bytes %d-%d omitted; read_output id=%s offset=%d reads them]…",
-			from, to, callID, from)
+		first := max(contentLine+strings.Count(s[:from], "\n"), d.FirstLine())
+		last := min(contentLine+strings.Count(s[:to], "\n")-1, d.LastLine())
+		if to > from && !strings.HasSuffix(s[:to], "\n") {
+			// The omitted part ends inside a line, which is then one of
+			// those to read.
+			last = min(last+1, d.LastLine())
+		}
+		if contentLine == 0 || first > last {
+			return "\n" + agentenv.OmittedBytes(d, to-from)
+		}
+		return "\n" + agentenv.OmittedLines(d, first, last)
 	}
-	room := max(budget-len(footer)-len(marker(len(s), len(s)))-1, 0)
+	widest := "\n" + agentenv.OmittedLines(d, d.LastLine()+lines, d.LastLine()+lines)
+	room := max(budget-len(footer)-len(widest)-1, 0)
 	headEnd, tailStart := room, len(s)
 	if !headOnly {
 		headEnd, tailStart = room/2, len(s)-(room-room/2)
@@ -107,20 +138,21 @@ func shortenOutput(s, callID string, headOnly bool, budget int) string {
 	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
 		headEnd--
 	}
-	if nl := strings.LastIndexByte(s[:headEnd], '\n'); nl > headEnd/2 {
-		headEnd = nl
+	if nl := strings.LastIndexByte(s[:headEnd], '\n'); nl > headEnd/2 || (contentLine != 0 && nl >= 0) {
+		headEnd = nl + 1
 	}
 	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
 		tailStart++
 	}
-	if nl := strings.IndexByte(s[tailStart:], '\n'); nl >= 0 && nl < (len(s)-tailStart)/2 {
+	if nl := strings.IndexByte(s[tailStart:], '\n'); nl >= 0 && (nl < (len(s)-tailStart)/2 || contentLine != 0) {
 		tailStart += nl + 1
 	}
-	out := s[:headEnd] + marker(headEnd, tailStart)
+	head := strings.TrimSuffix(s[:headEnd], "\n")
+	out := head + marker(headEnd, tailStart)
 	if tailStart < len(s) {
 		out += "\n" + s[tailStart:]
 	}
-	return out + footer
+	return strings.TrimSuffix(out, "\n") + footer
 }
 
 // TruncateMiddle truncates s using a middle-out strategy if len(s) > maxBytes.

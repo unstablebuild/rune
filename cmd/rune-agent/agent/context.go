@@ -23,6 +23,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/hooks"
+	"unstable.build/rune/internal/agentenv"
 )
 
 type contextKey int
@@ -36,7 +37,7 @@ const (
 	prompterKey
 	conversationKey
 	toolPolicyKey
-	outputsKey
+	environmentKey
 	policyHostKey
 	recallReporterKey
 )
@@ -140,28 +141,28 @@ func ToolPolicyFromContext(ctx context.Context) toolpolicy.Policy {
 	return v
 }
 
-// Outputs saves the full output of tool calls, per dialogue, so that an
-// output shortened before it entered the conversation can be read back.
-// dialoguemanager.OutputStore implements it.
-type Outputs interface {
-	// Put saves content as the output of the tool call callID.
-	Put(dialogueID, callID, content string) error
-	// Read returns up to limit bytes of the saved output from byte offset
-	// on, and the output's total size in bytes. A non-positive limit reads
-	// to the end. An output that was never saved returns an error that
-	// wraps fs.ErrNotExist.
-	Read(dialogueID, callID string, offset, limit int) (string, int, error)
+// Environment is what the operations of one dialogue run in: its one
+// workspace, the store of its documents, and the dialogue that owns the
+// documents they produce and the processes they start.
+type Environment struct {
+	Workspace workspaceapi.URI
+	Dialogue  string
+	// Documents is nil when the dialogue keeps no documents.
+	Documents agentenv.Store
+	// Private keeps the dialogue's documents to itself.
+	Private bool
 }
 
-// WithOutputs returns a context carrying the agent's output store.
-func WithOutputs(ctx context.Context, o Outputs) context.Context {
-	return context.WithValue(ctx, outputsKey, o)
+// WithEnvironment returns a context carrying the environment of the
+// dialogue whose operation it runs.
+func WithEnvironment(ctx context.Context, env Environment) context.Context {
+	return context.WithValue(ctx, environmentKey, env)
 }
 
-// OutputsFromContext extracts the output store from the context. Returns
-// nil when none was attached.
-func OutputsFromContext(ctx context.Context) Outputs {
-	v, _ := ctx.Value(outputsKey).(Outputs)
+// EnvironmentFromContext extracts the environment from the context. The
+// zero Environment, with no documents, means none was attached.
+func EnvironmentFromContext(ctx context.Context) Environment {
+	v, _ := ctx.Value(environmentKey).(Environment)
 	return v
 }
 

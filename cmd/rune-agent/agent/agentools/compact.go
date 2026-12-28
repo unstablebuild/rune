@@ -24,6 +24,7 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 type compactTool struct{}
@@ -35,6 +36,9 @@ type compactArgs struct {
 func newCompact() agent.Tool { return &compactTool{} }
 
 func (t *compactTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *compactTool) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 func (t *compactTool) Definition() llmapi.Tool {
 	return llmapi.Tool{

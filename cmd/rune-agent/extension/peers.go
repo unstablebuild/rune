@@ -276,7 +276,27 @@ type peerConversation struct {
 	history []llmapi.Message
 	// chat is the session of to, when it ran as the conversation opened.
 	chat *chatSession
+	// shared is what the next Send gives the copy.
+	shared grant
 }
+
+// grant is documents of the dialogue from to give the other agent of a
+// conversation with its next turn.
+type grant struct {
+	from string
+	ids  []string
+}
+
+// take sets req to give the documents of g, once.
+func (g *grant) take(req *agent.RunRequest) {
+	if len(g.ids) > 0 {
+		req.Documents, req.GrantFrom = g.ids, g.from
+		*g = grant{}
+	}
+}
+
+// Share implements agentools.DocumentSharer.
+func (c *peerConversation) Share(from string, ids []string) { c.shared = grant{from: from, ids: ids} }
 
 // Send implements agentools.PeerConversation. The copy runs as a turn of
 // the caller, whose cancellation ends it and whose chat shows its prompts.
@@ -303,6 +323,7 @@ func (c *peerConversation) Send(ctx context.Context, text string) (iterator.Iter
 	} else {
 		req.DialogueID = c.copyID
 	}
+	c.shared.take(&req)
 	handle, err := c.spawner.Run(ctx, req)
 	if err != nil {
 		return nil, err
@@ -360,6 +381,12 @@ type invitedConversation struct {
 	transcript string
 	read       agent.ToolCallResult
 	invited    bool
+	shared     grant
+}
+
+// Share implements agentools.DocumentSharer.
+func (c *invitedConversation) Share(from string, ids []string) {
+	c.shared = grant{from: from, ids: ids}
 }
 
 // Send implements agentools.PeerConversation. The invited agent runs as a
@@ -381,6 +408,7 @@ func (c *invitedConversation) Send(ctx context.Context, text string) (iterator.I
 		req.Message = agentools.InviteMessage(c.from, text, c.transcript)
 		req.ToolCallResults = []agent.ToolCallResult{c.read}
 	}
+	c.shared.take(&req)
 	handle, err := c.spawner.Run(ctx, req)
 	if err != nil {
 		return nil, err

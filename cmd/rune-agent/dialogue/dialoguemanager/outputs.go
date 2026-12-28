@@ -18,86 +18,89 @@ package dialoguemanager
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
-	"unicode/utf8"
+	"strings"
+
+	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"unstable.build/rune/internal/agentenv"
 )
 
-// OutputStore saves the full output of tool calls, per dialogue, so that an
-// output shortened before it entered the conversation can be read back.
-// Compaction keeps a dialogue's ID, so its saved outputs stay readable.
+// OutputStore keeps the documents of the results of each dialogue's tool
+// calls next to its message bodies. Compaction keeps a dialogue's ID, so
+// its documents stay readable, and deleting the dialogue deletes them.
 type OutputStore struct {
-	dir string
+	*agentenv.FileStore
 }
 
-// NewOutputStore returns an OutputStore that keeps outputs next to the
+// NewOutputStore returns an OutputStore that keeps documents next to the
 // dialogue message bodies in messagesDir.
-func NewOutputStore(messagesDir string) *OutputStore {
-	return &OutputStore{dir: messagesDir}
+func NewOutputStore(messagesDir string, opts ...agentenv.FileStoreOption) *OutputStore {
+	return &OutputStore{newDocumentStore(messagesDir, opts...)}
 }
 
+func newDocumentStore(messagesDir string, opts ...agentenv.FileStoreOption) *agentenv.FileStore {
+	return agentenv.NewFileStore(func(id string) string { return outputsDir(messagesDir, id) }, opts...)
+}
+
+// outputsDir holds a dialogue's documents.
 func outputsDir(messagesDir, dialogueID string) string {
 	return filepath.Join(messagesDir, encodedDialogueID(dialogueID)+".outputs")
 }
 
-func (s *OutputStore) path(dialogueID, callID string) string {
-	return filepath.Join(outputsDir(s.dir, dialogueID), encodedDialogueID(callID))
+// CopyDocuments gives dialogue to the documents of dialogue from, as a
+// fork or an archive of from inherits them: all but those of the tool
+// calls of dropped, the messages of from that to does not copy, and of
+// the operations nested in those calls. Documents whose calls compaction
+// took out of the messages come before every message, so they are kept.
+// Documents keep their IDs, and files are linked rather than copied where
+// the file system allows. A store that keeps no files has nothing to
+// copy.
+func CopyDocuments(st Store, from, to string, dropped []llmapi.Message) error {
+	s, ok := baseStore(st).(store)
+	if !ok || s.messagesDir == "" {
+		return nil
+	}
+	return copyOutputs(s.messagesDir, from, to, dropped)
 }
 
-// Put saves content as the output of the tool call callID, replacing any
-// output saved for it. The write is atomic.
-func (s *OutputStore) Put(dialogueID, callID, content string) error {
-	if s.dir == "" {
-		return fmt.Errorf("outputs dir is empty")
+func copyOutputs(messagesDir, from, to string, dropped []llmapi.Message) error {
+	if from == to || messagesDir == "" {
+		return nil
 	}
-	path := s.path(dialogueID, callID)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create outputs dir: %w", err)
+	var calls []string
+	for _, m := range dropped {
+		if m.ToolCallID != "" {
+			calls = append(calls, m.ToolCallID)
+		}
+		for _, tc := range m.ToolCalls {
+			calls = append(calls, tc.ID)
+		}
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp output file: %w", err)
+	keep := func(callID string) bool {
+		for _, c := range calls {
+			// Nested operations are named <call>.<n>.
+			if callID == c || strings.HasPrefix(callID, c+".") {
+				return false
+			}
+		}
+		return true
 	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("write output: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp output file: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("rename temp output file: %w", err)
+	if err := newDocumentStore(messagesDir).Fork(from, to, keep); err != nil {
+		return fmt.Errorf("copy documents of %q to %q: %w", from, to, err)
 	}
 	return nil
 }
 
-// Read returns up to limit bytes of the output saved for callID, from byte
-// offset on, and the output's total size in bytes. An offset inside a UTF-8
-// character moves forward to the next one and the end moves back to a
-// character boundary, so that consecutive pages never split a character. A
-// non-positive limit reads to the end; an offset past the end returns no
-// content. An output that was never saved returns an error that wraps
-// fs.ErrNotExist.
-func (s *OutputStore) Read(dialogueID, callID string, offset, limit int) (string, int, error) {
-	b, err := os.ReadFile(s.path(dialogueID, callID))
-	if err != nil {
-		return "", 0, fmt.Errorf("read output of %q: %w", callID, err)
-	}
-	total := len(b)
-	start := min(max(offset, 0), total)
-	for start < total && !utf8.RuneStart(b[start]) {
-		start++
-	}
-	end := total
-	if limit > 0 && start+limit < total {
-		end = start + limit
-		for end > start && !utf8.RuneStart(b[end]) {
-			end--
+// baseStore returns the store that st wraps.
+func baseStore(st Store) Store {
+	for {
+		switch w := st.(type) {
+		case privateStore:
+			st = w.Store
+		case sharedStore:
+			st = w.Store
+		default:
+			return st
 		}
 	}
-	return string(b[start:end]), total, nil
 }

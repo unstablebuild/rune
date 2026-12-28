@@ -31,6 +31,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // Peers opens conversations with copies of the agents of stored dialogues, and with new
@@ -70,6 +71,15 @@ type PeerConversation interface {
 	Show(ctx context.Context, ev agent.ChildEvent)
 	// Close ends the conversation. The other agent's dialogue is kept.
 	Close()
+}
+
+// DocumentSharer is a PeerConversation that can give the other agent
+// copies of documents of the opener's dialogue, with the next Send. A
+// conversation that is not one cannot share documents.
+type DocumentSharer interface {
+	// Share has the next Send give the other agent copies of the
+	// documents ids of the dialogue from.
+	Share(from string, ids []string)
 }
 
 // maxConversationRounds bounds the replies a conversation waits for, so
@@ -168,9 +178,10 @@ type talkToAgentTool struct {
 }
 
 type talkToAgentArgs struct {
-	Conversation string `json:"conversation"`
-	Model        string `json:"model,omitempty"`
-	Message      string `json:"message"`
+	Conversation string   `json:"conversation"`
+	Model        string   `json:"model,omitempty"`
+	Message      string   `json:"message"`
+	Documents    []string `json:"documents,omitempty"`
 }
 
 func (t *talkToAgentTool) Definition() llmapi.Tool {
@@ -217,6 +228,13 @@ func (t *talkToAgentTool) Definition() llmapi.Tool {
 						"type": "string",
 						"description": "The first message to send. Give the other agent the " +
 							"context and the task, since it has not seen this conversation.",
+					},
+					"documents": map[string]any{
+						"type":  []string{"array", "null"},
+						"items": map[string]any{"type": "string"},
+						"description": "Documents of this conversation to give the other agent, by " +
+							"id, such as [\"d12\"]. It sees no other document of this conversation; " +
+							"a copy of a dialogue reads that dialogue's own documents.",
 					},
 				},
 				"required":             []string{"conversation", "model", "message"},
@@ -295,6 +313,13 @@ func (t *talkToAgentTool) Execute(ctx context.Context, arguments string) agent.T
 		return agent.ToolResult{Content: "error: " + err.Error(), IsError: true}
 	}
 	defer peer.Close()
+	if len(args.Documents) > 0 {
+		sharer, ok := peer.(DocumentSharer)
+		if !ok {
+			return agent.ToolResult{Content: "error: documents cannot be given to this agent", IsError: true}
+		}
+		sharer.Share(from, args.Documents)
+	}
 	to := cmp.Or(args.Conversation, peer.Dialogue())
 	c := &conversation{
 		tool: t, peer: peer, from: from, to: to, start: time.Now(),
@@ -319,7 +344,19 @@ func (t *talkToAgentTool) Execute(ctx context.Context, arguments string) agent.T
 		ToolSummary:   conversationSummary(from),
 		ToolStartTime: c.start,
 	}})
+	c.shared = args.Documents
 	return c.run(ctx, args.Message)
+}
+
+// ResultKind implements agent.ResultKinder.
+func (t *talkToAgentTool) ResultKind() agentenv.Kind { return agentenv.KindReply }
+
+// sharedNote says what of this conversation the other agent was given.
+func sharedNote(ids []string) string {
+	if len(ids) == 0 {
+		return "[shared: the messages of the conversation; no document of this one]"
+	}
+	return "[shared: the messages of the conversation and copies of " + strings.Join(ids, ", ") + "]"
 }
 
 // conversation is a conversation a talk_to_agent call holds between a copy
@@ -338,6 +375,8 @@ type conversation struct {
 	views []conversationView
 	// rows counts the speaker turns shown.
 	rows int
+	// shared are the documents the other agent was given.
+	shared []string
 }
 
 // chatView shows the events of the rows of a conversation in a chat.
@@ -454,6 +493,9 @@ func (c *conversation) fail(ctx context.Context, reason, lastReply string) agent
 // tr it returns, and the peer's with peerOutput. The peer's row is not the
 // result of a tool of its chat, so it is completed even once ctx is done.
 func (c *conversation) finish(ctx context.Context, tr agent.ToolResult, peerOutput string) agent.ToolResult {
+	if !tr.IsError {
+		tr.Content += "\n\n" + sharedNote(c.shared)
+	}
 	forwardResult(ctx, c.tool.childEvents, c.views[0].root, tr)
 	peerCtx := context.WithoutCancel(ctx)
 	root := c.peerView().root

@@ -30,6 +30,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // maxSymbolMatches bounds fan-out of follow-up LSP requests when a
@@ -69,6 +70,16 @@ func unqualifiedNameHint(symbol string) string {
 		symbol, symbol)
 }
 
+// nameHint is the hint for symbol, an LSP tool's argument, that
+// resolveTarget resolved as name with note: none for a handle that named
+// its place, which no search resolved.
+func nameHint(symbol, name, note string) string {
+	if _, ok := parseHandle(symbol); ok && note == "" {
+		return ""
+	}
+	return unqualifiedNameHint(name)
+}
+
 // withHint prepends a hint block to tool result content, leaving the
 // content unchanged when the hint is empty.
 func withHint(hint, content string) string {
@@ -94,7 +105,7 @@ func LSPTools(
 		&findReferencesTool{lsp: lsp, fs: fs, parser: parser, cwd: cwd, tracker: tracker},
 		&outlineFileTool{lsp: lsp, fs: fs, cwd: cwd, tracker: tracker},
 		&searchSymbolsTool{lsp: lsp, cwd: cwd, tracker: tracker},
-		&describeSymbolTool{lsp: lsp, parser: parser, cwd: cwd},
+		&describeSymbolTool{lsp: lsp, fs: fs, parser: parser, cwd: cwd},
 		&checkFileErrorsTool{lsp: lsp, fs: fs, cwd: cwd, tracker: tracker},
 		&formatFileTool{lsp: lsp, fs: fs, cwd: cwd, tracker: tracker},
 	}
@@ -571,7 +582,7 @@ func (t *findDefinitionTool) Execute(ctx context.Context, arguments string) agen
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
 	}
-	locs, truncated, err := resolveSymbol(ctx, t.lsp, t.parser, args.Symbol)
+	locs, truncated, name, note, err := resolveTarget(ctx, t.lsp, t.parser, t.fs, t.cwd, args.Symbol)
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
@@ -579,7 +590,7 @@ func (t *findDefinitionTool) Execute(ctx context.Context, arguments string) agen
 	if truncated {
 		totalBefore = -1
 	}
-	results, failures := querySeeds(ctx, t.lsp, args.Symbol, locs,
+	results, failures := querySeeds(ctx, t.lsp, name, locs,
 		func(loc semanticapi.Location) (semanticapi.LocationResult, error) {
 			return t.lsp.Definition(ctx, semanticapi.DefinitionParams{
 				TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
@@ -594,18 +605,40 @@ func (t *findDefinitionTool) Execute(ctx context.Context, arguments string) agen
 	seeds := make([]semanticapi.Location, 0, len(results))
 	blocks := make([]string, 0, len(results))
 	var discovered []string
+	var found []semanticapi.Location
 	for _, r := range results {
 		seeds = append(seeds, r.seed)
 		discovered = append(discovered, pathsFromLocationResult(r.result)...)
 		blocks = append(blocks, formatLocations(r.result, t.cwd))
+		found = append(found, locationsOf(r.result)...)
 	}
 	t.tracker.TrackDiscovery(ctx, dedupPaths(discovered))
-	return agent.ToolResult{
-		Content: withHint(unqualifiedNameHint(args.Symbol), withSkippedSeeds(
-			renderMultiLocation(t.cwd, seeds, blocks, truncated, max(totalBefore, len(locs))),
-			t.cwd, failures)),
+	content := withHint(nameHint(args.Symbol, name, note), withSkippedSeeds(
+		renderMultiLocation(t.cwd, seeds, blocks, truncated, max(totalBefore, len(locs))),
+		t.cwd, failures))
+	if note != "" {
+		content = note + "\n" + content
 	}
+	res := agent.ToolResult{
+		Content:     content,
+		Document:    locationsDocument("definition of "+args.Symbol, content, toLocations(t.cwd, found), ""),
+		ContentLine: 1,
+	}
+	// A definition found once shows whole; candidates show only where
+	// they are, as none of them is the one.
+	if len(found) == 1 {
+		if body, shown, ok := definitionBody(ctx, newOutlines(t.lsp), t.fs, t.cwd, found[0], args.Symbol); ok {
+			head := content + "\n\n"
+			res.Content = head + shown
+			res.Document = body
+			res.ContentLine = body.Source.StartLine - strings.Count(head, "\n") - 1
+		}
+	}
+	return res
 }
+
+// ResultKind implements agent.ResultKinder.
+func (t *findDefinitionTool) ResultKind() agentenv.Kind { return agentenv.KindLocations }
 
 // --- find_implementations ---
 
@@ -661,11 +694,11 @@ func (t *findImplementationsTool) Execute(ctx context.Context, arguments string)
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
 	}
-	locs, truncated, err := resolveSymbol(ctx, t.lsp, t.parser, args.Symbol)
+	locs, truncated, name, note, err := resolveTarget(ctx, t.lsp, t.parser, t.fs, t.cwd, args.Symbol)
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
-	results, failures := querySeeds(ctx, t.lsp, args.Symbol, locs,
+	results, failures := querySeeds(ctx, t.lsp, name, locs,
 		func(loc semanticapi.Location) (semanticapi.LocationResult, error) {
 			return t.lsp.Implementation(ctx, semanticapi.ImplementationParams{
 				TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
@@ -680,18 +713,29 @@ func (t *findImplementationsTool) Execute(ctx context.Context, arguments string)
 	seeds := make([]semanticapi.Location, 0, len(results))
 	blocks := make([]string, 0, len(results))
 	var discovered []string
+	var found []semanticapi.Location
 	for _, r := range results {
 		seeds = append(seeds, r.seed)
 		discovered = append(discovered, pathsFromLocationResult(r.result)...)
 		blocks = append(blocks, formatLocations(r.result, t.cwd))
+		found = append(found, locationsOf(r.result)...)
 	}
 	t.tracker.TrackDiscovery(ctx, dedupPaths(discovered))
+	content := withHint(nameHint(args.Symbol, name, note), withSkippedSeeds(
+		renderMultiLocation(t.cwd, seeds, blocks, truncated, len(locs)),
+		t.cwd, failures))
+	if note != "" {
+		content = note + "\n" + content
+	}
 	return agent.ToolResult{
-		Content: withHint(unqualifiedNameHint(args.Symbol), withSkippedSeeds(
-			renderMultiLocation(t.cwd, seeds, blocks, truncated, len(locs)),
-			t.cwd, failures)),
+		Content:     content,
+		Document:    locationsDocument("implementations of "+args.Symbol, content, toLocations(t.cwd, found), ""),
+		ContentLine: 1,
 	}
 }
+
+// ResultKind implements agent.ResultKinder.
+func (t *findImplementationsTool) ResultKind() agentenv.Kind { return agentenv.KindLocations }
 
 // --- find_references ---
 
@@ -746,11 +790,11 @@ func (t *findReferencesTool) Execute(ctx context.Context, arguments string) agen
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
 	}
-	locs, symTruncated, err := resolveSymbol(ctx, t.lsp, t.parser, args.Symbol)
+	locs, symTruncated, name, note, err := resolveTarget(ctx, t.lsp, t.parser, t.fs, t.cwd, args.Symbol)
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
-	results, failures := querySeeds(ctx, t.lsp, args.Symbol, locs,
+	results, failures := querySeeds(ctx, t.lsp, name, locs,
 		func(loc semanticapi.Location) ([]semanticapi.Location, error) {
 			return t.lsp.References(ctx, semanticapi.ReferenceParams{
 				TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
@@ -767,30 +811,49 @@ func (t *findReferencesTool) Execute(ctx context.Context, arguments string) agen
 	blocks := make([]string, 0, len(results))
 	var discovered []string
 	fileCache := make(map[string][]string) // URI -> lines, shared across locations.
+	outline := newOutlines(t.lsp)
+	var items []agentenv.Location
+	partial := ""
 	for _, r := range results {
 		seeds = append(seeds, r.seed)
-		blocks = append(blocks, formatReferences(t.fs, t.cwd, r.result, fileCache))
+		block, refs := formatReferences(ctx, t.fs, t.cwd, r.seed, r.result, fileCache, outline)
+		blocks = append(blocks, block)
+		items = append(items, refs...)
 		limit := min(len(r.result), maxSearchResults)
+		if len(r.result) > limit {
+			partial = fmt.Sprintf("only the first %d references of a definition are listed", maxSearchResults)
+		}
 		discovered = append(discovered, pathsFromLocations(r.result[:limit])...)
 	}
 	t.tracker.TrackDiscovery(ctx, dedupPaths(discovered))
+	content := withHint(nameHint(args.Symbol, name, note), withSkippedSeeds(
+		renderMultiLocation(t.cwd, seeds, blocks, symTruncated, len(locs)),
+		t.cwd, failures))
+	if note != "" {
+		content = note + "\n" + content
+	}
 	return agent.ToolResult{
-		Content: withHint(unqualifiedNameHint(args.Symbol), withSkippedSeeds(
-			renderMultiLocation(t.cwd, seeds, blocks, symTruncated, len(locs)),
-			t.cwd, failures)),
+		Content:     content,
+		Document:    locationsDocument("references of "+args.Symbol, content, items, partial),
+		ContentLine: 1,
 	}
 }
 
-// formatReferences renders one find_references block (matching the
-// pre-RUNE-190 output shape) for a single resolved location's
-// per-reference list. fileCache is shared across calls so reading the
+// ResultKind implements agent.ResultKinder.
+func (t *findReferencesTool) ResultKind() agentenv.Kind { return agentenv.KindLocations }
+
+// formatReferences renders one find_references block for a single
+// resolved location's per-reference list, and returns the references as
+// document items. A reference shows "path:line:text", or, when the
+// language server outlines its file, the function or type around it and
+// its line on the next. fileCache is shared across calls so reading the
 // same source file twice is avoided.
 func formatReferences(
-	fs workspaceapi.FileSystem, cwd workspaceapi.URI,
-	locations []semanticapi.Location, fileCache map[string][]string,
-) string {
+	ctx context.Context, fs workspaceapi.FileSystem, cwd workspaceapi.URI, seed semanticapi.Location,
+	locations []semanticapi.Location, fileCache map[string][]string, outline *outlines,
+) (string, []agentenv.Location) {
 	if len(locations) == 0 {
-		return "no references found"
+		return "no references found", nil
 	}
 	limit := len(locations)
 	truncated := false
@@ -799,6 +862,7 @@ func formatReferences(
 		truncated = true
 	}
 	var sb strings.Builder
+	items := make([]agentenv.Location, 0, limit)
 	for i := 0; i < limit; i++ {
 		l := locations[i]
 		if i > 0 {
@@ -821,12 +885,22 @@ func formatReferences(
 		if int(l.Range.Start.Line) < len(lines) {
 			content = lines[l.Range.Start.Line]
 		}
-		fmt.Fprintf(&sb, "%s:%d:%s", rel, lineNum, content)
+		item := agentenv.Location{
+			Path: rel, Line: int(lineNum), Column: int(l.Range.Start.Character) + 1, Text: content,
+			Declaration: l.URI == seed.URI && l.Range.Start.Line == seed.Range.Start.Line,
+		}
+		if _, enclosing, ok := outline.enclosing(ctx, l.URI, l.Range.Start); ok {
+			item.Enclosing = enclosing
+			fmt.Fprintf(&sb, "%s:%d  in %s\n    %s", rel, lineNum, enclosing, strings.TrimSpace(content))
+		} else {
+			fmt.Fprintf(&sb, "%s:%d:%s", rel, lineNum, content)
+		}
+		items = append(items, item)
 	}
 	if truncated {
 		fmt.Fprintf(&sb, "\n\n(results truncated at %d matches)", maxSearchResults)
 	}
-	return sb.String()
+	return sb.String(), items
 }
 
 // SymbolContext is semantic context resolved from one exact document position.
@@ -866,9 +940,18 @@ func SymbolContextAtPosition(
 	}
 	return SymbolContext{
 		Definition:    formatLocations(definition, cwd),
-		References:    formatReferences(fs, cwd, references, make(map[string][]string)),
+		References:    referencesText(ctx, fs, cwd, pos, uri, references),
 		Documentation: hoverContent(hover),
 	}, nil
+}
+
+func referencesText(
+	ctx context.Context, fs workspaceapi.FileSystem, cwd workspaceapi.URI, pos semanticapi.Position,
+	uri workspaceapi.URI, references []semanticapi.Location,
+) string {
+	seed := semanticapi.Location{URI: uri.String(), Range: semanticapi.Range{Start: pos, End: pos}}
+	text, _ := formatReferences(ctx, fs, cwd, seed, references, make(map[string][]string), nil)
+	return text
 }
 
 // dedupPaths returns paths with duplicates removed, preserving order.
@@ -996,25 +1079,51 @@ func (t *outlineFileTool) Execute(ctx context.Context, arguments string) agent.T
 		return agent.ToolResult{Content: fmt.Sprintf("error: document symbol: %v", err), IsError: true}
 	}
 	var sb strings.Builder
+	doc := &agentenv.Document{Kind: agentenv.KindSymbols, Title: "outline of " + fp}
 	if len(result.DocumentSymbols) > 0 {
 		rel := workspaceapi.RelPath(t.cwd, uri)
 		formatDocumentSymbols(&sb, result.DocumentSymbols, rel, "")
+		doc.Items = documentSymbolItems(nil, result.DocumentSymbols, rel, "")
 	} else if len(result.SymbolInformation) > 0 {
 		for _, sym := range result.SymbolInformation {
 			rel := uriToRelPath(sym.Location.URI, t.cwd)
 			line := sym.Location.Range.Start.Line + 1
 			fmt.Fprintf(&sb, "%s:%d:%s:%s\n", rel, line, symbolKindName(sym.Kind), sym.Name)
+			doc.Items = append(doc.Items, agentenv.SymbolInfo{
+				Kind: symbolKindName(sym.Kind), Name: sym.Name, Path: rel, Line: int(line),
+			})
 		}
 	} else {
 		return agent.ToolResult{Content: "no symbols found"}
 	}
+	doc.Text = sb.String()
 	absPath := resolvePath(t.cwd, fp)
 	staleIDs := t.tracker.TrackRead(ctx, "outline_file", absPath, "")
 	staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(absPath)...)
 	return agent.ToolResult{
 		Content:           sb.String(),
 		DropToolResultIDs: staleIDs,
+		Document:          doc,
+		ContentLine:       1,
 	}
+}
+
+// ResultKind implements agent.ResultKinder.
+func (t *outlineFileTool) ResultKind() agentenv.Kind { return agentenv.KindSymbols }
+
+// documentSymbolItems appends symbols and their children to items, each
+// spanning its whole range.
+func documentSymbolItems(items []any, symbols []semanticapi.DocumentSymbol, rel, parent string) []any {
+	for _, sym := range symbols {
+		items = append(items, agentenv.SymbolInfo{
+			Kind: symbolKindName(sym.Kind), Name: sym.Name, Container: parent, Signature: sym.Detail,
+			Path: rel, Line: int(sym.Range.Start.Line) + 1, EndLine: int(sym.Range.End.Line) + 1,
+		})
+		if len(sym.Children) > 0 {
+			items = documentSymbolItems(items, sym.Children, rel, sym.Name)
+		}
+	}
+	return items
 }
 
 func formatDocumentSymbols(sb *strings.Builder, symbols []semanticapi.DocumentSymbol, rel string, parent string) {
@@ -1104,15 +1213,21 @@ func (t *searchSymbolsTool) Execute(ctx context.Context, arguments string) agent
 		limit = maxSearchResults
 		truncated = true
 	}
+	doc := &agentenv.Document{Kind: agentenv.KindSymbols, Title: fmt.Sprintf("symbols matching %q", args.Query)}
 	for i := 0; i < limit; i++ {
 		sym := syms[i]
 		rel := uriToRelPath(sym.Location.URI, t.cwd)
 		line := sym.Location.Range.Start.Line + 1
 		fmt.Fprintf(&sb, "%s:%d:%s:%s\n", rel, line, symbolKindName(sym.Kind), sym.Name)
+		doc.Items = append(doc.Items, agentenv.SymbolInfo{
+			Kind: symbolKindName(sym.Kind), Name: sym.Name, Path: rel, Line: int(line),
+		})
 	}
 	if truncated {
 		fmt.Fprintf(&sb, "\n(results truncated at %d matches)", maxSearchResults)
+		doc.Partial = fmt.Sprintf("the search stopped at %d symbols", maxSearchResults)
 	}
+	doc.Text = sb.String()
 	// Track discovered file paths for consumption by file-reading tools.
 	seen := make(map[string]struct{})
 	var discoveredPaths []string
@@ -1128,13 +1243,17 @@ func (t *searchSymbolsTool) Execute(ctx context.Context, arguments string) agent
 		}
 	}
 	t.tracker.TrackDiscovery(ctx, discoveredPaths)
-	return agent.ToolResult{Content: sb.String()}
+	return agent.ToolResult{Content: sb.String(), Document: doc, ContentLine: 1}
 }
+
+// ResultKind implements agent.ResultKinder.
+func (t *searchSymbolsTool) ResultKind() agentenv.Kind { return agentenv.KindSymbols }
 
 // --- describe_symbol ---
 
 type describeSymbolTool struct {
 	lsp    semanticapi.LSP
+	fs     workspaceapi.FileSystem
 	parser syntaxapi.Parser
 	cwd    workspaceapi.URI
 }
@@ -1180,11 +1299,11 @@ func (t *describeSymbolTool) Execute(ctx context.Context, arguments string) agen
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
 	}
-	locs, truncated, err := resolveSymbol(ctx, t.lsp, t.parser, args.Symbol)
+	locs, truncated, name, note, err := resolveTarget(ctx, t.lsp, t.parser, t.fs, t.cwd, args.Symbol)
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
-	results, failures := querySeeds(ctx, t.lsp, args.Symbol, locs,
+	results, failures := querySeeds(ctx, t.lsp, name, locs,
 		func(loc semanticapi.Location) (*semanticapi.Hover, error) {
 			return t.lsp.Hover(ctx, semanticapi.HoverParams{
 				TextDocument: semanticapi.TextDocumentIdentifier{URI: loc.URI},
@@ -1202,11 +1321,13 @@ func (t *describeSymbolTool) Execute(ctx context.Context, arguments string) agen
 		seeds = append(seeds, r.seed)
 		blocks = append(blocks, hoverContent(r.result))
 	}
-	return agent.ToolResult{
-		Content: withHint(unqualifiedNameHint(args.Symbol), withSkippedSeeds(
-			renderMultiLocation(t.cwd, seeds, blocks, truncated, len(locs)),
-			t.cwd, failures)),
+	content := withHint(nameHint(args.Symbol, name, note), withSkippedSeeds(
+		renderMultiLocation(t.cwd, seeds, blocks, truncated, len(locs)),
+		t.cwd, failures))
+	if note != "" {
+		content = note + "\n" + content
 	}
+	return agent.ToolResult{Content: content}
 }
 
 const noHoverInformation = "no information available"
@@ -1304,7 +1425,11 @@ func (t *checkFileErrorsTool) Execute(ctx context.Context, arguments string) age
 		return agent.ToolResult{Content: fmt.Sprintf("error: diagnostic: %v", err), IsError: true}
 	}
 	if len(report.Items) == 0 {
-		return agent.ToolResult{Content: "no errors or warnings"}
+		const none = "no errors or warnings"
+		return agent.ToolResult{
+			Content:  none,
+			Document: &agentenv.Document{Kind: agentenv.KindDiagnostics, Title: fp, Text: none},
+		}
 	}
 	// Sort by severity (errors first), then by line.
 	sort.Slice(report.Items, func(i, j int) bool {
@@ -1315,6 +1440,7 @@ func (t *checkFileErrorsTool) Execute(ctx context.Context, arguments string) age
 	})
 	var sb strings.Builder
 	rel := workspaceapi.RelPath(t.cwd, uri)
+	doc := &agentenv.Document{Kind: agentenv.KindDiagnostics, Title: rel}
 	for _, d := range report.Items {
 		line := d.Range.Start.Line + 1
 		sev := severityName(d.Severity)
@@ -1323,15 +1449,25 @@ func (t *checkFileErrorsTool) Execute(ctx context.Context, arguments string) age
 			fmt.Fprintf(&sb, " [%s]", d.Source)
 		}
 		sb.WriteByte('\n')
+		doc.Items = append(doc.Items, agentenv.Diagnostic{
+			Path: rel, Line: int(line), Column: int(d.Range.Start.Character) + 1,
+			Severity: sev, Message: d.Message, Source: d.Source,
+		})
 	}
+	doc.Text = sb.String()
 	absPath := resolvePath(t.cwd, fp)
 	staleIDs := t.tracker.TrackRead(ctx, "check_file_errors", absPath, "")
 	staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(absPath)...)
 	return agent.ToolResult{
 		Content:           sb.String(),
 		DropToolResultIDs: staleIDs,
+		Document:          doc,
+		ContentLine:       1,
 	}
 }
+
+// ResultKind implements agent.ResultKinder.
+func (t *checkFileErrorsTool) ResultKind() agentenv.Kind { return agentenv.KindDiagnostics }
 
 // --- format_file ---
 
@@ -1421,11 +1557,23 @@ func (t *formatFileTool) Execute(ctx context.Context, arguments string) agent.To
 	staleIDs := t.tracker.StaleReads(absPath)
 	staleIDs = append(staleIDs, t.tracker.ConsumeDiscoveries(absPath)...)
 	t.tracker.Forget(absPath)
-	return agent.ToolResult{
+	res := agent.ToolResult{
 		Content:           fmt.Sprintf("formatted %s (%d edits applied)", fp, len(edits)),
 		DropToolResultIDs: staleIDs,
 	}
+	if env := agent.EnvironmentFromContext(ctx); env.Documents != nil {
+		c, err := agentenv.NewFileChange(env.Documents, env.Dialogue, docPath(t.cwd, absPath), "",
+			data, []byte(content), agentenv.ByAgent)
+		if err == nil {
+			doc := agentenv.ChangesetDocument("format_file "+docPath(t.cwd, absPath), []agentenv.FileChange{c})
+			res.Document = &doc
+		}
+	}
+	return res
 }
+
+// ResultKind implements agent.ResultKinder.
+func (t *formatFileTool) ResultKind() agentenv.Kind { return agentenv.KindChangeset }
 
 // applyTextEdits applies LSP text edits to content. Edits are applied in
 // reverse order by position to preserve earlier offsets.

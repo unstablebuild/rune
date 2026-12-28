@@ -27,6 +27,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/memory/dream"
+	"unstable.build/rune/internal/agentenv"
 )
 
 type finishTool struct {
@@ -44,6 +45,9 @@ func NewFinish(exec workspaceapi.Executor, storage storageapi.Service, dataPath 
 }
 
 func (t *finishTool) NeedsDeterministicOrder() bool { return true }
+
+// ResultKind implements agent.ResultKinder.
+func (t *finishTool) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 func (t *finishTool) Definition() llmapi.Tool {
 	return llmapi.Tool{

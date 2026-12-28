@@ -40,17 +40,19 @@ Compaction actions:
 - `SUMMARIZE` folds the step into the summary.
 - `KEEP` carries the call and its output after the summary, verbatim.
 - `MASK` carries the call after the summary with its output replaced by a
-  placeholder that tells the agent how to read it back with `read_output`.
+  placeholder that names the document keeping the output, what it holds, and
+  how to read it back with `document_read`.
 - `DROP` removes the step from the summary and the transcript.
 
 Efforts, from lowest to highest: `NONE`, `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`,
 `XHIGH`, `MAX`, `ULTRA`.
 
 Output actions: `TRIM` keeps the head and tail of the output within
-`output_tokens`, `PREVIEW` keeps only the head. The omitted bytes are
-replaced by a marker naming their range and the `read_output` offset that
-reads them, and the output ends with a note on how to read the rest. Read a
-masked or shortened output with `read_output {id, offset, limit}`.
+`output_tokens`, `PREVIEW` keeps only the head. The omitted lines are
+replaced by a marker naming the document that keeps the output and the
+lines `document_read` reads them with, and the output ends with a note on
+how to read the rest. Every output is kept whole as a document, whatever
+the action, so shortening one loses nothing.
 
 ## State
 

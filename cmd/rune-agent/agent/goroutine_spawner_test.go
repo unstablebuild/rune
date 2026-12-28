@@ -32,6 +32,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/skills"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // nopFileSystem and osFileSystem are defined in agent_test.go (same package).
@@ -957,6 +958,55 @@ func TestGoroutineSpawner_Run_seeds_initial_messages(t *testing.T) {
 	assert.Equal(t, "Ok, I'll work on X", d.Messages[2].Content)
 	assert.Equal(t, llmapi.RoleUser, d.Messages[3].Role)
 	assert.Equal(t, "now plan the implementation", d.Messages[3].Content)
+}
+
+func TestGoroutineSpawnerRunSharesDocuments(t *testing.T) {
+	cfg := NewConfig([]Definition{{ID: "agent", Name: "Agent", Model: "test-model", AllowAny: true}})
+	docs := dialoguemanager.NewOutputStore(t.TempDir())
+	shared, err := docs.Put("parent", agentenv.Document{Text: "the failing test's output"})
+	require.NoError(t, err)
+	_, err = docs.Put("parent", agentenv.Document{Text: "not for the sub-agent"})
+	require.NoError(t, err)
+	private, err := docs.Put("parent", agentenv.Document{Text: "secret", Private: true})
+	require.NoError(t, err)
+	newSpawner := func(svc *mockService, store *mockStore) *GoroutineSpawner {
+		s := NewGoroutineSpawner(store,
+			func(string) (llmapi.Service, llmapi.ModelEntry, error) {
+				return svc, llmapi.ModelEntry{Name: "test", Provider: "provider"}, nil
+			},
+			cfg, skills.NewRegistry(nopFileSystem{}, dirURI(""), nil, nil), NoMemory(), "",
+			"session", "agent", workspaceapi.URI{}, noopPrompter{})
+		s.GenerateDialogueID = func(context.Context, string) string { return "child" }
+		s.SetDocuments(docs)
+		return s
+	}
+
+	store := newMockStore()
+	handle, err := newSpawner(&mockService{responses: []mockResponse{stopResponse("ok")}}, store).Run(t.Context(), RunRequest{
+		AgentID: "agent", Message: "why does it fail?", Documents: []string{shared.ID}, GrantFrom: "parent",
+	})
+	require.NoError(t, err)
+	consumeReply(t, handle)
+	got, err := docs.List("child")
+	require.NoError(t, err)
+	require.Len(t, got, 1, "the sub-agent gets the documents it was given, and no other")
+	assert.Equal(t, "parent/"+shared.ID, got[0].Origin.ImportedFrom)
+	d, ok := store.getDialogue("child")
+	require.True(t, ok)
+	var task string
+	for _, m := range d.Messages {
+		if m.Role == llmapi.RoleUser {
+			task = m.Content
+		}
+	}
+	assert.Contains(t, task, "Documents shared with you")
+	assert.Contains(t, task, agentenv.Summary(got[0]))
+	assert.True(t, strings.HasSuffix(task, "why does it fail?"))
+
+	_, err = newSpawner(&mockService{}, newMockStore()).Run(t.Context(), RunRequest{
+		AgentID: "agent", Message: "x", Documents: []string{private.ID}, GrantFrom: "parent",
+	})
+	require.ErrorContains(t, err, "private", "private evidence is never shared")
 }
 
 func TestGoroutineSpawnerRunPreservesDisplayModelAndAttachments(t *testing.T) {

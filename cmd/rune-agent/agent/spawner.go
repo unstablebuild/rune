@@ -100,6 +100,12 @@ type RunRequest struct {
 	// ToolCallResults follow Message as tool calls the sub-agent made and
 	// their results (see WithToolCallResults).
 	ToolCallResults []ToolCallResult
+	// Documents name documents of the dialogue GrantFrom that the
+	// sub-agent gets copies of, under IDs of its own, before it runs, as
+	// Message then says. It gets no other document of that dialogue. A
+	// private document is refused, which fails the run.
+	Documents []string
+	GrantFrom string
 }
 
 // TalkToAgentToolName names the tool with which an agent talks with a copy

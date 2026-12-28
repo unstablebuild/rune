@@ -121,7 +121,7 @@ func runACP(args []string) int {
 				Model:      req.Model,
 				Prompter:   req.Prompter,
 				Progress:   req.Progress,
-				Outputs:    outputs,
+				Documents:  outputs,
 			})
 			return built.Agent, built.Skills, nil
 		},

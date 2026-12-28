@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strconv"
@@ -2078,6 +2079,9 @@ func (s *shell) forkDialogue(ctx context.Context, d dialoguemanager.Dialogue, me
 	}
 	if err := s.store.Create(ctx, forked); err != nil {
 		return "", fmt.Errorf("create forked dialogue: %w", err)
+	}
+	if err := dialoguemanager.CopyDocuments(s.store, d.ID, newID, d.Messages[end:]); err != nil {
+		slog.Warn("fork documents", "dialogue", d.ID, "fork", newID, "error", err)
 	}
 	return newID, nil
 }

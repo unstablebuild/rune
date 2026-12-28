@@ -27,6 +27,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/workspace/walkdir"
 )
 
@@ -213,9 +214,18 @@ func (t *listDirTool) Execute(ctx context.Context, arguments string) agent.ToolR
 	if hasMore {
 		fmt.Fprintf(&sb, "\nMore than %d entries found", limit)
 	}
-
-	return agent.ToolResult{Content: sb.String()}
+	doc := &agentenv.Document{Kind: agentenv.KindFiles, Title: root, Text: sb.String()}
+	for _, e := range page {
+		doc.Items = append(doc.Items, agentenv.FileEntry{Path: e.relPath, Dir: e.isDir})
+	}
+	if hasMore {
+		doc.Partial = fmt.Sprintf("the listing stopped at %d entries", limit)
+	}
+	return agent.ToolResult{Content: sb.String(), Document: doc, ContentLine: 1}
 }
+
+// ResultKind implements agent.ResultKinder.
+func (t *listDirTool) ResultKind() agentenv.Kind { return agentenv.KindFiles }
 
 // pathDepth returns the number of components in a relative path.
 func pathDepth(path string) int {

@@ -27,6 +27,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/configedit"
+	"unstable.build/rune/internal/agentenv"
 )
 
 const (
@@ -181,7 +182,8 @@ func (t *execCommandTool) Execute(ctx context.Context, arguments string) agent.T
 	}
 	yieldMs = clamp(yieldMs, minYieldTimeMs, maxYieldTimeMs)
 
-	sess, err := t.mgr.Create(args.Cmd, workDir, args.Shell, tty, runeEnv(t.cwd))
+	owner := agent.EnvironmentFromContext(ctx).Dialogue
+	sess, err := t.mgr.CreateOwned(owner, args.Cmd, workDir, args.Shell, tty, runeEnv(t.cwd))
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
@@ -198,7 +200,16 @@ func (t *execCommandTool) Execute(ctx context.Context, arguments string) agent.T
 	return t.buildResult(sess)
 }
 
+// ResultKind implements agent.ResultKinder.
+func (t *execCommandTool) ResultKind() agentenv.Kind { return agentenv.KindProcess }
+
 func (t *execCommandTool) buildResult(sess *Session) agent.ToolResult {
+	return sessionResult(sess)
+}
+
+// sessionResult reports what session sess wrote so far and how it
+// stands, as exec_command and write_stdin answer.
+func sessionResult(sess *Session) agent.ToolResult {
 	out := execCommandOutput{
 		Output:          sess.Output(),
 		WallTimeSeconds: sess.WallTime(),
@@ -216,7 +227,7 @@ func (t *execCommandTool) buildResult(sess *Session) agent.ToolResult {
 	}
 
 	isError := out.ExitCode != nil && *out.ExitCode != 0
-	return agent.ToolResult{Content: string(data), IsError: isError}
+	return agent.ToolResult{Content: string(data), IsError: isError, Document: sessionDocument(sess)}
 }
 
 func clamp(v, lo, hi int) int {

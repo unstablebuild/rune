@@ -24,6 +24,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/taskstore"
+	"unstable.build/rune/internal/agentenv"
 )
 
 // NewTaskTools returns the four task tracking tools: TaskCreate, TaskUpdate,
@@ -52,6 +53,9 @@ type taskCreateArgs struct {
 }
 
 func (t *taskCreateTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *taskCreateTool) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 func (t *taskCreateTool) Definition() llmapi.Tool {
 	return llmapi.Tool{
@@ -131,6 +135,9 @@ type taskUpdateArgs struct {
 }
 
 func (t *taskUpdateTool) NeedsDeterministicOrder() bool { return false }
+
+// ResultKind implements agent.ResultKinder.
+func (t *taskUpdateTool) ResultKind() agentenv.Kind { return agentenv.KindControl }
 
 func (t *taskUpdateTool) Definition() llmapi.Tool {
 	return llmapi.Tool{

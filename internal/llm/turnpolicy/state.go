@@ -97,7 +97,7 @@ const (
 	// Keep carries the step after the summary verbatim.
 	Keep
 	// Mask carries the step after the summary with its output replaced by a
-	// placeholder that names the call to read back with read_output.
+	// placeholder that names the document that keeps the output.
 	Mask
 	// Drop removes the step from the summary and the compacted transcript.
 	Drop

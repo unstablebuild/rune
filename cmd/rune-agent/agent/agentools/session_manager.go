@@ -51,7 +51,36 @@ type Session struct {
 	started  time.Time
 	clock    func() time.Time // if set, used by WallTime instead of time.Now
 	mu       sync.Mutex
+	// owner is the dialogue that started the session, which alone may
+	// write to it; empty lets any.
+	owner   string
+	command string
+	dir     string
 }
+
+// Owner returns the dialogue that started the session.
+func (s *Session) Owner() string { return s.owner }
+
+// Command returns the command the session runs.
+func (s *Session) Command() string { return s.command }
+
+// Dir returns the directory the session runs in.
+func (s *Session) Dir() string { return s.dir }
+
+// PTY reports whether the session runs in a terminal.
+func (s *Session) PTY() bool { return s.pty != nil }
+
+// ExitErr returns the error the process ended with. Only valid after
+// Exited() returns true.
+func (s *Session) ExitErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exitErr
+}
+
+// Truncated returns how many bytes of output the session dropped from
+// the middle of what it keeps.
+func (s *Session) Truncated() int64 { return s.buf.Truncated() }
 
 // WriteStdin writes data to the session's stdin.
 func (s *Session) WriteStdin(data []byte) error {
@@ -152,6 +181,14 @@ func NewSessionManager(
 func (m *SessionManager) Create(
 	cmd, workDir, shell string, tty bool, env []string,
 ) (*Session, error) {
+	return m.CreateOwned("", cmd, workDir, shell, tty, env)
+}
+
+// CreateOwned is Create for a session that only the dialogue owner may
+// write to.
+func (m *SessionManager) CreateOwned(
+	owner, cmd, workDir, shell string, tty bool, env []string,
+) (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -186,6 +223,9 @@ func (m *SessionManager) Create(
 		cancel:  sessionCancel,
 		started: now,
 		clock:   m.Clock,
+		owner:   owner,
+		command: cmd,
+		dir:     workDir,
 	}
 
 	wcmd := workspaceapi.Cmd{
