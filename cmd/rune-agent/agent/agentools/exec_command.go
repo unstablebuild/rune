@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
@@ -182,8 +183,9 @@ func (t *execCommandTool) Execute(ctx context.Context, arguments string) agent.T
 	}
 	yieldMs = clamp(yieldMs, minYieldTimeMs, maxYieldTimeMs)
 
-	owner := agent.EnvironmentFromContext(ctx).Dialogue
-	sess, err := t.mgr.CreateOwned(owner, args.Cmd, workDir, args.Shell, tty, runeEnv(t.cwd))
+	env := agent.EnvironmentFromContext(ctx)
+	sess, err := t.mgr.CreateOwned(env.Dialogue, args.Cmd, workDir, args.Shell, tty, runeEnv(t.cwd),
+		outputStream(ctx, args.Cmd, workDir, tty))
 	if err != nil {
 		return agent.ToolResult{Content: fmt.Sprintf("error: %v", err), IsError: true}
 	}
@@ -208,7 +210,9 @@ func (t *execCommandTool) buildResult(sess *Session) agent.ToolResult {
 }
 
 // sessionResult reports what session sess wrote so far and how it
-// stands, as exec_command and write_stdin answer.
+// stands, as exec_command and write_stdin answer. A session whose output
+// goes to a document names that document, which each answer names again
+// as it grows, rather than storing its output once more.
 func sessionResult(sess *Session) agent.ToolResult {
 	out := execCommandOutput{
 		Output:          sess.Output(),
@@ -227,7 +231,39 @@ func sessionResult(sess *Session) agent.ToolResult {
 	}
 
 	isError := out.ExitCode != nil && *out.ExitCode != 0
+	if st := sess.Stream(); st != nil {
+		d := st.Descriptor()
+		return agent.ToolResult{Content: string(data), IsError: isError, Descriptor: &d}
+	}
 	return agent.ToolResult{Content: string(data), IsError: isError, Document: sessionDocument(sess)}
+}
+
+// outputStream returns what opens the document of the output of command,
+// which runs in dir, as a document of the dialogue ctx runs in, or nil
+// when the dialogue keeps no documents.
+func outputStream(ctx context.Context, command, dir string, tty bool) func(id int) agentenv.Stream {
+	env := agent.EnvironmentFromContext(ctx)
+	if env.Documents == nil {
+		return nil
+	}
+	origin := agent.CallOriginFromContext(ctx)
+	return func(id int) agentenv.Stream {
+		st, err := env.Documents.OpenStream(env.Dialogue, agentenv.Document{
+			Kind:    agentenv.KindProcess,
+			Title:   command,
+			Partial: "the command is still running: this is its output so far",
+			Origin:  origin,
+			Private: env.Private,
+			Process: &agentenv.Process{
+				Command: command, Dir: dir, State: agentenv.ProcessRunning, Session: id, PTY: tty, Combined: true,
+			},
+		})
+		if err != nil {
+			slog.Warn("exec_command: open output document", "error", err)
+			return nil
+		}
+		return st
+	}
 }
 
 func clamp(v, lo, hi int) int {

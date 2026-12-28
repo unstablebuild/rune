@@ -38,6 +38,7 @@ const (
 	conversationKey
 	toolPolicyKey
 	environmentKey
+	callOriginKey
 	policyHostKey
 	recallReporterKey
 )
@@ -181,6 +182,14 @@ func WithEnvironment(ctx context.Context, env Environment) context.Context {
 // zero Environment, with no documents, means none was attached.
 func EnvironmentFromContext(ctx context.Context) Environment {
 	v, _ := ctx.Value(environmentKey).(Environment)
+	return v
+}
+
+// CallOriginFromContext returns the origin that the documents of the tool
+// call ctx runs record, for a tool that stores a document of its own, such
+// as a stream of a command's output, rather than returning one.
+func CallOriginFromContext(ctx context.Context) agentenv.Origin {
+	v, _ := ctx.Value(callOriginKey).(agentenv.Origin)
 	return v
 }
 

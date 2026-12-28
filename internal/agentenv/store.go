@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"strconv"
 	"strings"
@@ -45,6 +46,12 @@ type Store interface {
 	// Put stores doc as a new immutable document of dialogue and returns
 	// its descriptor.
 	Put(dialogue string, doc Document) (Descriptor, error)
+	// OpenStream stores doc, without its text, as a new document of
+	// dialogue that grows as the Stream is written, such as the output of
+	// a running command, until it is closed. A stream left open when Rune
+	// stops is recovered as a partial document, and a process stream as a
+	// lost process.
+	OpenStream(dialogue string, doc Document) (Stream, error)
 	// Get returns the descriptor of document id.
 	Get(dialogue, id string) (Descriptor, error)
 	// SetSubject gives document id the subject subject, as NormalizeSubject
@@ -93,6 +100,20 @@ type Store interface {
 	Fork(from, to string, keep func(callID string) bool) error
 	// Delete removes every document of dialogue.
 	Delete(dialogue string) error
+}
+
+// Stream is a document its producer is still writing. Write never fails:
+// what does not fit the document's cap is counted and dropped, so that a
+// command writing to it is never stopped by it.
+type Stream interface {
+	io.Writer
+	// Descriptor returns the document as it stands.
+	Descriptor() Descriptor
+	// Close ends the document with the Partial, IsError, Process and Items
+	// of final, which say how its producer ended, and with Title and
+	// Subject when final sets them. It is immutable from then on, and
+	// later writes are dropped.
+	Close(final Document) (Descriptor, error)
 }
 
 // DocumentPrefix and SymbolPrefix start the IDs of documents and symbol

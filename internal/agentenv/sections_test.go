@@ -68,6 +68,14 @@ func TestSections(t *testing.T) {
 			wantStructure: "chunks",
 			want:          []sec{{"chunk", 1, ChunkLines}, {"chunk", ChunkLines + 1, ChunkLines + 5}},
 		},
+		{
+			name: "a command's output with its diagnostics",
+			doc: Document{Kind: KindProcess, Text: "building\na.go:3:1: bad\nb.go:9:2: worse\n",
+				Process: &Process{Command: "go build", State: ProcessExited},
+				Items:   []any{Diagnostic{Path: "a.go", Line: 3, DocLine: 2}, Diagnostic{Path: "b.go", Line: 9, DocLine: 3}}},
+			wantStructure: "chunks and diagnostics",
+			want:          []sec{{"chunk", 1, 3}, {"diagnostic", 2, 2}, {"diagnostic", 3, 3}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

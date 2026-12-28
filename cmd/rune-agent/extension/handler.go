@@ -140,6 +140,7 @@ func registerOpenAITools(
 		registry.RegisterOverrides(provider,
 			agentools.NewListDir(fs, cwd),
 			agentools.NewWriteStdin(sessions),
+			agentools.NewStopSession(sessions),
 			agentools.NewGrepFiles(fs, cwd, tracker, searcher),
 		)
 		registry.RegisterReplacement(provider, "bash",

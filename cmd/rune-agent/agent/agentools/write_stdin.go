@@ -105,21 +105,9 @@ func (t *writeStdinTool) Execute(ctx context.Context, arguments string) agent.To
 		return agent.ToolResult{Content: fmt.Sprintf("error: invalid arguments: %v", err), IsError: true}
 	}
 
-	sess, ok := t.mgr.Get(args.SessionID)
-	if !ok {
-		return agent.ToolResult{
-			Content: fmt.Sprintf("error: session %d not found: it ended and was let go, or it ran "+
-				"before Rune restarted. Its earlier output stays in this conversation's documents; "+
-				"a command is never restarted for it.", args.SessionID),
-			IsError: true,
-		}
-	}
-	// A session takes input only from the conversation that started it.
-	if owner := sess.Owner(); owner != "" && owner != agent.EnvironmentFromContext(ctx).Dialogue {
-		return agent.ToolResult{
-			Content: fmt.Sprintf("error: session %d belongs to another conversation", args.SessionID),
-			IsError: true,
-		}
+	sess, errRes := ownedSession(ctx, t.mgr, args.SessionID)
+	if errRes != nil {
+		return *errRes
 	}
 
 	// Write input if non-empty.

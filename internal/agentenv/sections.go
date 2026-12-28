@@ -17,8 +17,11 @@
 package agentenv
 
 import (
+	"encoding/json"
+	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -108,6 +111,15 @@ func Sections(s Store, dialogue, id string) (SectionsResult, error) {
 	}
 	if res.Structure != "chunks" {
 		closeSections(res.Sections, first+len(lines)-1)
+	}
+	if d.Kind == KindProcess && d.Items > 0 {
+		diags, err := diagnosticSections(s, dialogue, d)
+		if err != nil {
+			return SectionsResult{}, err
+		}
+		res.Structure += " and diagnostics"
+		res.Sections = append(res.Sections, diags...)
+		slices.SortStableFunc(res.Sections, func(a, b Section) int { return a.Start - b.Start })
 	}
 	if len(res.Sections) > maxSections {
 		res.Sections = res.Sections[:maxSections]
@@ -227,4 +239,26 @@ func chunkSections(n, first int) []Section {
 		})
 	}
 	return secs
+}
+
+// diagnosticSections are the lines of process document d that its
+// diagnostics were read from.
+func diagnosticSections(s Store, dialogue string, d Descriptor) ([]Section, error) {
+	raw, err := s.ReadItems(dialogue, d.ID, 0, maxSections)
+	if err != nil {
+		return nil, err
+	}
+	secs := make([]Section, 0, len(raw))
+	for _, r := range raw {
+		var diag Diagnostic
+		if json.Unmarshal(r, &diag) != nil || diag.DocLine == 0 {
+			continue
+		}
+		secs = append(secs, Section{
+			Kind:  "diagnostic",
+			Title: clip(fmt.Sprintf("%s %s:%d: %s", diag.Severity, diag.Path, diag.Line, diag.Message)),
+			Start: diag.DocLine, End: diag.DocLine, Level: 2,
+		})
+	}
+	return secs, nil
 }

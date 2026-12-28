@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/debug"
 )
 
@@ -35,6 +36,9 @@ const (
 	maxSessions  = 64
 	minSessionID = 1000
 	maxSessionID = 100000
+	// ptyDrainTimeout bounds how long a finished session waits for its
+	// terminal's last output.
+	ptyDrainTimeout = 500 * time.Millisecond
 )
 
 // Session represents a persistent command execution session.
@@ -56,6 +60,45 @@ type Session struct {
 	owner   string
 	command string
 	dir     string
+	// stream, when not nil, is the document the output goes to as the
+	// command writes it, and diags reads diagnostics from it.
+	stream agentenv.Stream
+	diags  agentenv.DiagnosticScanner
+	// endedBy says who ended the command, when it was not the command.
+	endedBy string
+}
+
+// Stream returns the document of the session's output, nil when it has
+// none.
+func (s *Session) Stream() agentenv.Stream { return s.stream }
+
+// endBy records why the command is about to be killed.
+func (s *Session) endBy(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.endedBy == "" {
+		s.endedBy = reason
+	}
+}
+
+// finish ends the session's document once the command exited with err.
+func (s *Session) finish(err error) {
+	if s.stream == nil {
+		return
+	}
+	s.mu.Lock()
+	endedBy := s.endedBy
+	s.mu.Unlock()
+	o := outcomeOf(err, false)
+	final := processDocument(s.command, s.dir, "", o, time.Duration(s.WallTime()*float64(time.Second)),
+		s.ID, 0, s.pty != nil)
+	if endedBy != "" {
+		final.Partial = agentenv.JoinReasons(endedBy, final.Partial)
+	}
+	for _, d := range s.diags.Diagnostics() {
+		final.Items = append(final.Items, d)
+	}
+	_, _ = s.stream.Close(*final)
 }
 
 // Owner returns the dialogue that started the session.
@@ -181,13 +224,15 @@ func NewSessionManager(
 func (m *SessionManager) Create(
 	cmd, workDir, shell string, tty bool, env []string,
 ) (*Session, error) {
-	return m.CreateOwned("", cmd, workDir, shell, tty, env)
+	return m.CreateOwned("", cmd, workDir, shell, tty, env, nil)
 }
 
 // CreateOwned is Create for a session that only the dialogue owner may
-// write to.
+// write to. open, when not nil, opens the document the session's output
+// goes to, given the session's ID; a session it opens none for has only
+// the output it keeps in memory.
 func (m *SessionManager) CreateOwned(
-	owner, cmd, workDir, shell string, tty bool, env []string,
+	owner, cmd, workDir, shell string, tty bool, env []string, open func(id int) agentenv.Stream,
 ) (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -227,22 +272,39 @@ func (m *SessionManager) CreateOwned(
 		command: cmd,
 		dir:     workDir,
 	}
+	var out io.Writer = buf
+	if open != nil {
+		sess.stream = open(id)
+	}
+	if sess.stream != nil {
+		out = io.MultiWriter(buf, sess.stream, &sess.diags)
+	}
+	startFailed := func(err error) error {
+		if sess.stream != nil {
+			_, _ = sess.stream.Close(agentenv.Document{
+				IsError: true,
+				Process: &agentenv.Process{Command: cmd, Dir: workDir, State: agentenv.ProcessFailed, Error: err.Error()},
+			})
+		}
+		return err
+	}
 
 	wcmd := workspaceapi.Cmd{
 		Path:    shell,
 		Args:    []string{"-c", cmd},
 		Dir:     workDir,
 		Env:     env,
-		Stdout:  buf,
-		Stderr:  buf,
+		Stdout:  out,
+		Stderr:  out,
 		Watcher: watcher,
 	}
 
+	copied := make(chan struct{})
 	if tty && m.term != nil {
 		pty, err := m.term.StartPty()
 		if err != nil {
 			sessionCancel()
-			return nil, fmt.Errorf("start pty: %w", err)
+			return nil, startFailed(fmt.Errorf("start pty: %w", err))
 		}
 		sess.pty = &pty
 		wcmd.Stdin = pty.Slave
@@ -255,7 +317,7 @@ func (m *SessionManager) CreateOwned(
 			_ = pty.Master.Close()
 			_ = pty.Slave.Close()
 			sessionCancel()
-			return nil, fmt.Errorf("start command: %w", err)
+			return nil, startFailed(fmt.Errorf("start command: %w", err))
 		}
 		sess.pid = pid
 
@@ -264,18 +326,18 @@ func (m *SessionManager) CreateOwned(
 
 		// Read master output into buffer.
 		go debug.CapturePanicReport(func() {
-
-			_, _ = io.Copy(buf, pty.Master)
-
+			defer close(copied)
+			_, _ = io.Copy(out, pty.Master)
 		})
 	} else {
+		close(copied)
 		// Non-PTY: use OS pipes for stdin. os.Pipe returns *os.File
 		// objects which exec.Cmd can pass directly to the child
 		// without an internal copy goroutine, avoiding a Wait deadlock.
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			sessionCancel()
-			return nil, fmt.Errorf("create stdin pipe: %w", err)
+			return nil, startFailed(fmt.Errorf("create stdin pipe: %w", err))
 		}
 		wcmd.Stdin = pr
 		sess.stdin = pw
@@ -285,7 +347,7 @@ func (m *SessionManager) CreateOwned(
 			_ = pr.Close()
 			_ = pw.Close()
 			sessionCancel()
-			return nil, fmt.Errorf("start command: %w", err)
+			return nil, startFailed(fmt.Errorf("start command: %w", err))
 		}
 		sess.pid = pid
 
@@ -295,7 +357,6 @@ func (m *SessionManager) CreateOwned(
 
 	// Watch for process exit.
 	go debug.CapturePanicReport(func() {
-
 		procErr := <-watcher.WatchProcess()
 		sess.mu.Lock()
 		sess.exitErr = procErr
@@ -304,12 +365,18 @@ func (m *SessionManager) CreateOwned(
 			sess.exitCode = exitCodeFromError(procErr)
 		}
 		sess.mu.Unlock()
+		// What the terminal still holds belongs in the document, which
+		// is immutable once it ends.
+		select {
+		case <-copied:
+		case <-time.After(ptyDrainTimeout):
+		}
+		sess.finish(procErr)
 		close(sess.done)
 		// Clean up PTY master on exit.
 		if sess.pty != nil {
 			_ = sess.pty.Master.Close()
 		}
-
 	})
 
 	m.sessions[id] = sess
@@ -330,6 +397,7 @@ func (m *SessionManager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, s := range m.sessions {
+		s.endBy("Rune stopped the command when its workspace closed")
 		s.cancel()
 		// Best-effort signal.
 		_ = m.exec.Signal(s.pid, syscall.SIGKILL)
@@ -385,12 +453,30 @@ func (m *SessionManager) evictLocked() bool {
 		sortByAge(running)
 		victim := running[0]
 		s := m.sessions[victim.id]
+		s.endBy(fmt.Sprintf("Rune killed the command to make room: at most %d sessions run at once", maxSessions))
 		s.cancel()
 		_ = m.exec.Signal(s.pid, syscall.SIGKILL)
 		delete(m.sessions, victim.id)
 		return true
 	}
 	return false
+}
+
+// Stop ends the command of sess: SIGTERM, then SIGKILL once grace passed.
+// It returns once the command ended, or once it was killed and grace
+// passed again.
+func (m *SessionManager) Stop(sess *Session, grace time.Duration) {
+	if sess.Exited() {
+		return
+	}
+	sess.endBy("the agent stopped the command")
+	_ = m.exec.Signal(sess.pid, syscall.SIGTERM)
+	if sess.Wait(grace) {
+		return
+	}
+	_ = m.exec.Signal(sess.pid, syscall.SIGKILL)
+	sess.cancel()
+	sess.Wait(grace)
 }
 
 // exitCodeFromError extracts an exit code from a process error.

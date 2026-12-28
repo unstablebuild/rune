@@ -50,6 +50,18 @@ func TestSummary(t *testing.T) {
 			want: `d3 · process "go test ./..." exit 1 · 20 lines · error`,
 		},
 		{
+			name: "a command's diagnostics",
+			d: Descriptor{ID: "d7", Kind: KindProcess, Lines: 20, Items: 3, IsError: true,
+				Process: &Process{Command: "go build", State: ProcessExited, ExitCode: &one}},
+			want: `d7 · process "go build" exit 1 · 20 lines · 3 diagnostics · error`,
+		},
+		{
+			name: "a lost command",
+			d: Descriptor{ID: "d8", Kind: KindProcess, Lines: 2,
+				Process: &Process{Command: "sleep 100", State: ProcessLost, Session: 9}},
+			want: `d8 · process "sleep 100" lost · 2 lines`,
+		},
+		{
 			name: "items, partial and expired",
 			d: Descriptor{ID: "d4", Kind: KindMatches, Title: "SetEffort in agent/", Items: 14,
 				Partial: "the search stopped at 14 matches", Expired: true},

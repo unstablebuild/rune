@@ -212,7 +212,7 @@ func TestEveryToolDeclaresItsResults(t *testing.T) {
 	mgr := NewSessionManager(t.Context(), localExec{}, nil)
 	t.Cleanup(func() { _ = mgr.Close() })
 	tools = append(tools, NewExecCommand(mgr, cwd, configedit.NopConfig()), NewWriteStdin(mgr),
-		NewListDir(fs, cwd), NewGrepFiles(fs, cwd, tracker, NoIndex()))
+		NewStopSession(mgr), NewListDir(fs, cwd), NewGrepFiles(fs, cwd, tracker, NoIndex()))
 	for _, tool := range tools {
 		name := tool.Definition().Function.Name
 		t.Run(name, func(t *testing.T) {

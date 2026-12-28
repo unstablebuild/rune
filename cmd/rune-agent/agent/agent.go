@@ -2456,7 +2456,7 @@ func (a *Agent) maskedOutput(dialogueID string) func(llmapi.Message) string {
 // stored or the result holds nothing. A result without a Document of its
 // own is stored as text, its Content line for line.
 func (a *Agent) storeDocument(env Environment, info toolCallInfo, r *ToolResult) {
-	if env.Documents == nil || !info.found {
+	if env.Documents == nil || !info.found || r.Descriptor != nil {
 		return
 	}
 	kind := ResultKindOf(info.tool)
@@ -2487,12 +2487,7 @@ func (a *Agent) storeDocument(env Environment, info toolCallInfo, r *ToolResult)
 	}
 	doc.IsError = doc.IsError || r.IsError
 	doc.Private = doc.Private || env.Private
-	doc.Origin.Tool = info.call.Function.Name
-	doc.Origin.Operation = info.summary
-	doc.Origin.Arguments = info.call.Function.Arguments
-	doc.Origin.CallID = info.call.ID
-	doc.Origin.Script = info.script
-	doc.Origin.Workspace = safeWorkspace(env.Workspace)
+	doc.Origin = callOrigin(env, info)
 	d, err := env.Documents.Put(env.Dialogue, doc)
 	if err != nil {
 		slog.Warn("store tool result", "tool", info.call.Function.Name, "error", err)
@@ -2502,13 +2497,25 @@ func (a *Agent) storeDocument(env Environment, info toolCallInfo, r *ToolResult)
 	r.Descriptor = &d
 }
 
+// callOrigin is the origin of the documents of the call info names.
+func callOrigin(env Environment, info toolCallInfo) agentenv.Origin {
+	return agentenv.Origin{
+		Tool:      info.call.Function.Name,
+		Operation: info.summary,
+		Arguments: info.call.Function.Arguments,
+		CallID:    info.call.ID,
+		Script:    info.script,
+		Workspace: safeWorkspace(env.Workspace),
+	}
+}
+
 // runTool runs the call info names once, in toolCtx, and returns its
 // result, sanitized and stored as a document of env's dialogue, and how
 // long it ran. The model's calls and the operations tools invoke run
 // through it alike.
 func (a *Agent) runTool(toolCtx context.Context, env Environment, info toolCallInfo) (ToolResult, time.Duration) {
 	start := time.Now()
-	result := info.tool.Execute(toolCtx, info.call.Function.Arguments)
+	result := info.tool.Execute(context.WithValue(toolCtx, callOriginKey, callOrigin(env, info)), info.call.Function.Arguments)
 	dur := time.Since(start)
 	slog.Debug("executed tool",
 		"name", info.call.Function.Name, "script", info.script,

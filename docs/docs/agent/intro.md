@@ -107,6 +107,15 @@ runs, with `document_diff`. A document holds a result as it was: a file
 read an hour ago reads as it did then, and the agent reads the file again
 to see it now.
 
+A command's document also records how it ended (its exit code, a signal,
+or a cancellation) and the compiler, linter and test diagnostics its
+output reports, as rows `document_sections` lists next to the lines they
+came from. A command that runs in the background writes its output to one
+document as it goes, which every check on it names, and `stop_session`
+stops it. If Rune stops while a command runs, its document keeps the
+output until then and marks the command lost: the agent is told so when it
+asks for the session, and the command is never started again for it.
+
 `document_list` finds documents again. Each line shows the document's
 subject, what it holds, when its call ran and the call that made it, for
 example:

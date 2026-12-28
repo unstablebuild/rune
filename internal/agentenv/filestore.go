@@ -26,6 +26,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -242,6 +244,22 @@ func (s *FileStore) load(dir string) (*catalog, error) {
 			c.docs = append(c.docs, d)
 		}
 	}
+	var adopted []*fileStream
+	for i, d := range c.docs {
+		if !d.Streaming {
+			continue
+		}
+		n, _ := ParseDocumentID(d.ID)
+		if v, ok := openStreams.Load(c.path(n, ".json")); ok {
+			st := v.(*fileStream)
+			if st.s == s {
+				adopted = append(adopted, st)
+			}
+			c.docs[i] = st.Descriptor()
+		} else if rd, err := s.recoverStream(c, n, d); err == nil {
+			c.docs[i] = rd
+		}
+	}
 	slices.SortFunc(c.docs, func(a, b Descriptor) int {
 		na, _ := ParseDocumentID(a.ID)
 		nb, _ := ParseDocumentID(b.ID)
@@ -257,6 +275,11 @@ func (s *FileStore) load(dir string) (*catalog, error) {
 		if d.Readable() == nil {
 			c.bytes += d.Bytes + d.ItemBytes
 		}
+	}
+	// The streams this store writes go on growing in the catalog that
+	// replaces the one they were opened in.
+	for _, st := range adopted {
+		st.adopt(c)
 	}
 	return c, nil
 }
@@ -294,6 +317,254 @@ func (s *FileStore) recover(c *catalog, n int) (Descriptor, error) {
 		return Descriptor{}, err
 	}
 	return d, nil
+}
+
+// recoverStream ends the stream d, document n, which no stream of this
+// process writes anymore: Rune stopped while its producer wrote it. Its
+// text is what was written; a process it records is lost.
+func (s *FileStore) recoverStream(c *catalog, n int, d Descriptor) (Descriptor, error) {
+	b, err := os.ReadFile(c.path(n, ".txt"))
+	if err != nil {
+		return Descriptor{}, err
+	}
+	if err := writeLineIndex(c.path(n, ".lines"), b); err != nil {
+		return Descriptor{}, err
+	}
+	sum := sha256.Sum256(b)
+	d.Bytes, d.Lines, d.Hash = int64(len(b)), countLines(b), hex.EncodeToString(sum[:])
+	d.Streaming = false
+	d.Partial = "Rune stopped while this was written: it holds what was written until then"
+	if d.Process != nil && d.Process.State == ProcessRunning {
+		p := *d.Process
+		p.State = ProcessLost
+		d.Process = &p
+		d.Partial = "Rune stopped while the command ran: this is its output until then, " +
+			"and whether it went on is unknown"
+	}
+	if err := writeJSONAtomic(c.path(n, ".json"), d); err != nil {
+		return Descriptor{}, err
+	}
+	return d, nil
+}
+
+// openStreams holds the streams this process writes, by the path of their
+// descriptor, so that a store that loads a dialogue another store of the
+// process writes to does not take its streams for abandoned ones.
+var openStreams sync.Map
+
+// fileStream is a Stream of a FileStore.
+type fileStream struct {
+	s *FileStore
+	c *catalog
+	n int
+
+	mu      sync.Mutex
+	text    *os.File
+	index   *os.File
+	hash    hash.Hash
+	size    int64
+	lines   int
+	partial bool
+	dropped int64
+	closed  bool
+}
+
+// OpenStream implements Store.
+func (s *FileStore) OpenStream(dialogue string, doc Document) (Stream, error) {
+	c, err := s.catalog(dialogue)
+	if err != nil {
+		return nil, err
+	}
+	if doc.Kind == "" {
+		doc.Kind = KindText
+	}
+	if !doc.Kind.Indexed() {
+		return nil, fmt.Errorf("%s results are not stored", doc.Kind)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create documents dir: %w", err)
+	}
+	n, text, err := c.reserve()
+	if err != nil {
+		return nil, err
+	}
+	index, err := os.OpenFile(c.path(n, ".lines"), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = text.Close()
+		return nil, fmt.Errorf("create document index: %w", err)
+	}
+	now := s.now()
+	origin := doc.Origin
+	if origin.Time.IsZero() {
+		origin.Time = now
+	}
+	if len(origin.Arguments) > MaxArgumentBytes {
+		origin.Arguments = cutText(origin.Arguments, MaxArgumentBytes)
+	}
+	sum := sha256.Sum256(nil)
+	d := Descriptor{
+		ID:        DocumentID(n),
+		Version:   DescriptorVersion,
+		Kind:      doc.Kind,
+		Title:     doc.Title,
+		Subject:   NormalizeSubject(doc.Subject),
+		Hash:      hex.EncodeToString(sum[:]),
+		Partial:   cmp.Or(doc.Partial, "it is still being written"),
+		IsError:   doc.IsError,
+		Origin:    origin,
+		Parents:   doc.Parents,
+		Spans:     doc.Spans,
+		Source:    doc.Source,
+		Process:   doc.Process,
+		Media:     doc.Media,
+		Private:   doc.Private,
+		Blobs:     doc.Blobs,
+		Created:   now,
+		Streaming: true,
+	}
+	if err := writeJSONAtomic(c.path(n, ".json"), d); err != nil {
+		_ = text.Close()
+		_ = index.Close()
+		return nil, err
+	}
+	c.byID[d.ID] = len(c.docs)
+	c.docs = append(c.docs, d)
+	st := &fileStream{s: s, c: c, n: n, text: text, index: index, hash: sha256.New()}
+	openStreams.Store(c.path(n, ".json"), st)
+	return st, nil
+}
+
+// Write implements Stream.
+func (st *fileStream) Write(p []byte) (int, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed || len(p) == 0 {
+		return len(p), nil
+	}
+	keep := p
+	if room := st.s.maxDoc - st.size; int64(len(keep)) > room {
+		keep = keep[:max(room, 0)]
+		st.dropped += int64(len(p) - len(keep))
+	}
+	if len(keep) == 0 {
+		return len(p), nil
+	}
+	if _, err := st.text.Write(keep); err != nil {
+		st.dropped += int64(len(keep))
+		return len(p), nil
+	}
+	var ends bytes.Buffer
+	var off [offsetSize]byte
+	for i, b := range keep {
+		if b == '\n' {
+			binary.BigEndian.PutUint64(off[:], uint64(st.size+int64(i)+1))
+			ends.Write(off[:])
+			st.lines++
+		}
+	}
+	_, _ = st.index.Write(ends.Bytes())
+	st.hash.Write(keep)
+	st.size += int64(len(keep))
+	st.partial = keep[len(keep)-1] != '\n'
+	st.c.mu.Lock()
+	if i, ok := st.c.byID[DocumentID(st.n)]; ok {
+		d := &st.c.docs[i]
+		d.Bytes, d.Lines, d.Hash = st.size, st.lineCount(), hex.EncodeToString(st.hash.Sum(nil))
+		st.c.bytes += int64(len(keep))
+	}
+	st.c.mu.Unlock()
+	return len(p), nil
+}
+
+func (st *fileStream) lineCount() int {
+	if st.partial {
+		return st.lines + 1
+	}
+	return st.lines
+}
+
+// adopt makes st write to c, a catalog loaded in place of st's own. It
+// takes st's descriptor again under st.mu, so a write made since c was
+// loaded is not lost when st leaves its old catalog.
+func (st *fileStream) adopt(c *catalog) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	d := st.Descriptor()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	i := c.byID[d.ID]
+	if old := c.docs[i]; old.Readable() == nil {
+		c.bytes -= old.Bytes + old.ItemBytes
+	}
+	if d.Readable() == nil {
+		c.bytes += d.Bytes + d.ItemBytes
+	}
+	c.docs[i] = d
+	st.c = c
+}
+
+// Descriptor implements Stream.
+func (st *fileStream) Descriptor() Descriptor {
+	st.c.mu.Lock()
+	defer st.c.mu.Unlock()
+	return st.c.docs[st.c.byID[DocumentID(st.n)]]
+}
+
+// Close implements Stream.
+func (st *fileStream) Close(final Document) (Descriptor, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed {
+		return st.Descriptor(), nil
+	}
+	st.closed = true
+	defer openStreams.Delete(st.c.path(st.n, ".json"))
+	errs := []error{st.text.Close(), st.index.Close()}
+	var items [][]byte
+	var itemBytes int64
+	for _, it := range final.Items {
+		b, err := encodeItem(it)
+		if err != nil || itemBytes+int64(len(b))+1 > st.s.maxDoc {
+			break
+		}
+		items = append(items, b)
+		itemBytes += int64(len(b)) + 1
+	}
+	if len(items) > 0 {
+		errs = append(errs, writeItems(st.c.path(st.n, ".items"), st.c.path(st.n, ".iidx"), items))
+	}
+	partial := final.Partial
+	if st.dropped > 0 {
+		partial = JoinReasons(partial,
+			fmt.Sprintf("the store kept the first %d bytes and dropped %d", st.size, st.dropped))
+	}
+	st.c.mu.Lock()
+	defer st.c.mu.Unlock()
+	i := st.c.byID[DocumentID(st.n)]
+	d := &st.c.docs[i]
+	d.Streaming = false
+	d.Partial = partial
+	d.IsError = d.IsError || final.IsError
+	if final.Process != nil {
+		d.Process = final.Process
+	}
+	if final.Title != "" {
+		d.Title = final.Title
+	}
+	if final.Subject != "" {
+		d.Subject = NormalizeSubject(final.Subject)
+	}
+	if len(items) > 0 {
+		d.Items, d.ItemBytes = len(items), itemBytes
+		st.c.bytes += itemBytes
+	}
+	errs = append(errs, writeJSONAtomic(st.c.path(st.n, ".json"), *d))
+	if err := errors.Join(errs...); err != nil {
+		return *d, fmt.Errorf("close document %s: %w", d.ID, err)
+	}
+	return *d, nil
 }
 
 // Put implements Store.
@@ -423,7 +694,7 @@ func (c *catalog) reserve() (int, *os.File, error) {
 func (s *FileStore) evict(c *catalog) {
 	for i := 0; c.bytes > s.maxDialogue && i < len(c.docs)-1; i++ {
 		d := &c.docs[i]
-		if d.Readable() != nil {
+		if d.Readable() != nil || d.Streaming {
 			continue
 		}
 		d.Expired = true
@@ -562,7 +833,7 @@ func (s *FileStore) ReadLines(dialogue, id string, from, to int) ([]string, erro
 		return nil, nil
 	}
 	n, _ := ParseDocumentID(d.ID)
-	start, end, err := lineRange(c.path(n, ".lines"), a, b)
+	start, end, err := lineRange(c.path(n, ".lines"), a, b, d.Bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -627,7 +898,7 @@ func (s *FileStore) LineSpan(dialogue, id string, n int) (int64, int64, error) {
 		return 0, 0, fmt.Errorf("document %s has no line %d", d.ID, n)
 	}
 	num, _ := ParseDocumentID(d.ID)
-	start, end, err := lineRange(c.path(num, ".lines"), i, i)
+	start, end, err := lineRange(c.path(num, ".lines"), i, i, d.Bytes)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -657,7 +928,7 @@ func (s *FileStore) ReadItems(dialogue, id string, offset, limit int) ([]json.Ra
 		return nil, nil
 	}
 	n, _ := ParseDocumentID(d.ID)
-	start, stop, err := lineRange(c.path(n, ".iidx"), offset+1, end)
+	start, stop, err := lineRange(c.path(n, ".iidx"), offset+1, end, d.ItemBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -852,6 +1123,17 @@ func (s *FileStore) Fork(from, to string, keep func(callID string) bool) error {
 			continue
 		}
 		n, _ := ParseDocumentID(d.ID)
+		if d.Streaming {
+			// A stream goes on growing in its dialogue only: the copy holds
+			// what it held then.
+			if err := snapshotStream(src, dst, n, &d); err != nil {
+				return err
+			}
+			if err := writeJSONAtomic(dst.path(n, ".json"), d); err != nil {
+				return err
+			}
+			continue
+		}
 		for _, ext := range []string{".txt", ".lines", ".items", ".iidx"} {
 			if err := linkOrCopy(src.path(n, ext), dst.path(n, ext)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
@@ -893,6 +1175,25 @@ func readCounter(path string) int {
 	}
 	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
 	return n
+}
+
+// snapshotStream copies to dst what document n of src, a stream d
+// describes, holds now, and makes d describe the copy: a document that
+// no longer grows.
+func snapshotStream(src, dst *catalog, n int, d *Descriptor) error {
+	b, err := readRange(src.path(n, ".txt"), 0, d.Bytes)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(dst.path(n, ".txt"), b); err != nil {
+		return err
+	}
+	if err := writeLineIndex(dst.path(n, ".lines"), b); err != nil {
+		return err
+	}
+	d.Streaming = false
+	d.Partial = JoinReasons(d.Partial, "this copy holds what was written when the conversation was copied")
+	return nil
 }
 
 // Delete implements Store.
@@ -997,8 +1298,10 @@ func writeItems(dataPath, idxPath string, items [][]byte) error {
 }
 
 // lineRange returns the byte range of entries a through b, 1-based and
-// inclusive, of the index at path.
-func lineRange(path string, a, b int) (int64, int64, error) {
+// inclusive, of the index at path. An entry past the index's last ends at
+// total: the last line of a stream has no entry until it ends with a line
+// break.
+func lineRange(path string, a, b int, total int64) (int64, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0, fmt.Errorf("open index: %w", err)
@@ -1009,7 +1312,11 @@ func lineRange(path string, a, b int) (int64, int64, error) {
 			return 0, nil
 		}
 		var buf [offsetSize]byte
-		if _, err := f.ReadAt(buf[:], int64(i-1)*offsetSize); err != nil {
+		_, err := f.ReadAt(buf[:], int64(i-1)*offsetSize)
+		if errors.Is(err, io.EOF) {
+			return total, nil
+		}
+		if err != nil {
 			return 0, fmt.Errorf("read index: %w", err)
 		}
 		return int64(binary.BigEndian.Uint64(buf[:])), nil

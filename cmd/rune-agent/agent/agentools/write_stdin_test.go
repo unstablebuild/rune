@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
+	"unstable.build/rune/internal/agentenv"
 )
 
 func newTestWriteStdin(t *testing.T) (*writeStdinTool, *SessionManager) {
@@ -64,13 +65,38 @@ func TestWriteStdinRefusesAnotherConversation(t *testing.T) {
 	never := &recordingExec{startFn: func(context.Context, workspaceapi.Cmd) (workspaceapi.Pid, error) { return 1, nil }}
 	mgr := NewSessionManager(t.Context(), never, nil)
 	t.Cleanup(func() { _ = mgr.Close() })
-	sess, err := mgr.CreateOwned("chat-a", "cat", t.TempDir(), "", false, nil)
+	sess, err := mgr.CreateOwned("chat-a", "cat", t.TempDir(), "", false, nil, nil)
 	require.NoError(t, err)
 	tool := NewWriteStdin(mgr)
 	ctx := agent.WithEnvironment(t.Context(), agent.Environment{Dialogue: "chat-b"})
 	r := tool.Execute(ctx, fmt.Sprintf(`{"session_id":%d,"chars":"rm -rf /\n"}`, sess.ID))
 	assert.True(t, r.IsError)
 	assert.Contains(t, r.Content, "belongs to another conversation")
+}
+
+func TestWriteStdinTellsWhatBecameOfAGoneSession(t *testing.T) {
+	ctx, store := docsEnv(t)
+	code := 1
+	lost := putDoc(t, store, agentenv.Document{Kind: agentenv.KindProcess, Text: "tick\n",
+		Process: &agentenv.Process{Command: "watch", State: agentenv.ProcessLost, Session: 4242}})
+	ended := putDoc(t, store, agentenv.Document{Kind: agentenv.KindProcess, Text: "FAIL\n",
+		Process: &agentenv.Process{Command: "go test", State: agentenv.ProcessExited, ExitCode: &code, Session: 5151}})
+	tool, _ := newTestWriteStdin(t)
+	tests := []struct {
+		id   int
+		want []string
+	}{
+		{4242, []string{"session 4242 is lost", "Its output until then is in " + lost.ID, "never restarted"}},
+		{5151, []string{"session 5151 ended", "exit 1", "its output is in " + ended.ID}},
+		{6161, []string{"session 6161 not found"}},
+	}
+	for _, tt := range tests {
+		r := tool.Execute(ctx, `{"session_id":`+itoa(tt.id)+`,"chars":"x"}`)
+		assert.True(t, r.IsError)
+		for _, w := range tt.want {
+			assert.Contains(t, r.Content, w)
+		}
+	}
 }
 
 func TestWriteStdin_invalid_json(t *testing.T) {

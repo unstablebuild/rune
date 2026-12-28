@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/internal/agentenv"
 )
 
@@ -67,7 +68,8 @@ func outcomeOf(err error, cancelled bool) processOutcome {
 
 // processDocument is the document of a command's output: the output as
 // the command wrote it, before any tool cut it for the model, and how the
-// command stood. truncated counts what the producer dropped before it.
+// command stood, with the diagnostics the output reports as its rows.
+// truncated counts what the producer dropped before it.
 func processDocument(
 	command, dir, output string, o processOutcome, ran time.Duration, session int, truncated int64, pty bool,
 ) *agentenv.Document {
@@ -99,7 +101,7 @@ func processDocument(
 	}
 	failed := o.state == agentenv.ProcessFailed || o.state == agentenv.ProcessSignaled ||
 		(o.exitCode != nil && *o.exitCode != 0)
-	return &agentenv.Document{
+	doc := &agentenv.Document{
 		Kind:    agentenv.KindProcess,
 		Title:   command,
 		Text:    output,
@@ -107,6 +109,10 @@ func processDocument(
 		IsError: failed,
 		Process: p,
 	}
+	for _, d := range agentenv.ParseDiagnostics(output) {
+		doc.Items = append(doc.Items, d)
+	}
+	return doc
 }
 
 // sessionDocument is the document of what session sess wrote so far.
@@ -117,4 +123,48 @@ func sessionDocument(sess *Session) *agentenv.Document {
 	}
 	ran := time.Duration(sess.WallTime() * float64(time.Second))
 	return processDocument(sess.Command(), sess.Dir(), sess.Output(), o, ran, sess.ID, sess.Truncated(), sess.PTY())
+}
+
+// ownedSession returns the running session id of the conversation ctx
+// runs in, or the error result of one that is gone, said from what its
+// document records, or of another conversation's. A document never gives
+// control of a session.
+func ownedSession(ctx context.Context, mgr *SessionManager, id int) (*Session, *agent.ToolResult) {
+	env := agent.EnvironmentFromContext(ctx)
+	sess, ok := mgr.Get(id)
+	if !ok {
+		r := agent.ToolResult{Content: goneSession(env, id), IsError: true}
+		return nil, &r
+	}
+	// A session takes input only from the conversation that started it.
+	if owner := sess.Owner(); owner != "" && owner != env.Dialogue {
+		r := agent.ToolResult{Content: fmt.Sprintf("error: session %d belongs to another conversation", id), IsError: true}
+		return nil, &r
+	}
+	return sess, nil
+}
+
+// goneSession says what became of session id, which runs no more, from
+// the latest document of this conversation that records it.
+func goneSession(env agent.Environment, id int) string {
+	const never = " A command is never restarted for it: run it again if you need it."
+	if env.Documents != nil {
+		docs, _ := env.Documents.List(env.Dialogue)
+		for i := len(docs) - 1; i >= 0; i-- {
+			d := docs[i]
+			if d.Process == nil || d.Process.Session != id {
+				continue
+			}
+			switch p := d.Process; p.State {
+			case agentenv.ProcessLost:
+				return fmt.Sprintf("error: session %d is lost: Rune stopped while it ran, so whether the "+
+					"command went on is unknown. Its output until then is in %s.%s", id, d.ID, never)
+			case agentenv.ProcessExited, agentenv.ProcessSignaled, agentenv.ProcessFailed, agentenv.ProcessCancelled:
+				return fmt.Sprintf("error: session %d ended (%s); its output is in %s.%s",
+					id, agentenv.Describe(d), d.ID, never)
+			}
+		}
+	}
+	return fmt.Sprintf("error: session %d not found: it ended and was let go, or it ran before Rune "+
+		"restarted.%s", id, never)
 }

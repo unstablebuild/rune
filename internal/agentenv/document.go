@@ -154,6 +154,10 @@ type Descriptor struct {
 	// Withheld says why the content was removed so that no one reads it,
 	// such as a hook that blocked the result. The descriptor stays.
 	Withheld string `json:"withheld,omitempty"`
+	// Streaming reports that the producer still writes the document, as a
+	// running command writes its output: readers see what it holds so far,
+	// and it is immutable once the producer closes it.
+	Streaming bool `json:"streaming,omitempty"`
 }
 
 // Complete reports whether the document holds the whole result.
@@ -338,6 +342,9 @@ type Diagnostic struct {
 	Severity string `json:"severity"`
 	Message  string `json:"message"`
 	Source   string `json:"source,omitempty"`
+	// DocLine is the line of a process document the diagnostic was read
+	// from, which keeps the output it came with.
+	DocLine int `json:"doc_line,omitempty"`
 }
 
 // FileEntry is an item of a KindFiles document.

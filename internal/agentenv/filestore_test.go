@@ -385,3 +385,111 @@ func TestFileStoreDeleteThenReuse(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, docs, 1, "no data of the removed dialogue shows")
 }
+
+func TestFileStoreStream(t *testing.T) {
+	s, root := newTestStore(t)
+	st, err := s.OpenStream("chat", Document{
+		Kind: KindProcess, Title: "make", Partial: "the command is still running",
+		Process: &Process{Command: "make", State: ProcessRunning, Session: 7},
+	})
+	require.NoError(t, err)
+	d := st.Descriptor()
+	assert.True(t, d.Streaming)
+	assert.Equal(t, "the command is still running", d.Partial)
+
+	for _, chunk := range []string{"build", "ing a\nbuilding b\nlin", "king"} {
+		n, err := st.Write([]byte(chunk))
+		require.NoError(t, err)
+		assert.Equal(t, len(chunk), n)
+	}
+	d, err = s.Get("chat", d.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 3, d.Lines, "the line being written counts")
+	got, err := s.ReadLines("chat", d.ID, 2, 3)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"building b", "linking"}, got, "readers see what it holds so far")
+
+	code := 2
+	closed, err := st.Close(Document{
+		IsError: true, Items: []any{Diagnostic{Path: "a.c", Line: 1, Severity: "error", Message: "x"}},
+		Process: &Process{Command: "make", State: ProcessExited, ExitCode: &code},
+	})
+	require.NoError(t, err)
+	assert.False(t, closed.Streaming)
+	assert.Empty(t, closed.Partial)
+	assert.True(t, closed.IsError)
+	assert.Equal(t, 1, closed.Items)
+	assert.Equal(t, HashOf([]byte("building a\nbuilding b\nlinking")), closed.Hash)
+	_, _ = st.Write([]byte("after close"))
+
+	reopened, err := NewFileStore(func(d string) string { return filepath.Join(root, d) }).Get("chat", d.ID)
+	require.NoError(t, err)
+	want, err := json.Marshal(closed)
+	require.NoError(t, err)
+	stored, err := json.Marshal(reopened)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(want), string(stored), "the closed stream is published as it ended")
+}
+
+func TestFileStoreStreamRecovery(t *testing.T) {
+	t.Run("a stream Rune stopped writing is a lost process", func(t *testing.T) {
+		s, root := newTestStore(t)
+		st, err := s.OpenStream("chat", Document{Kind: KindProcess,
+			Process: &Process{Command: "sleep 100", State: ProcessRunning, Session: 9}})
+		require.NoError(t, err)
+		_, _ = st.Write([]byte("tick\ntock"))
+		id := st.Descriptor().ID
+		openStreams.Delete(filepath.Join(root, "chat", "1.json")) // as after a restart
+
+		d, err := NewFileStore(func(d string) string { return filepath.Join(root, d) }).Get("chat", id)
+		require.NoError(t, err)
+		assert.False(t, d.Streaming)
+		assert.Equal(t, ProcessLost, d.Process.State)
+		assert.Equal(t, 9, d.Process.Session, "the lost session stays named, to be told about")
+		assert.Contains(t, d.Partial, "whether it went on is unknown")
+		assert.Equal(t, 2, d.Lines)
+	})
+	t.Run("a stream this process writes is not taken for a lost one", func(t *testing.T) {
+		s, root := newTestStore(t)
+		st, err := s.OpenStream("chat", Document{Kind: KindText})
+		require.NoError(t, err)
+		_, _ = st.Write([]byte("one\n"))
+		other := NewFileStore(func(d string) string { return filepath.Join(root, d) })
+		d, err := other.Get("chat", st.Descriptor().ID)
+		require.NoError(t, err)
+		assert.True(t, d.Streaming)
+		assert.Equal(t, 1, d.Lines)
+
+		require.NoError(t, other.Fork("chat", "fork", func(string) bool { return true }))
+		_, _ = st.Write([]byte("two\n"))
+		forked, err := other.Get("fork", d.ID)
+		require.NoError(t, err)
+		assert.False(t, forked.Streaming, "a fork copies what the stream held")
+		got, err := other.ReadLines("fork", d.ID, 1, 9)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"one"}, got)
+
+		s.forget("chat") // its catalog leaves the cache, and is loaded again
+		_, _ = st.Write([]byte("three\n"))
+		got, err = s.ReadLines("chat", d.ID, 1, 9)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"one", "two", "three"}, got, "the stream writes to the catalog that replaced its own")
+		_, used, err := s.Usage("chat")
+		require.NoError(t, err)
+		assert.Equal(t, int64(len("one\ntwo\nthree\n")), used, "the new catalog counts what the stream wrote before and after it")
+		_, err = st.Close(Document{})
+		require.NoError(t, err)
+	})
+	t.Run("a stream past its cap drops what does not fit and says so", func(t *testing.T) {
+		s, _ := newTestStore(t, WithLimits(8, 0))
+		st, err := s.OpenStream("chat", Document{})
+		require.NoError(t, err)
+		n, err := st.Write([]byte("0123456789"))
+		require.NoError(t, err, "a full stream never fails its writer")
+		assert.Equal(t, 10, n)
+		d, err := st.Close(Document{})
+		require.NoError(t, err)
+		assert.Equal(t, int64(8), d.Bytes)
+		assert.Equal(t, "the store kept the first 8 bytes and dropped 2", d.Partial)
+	})
+}

@@ -70,6 +70,20 @@ func TestBashKeepsWholeOutput(t *testing.T) {
 	assert.Equal(t, 1, r.ContentLine)
 }
 
+func TestBashReadsDiagnostics(t *testing.T) {
+	exec := &recordingExec{startFn: func(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+		_, _ = cmd.Stdout.Write([]byte("# x\nx/a.go:12:5: undefined: foo\n"))
+		cmd.Watcher.WatchProcess() <- exitError(1)
+		return 1, nil
+	}}
+	r := run(t, t.Context(), newBash(exec, dirURI("/workspace"), configedit.NopConfig()),
+		bashArgs{Command: "go build ./...", Description: "build"})
+	require.NotNil(t, r.Document)
+	assert.Equal(t, "# x\nx/a.go:12:5: undefined: foo\n", r.Document.Text, "the output stays as it was")
+	assert.Equal(t, []any{agentenv.Diagnostic{Path: "x/a.go", Line: 12, Column: 5, Severity: "error",
+		Message: "undefined: foo", DocLine: 2}}, r.Document.Items)
+}
+
 func TestBashWithPolicy(t *testing.T) {
 	p := mustPolicy(t, []string{"bash(git log *)"}, []string{"bash(git log -p *)"})
 	cases := []struct {

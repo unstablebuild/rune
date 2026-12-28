@@ -52,6 +52,11 @@ func Describe(d Descriptor) string {
 	}
 	parts = append(parts, what(d))
 	switch {
+	case d.Process != nil:
+		parts = append(parts, plural(d.Lines, "line"))
+		if d.Items > 0 {
+			parts = append(parts, plural(d.Items, "diagnostic"))
+		}
 	case d.Items > 0:
 		parts = append(parts, plural(d.Items, "item"))
 	case d.Source == nil:

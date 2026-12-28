@@ -19,13 +19,19 @@ package agentools
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/configedit"
+	"unstable.build/rune/internal/agentenv"
 	"unstable.build/rune/internal/llm/llmconversation"
 )
 
@@ -36,6 +42,102 @@ func newTestExecCommand(t *testing.T) (*execCommandTool, *SessionManager) {
 	dir := t.TempDir()
 	tool := NewExecCommand(mgr, dirURI(dir), configedit.NopConfig()).(*execCommandTool)
 	return tool, mgr
+}
+
+// fakeProcess is an Executor whose one command writes what the test writes
+// to it and ends when the test ends it, or when it is sent SIGTERM.
+type fakeProcess struct {
+	mu      sync.Mutex
+	stdout  func([]byte)
+	started chan struct{}
+	ends    chan error
+	signals []syscall.Signal
+}
+
+func newFakeProcess() *fakeProcess {
+	return &fakeProcess{started: make(chan struct{}), ends: make(chan error, 1)}
+}
+
+func (f *fakeProcess) Start(_ context.Context, cmd workspaceapi.Cmd) (workspaceapi.Pid, error) {
+	f.mu.Lock()
+	f.stdout = func(b []byte) { _, _ = cmd.Stdout.Write(b) }
+	f.mu.Unlock()
+	close(f.started)
+	go func() { cmd.Watcher.WatchProcess() <- <-f.ends }()
+	return 42, nil
+}
+
+func (f *fakeProcess) Signal(_ workspaceapi.Pid, sig syscall.Signal) error {
+	f.mu.Lock()
+	f.signals = append(f.signals, sig)
+	f.mu.Unlock()
+	if sig == syscall.SIGTERM {
+		f.end(errors.New("signal: terminated"))
+	}
+	return nil
+}
+
+func (f *fakeProcess) Close() error { return nil }
+
+func (f *fakeProcess) LookPath(context.Context, string, string) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
+func (f *fakeProcess) write(s string) {
+	<-f.started
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stdout([]byte(s))
+}
+
+func (f *fakeProcess) end(err error) {
+	select {
+	case f.ends <- err:
+	default:
+	}
+}
+
+func TestExecCommandStreamsOutputIntoOneDocument(t *testing.T) {
+	ctx, store := docsEnv(t)
+	proc := newFakeProcess()
+	mgr := NewSessionManager(t.Context(), proc, nil)
+	t.Cleanup(func() { _ = mgr.Close() })
+	cwd := dirURI(t.TempDir())
+	execTool := NewExecCommand(mgr, cwd, configedit.NopConfig())
+	stdin := NewWriteStdin(mgr)
+
+	go proc.write("compiling\n")
+	first := execTool.Execute(ctx, `{"cmd":"make","yield_time_ms":250}`)
+	require.False(t, first.IsError, first.Content)
+	require.NotNil(t, first.Descriptor, "the result names the document of the output")
+	require.Nil(t, first.Document, "which the session stores, not the call")
+	d := *first.Descriptor
+	assert.True(t, d.Streaming)
+	require.NotNil(t, d.Process)
+	assert.Equal(t, agentenv.ProcessRunning, d.Process.State)
+	var out execCommandOutput
+	require.NoError(t, json.Unmarshal([]byte(first.Content), &out))
+	assert.Equal(t, out.SessionID, d.Process.Session)
+
+	proc.write("a.go:3:1: undefined: x\n")
+	proc.end(exitError(2))
+	require.Eventually(t, func() bool { s, _ := mgr.Get(out.SessionID); return s.Exited() }, 5*time.Second, 10*time.Millisecond)
+	poll := stdin.Execute(ctx, `{"session_id":`+itoa(out.SessionID)+`,"chars":""}`)
+	require.NotNil(t, poll.Descriptor, poll.Content)
+	got := *poll.Descriptor
+	assert.Equal(t, d.ID, got.ID, "every answer names the one document")
+	assert.False(t, got.Streaming)
+	assert.Equal(t, agentenv.ProcessExited, got.Process.State)
+	require.NotNil(t, got.Process.ExitCode)
+	assert.Equal(t, 2, *got.Process.ExitCode)
+	assert.True(t, got.IsError)
+	assert.Equal(t, 1, got.Items, "the diagnostic the command printed")
+	text, _, err := store.ReadBytes("chat", d.ID, 0, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "compiling\na.go:3:1: undefined: x\n", text)
+	all, err := store.List("chat")
+	require.NoError(t, err)
+	assert.Len(t, all, 1, "polls store no copies of the output")
 }
 
 func TestExecCommand_success(t *testing.T) {

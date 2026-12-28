@@ -26,13 +26,15 @@ import (
 )
 
 // resultDocument returns the document that holds the tool result m: the
-// one its last line names, or else the last one its call stored.
+// one its last line names, which may be one another call stored, as the
+// output of a command each poll of it names, or else the last one its
+// call stored.
 func resultDocument(docs agentenv.Store, dialogueID string, m llmapi.Message) (agentenv.Descriptor, bool) {
 	if docs == nil {
 		return agentenv.Descriptor{}, false
 	}
 	if id, ok := agentenv.ResultID(m.Content); ok {
-		if d, err := docs.Get(dialogueID, id); err == nil && (d.Origin.CallID == "" || d.Origin.CallID == m.ToolCallID) {
+		if d, err := docs.Get(dialogueID, id); err == nil {
 			return d, true
 		}
 	}
