@@ -27,14 +27,34 @@ jobs:
 
       - uses: ./.github/actions/setup-build
 
+      # setup-go starts empty whenever go.sum changes and saves nothing when
+      # the job fails. This cache carries over from the last run on main
+      # instead. Go drops what goes unused for five days, so it stays small.
+      - name: Restore the Go build and test cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-test-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-test-${{ runner.os }}-
+
       - name: Build binaries
         run: make
 
       - name: Smoke test the built binary
         run: ./bin/rune --version
 
+      # Its own limit leaves the job time to save the cache.
       - name: Test
+        timeout-minutes: 50
         run: make test GOTESTFLAGS='-race -timeout 300s -p 1'
+
+      # Go caches no failed test, so what a failed run leaves is good to reuse.
+      - name: Save the Go build and test cache
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-test-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
