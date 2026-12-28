@@ -77,6 +77,7 @@ func TestBash_force_builtin_tools(t *testing.T) {
 		{"grep of a log outside the workspace runs", newMemConfig(), `{"command":"make test > /var/log/t.log; grep FAIL /var/log/t.log"}`, false},
 		{"git grep of a revision runs", newMemConfig(), `{"command":"git grep -n foo HEAD~1 -- a.go"}`, false},
 		{"git grep of the work tree is rejected", newMemConfig(), `{"command":"git grep foo"}`, true},
+		{"extracting and counting matches runs", newMemConfig(), `{"command":"for f in a b; do echo $f; grep -o foo src/a.go | head; grep foo src/a.go | wc -l; done"}`, false},
 		{"grep in a working dir outside the workspace runs", newMemConfig(), `{"command":"grep -r foo .","working_dir":"/elsewhere"}`, false},
 		{"grep in a working dir inside the workspace is rejected", newMemConfig(), `{"command":"grep -r foo .","working_dir":"sub"}`, true},
 	}

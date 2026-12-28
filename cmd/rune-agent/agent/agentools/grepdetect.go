@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -89,6 +90,10 @@ var grepWrapperPrograms = map[string]bool{
 // /tmp, and git grep of a revision or of the index, which the search
 // tools cannot read.
 //
+// Nor does a search that extracts or counts matches, with -o, -c or a
+// later wc in its pipeline: the search tools only return whole lines or
+// file names, up to a limit.
+//
 // The scan follows literal cd commands. A target the script computes,
 // such as "$f", is not known to be in the workspace, and the body of
 // `bash -c "..."` or eval is not parsed.
@@ -113,6 +118,8 @@ type searchScan struct {
 	dir string
 	// stdin is set while the command reads a redirected standard input.
 	stdin bool
+	// counted is set while wc reads what the command prints.
+	counted bool
 }
 
 // subshell returns a scan of commands that run in a subshell, whose cd
@@ -162,7 +169,9 @@ func (s *searchScan) command(cmd syntax.Command) bool {
 			// `a | b | c` parses as ((a | b) | c), so descending
 			// into X reaches the first stage. Later stages filter
 			// the output of the one before them.
-			return s.subshell().stmt(c.X)
+			first := s.subshell()
+			first.counted = s.counted || runsWC(c.Y)
+			return first.stmt(c.X)
 		}
 		return s.stmt(c.X) || s.stmt(c.Y)
 	case *syntax.Subshell:
@@ -226,6 +235,9 @@ func (s *searchScan) call(c *syntax.CallExpr) bool {
 		s.dir = s.cd(args[1:])
 		return false
 	}
+	if s.counted {
+		return false
+	}
 	wrapped, fromStdin := false, false
 	for i, a := range args {
 		name, ok := programName(a)
@@ -235,7 +247,7 @@ func (s *searchScan) call(c *syntax.CallExpr) bool {
 			if fromStdin {
 				// xargs and parallel pass grep the files their
 				// input names, relative to the working directory.
-				return s.inside(".")
+				return !grepSyntaxOf(name).summarizes(args[i+1:]) && s.inside(".")
 			}
 			return s.grep(name, args[i+1:])
 		case name == "git":
@@ -259,6 +271,16 @@ func (s *searchScan) call(c *syntax.CallExpr) bool {
 		}
 	}
 	return false
+}
+
+// runsWC reports whether st is a wc command.
+func runsWC(st *syntax.Stmt) bool {
+	call, ok := st.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return false
+	}
+	name, _ := programName(shellWords(call.Args[:1])[0])
+	return name == "wc"
 }
 
 // cd returns the directory that cd with args changes to.
@@ -298,6 +320,9 @@ func (s *searchScan) inside(path string) bool {
 // search files in the workspace.
 func (s *searchScan) grep(prog string, args []shellWord) bool {
 	syn := grepSyntaxOf(prog)
+	if syn.summarizes(args) {
+		return false
+	}
 	pattern, recursive, operands, options := false, false, 0, true
 	for len(args) > 0 {
 		a := args[0]
@@ -420,8 +445,33 @@ type grepOption struct {
 	// file; recursive ones ask for recursion, and directories ones
 	// for it when their value is "recurse".
 	pattern, recursive, directories bool
+	// summary options print the matched text or a count of matches
+	// instead of the matching lines.
+	summary bool
 	// help options print help or a version instead of searching.
 	help bool
+}
+
+// summarizes reports whether args, the words after a grep-like program,
+// ask for the matched text or for a count of matches.
+func (syn grepSyntax) summarizes(args []shellWord) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !a.literal || len(a.value) < 2 || a.value[0] != '-' {
+			continue
+		}
+		if a.value == "--" {
+			return false
+		}
+		opt := syn.option(a.value)
+		if opt.summary {
+			return true
+		}
+		if opt.takesValue && !opt.attached {
+			i++
+		}
+	}
+	return false
 }
 
 func (syn grepSyntax) option(word string) grepOption {
@@ -435,6 +485,8 @@ func (syn grepSyntax) option(word string) grepOption {
 			return grepOption{pattern: true}
 		case "--recursive", "--dereference-recursive":
 			return grepOption{recursive: true}
+		case "--only-matching", "--count", "--count-matches":
+			return grepOption{summary: true}
 		}
 		return grepOption{
 			takesValue:  syn.longValues[name],
@@ -449,6 +501,8 @@ func (syn grepSyntax) option(word string) grepOption {
 		switch {
 		case c == 'V':
 			return grepOption{help: true}
+		case c == 'o' || c == 'c':
+			opt.summary = true
 		case strings.ContainsRune(syn.shortRecursive, c):
 			opt.recursive = true
 		case strings.ContainsRune(syn.shortValues, c):
@@ -484,6 +538,9 @@ func (s *searchScan) gitGrep(args []shellWord) bool {
 		args = args[1:]
 	}
 	if len(args) == 0 || !args[0].literal || args[0].value != "grep" {
+		return false
+	}
+	if grepSyntaxGit.summarizes(args[1:]) {
 		return false
 	}
 	// trees holds the words between the pattern and --, which name
@@ -577,11 +634,22 @@ func (s *searchScan) findGrep(args []shellWord) bool {
 		starts = append(starts, args[i])
 	}
 	grep := false
-	for _, a := range args[i:] {
-		if name, ok := programName(a); ok && grepProgramNames[name] {
+	for ; i < len(args); i++ {
+		name, ok := programName(args[i])
+		if !ok || !grepProgramNames[name] {
+			continue
+		}
+		// The words after the ; or + that ends -exec belong to find,
+		// whose -o is an operator.
+		command := args[i+1:]
+		if end := slices.IndexFunc(command, endsExec); end >= 0 {
+			command = command[:end]
+		}
+		if !grepSyntaxOf(name).summarizes(command) {
 			grep = true
 			break
 		}
+		i += len(command)
 	}
 	if !grep {
 		return false
@@ -595,6 +663,11 @@ func (s *searchScan) findGrep(args []shellWord) bool {
 		}
 	}
 	return false
+}
+
+// endsExec reports whether word ends the command of a find -exec.
+func endsExec(word shellWord) bool {
+	return word.literal && (word.value == ";" || word.value == `\;` || word.value == "+")
 }
 
 // shellWord is a word of a command: its value when literal is set, or
@@ -680,14 +753,18 @@ func (s *searchScan) word(w *syntax.Word) bool {
 }
 
 func (s *searchScan) parts(parts []syntax.WordPart) bool {
+	// What a substitution prints becomes words of the command, which wc
+	// does not read.
+	sub := s.subshell()
+	sub.counted = false
 	for _, part := range parts {
 		switch p := part.(type) {
 		case *syntax.CmdSubst:
-			if s.subshell().stmts(p.Stmts) {
+			if sub.subshell().stmts(p.Stmts) {
 				return true
 			}
 		case *syntax.ProcSubst:
-			if s.subshell().stmts(p.Stmts) {
+			if sub.subshell().stmts(p.Stmts) {
 				return true
 			}
 		case *syntax.DblQuoted:
@@ -723,8 +800,9 @@ func builtinToolsErrorMessage(provider string) string {
 	}
 	return "Do not use grep to search the workspace. Nothing in this " +
 		"command ran: run the rest of it again without the search. grep " +
-		"may still filter the output of a command, read files outside the " +
-		"workspace, and search a revision with git grep.\n" +
+		"may still filter the output of a command, extract (-o) or count " +
+		"(-c, | wc -l) matches, read files outside the workspace, and " +
+		"search a revision with git grep.\n" +
 		"Prefer Rune's semantic tools, which understand code structure:\n" +
 		"  • `find_definition` (takes a symbol name) — locate where a " +
 		"function/type/var is defined.\n" +

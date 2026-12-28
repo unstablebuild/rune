@@ -338,6 +338,43 @@ func TestSearchesWorkspace(t *testing.T) {
 		{"git -C into the workspace", "git -C sub grep foo", true},
 		{"git -C out of the workspace", "git -C /tmp/repo grep foo", false},
 		{"git subcommand argument named grep", "git log -S grep", false},
+
+		// --- extraction and counts --------------------------------------
+		// The search tools return whole lines, up to a limit: they
+		// neither extract the matched text nor count matches.
+		{"loop over logs outside the workspace", `cd /logs && for l in a b; do echo "== $l"; grep -o 'git[^"]*' runs/$l.jsonl | head -5; grep foo runs/a.jsonl | wc -l; done`, false},
+		{"loop over files in the workspace", `for l in a b; do echo "== $l"; grep -o 'git[^"]*' runs/a.jsonl | head -5; grep foo runs/a.jsonl | wc -l; done`, false},
+		{"only matching", "grep -o foo src/a.go", false},
+		{"only matching in a cluster", `grep -rhoE '@[a-z]+' src | sort | uniq -c`, false},
+		{"only matching before the pattern option", "grep -oe foo src", false},
+		{"only matching after the operands", "grep foo src/a.go -o", false},
+		{"long only matching", "rg --only-matching foo", false},
+		{"count", "grep -c foo src/a.go", false},
+		{"long count", "grep --count foo src/a.go", false},
+		{"rg count matches", "rg --count-matches foo src", false},
+		{"ag count", "ag -c foo", false},
+		{"wrapped count", "LC_ALL=C timeout 5 grep -rc foo .", false},
+		{"git grep only matching", "git grep -ohE 'foo[a-z]+' -- '*.go'", false},
+		{"git grep count", "git grep --count foo", false},
+		{"find -exec grep count", `find . -name '*.go' -exec grep -c foo {} +`, false},
+		{"xargs grep only matching", "xargs grep -o foo < files", false},
+		{"context is not a count", "grep -C 2 foo src", true},
+		{"option value that looks like -o", "grep -e -o src", true},
+		{"rg replace value that looks like -o", "rg -ro foo", true},
+		{"pattern after -- that looks like -o", "grep -r -- -o src", true},
+		{"find or operator after grep", `find . -name a -exec grep foo {} \; -o -name b`, true},
+		{"find or operator before grep", `find . -name a -o -name b -exec grep foo {} +`, true},
+		{"find -exec count then search", `find . -exec grep -c foo {} \; -exec grep foo {} \;`, true},
+		{"count then search", "grep -c foo src/a.go; grep foo src/a.go", true},
+
+		{"lines counted", "grep -rn foo . 2>/dev/null | wc -l", false},
+		{"lines filtered then counted", "grep -rn foo . | grep -v _test | wc -l | tr -d ' '", false},
+		{"git grep counted", "git grep foo | wc -l", false},
+		{"group counted", "{ grep foo a; grep foo b; } | wc -l", false},
+		{"count in a substitution", `echo "n=$(grep -r foo . | wc -l)"`, false},
+		{"count does not cover the next command", "grep foo a | wc -l; grep foo a", true},
+		{"files searched to count their lines", "cat $(grep -rl foo .) | wc -l", true},
+		{"wc of another pipeline", "wc -l a | cat; grep foo a | cat", true},
 	}
 
 	for _, tt := range tests {
