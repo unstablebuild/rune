@@ -78,6 +78,7 @@ func (s *dialogueHandler) newCompletionList() *search.List {
 		Algo:             search.FuzzyMatch,
 		Interrupter:      s.interrupter,
 		BottomSearchBar:  true,
+		BottomUp:         true,
 		SyncSearch:       s.compSyncSearch,
 		MatchedTextAttr:  &matched,
 		FocusElementAttr: &focus,

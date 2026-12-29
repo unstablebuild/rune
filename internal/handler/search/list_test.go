@@ -1079,6 +1079,61 @@ func TestListFocusResetsAfterQueryChange(t *testing.T) {
 	assert.Equal(t, "zzzz", string(m.Data()))
 }
 
+func TestListOrdersEqualScores(t *testing.T) {
+	items := []string{"z_z_z a", "zzz b", "zzz c", "z_z_z d"}
+	tests := []struct {
+		name  string
+		cfg   ListConfig
+		query string
+		want  []string
+		focus string
+	}{
+		{
+			name:  "top search bar",
+			query: "zzz",
+			want:  []string{"zzz b", "zzz c", "z_z_z a", "z_z_z d"},
+			focus: "zzz b",
+		},
+		{
+			name:  "bottom search bar",
+			cfg:   ListConfig{BottomSearchBar: true},
+			query: "zzz",
+			want:  []string{"z_z_z a", "z_z_z d", "zzz b", "zzz c"},
+			focus: "zzz c",
+		},
+		{
+			name:  "bottom up",
+			cfg:   ListConfig{BottomSearchBar: true, BottomUp: true},
+			query: "zzz",
+			want:  []string{"z_z_z d", "z_z_z a", "zzz c", "zzz b"},
+			focus: "zzz b",
+		},
+		{
+			name:  "bottom up without a query",
+			cfg:   ListConfig{BottomSearchBar: true, BottomUp: true},
+			want:  []string{"z_z_z d", "zzz c", "zzz b", "z_z_z a"},
+			focus: "z_z_z a",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.Interrupter = term.NopInterrupter()
+			l := NewList(tt.cfg)
+			defer l.Close()
+			l.Resize(80, 40)
+			l.Buffer().WriteString(tt.query)
+			l.Wait()
+
+			streamBatch(t, l, items...)
+
+			var got []string
+			l.IterateVisible(func(m Match) { got = append(got, string(m.Data())) })
+			assert.Equal(t, tt.want, got)
+			assertFocusEqual(t, l, []byte(tt.focus))
+		})
+	}
+}
+
 func TestListDraw(t *testing.T) {
 	testListDraw(t, newSimpleList)
 }

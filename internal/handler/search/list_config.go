@@ -72,6 +72,14 @@ type ListConfig struct {
 	// the highest score matches should be at the top or at the bottom.
 	BottomSearchBar bool
 
+	// BottomUp, with BottomSearchBar, orders matches of equal score in
+	// reverse push order too, so the list reads bottom-up as it would
+	// top-down without BottomSearchBar: the first pushed of the best
+	// matches sits next to the search bar, where sorting leaves the focus.
+	// Without it, matches of equal score keep their push order from the
+	// top down.
+	BottomUp bool
+
 	interruptEvery    time.Duration
 	setFileCountEvery int
 }
@@ -135,6 +143,7 @@ func (c ListConfig) toInternal() listConfig {
 		syncSearch:        c.SyncSearch,
 		caseSensitive:     c.CaseSensitive,
 		bottomSearchBar:   c.BottomSearchBar,
+		bottomUp:          c.BottomUp,
 		interruptEvery:    c.interruptEvery,
 		setFileCountEvery: c.setFileCountEvery,
 	}
@@ -152,6 +161,7 @@ type listConfig struct {
 	syncSearch        bool
 	caseSensitive     bool
 	bottomSearchBar   bool
+	bottomUp          bool
 	interruptEvery    time.Duration
 	setFileCountEvery int
 }

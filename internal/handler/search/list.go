@@ -490,7 +490,7 @@ func (l *List) setFilesCount() {
 }
 
 func (l *List) sortMatchesList() {
-	sortMatchesList(l.cfg.bottomSearchBar, &l.list.FocusList)
+	sortMatchesList(&l.cfg, &l.list.FocusList)
 }
 
 func (l *List) pushData(data [][]byte, slab *util.Slab, sortList bool) {
@@ -665,7 +665,7 @@ func (l *List) handleSearch(
 				Match:     match,
 			})
 		})
-	sortMatchesList(l.cfg.bottomSearchBar, tempList)
+	sortMatchesList(&l.cfg, tempList)
 
 	l.mu.Lock()
 	defer l.cfg.interrupter.Interrupt(context.Background()) //nolint:errcheck
@@ -948,11 +948,14 @@ func (s syncBuffer) OnDidEdit(
 ) {
 }
 
-func sortMatchesList(bottomSearchBar bool, list *component.FocusList) {
-	if bottomSearchBar {
-		list.Sort(sortByResultScoreInverted)
-	} else {
+func sortMatchesList(cfg *listConfig, list *component.FocusList) {
+	switch {
+	case !cfg.bottomSearchBar:
 		list.Sort(sortByResultScore)
+	case cfg.bottomUp:
+		list.Sort(sortByResultScoreBottomUp)
+	default:
+		list.Sort(sortByResultScoreInverted)
 	}
 }
 
@@ -997,4 +1000,8 @@ func sortByResultScoreInverted(a, b tui.Component) bool {
 		return ab.Match.idx < bb.Match.idx
 	}
 	return ab.Match.res.Score < bb.Match.res.Score
+}
+
+func sortByResultScoreBottomUp(a, b tui.Component) bool {
+	return sortByResultScore(b, a)
 }

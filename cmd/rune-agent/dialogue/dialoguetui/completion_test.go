@@ -672,3 +672,41 @@ func TestCompletionConversation(t *testing.T) {
 		})
 	}
 }
+
+func TestCompletionFocusesFirstOfEquallyScoredCandidates(t *testing.T) {
+	chats := &fakeCompleter{}
+	for _, id := range []string{
+		"OX-404-fork-2",
+		"OX-404-fork-2-fork-10",
+		"OX-404-fork-2-fork-5",
+		"evident-muskox-with-OX-404-fork-2",
+		"OX-404-fork-2-fork-2",
+	} {
+		chats.candidates = append(chats.candidates, string(ConversationIcon)+" "+id)
+	}
+	tests := []struct {
+		name  string
+		typed string
+	}{
+		{name: "no query", typed: "@"},
+		{name: "exact query", typed: "@OX-404-fork-2"},
+		{name: "fuzzy query", typed: "@OX-404-2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			comp := NewComponent(ComponentConfig{})
+			handler, tx, _ := Handler(context.Background(), new(sync.Mutex), comp,
+				term.NopInterrupter(), WithConversationCompleter(chats))
+			t.Cleanup(func() { close(tx) })
+			h := handler.(*dialogueHandler)
+			h.compSyncSearch = true
+			h.Resize(40, 14)
+
+			typeCompletion(t, h, tt.typed)
+			key(t, h, term.KeyEnter)
+
+			require.Len(t, comp.Attachments(), 1)
+			assert.Equal(t, "OX-404-fork-2", comp.Attachments()[0].Conversation)
+		})
+	}
+}
