@@ -72,6 +72,7 @@ type Less struct {
 	delEOF            bool
 	cursorOffset      int
 	promptLen         int
+	prompt            string
 	height            int
 	width             int
 	search            string
@@ -177,6 +178,7 @@ func (l *Less) SetPromptMode(prompt string) {
 	buf := l.searchScrollVirt.C.Buffer()
 	buf.Reset()
 	buf.WriteString(prompt)
+	l.prompt = prompt
 	l.promptLen = len(prompt)
 	l.cursorOffset = l.promptLen
 	l.mode = LessSearchMode
@@ -193,6 +195,19 @@ func (l *Less) SearchText() string {
 	str := l.searchScrollVirt.C.Buffer().String()
 	bytes := []byte(str)[min(l.promptLen, len(str)):]
 	return string(bytes)
+}
+
+// SetSearchText replaces the text typed after the prompt and moves the
+// cursor to its end. It does nothing outside search mode.
+func (l *Less) SetSearchText(text string) {
+	if l.mode != LessSearchMode {
+		return
+	}
+	buf := l.searchScrollVirt.C.Buffer()
+	buf.Reset()
+	buf.WriteString(l.prompt + text)
+	l.cursorOffset = buf.Columns(0)
+	l.resize()
 }
 
 // SetMessage sets a message to be displayed on the bottom right corner.

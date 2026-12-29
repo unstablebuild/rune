@@ -311,6 +311,10 @@ punctuation.
 
 The last pattern is stored in register `/`.
 
+In the `/` or `?` prompt, `<up>` and `<down>` step through earlier patterns.
+Text already typed in the prompt limits the list to patterns that start with
+it. The history is shared by all editors and keeps the last 100 patterns.
+
 ### Jumps
 
 | Key | Motion |
