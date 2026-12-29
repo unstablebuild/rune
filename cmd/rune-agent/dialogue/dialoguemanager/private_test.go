@@ -63,7 +63,6 @@ func TestPrivateStoreKeepsEveryDialoguePrivate(t *testing.T) {
 	d, err := private.Get(ctx, "chat")
 	require.NoError(t, err)
 	require.NoError(t, private.AppendMessages(ctx, d, ask, llmapi.DialogueUsage{}))
-	require.NoError(t, private.SetTurnState(ctx, "chat", TurnState{Pins: []string{"p"}}))
 	// The dialogue an agent compacts may be one it built rather than read.
 	require.NoError(t, private.ArchiveAndReplace(ctx, ArchiveAndReplaceParams{
 		Dialogue: Dialogue{ID: "chat", Messages: ask}, ArchivedDialogueID: "chat-archived", Messages: ask,

@@ -126,9 +126,6 @@ func (s *listStore) List(context.Context) (iterator.Iterator[dialoguemanager.Dia
 	}
 	return iterator.FromSlice(headers), nil
 }
-func (s *listStore) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
-	return nil
-}
 func (s *listStore) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
 	return nil
 }

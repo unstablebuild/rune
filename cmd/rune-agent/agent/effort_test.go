@@ -88,23 +88,6 @@ func TestRunEffortReachesProvider(t *testing.T) {
 	turn("low")
 }
 
-func TestChooseEffortIsCappedAtTheAliasEffort(t *testing.T) {
-	svc := &mockService{responses: []mockResponse{stopResponse("done")}}
-	model := llmapi.ModelEntry{
-		Provider: openai.LLMProvider, Name: openai.GPT5Dot5, ContextWindow: 400_000,
-		ReasoningEffort: llmapi.ReasoningEffortLow,
-	}
-	ag := NewAgent(svc, NewRegistry(), noSkills(), newMockStore(), NoMemory(), Config{
-		Model:  model,
-		Policy: mustTurnPolicy(t, "def choose_effort(s):\n    return \"xhigh\"\n"),
-	})
-
-	collectEvents(t, ag.Run(t.Context(), "d", "go"))
-	require.Len(t, svc.requests, 1)
-	assert.Equal(t, llmapi.ReasoningEffortLow, svc.requests[0].ReasoningEffort,
-		"a policy never asks for more than the effort the chat runs at")
-}
-
 func newEffortTestRouter(t *testing.T, openaiURL string) *llmrouter.Router {
 	t.Helper()
 	cfg := llm.DefaultConfig()

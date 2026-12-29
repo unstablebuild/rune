@@ -39,7 +39,6 @@ const (
 	toolPolicyKey
 	environmentKey
 	callOriginKey
-	policyHostKey
 	recallReporterKey
 )
 
@@ -190,35 +189,5 @@ func EnvironmentFromContext(ctx context.Context) Environment {
 // as a stream of a command's output, rather than returning one.
 func CallOriginFromContext(ctx context.Context) agentenv.Origin {
 	v, _ := ctx.Value(callOriginKey).(agentenv.Origin)
-	return v
-}
-
-// PolicyHost is the agent loop's turn policy state, as the policy tools
-// change it. Changes apply at the loop boundary after the current tool
-// batch.
-type PolicyHost interface {
-	// Pin marks the tool call id so that compaction keeps its step.
-	Pin(id string) error
-	// Mark records the start of a subtask described by note.
-	Mark(note string) error
-	// Propose compiles and checks source and stages it as the next
-	// version of the turn policy. Hooks source does not define keep their
-	// current definition. It returns the staged version and the hooks it
-	// defines; an error describes why source was rejected.
-	Propose(source string) (version int, hooks []string, err error)
-	// Show returns the active turn policy version and source. Version 0
-	// is the default policy, which has no source.
-	Show() (version int, source string)
-}
-
-// WithPolicyHost returns a context carrying the agent loop's policy host.
-func WithPolicyHost(ctx context.Context, h PolicyHost) context.Context {
-	return context.WithValue(ctx, policyHostKey, h)
-}
-
-// PolicyHostFromContext extracts the policy host from the context. Returns
-// nil when none was attached.
-func PolicyHostFromContext(ctx context.Context) PolicyHost {
-	v, _ := ctx.Value(policyHostKey).(PolicyHost)
 	return v
 }

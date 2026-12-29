@@ -818,10 +818,6 @@ func (s *mockDialogueStore) ArchiveAndReplace(context.Context, dialoguemanager.A
 	return nil
 }
 
-func (s *mockDialogueStore) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
-	return nil
-}
-
 func (s *mockDialogueStore) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
 	return nil
 }

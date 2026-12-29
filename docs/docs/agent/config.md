@@ -35,17 +35,13 @@ extensions:
 | `mcpServers` | map | none | [MCP servers](./mcp.md) to connect in every workspace, in the same format as `.mcp.json`. A workspace server with the same name takes precedence. |
 | `max_line_bytes` | integer | `500` | Truncation limit, in bytes, for a single line of `read_file` output. |
 | `max_tool_output_bytes` | integer | `40000` | Most bytes of a single tool's output the agent sees in the conversation. A longer output reaches it shortened, and the whole of it stays readable as the output's [document](./intro.md#documents). |
-| `auto_compact_ratio` | float | `0.85` | Fraction of the context window that triggers proactive compaction. If the provider rejects a request as too large before that threshold, the agent also compacts any prior conversation and retries the turn. |
+| `auto_compact_ratio` | float | `0.85` | Fraction of the context window that triggers proactive compaction. A turn that already compacted does so again only after the conversation has grown by a third since. If the provider rejects a request as too large before that threshold, the agent also compacts any prior conversation and retries the turn. |
 | `pinned_user_msg_max_lines` | integer | `2` | How many lines of your last message stay pinned over the top of the chat once it scrolls out of sight. Longer messages are cut short with an ellipsis, and clicking the pin scrolls back to the message. Set it to `0` to disable the pin. |
 | `editor_modal_start_insert` | boolean | `true` | When the modal (vi-style) composer opens, start in insert mode so the first keystroke types instead of requiring `i`. Set to `false` to open in normal mode. Only affects the modal composer. |
 | `audit_enabled` | boolean | `false` | Record a per-request LLM token audit log you can review with `chatlog` or `agent chats export --audit`. |
 | `memory_recall_enabled` | boolean | `true` | Add the memories relevant to each message you send, up to ten, to what Rune Agent reads. Memories are matched by the files you work on, the errors you see, and what your message says. Set it to `false` to stop recalling memories. See [Memory](./intro.md#memory). |
 | `memory_reminder_enabled` | boolean | `true` | Remind you, at most once a day, when Rune Agent has at least five new conversations to learn from. Set it to `false` to stop the reminders. See [Making memories](./intro.md#making-memories). |
 | `force_builtin_tools` | boolean | `true` | Reject shell commands that search workspace files with `grep`, `rg`, `git grep` and the like, so the agent uses its built-in search tools instead. Filtering command output, extracting or counting matches (`grep -o`, `grep -c`, `grep` piped to `wc`), reading files outside the workspace and `git grep` of a revision still run. Set to `false` to let the agent run all of them. |
-| `policies` | list | `.rune/policies`, `~/.rune/policies` | Ordered list of directories holding [turn policies](#turn-policies), one `<name>.star` file each. The first directory holding a name wins. |
-| `policy.author` | string | `off` | Who writes a chat's [turn policy](#turn-policies): `off` (only you), `tool` (the agent, with its `policy` tool) or `side` (the `policy` model, outside the conversation). With `off`, a chat drops a policy that a model wrote for it earlier. |
-| `policy.file` | string | unset | The turn policy every chat starts with: a name from `policies`, or a path. Left unset, chats start with the default policy. |
-| `policy.rules` | map | none | Properties every turn policy must have before it loads. See [Rules](#rules). |
 | `web_search.provider` | string | unset | Gives the agent a `web_search` tool that sends its search queries to a search API instead of opening a search engine in headless Chrome. The only provider is `keenable` ([Keenable](https://docs.keenable.ai)), which needs no account; set `KEENABLE_API_KEY` in Rune's environment for higher rate limits. Left unset, the agent has no `web_search` tool. `web_browser` is not affected. |
 | `review_agent` | string | unset | The [agent skill](./skills.md#sub-agents-and-planning) (`type: agent`) that the diffview's **Ask agent** button runs to [review changes](./intro.md#reviewing-changes). Left unset, the default agent reviews them. The name is looked up when you click the button, which fails if no agent skill has it. |
 | `review_model` | string | the `default` alias | The model **Ask agent** reviews with, as `provider/name`, a bare name or an alias. It is checked when the agent starts: a model that isn't available is reported and the `default` alias is used instead. An agent skill's own `model` wins over it. |
@@ -150,100 +146,10 @@ automatically by default. Set `authorizer.auto_authorize_extensions` to `false`
 if you want Rune to prompt for those permissions too.
 
 Models are configured host-side rather than in this block. Point the
-`default`, `query`, `compact`, `dream`, `policy`, and `authorizer` aliases at real models with the
+`default`, `query`, `compact`, `dream`, and `authorizer` aliases at real models with the
 `models alias` command (see [Model aliases](./intro.md#model-aliases)), which
 also sets the [reasoning effort](./providers.md#reasoning-effort) each one runs
 at, and set the output token budget with `agent max_tokens`.
-
-## Turn policies
-
-A turn policy decides how a chat manages its own turns: when it compacts,
-which tool calls survive a compaction verbatim, how large tool outputs are
-shortened before the agent reads them, which reasoning effort each request
-uses, and whether the agent may stop. Rune Agent does the work; the policy
-only decides. Without one, chats compact once at `auto_compact_ratio` and
-shorten tool outputs over about 1000 tokens.
-
-Policies are small [Starlark](https://github.com/bazelbuild/starlark)
-functions, without loops, that read the state of the turn. Keep them in a
-policies directory and load one:
-
-```python
-def should_compact(s):
-    # Compact early once a subtask is done.
-    return s.ctx_tokens * 100 >= s.window * 70 and s.marks_since_compact > 0
-
-def output_action(o, s):
-    return TRIM if o.tokens > 6000 else KEEP
-```
-
-Set `policy.author` to `tool` to let the agent write and revise its own with
-its `policy` tool, which also gives it the reference for every hook.
-
-Shortening loses nothing: every tool output is also kept whole as a
-[document](intro.md#documents) of the chat. A shortened output ends with a
-note that names its document, and the agent reads the rest with
-`document_read`. It can also `pin` a tool call that a compaction must keep,
-and `mark_subtask` to tell finished work apart.
-
-### Commands
-
-| Command | What it does |
-| --- | --- |
-| `chatpolicy` or `chatpolicy show` | Show the focused chat's policy, its version and who wrote it. |
-| `chatpolicy load <name>` | Load a policy from `policies`, or a path, into the focused chat. Hooks it does not define keep their current definition. |
-| `chatpolicy off` | Return the focused chat to the default policy. |
-| `chatpolicy reflect [<name>]` | Have the `policy` model study your latest chats in this workspace and write `.rune/policies/<name>.star` (`reflected` by default). |
-
-Inside a chat, `/policy` takes the same arguments. A policy applies from the
-chat's next request, and the chat keeps it across restarts.
-
-### Guarantees
-
-Every policy is checked before it loads, and Rune Agent enforces the same
-guarantees while it runs, whatever the policy returns:
-
-- A turn whose context reaches 95% of the window compacts, unless it
-  already did.
-- Pinned tool calls and the two most recent ones survive compaction. Your
-  task, an approved plan and loaded skills always do.
-- The agent is sent back to work at most twice per turn after it tries to
-  stop.
-- A policy can lower the reasoning effort but never raise it above the
-  chat's, the one chosen with `/effort`, else its model alias's.
-- A shortened output keeps at least 500 tokens, and the full output stays
-  readable.
-- Below 75% of the window, a chat compacts again only after its context
-  grew by a third.
-
-A policy that breaks one is rejected with an example input it fails on, so
-the agent can fix it. If a policy fails while running, the default policy
-decides in its place and the chat shows a warning.
-
-### Rules
-
-`policy.rules` adds properties of your own. Each rule is a Starlark
-expression over `s` (the turn), `b` (a tool call in a compaction) and `o` (a
-tool output) that may call the policy's hooks and use `implies`, `and_`,
-`or_` and `not_`:
-
-```yaml
-policy:
-  rules:
-    keep-failures:
-      expr: implies(b.is_error and b.age < 10, compact_action(b, s) != DROP)
-      doc: recent failed tool calls are never dropped
-```
-
-A rule that the default policy itself breaks is ignored with a warning.
-
-### Workspace policies
-
-A policy file inside the workspace, such as `.rune/policies/long-task.star`
-named by `policy.file`, can steer the agent like project instructions can.
-Rune asks before chats start with it, and asks again whenever the file
-changes. Policies that `chatpolicy reflect` writes are trusted, since you
-asked for them.
 
 ## Hooks
 

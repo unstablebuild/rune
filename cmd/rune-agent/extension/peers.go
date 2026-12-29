@@ -38,7 +38,6 @@ import (
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 	"unstable.build/rune/internal/llm"
-	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 // consultTools are the only tools of the copy of an agent of another
@@ -55,6 +54,10 @@ var consultTools = func() toolpolicy.Policy {
 	}
 	return p
 }()
+
+// archivedCompactRatio is the context usage at which the copy of an
+// archived conversation compacts.
+const archivedCompactRatio = 0.95
 
 // peerSpawner runs the copies of the agents consulted and the agents
 // invited, and knows the sub-agents that consult them.
@@ -111,7 +114,7 @@ func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerCon
 	}
 	c := &peerConversation{spawner: p.spawner, from: from, to: to}
 	if archivedDialogue(to) {
-		c.compactRatio = turnpolicy.ForceCompactRatio
+		c.compactRatio = archivedCompactRatio
 	}
 	if d.ForkOf != "" && d.Peer == from && !archivedDialogue(to) {
 		c.copyID = d.ID

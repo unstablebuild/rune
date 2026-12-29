@@ -173,11 +173,6 @@ func (s *Store) ArchiveAndReplace(_ context.Context, _ dialoguemanager.ArchiveAn
 	return errReadOnly
 }
 
-// SetTurnState is not supported on a read-only store.
-func (s *Store) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
-	return errReadOnly
-}
-
 // SetOverrides is not supported on a read-only store.
 func (s *Store) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
 	return errReadOnly

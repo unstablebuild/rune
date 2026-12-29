@@ -882,49 +882,6 @@ func TestStoreRoundTripsCopies(t *testing.T) {
 	}
 }
 
-func TestStoreTurnState(t *testing.T) {
-	ctx := context.Background()
-	s := newTempStore(t, storagestub.NewInMemoryService())
-	ts := TurnState{
-		Policy: &PolicyRecord{Version: 2, Source: "def revise(s):\n    return False\n", Hash: "h", Origin: "tool"},
-		Pins:   []string{"c1"},
-		Marks:  []string{"port the parser"},
-	}
-
-	d := Dialogue{ID: "chat", TurnState: ts, Messages: []llmapi.Message{{Role: llmapi.RoleSystem, Content: "sys"}}}
-	require.NoError(t, s.Create(ctx, d))
-	got, err := s.Get(ctx, "chat")
-	require.NoError(t, err)
-	assert.Equal(t, ts, normalTurnState(got.TurnState), "Create round-trips the turn state")
-
-	require.NoError(t, s.AppendMessages(ctx, got, []llmapi.Message{{Role: llmapi.RoleUser, Content: "hi"}}, llmapi.DialogueUsage{}))
-	got, err = s.Get(ctx, "chat")
-	require.NoError(t, err)
-	assert.Equal(t, ts, normalTurnState(got.TurnState), "AppendMessages keeps the turn state")
-
-	updated := TurnState{Policy: ts.Policy, Pins: []string{"c1", "c2"}}
-	require.NoError(t, s.SetTurnState(ctx, "chat", updated))
-	got, err = s.Get(ctx, "chat")
-	require.NoError(t, err)
-	assert.Equal(t, updated, normalTurnState(got.TurnState))
-	assert.Len(t, got.Messages, 2, "SetTurnState leaves the messages")
-	assert.Error(t, s.SetTurnState(ctx, "missing", updated))
-
-	compacted := TurnState{Policy: ts.Policy}
-	require.NoError(t, s.ArchiveAndReplace(ctx, ArchiveAndReplaceParams{
-		Dialogue:           got,
-		ArchivedDialogueID: "chat-archived",
-		Messages:           []llmapi.Message{{Role: llmapi.RoleSystem, Content: "sys"}},
-		TurnState:          compacted,
-	}))
-	got, err = s.Get(ctx, "chat")
-	require.NoError(t, err)
-	assert.Equal(t, compacted, normalTurnState(got.TurnState), "ArchiveAndReplace replaces the turn state")
-	archived, err := s.Get(ctx, "chat-archived")
-	require.NoError(t, err)
-	assert.Equal(t, updated, normalTurnState(archived.TurnState), "the archive keeps the old turn state")
-}
-
 func TestStoreOverrides(t *testing.T) {
 	ctx := context.Background()
 	s := newTempStore(t, storagestub.NewInMemoryService())
@@ -957,18 +914,6 @@ func TestStoreOverrides(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, compacted, got.Overrides,
 		"ArchiveAndReplace keeps the overrides set after the dialogue was read")
-}
-
-// normalTurnState makes empty slices nil, which the storage stub does not
-// preserve.
-func normalTurnState(ts TurnState) TurnState {
-	if len(ts.Pins) == 0 {
-		ts.Pins = nil
-	}
-	if len(ts.Marks) == 0 {
-		ts.Marks = nil
-	}
-	return ts
 }
 
 func TestStoreRoundTripsReasoningBlocks(t *testing.T) {

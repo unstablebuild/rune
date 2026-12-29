@@ -86,7 +86,6 @@ func TestRouteChatCommandDelivers(t *testing.T) {
 		{"fork", commandFork, nil, "fork", nil},
 		{"export", commandExport, []string{"--audit"}, "export", []string{"--audit"}},
 		{"log", commandLog, nil, "log", nil},
-		{"policy", commandPolicy, []string{"load", "strict"}, "policy", []string{"load", "strict"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,10 +189,6 @@ func TestCompleteChatPromptCommands(t *testing.T) {
 	t.Run("skill", func(t *testing.T) {
 		got := completeToSlice(t, ctx, h, commandSkill)
 		assert.Equal(t, []string{"explore", "plan", "rune-hud"}, got)
-	})
-	t.Run("policy", func(t *testing.T) {
-		got := completeToSlice(t, ctx, h, commandPolicy)
-		assert.Equal(t, []string{"show", "load", "off", "reflect"}, got)
 	})
 	t.Run("maxtokens", func(t *testing.T) {
 		got := completeToSlice(t, ctx, h, commandMaxTokens)

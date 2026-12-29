@@ -76,7 +76,6 @@ import (
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/debug"
-	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 func TestAddMessageHiddenToolImages(t *testing.T) {
@@ -1670,10 +1669,6 @@ func (s *settledStore) ArchiveAndReplace(ctx context.Context, p dialoguemanager.
 	return s.write(func() error { return s.Store.ArchiveAndReplace(ctx, p) })
 }
 
-func (s *settledStore) SetTurnState(ctx context.Context, id string, ts dialoguemanager.TurnState) error {
-	return s.write(func() error { return s.Store.SetTurnState(ctx, id, ts) })
-}
-
 func TestAgentCommandAutoCompactsOnContextWindowError(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -1968,137 +1963,19 @@ func TestAgentCommandCompactMasksToFit(t *testing.T) {
 			assert.Equal(t, []string{"c1", "c2", "c4", "c5"}, outputsIn(refit),
 				"only the largest step that may be masked is")
 			assert.Zero(t, refit.TokenCount, "the provider counts the request the harness refitted")
-			assert.True(t, containsText(attempts[len(attempts)-1].req, placeholder),
-				"the model sees the masked step")
+			assert.True(t, containsText(refit, placeholder), "the summarizer is told what it does not see")
 
 			got := conversation(awaitPersistedAnswer(t, store, id, answer).Messages)
-			require.Len(t, got, 5)
+			require.Len(t, got, 2, "no tool call outlives the compaction")
 			assert.True(t, strings.HasPrefix(got[0].Content, agent.CompactSummaryPrefix), got[0].Content)
-			assert.True(t, strings.HasSuffix(got[0].Content, "document_read reads them back."), got[0].Content)
-			assert.Equal(t, llmapi.RoleAssistant, got[1].Role)
-			assert.Equal(t, []llmapi.ToolCall{toolCall("c3", "read_file", "{}")}, got[1].ToolCalls)
-			assert.Equal(t, llmapi.RoleTool, got[2].Role)
-			assert.Equal(t, "c3", got[2].ToolCallID)
-			assert.Equal(t, placeholder, got[2].Content)
-			assert.Equal(t, llmapi.Message{Role: llmapi.RoleUser, Content: agent.CompactStepsNote}, got[3])
-			assert.Equal(t, answer, got[4].Content)
+			assert.True(t, strings.HasSuffix(got[0].Content, "document_list finds them."), got[0].Content)
+			assert.Equal(t, answer, got[1].Content)
 
 			saved, _, err := docs.ReadBytes(id, masked[0].ID, 0, 0)
 			require.NoError(t, err)
 			assert.Equal(t, stepOutput(c3), saved, "the masked output reads back")
 		})
 	}
-}
-
-func TestAgentCommandCompactRefitAsksThePolicy(t *testing.T) {
-	const id, width, height = "full-chat", 200, 40
-	const policy = `def compact_action(b, s):
-    if s.compact_excess > 0 and b.tool == "search_content":
-        return MASK
-    return SUMMARIZE
-`
-	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 20_000}
-	searched := slices.Clone(masksToFitSteps)
-	searched[1].tool = "search_content"
-	for _, tc := range []struct {
-		name        string
-		steps       []toolStep
-		wantOutputs []string
-	}{
-		{
-			name: "the policy's masks suffice",
-			steps: []toolStep{
-				{"c1", "read_file", 5_000},
-				{"c2", "search_content", 6_000},
-				{"c3", "read_file", 7_000},
-				{"c4", "read_file", 1_500},
-				{"c5", "read_file", 800},
-			},
-			wantOutputs: []string{"c1", "c3", "c4", "c5"},
-		},
-		{
-			name:        "the harness masks what the policy left",
-			steps:       searched,
-			wantOutputs: []string{"c1", "c4", "c5"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Greater(t, historyWords(tc.steps...), model.ContextWindow, "the turn is rejected")
-			svc := &windowLimitedLLM{Service: llmtest.New([]llmapi.ModelEntry{model},
-				llmtest.Response{Chunks: []string{"Summary."}}, llmtest.Response{Chunks: []string{"Done."}},
-			)}
-			svc.SetAlias(agent.CompactModelAlias, model)
-			store := newDiskDialogueStore(t)
-			require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
-				ID: id, Model: model.Name, Messages: toolHistory(tc.steps...),
-				TurnState: dialoguemanager.TurnState{Policy: &dialoguemanager.PolicyRecord{
-					Version: 1, Source: policy, Hash: turnpolicy.Hash(policy), Origin: "user",
-				}},
-			}))
-			h, wm := newChatTestHandler(t, svc, store)
-			h.outputStore = dialoguemanager.NewOutputStore(t.TempDir())
-			c := runAgentCommand(t, h, wm, id, width, height)
-			typeInto(t, c, "Finish the follow-up<enter>")
-			awaitScreen(t, c, width, height, "Conversation compacted.", "Done.")
-
-			assert.Equal(t, []string{"test-model rejected", "test-model rejected", "test-model ok", "test-model ok"},
-				svc.outcomes())
-			attempts := svc.attempts()
-			assert.Contains(t, outputsIn(attempts[1].req), "c2", "the policy masks only to refit")
-			assert.Equal(t, tc.wantOutputs, outputsIn(attempts[2].req))
-		})
-	}
-}
-
-func TestAgentCommandPolicySeesCompactFallbacks(t *testing.T) {
-	const id, width, height = "full-chat", 200, 40
-	const policy = "def revise(s):\n    return s.compact_fallbacks > 0\n"
-	const reviseNote = "revise hook asked for a revision"
-	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 20_000}
-	compactModel := llmapi.ModelEntry{Provider: "test", Name: "summarizer", ContextWindow: model.ContextWindow}
-	mark := func(id string) llmtest.Response {
-		return llmtest.Response{
-			ToolCalls:    []llmapi.ToolCall{toolCall(id, "mark_subtask", `{"note":"`+id+`"}`)},
-			FinishReason: llmapi.FinishReasonToolCall,
-		}
-	}
-	overThreshold := mark("m1")
-	overThreshold.Usage.TokensSent = model.ContextWindow * 88 / 100
-	svc := &windowLimitedLLM{
-		scale: map[string]int{compactModel.Name: 150},
-		Service: llmtest.New([]llmapi.ModelEntry{model, compactModel},
-			overThreshold,
-			llmtest.Response{Chunks: []string{"Summary."}},
-			mark("m2"),
-			llmtest.Response{Chunks: []string{"Done."}},
-		),
-	}
-	svc.SetAlias(agent.CompactModelAlias, compactModel)
-	store := newDiskDialogueStore(t)
-	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
-		ID: id, Model: model.Name, Messages: []llmapi.Message{
-			{Role: llmapi.RoleSystem, Content: "system"},
-			{Role: llmapi.RoleUser, Content: "explain"},
-			{Role: llmapi.RoleAssistant, Content: strings.Repeat("detail ", model.ContextWindow*85/100)},
-		},
-		TurnState: dialoguemanager.TurnState{Policy: &dialoguemanager.PolicyRecord{
-			Version: 1, Source: policy, Hash: turnpolicy.Hash(policy), Origin: "tool",
-		}},
-	}))
-	h, wm := newChatTestHandler(t, svc, store)
-	h.baseTools = agentools.TurnTools(agent.PolicyAuthorTool)
-	h.policies = &policies{cfg: policyConfig{author: agent.PolicyAuthorTool}}
-	c := runAgentCommand(t, h, wm, id, width, height)
-	typeInto(t, c, "Finish the follow-up<enter>")
-	awaitScreen(t, c, width, height, "so test/test-model summarized it", "Done.")
-
-	assert.Equal(t, []string{
-		"test-model ok", "summarizer rejected", "test-model ok", "test-model ok", "test-model ok",
-	}, svc.outcomes())
-	attempts := svc.attempts()
-	require.Len(t, attempts, 5)
-	assert.False(t, containsText(attempts[3].req, reviseNote), "revise runs after a tool batch")
-	assert.True(t, containsText(attempts[4].req, reviseNote), "the policy saw the fallback")
 }
 
 func TestAgentChatKeepsTheDocumentsOfItsChat(t *testing.T) {
@@ -2113,7 +1990,7 @@ func TestAgentChatKeepsTheDocumentsOfItsChat(t *testing.T) {
 	h, wm := newChatTestHandler(t, svc, store)
 	h.fs, h.cwd = fs, cwd
 	tools, _ := workspaceTools(fs, nil, cwd, stubLSP{}, nil, agentools.NoIndex(), agentools.Config{}, configedit.NopConfig())
-	h.baseTools = append(tools, agentools.TurnTools(agent.PolicyAuthorOff)...)
+	h.baseTools = append(tools, agentools.DocumentTools()...)
 	h.outputStore = dialoguemanager.NewOutputStore(outputs)
 	c := runAgentCommand(t, h, wm, id, width, height)
 	typeInto(t, c, documentstest.Prompt+"<enter>")
@@ -2172,9 +2049,6 @@ func TestAgentCommandAsksACompactedConversation(t *testing.T) {
 	)}}
 	svc.SetAlias(agent.CompactModelAlias, model)
 	store := newDiskDialogueStore(t)
-	// Were the policy the agent wrote earlier still active, it would hold
-	// off the compaction and ask for a revision.
-	const evolved = "def should_compact(s):\n    return False\n\ndef revise(s):\n    return True\n"
 	history := []llmapi.Message{
 		{Role: llmapi.RoleSystem, Content: "system"},
 		{Role: llmapi.RoleUser, Content: "set up the metrics server"},
@@ -2182,17 +2056,13 @@ func TestAgentCommandAsksACompactedConversation(t *testing.T) {
 	}
 	require.NoError(t, store.Create(t.Context(), dialoguemanager.Dialogue{
 		ID: id, Model: model.Name, WorkspaceURI: dirURI("").String(), Messages: history,
-		TurnState: dialoguemanager.TurnState{Policy: &dialoguemanager.PolicyRecord{
-			Version: 2, Source: evolved, Hash: turnpolicy.Hash(evolved), Origin: "tool",
-		}},
 	}))
 	h, wm := newChatTestHandler(t, svc, store)
-	h.policies = &policies{cfg: readPolicyConfig(config.MapConfig(map[string]any{}), turnpolicy.DefaultCompactRatio, nil)}
-	h.baseTools = agentools.TurnTools(h.policies.author())
+	h.baseTools = agentools.DocumentTools()
 	c := runAgentCommand(t, h, wm, id, width, height)
 	typeInto(t, c, "Document the port<enter>")
 	awaitScreen(t, c, width, height, "Conversation compacted.", answer)
-	d := awaitPersistedAnswer(t, store, id, answer)
+	awaitPersistedAnswer(t, store, id, answer)
 
 	attempts := svc.attempts()
 	require.Len(t, attempts, 5)
@@ -2200,11 +2070,6 @@ func TestAgentCommandAsksACompactedConversation(t *testing.T) {
 
 	tools := requestTools(attempts[1].req)
 	assert.Contains(t, tools, agent.TalkToAgentToolName)
-	assert.NotContains(t, tools, "policy")
-	for _, a := range attempts {
-		assert.False(t, containsText(a.req, "turn policy"), "no request mentions a policy to revise")
-	}
-	assert.Nil(t, d.TurnState.Policy)
 	resumed := conversation(attempts[1].req.Messages)
 	require.Len(t, resumed, 1)
 	assert.Contains(t, resumed[0].Content, agent.CompactSummaryPrefix+"Conversation index, oldest first:\n"+

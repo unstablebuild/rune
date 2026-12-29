@@ -55,8 +55,9 @@ const (
 	PlanApprovedPrefix = "Plan approved. Saved to "
 )
 
-// CompactStepsNote is the user message that follows the steps a compaction
-// kept. It is a copy of Rune Agent's, which a test there keeps equal.
+// CompactStepsNote is the user message that follows the tool calls a
+// compaction kept. Compactions no longer keep any, but the conversations
+// compacted when they did still hold it.
 const CompactStepsNote = "The tool calls above were kept from before the compaction; " +
 	"a masked output names the document that keeps it, which document_read reads. Continue the task."
 

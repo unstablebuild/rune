@@ -54,7 +54,6 @@ var reservedAliasNames = []string{
 	"query",
 	"compact",
 	"dream",
-	"policy",
 	SearchAlias,
 	AuthorizerAlias,
 }

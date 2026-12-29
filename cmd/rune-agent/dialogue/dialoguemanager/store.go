@@ -55,9 +55,6 @@ type Store interface {
 	AppendMessages(context.Context, Dialogue, []llmapi.Message, llmapi.DialogueUsage) error
 	ArchiveAndReplace(context.Context, ArchiveAndReplaceParams) error
 	List(context.Context) (iterator.Iterator[DialogueHeader], error)
-	// SetTurnState replaces the turn state of the dialogue with the given
-	// ID, leaving its messages and other metadata as they are.
-	SetTurnState(ctx context.Context, id string, ts TurnState) error
 	// SetOverrides replaces the overrides of the dialogue with the given
 	// ID, leaving its messages and other metadata as they are. It fails
 	// with storageapi.ErrNotFound when the dialogue is not stored.
@@ -70,31 +67,6 @@ type Store interface {
 type ApprovedPlan struct {
 	Path string
 	Body string
-}
-
-// TurnState is a dialogue's turn policy state. Like ApprovedPlan, it is
-// kept outside the transcript so that compaction and resume do not need to
-// recover it from message text.
-type TurnState struct {
-	// Policy is the turn policy the dialogue runs with. Nil runs the
-	// default policy.
-	Policy *PolicyRecord `json:",omitempty"`
-	// Pins are the tool call IDs the agent pinned, which compaction keeps.
-	Pins []string `json:",omitempty"`
-	// Marks are the subtask notes the agent recorded since the last
-	// compaction.
-	Marks []string `json:",omitempty"`
-}
-
-// PolicyRecord is a versioned turn policy source.
-type PolicyRecord struct {
-	Version int
-	Source  string
-	Hash    string // hex SHA-256 of Source
-	// Origin names who wrote the version: "tool" for the acting agent,
-	// "side" for the side-channel author, "user" for /policy load and
-	// "config" for the configured starting policy.
-	Origin string
 }
 
 // Overrides are the model and effort the user chose for a dialogue, which
@@ -127,7 +99,6 @@ type Dialogue struct {
 	Model        string
 	WorkspaceURI string
 	ApprovedPlan *ApprovedPlan
-	TurnState    TurnState
 	Overrides    Overrides
 	SubAgent     bool
 	// ForkOf is the dialogue this one is a copy of, or "" when it is no
@@ -153,7 +124,6 @@ type storedDialogue struct {
 	Model             string
 	WorkspaceURI      string
 	ApprovedPlan      *ApprovedPlan
-	TurnState         TurnState
 	Overrides         Overrides
 	SubAgent          bool
 	ForkOf            string `json:",omitempty"`
@@ -254,7 +224,6 @@ func storedDialogueFromDialogue(d Dialogue) storedDialogue {
 		Model:             d.Model,
 		WorkspaceURI:      d.WorkspaceURI,
 		ApprovedPlan:      d.ApprovedPlan,
-		TurnState:         d.TurnState,
 		Overrides:         d.Overrides,
 		SubAgent:          d.SubAgent,
 		ForkOf:            d.ForkOf,
@@ -280,7 +249,6 @@ func dialogueFromStoredDialogue(d storedDialogue) Dialogue {
 		Model:        d.Model,
 		WorkspaceURI: d.WorkspaceURI,
 		ApprovedPlan: d.ApprovedPlan,
-		TurnState:    d.TurnState,
 		Overrides:    d.Overrides,
 		SubAgent:     d.SubAgent,
 		ForkOf:       d.ForkOf,
@@ -488,9 +456,6 @@ type ArchiveAndReplaceParams struct {
 	// ApprovedPlan is the replacement approved-plan state for the active dialogue.
 	// When nil, the active dialogue will have no approved plan metadata.
 	ApprovedPlan *ApprovedPlan
-	// TurnState is the replacement turn state for the active dialogue. The
-	// archive keeps the dialogue's current one.
-	TurnState TurnState
 }
 
 func (s store) Health(ctx context.Context) error {
@@ -698,7 +663,6 @@ func (s store) ArchiveAndReplace(ctx context.Context, p ArchiveAndReplaceParams)
 
 	replaced.Messages = append([]llmapi.Message(nil), p.Messages...)
 	replaced.ApprovedPlan = p.ApprovedPlan
-	replaced.TurnState = p.TurnState
 	replaced.MessageCount = len(replaced.Messages)
 	replaced.Version = 1
 	replaced.UpdatedAt = time.Now()
@@ -845,19 +809,6 @@ func (s store) AppendMessages(
 	})
 	if err != nil {
 		return err
-	}
-	return nil
-}
-
-func (s store) SetTurnState(ctx context.Context, id string, ts TurnState) error {
-	current, err := s.getStoredDialogue(ctx, id)
-	if err != nil {
-		return fmt.Errorf("set turn state: %w", err)
-	}
-	current.TurnState = ts
-	stored := storedDialogueFromDialogue(current)
-	if err := s.backend.Set(ctx, id, &stored); err != nil {
-		return fmt.Errorf("set turn state: document service set: %w", err)
 	}
 	return nil
 }

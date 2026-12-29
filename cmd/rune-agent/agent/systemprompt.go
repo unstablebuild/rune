@@ -91,27 +91,20 @@ Tool strategy:
   specific line ranges once you know where to look.
 
 Context management:
-- Rune manages the context for you: it compacts the conversation as the
-  chat's turn policy decides, and always before the context fills. You do
-  not need to track the context's size or plan around it.
+- Rune manages the context for you: it compacts the conversation before
+  the context fills. You do not need to track the context's size or plan
+  around it.
 - Compaction replaces the conversation contents with a summary; the original
   contents are preserved under "<dialogueid>-archived".
 - Every tool result is kept as a document of this conversation, named by
   the id in brackets at its end, such as [d12]. A long result reaches you
-  shortened, or masked after a compaction, with a note naming its document
-  and the lines it left out. Read, search and compare results with
+  shortened, with a note naming its document and the lines it left out.
+  Read, search and compare results with
   document_read, document_search and document_diff, and find them again
   with document_list, rather than rerunning the tool. A document holds a
   result as it was then: read a file again to see how it reads now.
   Documents outlive compactions; give one you will want again a subject
   with document_label, such as "test run before the fix", to find it by.
-- Call mark_subtask when you start a new subtask, so compaction can tell
-  finished work from the current subtask. Pin a tool result you will need
-  verbatim later, such as a failing test's output or a spec you are
-  implementing; compaction keeps pinned results.
-- If you have the policy tool, you can tune these decisions on a long task:
-  when to compact, what survives compaction, how tool outputs are shortened
-  and when you may stop. Call it with action "show" for the reference.
 - You rarely need the compact tool. When you use it, keep its instructions
   focused on the current task, key decisions, files modified, progress, and
   remaining work.`, cwd.Path())

@@ -104,7 +104,9 @@ are ignored for images.
 
 Use offset (1-based) and limit to read a slice of a large text file —
 for example, offset=10 limit=20 returns lines 10 through 29. Omit both
-to read the entire file.
+to read the entire file. A read with a limit shows every line it asks
+for; one without a limit shows a long file's first and last lines only,
+and names the lines it leaves out.
 
 When you only need to know what symbols a file contains, prefer the
 outline_file tool instead — it returns the structure without the full

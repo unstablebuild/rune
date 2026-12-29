@@ -245,8 +245,7 @@ it does; tab completion offers them. A request runs at:
 1. The effort you chose for the chat, with `/effort` or `chateffort`, or for
    every new chat with `agent effort <level>`.
 2. Otherwise the effort of the alias its model came from. An unset `query`,
-   `compact`, `dream` or `policy` alias runs at the model and effort of
-   `default`.
+   `compact` or `dream` alias runs at the model and effort of `default`.
 3. Otherwise `high`, or `low` for the `authorizer` alias, when the model takes
    it, and the model's own default when it does not.
 

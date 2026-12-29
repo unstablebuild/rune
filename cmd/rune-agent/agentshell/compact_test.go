@@ -77,10 +77,6 @@ func (s *compactDialogueStore) List(context.Context) (
 ) {
 	return iterator.FromSlice([]dialoguemanager.DialogueHeader{s.dialogue.Header()}), nil
 }
-func (s *compactDialogueStore) SetTurnState(_ context.Context, _ string, ts dialoguemanager.TurnState) error {
-	s.dialogue.TurnState = ts
-	return nil
-}
 func (s *compactDialogueStore) SetOverrides(_ context.Context, _ string, o dialoguemanager.Overrides) error {
 	s.dialogue.Overrides = o
 	return nil

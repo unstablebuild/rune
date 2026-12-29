@@ -1392,10 +1392,6 @@ func (s *mockDialogueStore) ArchiveAndReplace(_ context.Context, p dialoguemanag
 	return nil
 }
 
-func (s *mockDialogueStore) SetTurnState(context.Context, string, dialoguemanager.TurnState) error {
-	return nil
-}
-
 func (s *mockDialogueStore) SetOverrides(context.Context, string, dialoguemanager.Overrides) error {
 	return nil
 }

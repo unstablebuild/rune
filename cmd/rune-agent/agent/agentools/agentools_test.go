@@ -34,7 +34,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -206,7 +205,7 @@ func TestEveryToolDeclaresItsResults(t *testing.T) {
 	tools = append(tools, LSPTools(nil, fs, nil, cwd, tracker)...)
 	tools = append(tools, SyntaxTools(nil, fs, cwd, tracker)...)
 	tools = append(tools, ChangeTools(fs, cwd, nil, tracker)...)
-	tools = append(tools, TurnTools(agent.PolicyAuthorTool)...)
+	tools = append(tools, DocumentTools()...)
 	tools = append(tools, SessionTools(&mockSpawner{}, nil, nil, nil)...)
 	tools = append(tools, NewTaskTools(taskstore.New(), nil)...)
 	mgr := NewSessionManager(t.Context(), localExec{}, nil)
@@ -2383,22 +2382,4 @@ func (localExec) LookPath(context.Context, string, string) (string, error) {
 
 func (*recordingExec) LookPath(context.Context, string, string) (string, error) {
 	return "", errors.ErrUnsupported
-}
-
-func TestTurnTools(t *testing.T) {
-	names := func(author agent.PolicyAuthor) []string {
-		var got []string
-		for _, tool := range TurnTools(author) {
-			got = append(got, tool.Definition().Function.Name)
-		}
-		return got
-	}
-	base := []string{
-		"pin", "mark_subtask",
-		"document_list", "document_read", "document_search", "document_sections", "document_diff", "document_label",
-	}
-	assert.Equal(t, append(slices.Clone(base), "policy"), names(agent.PolicyAuthorTool))
-	assert.Equal(t, append(slices.Clone(base), "policy"), names(""))
-	assert.Equal(t, base, names(agent.PolicyAuthorSide))
-	assert.Equal(t, base, names(agent.PolicyAuthorOff))
 }

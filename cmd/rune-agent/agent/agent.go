@@ -48,7 +48,6 @@ import (
 	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/idelsp/languages"
 	"unstable.build/rune/internal/llm"
-	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 // Config holds agent configuration.
@@ -92,43 +91,12 @@ type Config struct {
 	// is given must already be restricted by it (see Registry.WithPolicy).
 	Tools toolpolicy.Policy
 
-	// Policy is the turn policy a dialogue starts with. Nil decides as
-	// turnpolicy.Default with AutoCompactRatio.
-	Policy *turnpolicy.Starlark
-
-	// Audit, when non-nil, records the turn policy's decisions.
-	Audit *audit.Store
-
 	// Documents, when non-nil, stores the result of each tool call as a
-	// document before the turn policy shortens it, so that the document
+	// document before a long one is shortened, so that the document
 	// tools can read and search it later, after compaction and reopening
 	// too. Without it, outputs are only bounded by MaxToolOutputBytes.
 	Documents agentenv.Store
-
-	// Rules are the operator's rules a turn policy must satisfy, besides
-	// turnpolicy.Invariants, before it loads.
-	Rules []turnpolicy.Rule
-
-	// PolicyAuthor selects who writes the turn policy. The policy tool, when
-	// registered, lets the acting model write it.
-	PolicyAuthor PolicyAuthor
 }
-
-// PolicyAuthor selects who writes a dialogue's turn policy.
-type PolicyAuthor string
-
-const (
-	// PolicyAuthorTool lets the acting model write the policy with the
-	// policy tool, when it is registered. An empty PolicyAuthor does too.
-	PolicyAuthorTool PolicyAuthor = "tool"
-	// PolicyAuthorSide has a separate model, the PolicyModelAlias, write
-	// the policy outside the acting transcript.
-	PolicyAuthorSide PolicyAuthor = "side"
-	// PolicyAuthorOff leaves the policy to the operator's configuration
-	// and /policy. A dialogue stored with a policy that a model wrote is
-	// back on the configured one.
-	PolicyAuthorOff PolicyAuthor = "off"
-)
 
 // Memory represents a single recalled memory entry.
 type Memory struct {
@@ -171,12 +139,6 @@ type Agent struct {
 	// auto-diagnostics is skipped for that language for the rest of the
 	// session.
 	autoDiagDisabled sync.Map
-	// trackers maps the dialogues with a Run in progress to its
-	// *turnTracker, so that LoadPolicy can stage a policy in it.
-	trackers sync.Map
-	// pendingPolicy maps dialogues not stored yet to the
-	// *dialoguemanager.PolicyRecord LoadPolicy gave them.
-	pendingPolicy sync.Map
 	// pendingOverrides maps dialogues not stored yet to the
 	// dialoguemanager.Overrides SetOverrides gave them.
 	pendingOverrides sync.Map
@@ -705,7 +667,10 @@ func (a *Agent) run(
 		newMessages = append(newMessages, tcMsgs...)
 	}
 
-	autoCompactRatio := a.compactRatio()
+	autoCompactRatio := a.config.AutoCompactRatio
+	if autoCompactRatio <= 0 {
+		autoCompactRatio = defaultAutoCompactRatio
+	}
 
 	// Track usage across the entire Run invocation, plus the portion not yet
 	// checkpointed to durable storage.
@@ -715,39 +680,9 @@ func (a *Agent) run(
 	checkpointStart := runStart
 
 	contextWindow := a.config.Model.ContextWindow
-
-	tracker := newTurnTracker(contextWindow, turnpolicy.Default{Ratio: autoCompactRatio}, a.config.Rules)
-	tracker.loadTurnState(dialogue.TurnState)
-	storedPolicy := a.startingPolicy(dialogueID, dialogue.TurnState.Policy, tracker)
-	a.activateStoredPolicy(ctx, ch, tracker, storedPolicy)
-	a.trackers.Store(dialogueID, tracker)
-	// persistTurnState stores the turn state when it changed. Policy and
-	// pin changes made after the last loop boundary are stored on exit.
-	persistTurnState := func(ctx context.Context) {
-		if !tracker.takeDirty() {
-			return
-		}
-		ts := tracker.turnState()
-		if err := a.store.SetTurnState(ctx, dialogueID, ts); err != nil {
-			log.Warn("persist turn state", "error", err)
-			return
-		}
-		dialogue.TurnState = ts
-	}
-	defer func() {
-		a.trackers.CompareAndDelete(dialogueID, tracker)
-		a.loadStaged(ctx, ch, dialogueID, tracker)
-		persistTurnState(context.WithoutCancel(ctx))
-	}()
-	if a.config.PolicyAuthor == PolicyAuthorSide && storedPolicy == nil {
-		a.authorSide(ctx, tracker, displayMessage, messages, 0, "the conversation started")
-		a.loadStaged(ctx, ch, dialogueID, tracker)
-	}
-	pol := a.guardedPolicy(ctx, ch, dialogueID, tracker, autoCompactRatio)
-	startNote := pol.Start(tracker.state())
-	// reviseNote asks the acting model to revise its policy in the next
-	// request, after revise(s) fired at a loop boundary.
-	var reviseNote string
+	var autoCompact autoCompaction
+	// stopHookActive is set once the Stop hook continued this Run.
+	var stopHookActive bool
 
 	// lastAPITokensSent caches the sent token count reported by the
 	// provider in its most recent response. When available it is more
@@ -871,15 +806,6 @@ func (a *Agent) run(
 		if preloadedSkillMsg != "" {
 			transient = append(transient, llmapi.Message{Role: llmapi.RoleSystem, Content: preloadedSkillMsg})
 		}
-		if startNote != "" {
-			transient = append(transient, llmapi.Message{Role: llmapi.RoleSystem, Content: startNote})
-		}
-		if line := a.policyLine(tracker); line != "" {
-			transient = append(transient, llmapi.Message{Role: llmapi.RoleSystem, Content: line})
-		}
-		if reviseNote != "" {
-			transient = append(transient, llmapi.Message{Role: llmapi.RoleSystem, Content: reviseNote})
-		}
 		if len(transient) > 0 {
 			req := make([]llmapi.Message, 0, len(reqMessages)+len(transient))
 			req = append(req, reqMessages[0])
@@ -933,22 +859,21 @@ func (a *Agent) run(
 			"context_window", contextWindow,
 			"usage_pct", int(contextUsage*100),
 		)
-		tracker.observeTokens(tokenCount)
-		pol.Fallback.Effort = a.EffectiveEffort()
 
 		// The first request and a just-compacted request have no assistant
 		// history to shrink. This also bounds retries if a summary cannot fit.
-		hasPriorAssistant := tracker.canCompact(messages)
+		hasPriorAssistant := slices.ContainsFunc(messages, func(m llmapi.Message) bool {
+			return m.Role == llmapi.RoleAssistant
+		})
 		shouldAutoCompact := overflow != nil ||
-			(contextWindow > 0 && hasPriorAssistant && pol.ShouldCompact(tracker.state()))
+			(hasPriorAssistant && autoCompact.due(tokenCount, contextWindow, autoCompactRatio))
 		if shouldAutoCompact {
 			if overflow != nil {
 				log.Info("auto-compacting: provider rejected the request", "error", overflow)
 			} else {
-				_, version := tracker.activePolicy()
-				log.Info("auto-compacting: the turn policy decided",
+				log.Info("auto-compacting: context usage above threshold",
 					"usage_pct", int(contextUsage*100),
-					"policy_version", version,
+					"threshold_pct", int(autoCompactRatio*100),
 				)
 			}
 			var compactErr error
@@ -961,18 +886,15 @@ func (a *Agent) run(
 			if pcRes.Blocked() {
 				log.Warn("auto-compact blocked by PreCompact hook", "reason", pcRes.Reason)
 			} else {
-				tracker.startCompaction()
+				autoCompact.started(tokenCount)
 				emit(ctx, ch, Event{Type: EventCompacting})
 				// A failed compaction must leave dialogue as persisted, since
 				// persistPending appends newMessages to it.
 				d := dialogue
 				d.Messages = messages
-				d.TurnState = tracker.turnState()
-				compacted, err := a.compact(ctx, ch, pol, tracker, d,
-					pol.SummaryFocus(tracker.state()), lastAPITokensSent)
+				compacted, err := a.compact(ctx, ch, d, "", lastAPITokensSent, tokenCount)
 				if err == nil {
-					tracker.compacted(true)
-					tracker.compactedTo(compacted.TurnState)
+					autoCompact.compacted()
 					dialogue = compacted
 					hasPersistedDialogue = true
 					newMessages = nil
@@ -1008,7 +930,7 @@ func (a *Agent) run(
 			Messages:        reqMessages,
 			PromptCacheKey:  dialogueID,
 			Tools:           tools,
-			ReasoningEffort: pol.ChooseEffort(tracker.state()),
+			ReasoningEffort: a.EffectiveEffort(),
 			Speed:           a.Speed(),
 			MaxOutputTokens: a.MaxOutputTokens(),
 			TokenCount:      lastAPITokensSent,
@@ -1128,7 +1050,7 @@ func (a *Agent) run(
 		// context-usage check. Reset to 0 after compaction so the next
 		// iteration falls back to CountTokens with the new message set.
 		lastAPITokensSent = completionUsage.TokensSent
-		tracker.recordResponse(completionUsage)
+		autoCompact.responded(cmp.Or(completionUsage.TokensSent, tokenCount))
 
 		if assistantMessageHasReplayableContent(assistantMsg) {
 			messages = append(messages, assistantMsg)
@@ -1176,30 +1098,19 @@ func (a *Agent) run(
 			return
 
 		case llmapi.FinishReasonStop:
-			// The policy may refuse the stop first; then the Stop hook may
-			// block it, i.e. instruct the agent to keep going. The hook
-			// gets one continuation per Run to prevent infinite loops: the
-			// second invocation passes stop_hook_active=true and any
-			// further block is ignored, as is any block past the refusals
-			// I3 allows.
-			refused, reason := false, ""
-			if s := tracker.state(); !pol.AllowStop(s) {
-				refused, reason = true, pol.StopNote(s)
-				tracker.refuseStop(false)
-			} else {
-				mayBlock := tracker.stopHookMayBlock()
-				stopRes := a.config.Hooks.Run(ctx, hooks.Payload{
-					SessionID:      dialogueID,
-					Cwd:            a.config.Workspace,
-					HookEventName:  hooks.EventStop,
-					StopHookActive: tracker.stopHookActive(),
-				})
-				if stopRes.Blocked() && mayBlock {
-					refused, reason = true, stopRes.Reason
-					tracker.refuseStop(true)
-				}
-			}
-			if refused {
+			// The Stop hook may block the stop, i.e. instruct the agent to
+			// keep going. It gets one continuation per Run to prevent
+			// infinite loops: the second invocation passes
+			// stop_hook_active=true and any further block is ignored.
+			stopRes := a.config.Hooks.Run(ctx, hooks.Payload{
+				SessionID:      dialogueID,
+				Cwd:            a.config.Workspace,
+				HookEventName:  hooks.EventStop,
+				StopHookActive: stopHookActive,
+			})
+			if stopRes.Blocked() && !stopHookActive {
+				stopHookActive = true
+				reason := stopRes.Reason
 				if reason == "" {
 					reason = "Continue"
 				}
@@ -1345,7 +1256,6 @@ func (a *Agent) run(
 							toolCtx = WithPrompter(toolCtx, a.config.Prompter)
 							toolCtx = WithToolPolicy(toolCtx, a.config.Tools)
 							toolCtx = WithEnvironment(toolCtx, env)
-							toolCtx = WithPolicyHost(toolCtx, tracker)
 							result, dur = a.runTool(toolCtx, env, info)
 						} else {
 							result = a.unknownTool(info.call.Function.Name)
@@ -1405,19 +1315,7 @@ func (a *Agent) run(
 			endTurn := false
 			for tr := range results {
 				result := tr.result
-				outAction, outTokens := turnpolicy.OutputKeep, 0
-				// A result can be shortened only once its document holds
-				// all of it, and one the smallest budget cannot shorten is
-				// not worth asking about.
-				if result.Descriptor != nil && len(result.Content) > minShapeBytes {
-					outAction, outTokens = pol.OutputAction(turnpolicy.Output{
-						ID:      tr.info.call.ID,
-						Tool:    tr.info.call.Function.Name,
-						Tokens:  turnpolicy.EstimateTokens(result.Content),
-						IsError: result.IsError,
-					}, tracker.state())
-				}
-				shapeToolResult(&result, outAction, outTokens, maxOutput)
+				shapeToolResult(&result, maxOutput)
 				// Track successful apply_patch calls with touched files for auto-diagnostics.
 				if !result.IsError && len(result.TouchedFiles) == 1 &&
 					tr.info.call.Function.Name == "apply_patch" {
@@ -1455,10 +1353,8 @@ func (a *Agent) run(
 							// would cause an API error during summarization.
 							compactD := dialogue
 							compactD.Messages = messages[:len(messages)-1]
-							compactD.TurnState = tracker.turnState()
-							compactedDialogue, compactErr := a.compact(ctx, ch, pol, tracker, compactD,
-								joinNonEmpty(result.CompactInstructions, pol.SummaryFocus(tracker.state())),
-								lastAPITokensSent)
+							compactedDialogue, compactErr := a.compact(ctx, ch, compactD,
+								result.CompactInstructions, lastAPITokensSent, tokenCount)
 							if compactErr != nil {
 								emit(ctx, ch, Event{Type: EventError, Error: compactErr})
 								result = ToolResult{
@@ -1466,8 +1362,7 @@ func (a *Agent) run(
 									IsError: true,
 								}
 							} else {
-								tracker.compacted(false)
-								tracker.compactedTo(compactedDialogue.TurnState)
+								autoCompact.compacted()
 								dialogue = compactedDialogue
 								hasPersistedDialogue = true
 								newMessages = nil
@@ -1489,20 +1384,16 @@ func (a *Agent) run(
 							IsError: true,
 						}
 					} else {
-						clearD := dialogue
-						clearD.TurnState = tracker.turnState()
-						clearedMsgs, clearErr := a.clearContext(ctx, ch, result.ApprovedPlan, clearD)
+						clearedMsgs, clearErr := a.clearContext(ctx, ch, result.ApprovedPlan, dialogue)
 						if clearErr != nil {
 							result = ToolResult{
 								Content: fmt.Sprintf("Clear context failed: %v. Continue without clearing.", clearErr),
 								IsError: true,
 							}
 						} else {
-							tracker.compacted(false)
-							tracker.compactedTo(dialoguemanager.TurnState{})
+							autoCompact.compacted()
 							dialogue.Messages = clearedMsgs
 							dialogue.ApprovedPlan = result.ApprovedPlan
-							dialogue.TurnState = dialoguemanager.TurnState{Policy: clearD.TurnState.Policy}
 							dialogue.Version = 1
 							hasPersistedDialogue = true
 							newMessages = nil
@@ -1533,7 +1424,6 @@ func (a *Agent) run(
 				// PostToolUse hook: may block tool output, replacing
 				// the content the model sees with a structured reason.
 				result = a.postToolUse(ctx, env, tr.info.call, result)
-				tracker.recordStep(tr.info.call.ID, result.IsError)
 				if !result.IsError && tr.info.call.Function.Name == "read_file" {
 					reads.record(result.ReadObservation)
 				}
@@ -1603,14 +1493,6 @@ func (a *Agent) run(
 			}
 
 			persistPending()
-			// The loop boundary: a policy the batch or the side-channel
-			// author staged takes effect, and the turn state the batch
-			// changed is persisted.
-			reviseNote = a.revise(ctx, tracker, displayMessage, messages, i, pol.Revise(tracker.state()))
-			if a.loadStaged(ctx, ch, dialogueID, tracker) {
-				pol = a.guardedPolicy(ctx, ch, dialogueID, tracker, autoCompactRatio)
-			}
-			persistTurnState(ctx)
 			// Continue loop — next iteration feeds tool results to LLM
 
 		default:
@@ -2094,22 +1976,54 @@ func SummarizeMaxOutputTokens(sessionValue int, model llmapi.ModelEntry) int {
 	return 0
 }
 
+// defaultAutoCompactRatio is the fraction of the context window at which a
+// Run compacts without waiting for the model.
+const defaultAutoCompactRatio = 0.85
+
+// autoCompaction decides when a Run compacts on its own. A compaction that
+// frees little leaves the context above the threshold, so another is due
+// only once the context grew by a third, or it would run before every
+// request.
+type autoCompaction struct {
+	// floor is the size of the first request after the last compaction, or
+	// of the context a failed one left as it was. It is 0 before one.
+	floor int
+	// awaiting is set from a compaction until the response to that request.
+	awaiting bool
+}
+
+func (c *autoCompaction) due(tokens, window int, ratio float64) bool {
+	return window > 0 && float64(tokens)/float64(window) >= ratio && tokens*3 >= c.floor*4
+}
+
+func (c *autoCompaction) started(tokens int) { c.floor = tokens }
+
+func (c *autoCompaction) compacted() { c.awaiting = true }
+
+// responded records the size of a request the model answered. The size
+// must be the provider's when known: an estimate that is short of it by a
+// quarter would count as growth.
+func (c *autoCompaction) responded(tokens int) {
+	if c.awaiting {
+		c.floor, c.awaiting = tokens, false
+	}
+}
+
 // compact summarizes d with the model CompactModelAlias names at the time
-// of the call, persists the compacted dialogue, and returns it. pol decides
-// what the compaction does with each tool step, and instructions are added
-// to the summary prompt. tokenCount is the size of the chat model's last
-// request as its provider reported it, 0 when unknown.
+// of the call, persists the compacted dialogue, and returns it.
+// instructions are added to the summary prompt. tokenCount is the size of
+// the chat model's last request as its provider reported it, 0 when
+// unknown, and ctxTokens that size or else the harness's estimate of it.
 //
 // When the compact model rejects the summary request as too large, the chat
-// model summarizes it. When the chat model rejects it too, pol is asked
-// again with State.CompactExcess, and the harness masks tool outputs until
-// the request is estimated to fit the chat model; nothing is sent when it
-// cannot be. A fallback emits EventCompactFallback, adds the same note after
-// the summary and is counted in State.CompactFallbacks. Other errors do not
-// fall back. EventCompacted is only emitted after persistence succeeds.
+// model summarizes it. When the chat model rejects it too, the harness masks
+// tool outputs in the request until it is estimated to fit the chat model;
+// nothing is sent when it cannot be. A fallback emits EventCompactFallback
+// and adds the same note after the summary. Other errors do not fall back.
+// EventCompacted is only emitted after persistence succeeds.
 func (a *Agent) compact(
-	ctx context.Context, ch chan<- Event, pol turnpolicy.Policy, t *turnTracker,
-	d dialoguemanager.Dialogue, instructions string, tokenCount int,
+	ctx context.Context, ch chan<- Event,
+	d dialoguemanager.Dialogue, instructions string, tokenCount, ctxTokens int,
 ) (dialoguemanager.Dialogue, error) {
 	compactModel, err := llmarg.Resolve(ctx, a.svc, CompactModelAlias)
 	if err != nil {
@@ -2118,13 +2032,12 @@ func (a *Agent) compact(
 	chat := a.ModelEntry()
 	_, canTalk := a.registry.Get(TalkToAgentToolName, a.provider())
 	summarize := func(
-		model llmapi.ModelEntry, actions map[string]turnpolicy.Action, tokenCount int, note string,
+		model llmapi.ModelEntry, messages []llmapi.Message, tokenCount int, note string,
 	) (dialoguemanager.Dialogue, error) {
 		msgs, archivedID, err := CompactDialogue(ctx, a.svc, model, a.store, d,
 			WithMaxOutputTokens(SummarizeMaxOutputTokens(a.MaxOutputTokens(), model)),
 			WithCompactInstructions(instructions),
-			WithStepActions(actions),
-			WithMaskedOutputs(a.maskedOutput(d.ID)),
+			WithSummarizedMessages(messages),
 			WithTokenCount(tokenCount),
 			WithCompactNote(note),
 			WithRecoveryTip(canTalk))
@@ -2132,20 +2045,17 @@ func (a *Agent) compact(
 			return dialoguemanager.Dialogue{}, err
 		}
 		if note != "" {
-			t.compactFellBack(llmarg.Qualify(model))
 			emit(ctx, ch, Event{Type: EventCompactFallback, Text: note})
 		}
 		emit(ctx, ch, Event{Type: EventCompacted, ArchivedDialogueID: archivedID})
 		compacted := d
 		compacted.Messages = msgs
-		compacted.TurnState = compactedTurnState(d.TurnState, actions)
 		compacted.Version = 1
 		return compacted, nil
 	}
 	tooLarge := func(err error) bool { return ctx.Err() == nil && isContextWindowExceeded(err) }
 
-	actions := a.stepActions(pol, t, d.ID, d.Messages, t.state())
-	compacted, first := summarize(compactModel, actions, 0, "")
+	compacted, first := summarize(compactModel, d.Messages, 0, "")
 	if first == nil {
 		return compacted, nil
 	}
@@ -2155,7 +2065,7 @@ func (a *Agent) compact(
 	}
 	rejection := first
 	if compactModel.Provider != chat.Provider || compactModel.Name != chat.Name {
-		compacted, err = summarize(chat, actions, tokenCount, compactFallbackNote(compactModel, chat, first, 0, false))
+		compacted, err = summarize(chat, d.Messages, tokenCount, compactFallbackNote(compactModel, chat, first, 0))
 		if err == nil {
 			return compacted, nil
 		}
@@ -2165,13 +2075,13 @@ func (a *Agent) compact(
 		}
 		rejection = err
 	}
-	refit, masked, err := a.refit(pol, t, d, actions, instructions, chat.ContextWindow, rejection)
+	messages, masked, err := a.maskToFit(d, instructions, ctxTokens, chat.ContextWindow, rejection)
 	if err != nil {
 		return dialoguemanager.Dialogue{}, fmt.Errorf("%w; %w", errs, err)
 	}
-	// The refit's messages differ from those the chat model's provider
+	// The masked request differs from the one the chat model's provider
 	// counted, and its target leaves room for that count to drift.
-	compacted, err = summarize(chat, refit, 0, compactFallbackNote(compactModel, chat, first, masked, true))
+	compacted, err = summarize(chat, messages, 0, compactFallbackNote(compactModel, chat, first, masked))
 	if err != nil {
 		return dialoguemanager.Dialogue{}, fmt.Errorf("%w; %s with %s masked: %w",
 			errs, llmarg.Qualify(chat), toolOutputs(masked), err)
@@ -2179,88 +2089,90 @@ func (a *Agent) compact(
 	return compacted, nil
 }
 
-// compactRefitPercent is the share of the window, in percent, a refitted
+// compactRefitPercent is the share of the window, in percent, a masked
 // summary request aims for, which leaves room for the provider counting
 // more than the harness estimates.
 const compactRefitPercent = 85
 
-// refit returns the step actions of a summary request that is estimated to
-// fit a window that rejected the request actions describes, and how many
-// tool outputs they mask that actions did not. pol decides first, asked
-// again with State.CompactExcess; when its actions do not shed the excess,
-// the steps it left to the summary that I2 lets be masked are masked,
-// outside the current subtask first, then the largest and the oldest
-// first. The output of every masked step is saved so that it can be read
-// back. It fails when the excess cannot be shed.
-func (a *Agent) refit(
-	pol turnpolicy.Policy, t *turnTracker, d dialoguemanager.Dialogue,
-	actions map[string]turnpolicy.Action, instructions string, window int, rejection error,
-) (map[string]turnpolicy.Action, int, error) {
+// maskToFit returns the messages of d with as many tool outputs masked as a
+// summary request must shed to be estimated to fit a window that rejected
+// it, and how many that is. It masks the largest outputs first, then the
+// oldest, and never the two newest, which show what the agent was doing. A
+// document holds each masked output. It fails when the excess cannot be
+// shed.
+func (a *Agent) maskToFit(
+	d dialoguemanager.Dialogue, instructions string, ctxTokens, window int, rejection error,
+) (messages []llmapi.Message, masked int, err error) {
 	if a.config.Documents == nil {
 		return nil, 0, errors.New("no tool output can be masked: tool outputs are not stored as documents")
 	}
-	s := t.state()
-	summarized, _ := splitSteps(d.Messages, actions, nil)
-	s.CompactExcess = compactExcess(
-		estimateMessages(summaryMessages(summarized, instructions)), rejection, s.CtxTokens, window)
-	refit := a.stepActions(pol, t, d.ID, d.Messages, s)
-
-	steps := t.steps(d.Messages)
-	shed := 0
-	for _, b := range steps {
-		if actions[b.ID] == turnpolicy.Summarize {
-			shed += b.Tokens
-		}
-		if refit[b.ID] == turnpolicy.Summarize {
-			shed -= b.Tokens
+	excess := compactExcess(
+		estimateMessages(summaryMessages(d.Messages, instructions)), rejection, ctxTokens, window)
+	messages = slices.Clone(d.Messages)
+	var outputs []int
+	for i, m := range messages {
+		if m.Role == llmapi.RoleTool {
+			outputs = append(outputs, i)
 		}
 	}
-	candidates := slices.DeleteFunc(steps, func(b turnpolicy.Step) bool {
-		return refit[b.ID] != turnpolicy.Summarize ||
-			turnpolicy.ClampCompactAction(b, turnpolicy.Mask) != turnpolicy.Mask
+	outputs = outputs[:max(len(outputs)-2, 0)]
+	slices.SortStableFunc(outputs, func(x, y int) int {
+		return cmp.Compare(estimateTokens(messages[y].Content), estimateTokens(messages[x].Content))
 	})
-	slices.SortStableFunc(candidates, func(x, y turnpolicy.Step) int {
-		if x.InCurrentSubtask != y.InCurrentSubtask {
-			if y.InCurrentSubtask {
-				return -1
-			}
-			return 1
-		}
-		if c := cmp.Compare(y.Tokens, x.Tokens); c != 0 {
-			return c
-		}
-		return cmp.Compare(y.Age, x.Age)
-	})
-	for _, b := range candidates {
-		if shed >= s.CompactExcess {
+	shed := 0
+	for _, i := range outputs {
+		if shed >= excess {
 			break
 		}
-		refit[b.ID] = turnpolicy.Mask
-		shed += b.Tokens
+		m := &messages[i]
+		placeholder, err := a.maskedOutput(d.ID, *m)
+		if err != nil {
+			slog.Warn("agent: store a tool output to mask", "error", err, "dialogueID", d.ID)
+			continue
+		}
+		if freed := estimateTokens(m.Content) - estimateTokens(placeholder); freed > 0 {
+			m.Content = placeholder
+			masked++
+			shed += freed
+		}
 	}
 	switch {
-	case shed >= s.CompactExcess:
-	case len(candidates) == 0:
+	case shed >= excess:
+		return messages, masked, nil
+	case len(outputs) == 0:
 		return nil, 0, errors.New("no tool output can be masked")
 	default:
 		return nil, 0, fmt.Errorf("masking every tool output that may be masked "+
-			"cannot shed the %d tokens the summary request must shed to fit", s.CompactExcess)
+			"cannot shed the %d tokens the summary request must shed to fit", excess)
 	}
-	a.saveMasked(d.ID, d.Messages, refit)
-	masked := 0
-	for id, act := range refit {
-		if act == turnpolicy.Mask && actions[id] != turnpolicy.Mask {
-			masked++
-		}
-	}
-	return refit, masked, nil
 }
 
-// compactExcess returns the estimated tokens a summary request, estimated
-// at estimate tokens, must shed to take compactRefitPercent of the window
-// that rejected it. The counts of a typed rejection measure how far over
-// the window the request was; a rejection without them is taken to be
-// at the window, or at ctxTokens when larger.
+// maskedOutput returns what stands in for the tool result m of dialogueID
+// when it is masked: the document that holds it and how to read it. A
+// result that has no document, such as a page of one, gets one of what the
+// conversation shows.
+func (a *Agent) maskedOutput(dialogueID string, m llmapi.Message) (string, error) {
+	docs := a.config.Documents
+	d, ok := resultDocument(docs, dialogueID, m)
+	if !ok {
+		var err error
+		d, err = docs.Put(dialogueID, agentenv.Document{
+			Kind:   agentenv.KindText,
+			Text:   m.Content,
+			Origin: agentenv.Origin{Tool: m.Name, CallID: m.ToolCallID, Operation: "stored when a compaction masked it"},
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	return agentenv.Masked(d, estimateTokens(m.Content)), nil
+}
+
+// compactExcess returns the estimated tokens a compaction's summary
+// request, estimated at estimate tokens, must shed to take
+// compactRefitPercent of the window that rejected it. The counts of a typed
+// rejection measure how far over the window the request was; a rejection
+// without them is taken to be at the window, or at ctxTokens when larger.
 func compactExcess(estimate int, rejection error, ctxTokens, window int) int {
 	count, limit := max(ctxTokens, window), window
 	if cw, ok := errors.AsType[*llmapi.ErrContextWindowExceeded](rejection); ok && cw.Count > 0 && cw.Max > 0 {
@@ -2274,22 +2186,26 @@ func compactExcess(estimate int, rejection error, ctxTokens, window int) int {
 	return (num + den - 1) / den
 }
 
+// estimateTokens is the harness's token estimate for text: four bytes per
+// token.
+func estimateTokens(s string) int { return len(s) / 4 }
+
 // estimateMessages is the harness's token estimate of messages.
 func estimateMessages(messages []llmapi.Message) int {
 	n := 0
 	for _, m := range messages {
-		n += turnpolicy.EstimateTokens(m.Content)
+		n += estimateTokens(m.Content)
 		for _, tc := range m.ToolCalls {
-			n += turnpolicy.EstimateTokens(tc.Function.Arguments)
+			n += estimateTokens(tc.Function.Arguments)
 		}
 	}
 	return n
 }
 
 // compactFallbackNote describes a compaction whose summary request compact
-// rejected with first, so that chat summarized it. refit marks a request
-// refitted to chat, and masked counts the tool outputs the refit masked.
-func compactFallbackNote(compact, chat llmapi.ModelEntry, first error, masked int, refit bool) string {
+// rejected with first, so that chat summarized it with masked tool outputs
+// masked.
+func compactFallbackNote(compact, chat llmapi.ModelEntry, first error, masked int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s could not fit this conversation (%v), so ", llmarg.Qualify(compact), first)
 	if compact.Provider == chat.Provider && compact.Name == chat.Name {
@@ -2297,13 +2213,10 @@ func compactFallbackNote(compact, chat llmapi.ModelEntry, first error, masked in
 	} else {
 		fmt.Fprintf(&b, "%s summarized it", llmarg.Qualify(chat))
 	}
-	switch {
-	case masked > 0:
-		fmt.Fprintf(&b, " with %s masked. Their documents keep them: document_read reads them back.",
+	if masked > 0 {
+		fmt.Fprintf(&b, " with %s masked. Documents keep them whole: document_list finds them.",
 			toolOutputs(masked))
-	case refit:
-		b.WriteString(" with fewer tool outputs.")
-	default:
+	} else {
 		b.WriteString(".")
 	}
 	return b.String()
@@ -2385,7 +2298,6 @@ func (a *Agent) clearContext(
 		ArchivedDialogueID: archivedID,
 		Messages:           clearedMsgs,
 		ApprovedPlan:       approvedPlan,
-		TurnState:          dialoguemanager.TurnState{Policy: d.TurnState.Policy},
 	}); err != nil {
 		emit(ctx, ch, Event{Type: EventError, Error: fmt.Errorf("clear context: %v", err)})
 		return nil, err
@@ -2393,62 +2305,6 @@ func (a *Agent) clearContext(
 
 	emit(ctx, ch, Event{Type: EventCompacted, ArchivedDialogueID: archivedID})
 	return clearedMsgs, nil
-}
-
-// stepActions asks pol, given s, what a compaction of messages does with
-// each step, and saves the output of each masked step. Summarized steps are
-// left out.
-func (a *Agent) stepActions(
-	pol turnpolicy.Policy, t *turnTracker, dialogueID string, messages []llmapi.Message, s turnpolicy.State,
-) map[string]turnpolicy.Action {
-	actions := make(map[string]turnpolicy.Action)
-	for _, b := range t.steps(messages) {
-		act := pol.CompactAction(b, s)
-		if act == turnpolicy.Mask && a.config.Documents == nil {
-			act = turnpolicy.Keep
-		}
-		if act != turnpolicy.Summarize {
-			actions[b.ID] = act
-		}
-	}
-	a.saveMasked(dialogueID, messages, actions)
-	return actions
-}
-
-// saveMasked makes sure that a document holds the output of each step
-// actions masks, so that it can be read back: a result that has none,
-// such as a page of a document, gets one of what the conversation shows.
-// A step whose output cannot be stored is kept instead.
-func (a *Agent) saveMasked(dialogueID string, messages []llmapi.Message, actions map[string]turnpolicy.Action) {
-	docs := a.config.Documents
-	for _, m := range messages {
-		if m.Role != llmapi.RoleTool || actions[m.ToolCallID] != turnpolicy.Mask {
-			continue
-		}
-		if _, ok := resultDocument(docs, dialogueID, m); ok {
-			continue
-		}
-		_, err := docs.Put(dialogueID, agentenv.Document{
-			Kind:   agentenv.KindText,
-			Text:   m.Content,
-			Origin: agentenv.Origin{Tool: m.Name, CallID: m.ToolCallID, Operation: "stored when a compaction masked it"},
-		})
-		if err != nil {
-			actions[m.ToolCallID] = turnpolicy.Keep
-		}
-	}
-}
-
-// maskedOutput returns what a compaction of dialogueID leaves of a tool
-// result it masks: the document that holds it and how to read it.
-func (a *Agent) maskedOutput(dialogueID string) func(llmapi.Message) string {
-	return func(m llmapi.Message) string {
-		tokens := turnpolicy.EstimateTokens(m.Content)
-		if d, ok := resultDocument(a.config.Documents, dialogueID, m); ok {
-			return agentenv.Masked(d, tokens)
-		}
-		return fmt.Sprintf("[output masked: %d tokens]", tokens)
-	}
 }
 
 // storeDocument stores the result of a tool call as a document of env's
@@ -2609,283 +2465,6 @@ func (o *operations) Available() []llmapi.Tool {
 		}
 	}
 	return out
-}
-
-// guardedPolicy returns the tracker's active policy behind the built-in
-// invariants. A failing hook is recorded in the audit log and reported once
-// per Run and hook.
-func (a *Agent) guardedPolicy(
-	ctx context.Context, ch chan<- Event, dialogueID string,
-	t *turnTracker, ratio float64,
-) turnpolicy.Guarded {
-	program, version := t.activePolicy()
-	reported := make(map[string]bool)
-	return turnpolicy.Guarded{
-		Program:  program,
-		Fallback: turnpolicy.Default{Ratio: ratio, Effort: a.EffectiveEffort()},
-		Observe: func(hook, result string, err error) {
-			d := audit.Decision{At: time.Now(), Hook: hook, Version: version, Result: result}
-			if err != nil {
-				d.Fallback, d.Err = true, err.Error()
-				t.noteFallback(hook, err)
-				if !reported[hook] {
-					reported[hook] = true
-					emit(ctx, ch, Event{
-						Type: EventPolicyFallback, PolicyVersion: version, PolicyHook: hook, Error: err,
-					})
-				}
-			}
-			a.config.Audit.AppendDecision(context.WithoutCancel(ctx), dialogueID, d)
-		},
-	}
-}
-
-// activateStoredPolicy makes the dialogue's stored policy active, or the
-// configured one when the dialogue stores none. A stored record without
-// source keeps the default policy. A stored policy that no longer compiles
-// is reported, and the default decides in its place.
-func (a *Agent) activateStoredPolicy(
-	ctx context.Context, ch chan<- Event, t *turnTracker, stored *dialoguemanager.PolicyRecord,
-) {
-	switch {
-	case stored != nil && stored.Source == "":
-		t.activate(nil, stored)
-	case stored != nil:
-		p, err := turnpolicy.Compile("policy.star", stored.Source)
-		if err != nil {
-			emit(ctx, ch, Event{Type: EventPolicyFallback, PolicyVersion: stored.Version, Error: err})
-			p = nil
-		}
-		t.activate(p, stored)
-	case a.config.Policy != nil:
-		t.activate(a.config.Policy, &dialoguemanager.PolicyRecord{
-			Version: 1, Source: a.config.Policy.Source(), Hash: a.config.Policy.Hash(), Origin: policyOriginConfig,
-		})
-	}
-}
-
-// policyLine tells the acting model which turn policy is active, when it
-// is not the default.
-func (a *Agent) policyLine(t *turnTracker) string {
-	p, version := t.activePolicy()
-	if p == nil {
-		return ""
-	}
-	line := fmt.Sprintf("Active turn policy v%d (hooks: %s).", version, strings.Join(p.Defined(), ", "))
-	if _, ok := a.registry.Get(policyToolName, a.provider()); ok {
-		line += " Revise it with the policy tool."
-	}
-	return line
-}
-
-// revise runs at the loop boundary after iteration; fired reports whether
-// the policy's revise hook asked for a revision. With the tool author it
-// returns a note asking the acting model to revise. With the side author it
-// stages a revision written outside the transcript, also after a hook
-// failure or repeated compaction, at most once every policyAuthorInterval
-// iterations.
-func (a *Agent) revise(
-	ctx context.Context, t *turnTracker, task string, messages []llmapi.Message,
-	iteration int, fired bool,
-) string {
-	switch a.config.PolicyAuthor {
-	case PolicyAuthorSide:
-		reason := t.takeAuthorReason()
-		if fired {
-			reason = "the policy's revise hook fired"
-		}
-		if reason != "" && t.mayAuthor(iteration) {
-			a.authorSide(ctx, t, task, messages, iteration, reason)
-		}
-		return ""
-	case PolicyAuthorOff:
-		return ""
-	}
-	if !fired {
-		return ""
-	}
-	if _, ok := a.registry.Get(policyToolName, a.provider()); !ok {
-		return ""
-	}
-	return policyReviseNote
-}
-
-// authorSide asks the policy model for a revision of the tracker's policy
-// and stages it. A failure keeps the current policy.
-func (a *Agent) authorSide(
-	ctx context.Context, t *turnTracker, task string, messages []llmapi.Message,
-	iteration int, reason string,
-) {
-	t.authored(iteration)
-	log := slog.With("struct", "agent.Agent", "reason", reason)
-	model, err := llmarg.Resolve(ctx, a.svc, PolicyModelAlias)
-	if err != nil {
-		log.Warn("policy author: resolve model", "error", err)
-		return
-	}
-	src, err := AuthorPolicy(ctx, a.svc, model, AuthorRequest{
-		Task:     task,
-		Current:  t.proposalBase(),
-		Fallback: t.fallback,
-		Rules:    t.rules,
-		Digest:   t.digest(messages, reason),
-	})
-	if err != nil {
-		log.Warn("policy author", "error", err)
-		return
-	}
-	p, err := turnpolicy.Compile("policy.star", src)
-	if err != nil {
-		log.Warn("policy author", "error", err)
-		return
-	}
-	t.stage(p, policyOriginSide)
-}
-
-// loadStaged makes a staged policy active and reports it.
-func (a *Agent) loadStaged(ctx context.Context, ch chan<- Event, dialogueID string, t *turnTracker) bool {
-	p, r, ok := t.takeStaged()
-	if !ok {
-		return false
-	}
-	var hooks []string
-	if p != nil {
-		hooks = p.Defined()
-	}
-	emit(ctx, ch, Event{Type: EventPolicyLoaded, PolicyVersion: r.Version, PolicyHooks: hooks})
-	a.config.Audit.AppendDecision(context.WithoutCancel(ctx), dialogueID, audit.Decision{
-		At: time.Now(), Hook: "load", Version: r.Version, Result: r.Origin,
-	})
-	return true
-}
-
-// LoadPolicy makes source the next version of dialogueID's turn policy,
-// after it compiles and passes the check against the invariants and
-// Config.Rules. Hooks source does not define keep their current
-// definition; an empty source restores the default policy. During a Run of
-// the dialogue the version applies at the next loop boundary; otherwise
-// the next Run starts with it. It returns the version and the hooks it
-// defines; a rejected source returns a *turnpolicy.Counterexample or the
-// compile error.
-func (a *Agent) LoadPolicy(ctx context.Context, dialogueID, source string) (int, []string, error) {
-	if v, ok := a.trackers.Load(dialogueID); ok {
-		t := v.(*turnTracker)
-		if strings.TrimSpace(source) == "" {
-			return t.stage(nil, policyOriginUser), nil, nil
-		}
-		return t.propose(source, policyOriginUser)
-	}
-	current, err := a.ShowPolicy(ctx, dialogueID)
-	if err != nil {
-		return 0, nil, err
-	}
-	next := dialoguemanager.PolicyRecord{Version: current.Version + 1, Origin: policyOriginUser}
-	var hooks []string
-	if strings.TrimSpace(source) != "" {
-		var base *turnpolicy.Starlark
-		if current.Source != "" {
-			if base, err = turnpolicy.Compile("policy.star", current.Source); err != nil {
-				base = nil
-			}
-		}
-		merged, err := turnpolicy.Merge(base, source)
-		if err != nil {
-			return 0, nil, err
-		}
-		p, err := turnpolicy.Compile("policy.star", merged)
-		if err != nil {
-			return 0, nil, err
-		}
-		if ce := turnpolicy.Check(p, turnpolicy.Default{Ratio: a.compactRatio()}, a.config.Rules); ce != nil {
-			return 0, nil, ce
-		}
-		next.Source, next.Hash, hooks = merged, p.Hash(), p.Defined()
-	}
-	d, err := a.store.Get(ctx, dialogueID)
-	if errors.Is(err, storageapi.ErrNotFound) {
-		a.pendingPolicy.Store(dialogueID, &next)
-		return next.Version, hooks, nil
-	}
-	if err != nil {
-		return 0, nil, err
-	}
-	ts := d.TurnState
-	ts.Policy = &next
-	if err := a.store.SetTurnState(ctx, dialogueID, ts); err != nil {
-		return 0, nil, err
-	}
-	return next.Version, hooks, nil
-}
-
-// ShowPolicy returns the turn policy dialogueID runs with: the active one
-// during a Run, else the one the next Run starts with. Version 0 is the
-// default policy, whose source is empty.
-func (a *Agent) ShowPolicy(ctx context.Context, dialogueID string) (dialoguemanager.PolicyRecord, error) {
-	if v, ok := a.trackers.Load(dialogueID); ok {
-		return v.(*turnTracker).activeRecord(), nil
-	}
-	if v, ok := a.pendingPolicy.Load(dialogueID); ok {
-		return *v.(*dialoguemanager.PolicyRecord), nil
-	}
-	d, err := a.store.Get(ctx, dialogueID)
-	switch {
-	case err == nil && a.keepsPolicy(d.TurnState.Policy):
-		return *d.TurnState.Policy, nil
-	case err != nil && !errors.Is(err, storageapi.ErrNotFound):
-		return dialoguemanager.PolicyRecord{}, err
-	}
-	if p := a.config.Policy; p != nil {
-		return dialoguemanager.PolicyRecord{
-			Version: 1, Source: p.Source(), Hash: p.Hash(), Origin: policyOriginConfig,
-		}, nil
-	}
-	return dialoguemanager.PolicyRecord{}, nil
-}
-
-// startingPolicy returns the policy record a Run of dialogueID starts
-// with: stored, or else one LoadPolicy kept while the dialogue was not
-// stored yet, which t then persists.
-func (a *Agent) startingPolicy(
-	dialogueID string, stored *dialoguemanager.PolicyRecord, t *turnTracker,
-) *dialoguemanager.PolicyRecord {
-	if !a.keepsPolicy(stored) {
-		stored = nil
-	}
-	v, ok := a.pendingPolicy.LoadAndDelete(dialogueID)
-	if !ok || stored != nil {
-		return stored
-	}
-	t.markDirty()
-	return v.(*dialoguemanager.PolicyRecord)
-}
-
-// keepsPolicy reports whether a dialogue stored with the policy r still
-// decides with it. A policy a model wrote needs an agent whose models may
-// write policies.
-func (a *Agent) keepsPolicy(r *dialoguemanager.PolicyRecord) bool {
-	if r == nil {
-		return false
-	}
-	if r.Origin != policyOriginTool && r.Origin != policyOriginSide {
-		return true
-	}
-	switch a.config.PolicyAuthor {
-	case PolicyAuthorSide:
-		return true
-	case PolicyAuthorOff:
-		return false
-	}
-	_, ok := a.registry.Get(policyToolName, a.provider())
-	return ok
-}
-
-// compactRatio returns the context usage at which the default policy
-// compacts.
-func (a *Agent) compactRatio() float64 {
-	if a.config.AutoCompactRatio > 0 {
-		return a.config.AutoCompactRatio
-	}
-	return turnpolicy.DefaultCompactRatio
 }
 
 // CompactSummaryPrefix is prepended to the LLM-generated summary when
@@ -3169,7 +2748,10 @@ func CompactDialogue(
 		return nil, "", errors.New(reason)
 	}
 
-	summarized, carried := splitSteps(d.Messages, copts.stepActions, copts.maskedOutput)
+	summarized := d.Messages
+	if copts.summarized != nil {
+		summarized = copts.summarized
+	}
 	summaryText, recap, err := Summarize(ctx, svc, model, summarized,
 		copts.maxOutputTokens, copts.instructions, copts.tokenCount)
 	if err != nil {
@@ -3222,103 +2804,17 @@ func CompactDialogue(
 			Content: CompactSummaryPrefix + summaryText,
 		})
 	}
-	if len(carried) > 0 {
-		compactedMsgs = append(compactedMsgs, carried...)
-		compactedMsgs = append(compactedMsgs, llmapi.Message{Role: llmapi.RoleUser, Content: CompactStepsNote})
-	}
 
 	if err := store.ArchiveAndReplace(ctx, dialoguemanager.ArchiveAndReplaceParams{
 		Dialogue:           d,
 		ArchivedDialogueID: archivedID,
 		Messages:           compactedMsgs,
 		ApprovedPlan:       d.ApprovedPlan,
-		TurnState:          compactedTurnState(d.TurnState, copts.stepActions),
 	}); err != nil {
 		return nil, "", fmt.Errorf("persist: %w", err)
 	}
 
 	return compactedMsgs, archivedID, nil
-}
-
-// compactedTurnState returns the turn state after a compaction with the
-// given step actions. Marks describe the transcript the compaction
-// replaces, and a pin outlives it only with its step.
-func compactedTurnState(ts dialoguemanager.TurnState, actions map[string]turnpolicy.Action) dialoguemanager.TurnState {
-	ts.Marks = nil
-	ts.Pins = slices.DeleteFunc(slices.Clone(ts.Pins), func(id string) bool {
-		a, ok := actions[id]
-		return !ok || (a != turnpolicy.Keep && a != turnpolicy.Mask)
-	})
-	return ts
-}
-
-// CompactStepsNote follows the steps a compaction kept after its summary.
-// Being a user turn, it also closes their tool loop, so the model answers
-// in a turn of its own.
-const CompactStepsNote = "The tool calls above were kept from before the compaction; " +
-	"a masked output names the document that keeps it, which document_read reads. Continue the task."
-
-// splitSteps divides messages by the compaction action of each tool step,
-// keyed by tool call ID. It returns the messages to summarize, which lack
-// the kept, masked and dropped steps, and the kept and masked steps to carry
-// after the summary, in their original order. Each carried step group is an
-// assistant message that holds only its tool calls, followed by their
-// results, a masked result reduced to what masked returns for it, or to a
-// placeholder when masked is nil. Without actions it returns messages
-// unchanged.
-func splitSteps(
-	messages []llmapi.Message, actions map[string]turnpolicy.Action, masked func(llmapi.Message) string,
-) (summarized, carried []llmapi.Message) {
-	if len(actions) == 0 {
-		return messages, nil
-	}
-	action := func(id string) turnpolicy.Action {
-		if a, ok := actions[id]; ok {
-			return a
-		}
-		return turnpolicy.Summarize
-	}
-	summarized = make([]llmapi.Message, 0, len(messages))
-	for _, m := range messages {
-		switch {
-		case m.Role == llmapi.RoleAssistant && len(m.ToolCalls) > 0:
-			var kept, summarizedCalls []llmapi.ToolCall
-			for _, tc := range m.ToolCalls {
-				switch action(tc.ID) {
-				case turnpolicy.Summarize:
-					summarizedCalls = append(summarizedCalls, tc)
-				case turnpolicy.Keep, turnpolicy.Mask:
-					kept = append(kept, tc)
-				}
-			}
-			if len(summarizedCalls) != len(m.ToolCalls) {
-				m.ToolCalls = summarizedCalls
-			}
-			summarized = append(summarized, m)
-			if len(kept) > 0 {
-				carried = append(carried, llmapi.Message{Role: llmapi.RoleAssistant, ToolCalls: kept})
-			}
-		case m.Role == llmapi.RoleTool:
-			switch action(m.ToolCallID) {
-			case turnpolicy.Summarize:
-				summarized = append(summarized, m)
-			case turnpolicy.Keep:
-				carried = append(carried, m)
-			case turnpolicy.Mask:
-				if masked != nil {
-					m.Content = masked(m)
-				} else {
-					m.Content = fmt.Sprintf("[output masked: %d tokens]", turnpolicy.EstimateTokens(m.Content))
-				}
-				carried = append(carried, m)
-			}
-		default:
-			summarized = append(summarized, m)
-		}
-	}
-	// A carried result whose call was not carried, or the reverse, would
-	// break the pairing providers require.
-	return summarized, normalizeMessages(carried)
 }
 
 func emit(ctx context.Context, ch chan<- Event, ev Event) {
@@ -3344,8 +2840,7 @@ type compactOptions struct {
 	hooks           *hooks.Runner
 	maxOutputTokens int
 	instructions    string
-	stepActions     map[string]turnpolicy.Action
-	maskedOutput    func(llmapi.Message) string
+	summarized      []llmapi.Message
 	tokenCount      int
 	note            string
 	recoveryTip     bool
@@ -3378,17 +2873,11 @@ func WithRecoveryTip(tip bool) CompactOption {
 	return func(o *compactOptions) { o.recoveryTip = tip }
 }
 
-// WithStepActions sets what the compaction does with each tool step, keyed
-// by tool call ID. Steps without an action are summarized, as they all are
-// without this option.
-func WithStepActions(actions map[string]turnpolicy.Action) CompactOption {
-	return func(o *compactOptions) { o.stepActions = actions }
-}
-
-// WithMaskedOutputs sets what a masked step's result becomes, given the
-// result. Without it, a placeholder says only how large the result was.
-func WithMaskedOutputs(f func(llmapi.Message) string) CompactOption {
-	return func(o *compactOptions) { o.maskedOutput = f }
+// WithSummarizedMessages summarizes messages in place of the dialogue's
+// own, which the archive still keeps, such as ones whose large tool outputs
+// were masked. Nil summarizes the dialogue's.
+func WithSummarizedMessages(messages []llmapi.Message) CompactOption {
+	return func(o *compactOptions) { o.summarized = messages }
 }
 
 // WithTokenCount sets the size of the summarize request as the provider
@@ -3402,11 +2891,6 @@ func WithTokenCount(n int) CompactOption {
 // compacted transcript. An empty note adds nothing.
 func WithCompactNote(note string) CompactOption {
 	return func(o *compactOptions) { o.note = note }
-}
-
-// joinNonEmpty joins the non-empty parts with a blank line.
-func joinNonEmpty(parts ...string) string {
-	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), "\n\n")
 }
 
 // toolInputJSON returns the tool's raw arguments string as a

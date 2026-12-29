@@ -47,7 +47,7 @@ func (emptyFS) OpenFile(string, int, os.FileMode) (workspaceapi.File, error) {
 	return nil, os.ErrNotExist
 }
 
-func TestHostAgentWritesNoTurnPolicy(t *testing.T) {
+func TestHostAgentOffersTheDocumentTools(t *testing.T) {
 	cwd, err := workspaceapi.ParseURI("file:///work")
 	require.NoError(t, err)
 	model := llmapi.ModelEntry{Provider: "test", Name: "test-model", ContextWindow: 1000}
@@ -58,14 +58,12 @@ func TestHostAgentWritesNoTurnPolicy(t *testing.T) {
 		Model:     model,
 		Documents: dialoguemanager.NewOutputStore(t.TempDir()),
 	})
-	for _, name := range []string{"pin", "document_read", "document_search"} {
+	for _, name := range []string{"document_read", "document_search"} {
 		_, ok := built.Registry.Get(name, model.Provider)
-		assert.True(t, ok, "the other turn tools stay: %s", name)
+		assert.True(t, ok, name)
 	}
 	_, ok := built.Registry.Get("read_output", model.Provider)
 	assert.False(t, ok, "documents replace read_output")
-	_, ok = built.Registry.Get("policy", model.Provider)
-	assert.False(t, ok)
 }
 
 func TestHostAgentOffersOnlyTheServicesItHas(t *testing.T) {

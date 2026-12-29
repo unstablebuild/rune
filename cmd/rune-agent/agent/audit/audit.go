@@ -69,22 +69,9 @@ type Entry struct {
 	Err             string              `json:"Err,omitempty"`
 }
 
-// Decision records a turn policy decision.
-type Decision struct {
-	At      time.Time `json:"At"`
-	Hook    string    `json:"Hook"`
-	Version int       `json:"Version"`
-	Result  string    `json:"Result"`
-	// Fallback reports that the hook failed with Err and the default
-	// policy decided Result.
-	Fallback bool   `json:"Fallback,omitempty"`
-	Err      string `json:"Err,omitempty"`
-}
-
 // auditDocument is the persisted document for a dialogue's audit log.
 type auditDocument struct {
-	Entries   []Entry    `json:"Entries"`
-	Decisions []Decision `json:"Decisions,omitempty"`
+	Entries []Entry `json:"Entries"`
 }
 
 const auditKeyPrefix = "audit:"
@@ -107,24 +94,6 @@ func (s *Store) Append(ctx context.Context, dialogueID string, entry Entry) {
 	if s == nil || dialogueID == "" {
 		return
 	}
-	s.update(ctx, dialogueID, func(doc *auditDocument) {
-		doc.Entries = append(doc.Entries, entry)
-	})
-}
-
-// AppendDecision adds a turn policy decision to the audit log for the given
-// dialogue. It is safe to call on a nil receiver or with an empty dialogue
-// ID.
-func (s *Store) AppendDecision(ctx context.Context, dialogueID string, d Decision) {
-	if s == nil || dialogueID == "" {
-		return
-	}
-	s.update(ctx, dialogueID, func(doc *auditDocument) {
-		doc.Decisions = append(doc.Decisions, d)
-	})
-}
-
-func (s *Store) update(ctx context.Context, dialogueID string, fn func(*auditDocument)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := auditKeyPrefix + dialogueID
@@ -133,7 +102,7 @@ func (s *Store) update(ctx context.Context, dialogueID string, fn func(*auditDoc
 		slog.Warn("audit: load audit log", "dialogue", dialogueID, "error", err)
 		return
 	}
-	fn(&doc)
+	doc.Entries = append(doc.Entries, entry)
 	if err := s.backend.Set(ctx, key, &doc); err != nil {
 		slog.Warn("audit: save audit log", "dialogue", dialogueID, "error", err)
 	}
@@ -142,30 +111,18 @@ func (s *Store) update(ctx context.Context, dialogueID string, fn func(*auditDoc
 // Get returns all audit entries for the given dialogue.
 // Returns nil, nil when there are no entries or the receiver is nil.
 func (s *Store) Get(ctx context.Context, dialogueID string) ([]Entry, error) {
-	doc, err := s.document(ctx, dialogueID)
-	return doc.Entries, err
-}
-
-// Decisions returns all turn policy decisions for the given dialogue.
-// Returns nil, nil when there are none or the receiver is nil.
-func (s *Store) Decisions(ctx context.Context, dialogueID string) ([]Decision, error) {
-	doc, err := s.document(ctx, dialogueID)
-	return doc.Decisions, err
-}
-
-func (s *Store) document(ctx context.Context, dialogueID string) (auditDocument, error) {
 	if s == nil {
-		return auditDocument{}, nil
+		return nil, nil
 	}
 	key := auditKeyPrefix + dialogueID
 	var doc auditDocument
 	if err := s.backend.Get(ctx, key, &doc); err != nil {
 		if errors.Is(err, storageapi.ErrNotFound) {
-			return auditDocument{}, nil
+			return nil, nil
 		}
-		return auditDocument{}, err
+		return nil, err
 	}
-	return doc, nil
+	return doc.Entries, nil
 }
 
 // auditService wraps an llmapi.Service, logging and recording token

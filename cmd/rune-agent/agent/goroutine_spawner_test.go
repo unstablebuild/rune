@@ -1187,7 +1187,6 @@ func TestGoroutineSpawnerRunTools(t *testing.T) {
 
 func TestGoroutineSpawnerRunForks(t *testing.T) {
 	plan := &dialoguemanager.ApprovedPlan{Path: "/plans/p.md", Body: "the plan"}
-	turnState := dialoguemanager.TurnState{Pins: []string{"call-9"}}
 	tests := []struct {
 		name     string
 		original dialoguemanager.Dialogue
@@ -1204,8 +1203,8 @@ func TestGoroutineSpawnerRunForks(t *testing.T) {
 			name: "a copy of a chat",
 			original: dialoguemanager.Dialogue{
 				ID: "rolling-fox", AgentID: "default", WorkspaceURI: "file:///other",
-				ApprovedPlan: plan, TurnState: turnState,
-				Overrides: dialoguemanager.Overrides{Model: "openai/gpt-5.5", Effort: llmapi.ReasoningEffortLow},
+				ApprovedPlan: plan,
+				Overrides:    dialoguemanager.Overrides{Model: "openai/gpt-5.5", Effort: llmapi.ReasoningEffortLow},
 			},
 			wantID: "rolling-fox-with-quiet-owl",
 		},
@@ -1291,7 +1290,6 @@ func TestGoroutineSpawnerRunForks(t *testing.T) {
 			assert.Equal(t, want.WorkspaceURI, d.WorkspaceURI)
 			assert.Equal(t, want.SubAgent, d.SubAgent)
 			assert.Equal(t, want.ApprovedPlan, d.ApprovedPlan)
-			assert.Equal(t, want.TurnState, d.TurnState)
 			assert.Equal(t, want.Overrides, d.Overrides, "the copy reopens as the original does")
 			require.NotEmpty(t, d.Messages)
 			assert.Equal(t, "you are the original", d.Messages[0].Content)

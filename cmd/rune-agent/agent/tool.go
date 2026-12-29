@@ -473,12 +473,6 @@ const (
 	// refusal stop reason). Terminal, distinct from EventDone/EventError so
 	// the TUI can render a refusal banner.
 	EventRefusal // Model refused to continue
-	// EventPolicyLoaded reports that a new turn policy version took effect
-	// at the loop boundary.
-	EventPolicyLoaded
-	// EventPolicyFallback reports that a turn policy hook failed and the
-	// default policy decided instead. Error holds the failure.
-	EventPolicyFallback
 	// EventCompactFallback reports, just before EventCompacted, that the
 	// compact model could not fit the conversation, so the chat model
 	// summarized it, masking tool outputs when it could not fit it either.
@@ -517,9 +511,6 @@ type Event struct {
 	Memories           []Memory              // For EventMemoryRecall: recalled memories
 	MemoryDuration     time.Duration         // For EventMemoryRecall: how long recall took
 	MemoryStart        time.Time             // For EventMemoryRecallProgress: when recall started
-	PolicyVersion      int                   // For EventPolicyLoaded/EventPolicyFallback: the turn policy version
-	PolicyHook         string                // For EventPolicyFallback: the hook that failed
-	PolicyHooks        []string              // For EventPolicyLoaded: the hooks the policy defines
 }
 
 // ContextSnapshot captures the point-in-time state of the conversation

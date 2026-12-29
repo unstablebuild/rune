@@ -97,8 +97,8 @@ id at the end of a result, such as `[d12]`, names its document, so the
 agent never needs to run a command again to see more of what it printed.
 A result too long for the conversation reaches the agent shortened, with
 the lines it left out and the document that keeps them. After a
-compaction, the results it masks keep their ids too, and the summary cites
-the ids of the results it mentions. Documents are kept across compactions.
+compaction, the summary cites the ids of the results it mentions.
+Documents are kept across compactions.
 
 The agent reads documents with `document_read`, searches them with
 `document_search`, lists their sections, such as the files and hunks of a
@@ -371,7 +371,6 @@ conversation:
 | `chatspeed [<speed>]` | Show or set the focused chat's inference speed: `standard`, `fast`, or `ultrafast`. |
 | `chatmaxtokens [<n>]` | Show or set the focused chat's max output tokens. |
 | `chatskill <skill> [args]` | Load a skill into the focused chat. |
-| `chatpolicy [show\|load <name>\|off\|reflect [<name>]]` | Show, load or reset the focused chat's [turn policy](./config.md#turn-policies), or write a workspace policy from your latest chats. |
 | `chatclear` | Clear the focused chat and archive its previous contents. |
 | `chatcompact` | Compact the focused chat into a summarized copy. |
 | `chatfork` | Fork the focused chat at a selected message. |
@@ -486,8 +485,6 @@ Which model the agent uses for each kind of work is controlled by named
 - `query`: the model `?` uses for quick questions.
 - `compact`: the model used to compact (summarize) long conversations.
 - `dream`: the model used for memory consolidation.
-- `policy`: the model that writes [turn policies](./config.md#turn-policies)
-  outside the conversation.
 - `authorizer`: the model that lets safe shell commands run without asking
   you, in the default [`authorizer.mode: model`](./config.md#too-many-permission-prompts).
 - `search`: the local embedding model
@@ -529,7 +526,7 @@ See [reasoning effort](./providers.md#reasoning-effort).
 #### When an alias is unset
 
 `default` is the one alias to set if you only set one. Any other alias
-that you leave unset (`query`, `compact`, `dream`, `policy`) falls back to
+that you leave unset (`query`, `compact`, `dream`) falls back to
 `default`, model and effort, so setting `default` alone gives every kind of
 work a sensible model. Set the others only when you want them to differ.
 

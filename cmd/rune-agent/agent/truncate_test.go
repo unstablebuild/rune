@@ -28,7 +28,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"unstable.build/rune/internal/agentenv"
-	"unstable.build/rune/internal/llm/turnpolicy"
 )
 
 func TestTruncateMiddle(t *testing.T) {
@@ -290,17 +289,15 @@ func TestShortenOutput(t *testing.T) {
 		name        string
 		in          string
 		contentLine int // 0: the content's lines are not the document's
-		headOnly    bool
 		budget      int
 		wantLines   int
 	}{
-		{"head and tail", numbered(1, 1000), 1, false, 2000, 1000},
-		{"head only", numbered(1, 1000), 1, true, 2000, 1000},
-		{"numbered as the file", numbered(200, 1000), 200, false, 2000, 1000},
-		{"lines that are not the document's", numbered(1, 1000), 0, false, 2000, 1000},
-		{"no line breaks", strings.Repeat("x", 5000), 0, false, 1000, 1},
-		{"utf-8", strings.Repeat("é", 3000), 0, false, 1000, 1},
-		{"budget below the markers", numbered(1, 1000), 1, false, 10, 1000},
+		{"head and tail", numbered(1, 1000), 1, 2000, 1000},
+		{"numbered as the file", numbered(200, 1000), 200, 2000, 1000},
+		{"lines that are not the document's", numbered(1, 1000), 0, 2000, 1000},
+		{"no line breaks", strings.Repeat("x", 5000), 0, 1000, 1},
+		{"utf-8", strings.Repeat("é", 3000), 0, 1000, 1},
+		{"budget below the markers", numbered(1, 1000), 1, 10, 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			first := max(tc.contentLine, 1)
@@ -308,11 +305,11 @@ func TestShortenOutput(t *testing.T) {
 			if tc.contentLine > 1 {
 				d.Source = &agentenv.Source{StartLine: first, EndLine: first + tc.wantLines - 1}
 			}
-			got := shortenOutput(tc.in, d, tc.contentLine, tc.headOnly, tc.budget)
+			got := shortenOutput(tc.in, d, tc.contentLine, tc.budget)
 			assert.True(t, utf8.ValidString(got))
 			assert.LessOrEqual(t, len(got), max(tc.budget, 300))
 
-			footer := "\n" + agentenv.ShortenedFooter(d, turnpolicy.EstimateTokens(tc.in), tc.wantLines)
+			footer := "\n" + agentenv.ShortenedFooter(d, estimateTokens(tc.in), tc.wantLines)
 			require.True(t, strings.HasSuffix(got, footer), got)
 			body := strings.TrimSuffix(got, footer)
 
@@ -341,36 +338,40 @@ func TestShortenOutput(t *testing.T) {
 				tail += "\n"
 			}
 			assert.Equal(t, tc.in, head+numbered(from, to-from+1)+tail, "the marker names exactly the omitted lines")
-			if tc.headOnly {
-				assert.Empty(t, tail)
-			}
 		})
 	}
 }
 
 func TestShapeToolResult(t *testing.T) {
 	big := strings.Repeat("0123456789\n", 1000) // 11000 bytes, 2750 tokens
+	small := strings.Repeat("0123456789\n", 300)
 	obs := &ReadObservation{Path: "f", EndLine: 1000}
 	doc := &agentenv.Descriptor{ID: "d1", Lines: 1000}
 	shortenedFooter := "\n" + agentenv.ShortenedFooter(*doc, 2750, 1000)
+	read := numbered(100, 300) // 4500 bytes, 1125 tokens
+	ranged := &agentenv.Descriptor{ID: "d1", Lines: 300, Source: &agentenv.Source{
+		StartLine: 100, EndLine: 399, RequestedStart: 100, RequestedEnd: 399,
+	}}
+	toEnd := &agentenv.Descriptor{ID: "d1", Lines: 300, Source: &agentenv.Source{
+		StartLine: 100, EndLine: 399, RequestedStart: 100,
+	}}
 	for _, tc := range []struct {
-		name      string
-		in        string
-		doc       *agentenv.Descriptor
-		action    turnpolicy.OutputAction
-		tokens    int
-		maxOutput int
-		check     func(t *testing.T, r ToolResult)
+		name        string
+		in          string
+		doc         *agentenv.Descriptor
+		contentLine int // 0 stands for 1
+		maxOutput   int
+		check       func(t *testing.T, r ToolResult)
 	}{
 		{
-			name: "without a document keep leaves the content", in: big, action: turnpolicy.OutputKeep, maxOutput: 40_000,
+			name: "without a document it is left whole", in: big, maxOutput: 40_000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.Equal(t, big, r.Content)
 				assert.NotNil(t, r.ReadObservation)
 			},
 		},
 		{
-			name: "without a document keep is still capped", in: big, action: turnpolicy.OutputKeep, maxOutput: 1000,
+			name: "without a document it is still capped", in: big, maxOutput: 1000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.Contains(t, r.Content, "bytes truncated")
 				assert.NotContains(t, r.Content, "document_read")
@@ -378,62 +379,77 @@ func TestShapeToolResult(t *testing.T) {
 			},
 		},
 		{
-			name: "keep names the document", in: big, doc: doc, action: turnpolicy.OutputKeep, maxOutput: 40_000,
+			name: "a short result is whole and names its document", in: small, doc: doc, maxOutput: 40_000,
 			check: func(t *testing.T, r ToolResult) {
-				assert.Equal(t, big+"\n[d1]", r.Content)
+				assert.Equal(t, small+"\n[d1]", r.Content)
 				assert.NotNil(t, r.ReadObservation, "the trailer does not cut what was read")
 			},
 		},
 		{
-			name: "keep past the cap shortens with the document's markers", in: big, doc: doc,
-			action: turnpolicy.OutputKeep, maxOutput: 1000,
+			name: "a short result past the cap shortens with the document's markers", in: small, doc: doc,
+			maxOutput: 1000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.LessOrEqual(t, len(r.Content), 1000)
-				assert.True(t, strings.HasSuffix(r.Content, shortenedFooter))
+				assert.True(t, strings.HasSuffix(r.Content, "\n"+agentenv.ShortenedFooter(*doc, 825, 300)), r.Content)
 				assert.NotContains(t, r.Content, "bytes truncated")
 				assert.Nil(t, r.ReadObservation)
 			},
 		},
 		{
-			name: "trim keeps head and tail", in: big, doc: doc, action: turnpolicy.OutputTrim, tokens: 500, maxOutput: 40_000,
+			name: "a long result keeps its head and tail", in: big, doc: doc, maxOutput: 40_000,
 			check: func(t *testing.T, r ToolResult) {
-				assert.LessOrEqual(t, len(r.Content), 2000)
+				assert.LessOrEqual(t, len(r.Content), shownOutputTokens*4)
 				assert.True(t, strings.HasPrefix(r.Content, "0123456789\n"))
 				assert.True(t, strings.HasSuffix(r.Content, "\n0123456789"+shortenedFooter))
 				assert.Nil(t, r.ReadObservation)
 			},
 		},
 		{
-			name: "preview keeps the head", in: big, doc: doc, action: turnpolicy.OutputPreview, tokens: 500, maxOutput: 40_000,
-			check: func(t *testing.T, r ToolResult) {
-				assert.True(t, strings.HasPrefix(r.Content, "0123456789\n"))
-				assert.True(t, strings.HasSuffix(r.Content, " reads them]…"+shortenedFooter))
-			},
-		},
-		{
-			name: "within the budget is whole", in: "short", doc: doc, action: turnpolicy.OutputTrim, tokens: 500, maxOutput: 40_000,
-			check: func(t *testing.T, r ToolResult) {
-				assert.Equal(t, "short\n[d1]", r.Content)
-				assert.NotNil(t, r.ReadObservation)
-			},
-		},
-		{
-			name: "an empty result is its trailer", in: "", doc: doc, action: turnpolicy.OutputKeep, maxOutput: 40_000,
+			name: "an empty result is its trailer", in: "", doc: doc, maxOutput: 40_000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.Equal(t, "[d1]", r.Content)
 			},
 		},
 		{
-			name: "the hard cap keeps the footer", in: big, doc: doc, action: turnpolicy.OutputTrim, tokens: 2000, maxOutput: 1000,
+			name: "the hard cap keeps the footer", in: big, doc: doc, maxOutput: 1000,
 			check: func(t *testing.T, r ToolResult) {
 				assert.LessOrEqual(t, len(r.Content), 1000)
 				assert.True(t, strings.HasSuffix(r.Content, shortenedFooter))
 			},
 		},
+		{
+			name: "a read of the lines asked for is whole", in: read, doc: ranged, contentLine: 100,
+			maxOutput: 40_000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.Equal(t, read+"\n[d1]", r.Content)
+				assert.NotNil(t, r.ReadObservation)
+			},
+		},
+		{
+			name: "a read of the lines asked for is still capped", in: read, doc: ranged, contentLine: 100,
+			maxOutput: 1000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.LessOrEqual(t, len(r.Content), 1000)
+				assert.Regexp(t, omittedLines, r.Content)
+				assert.True(t, strings.HasSuffix(r.Content, "\n"+agentenv.ShortenedFooter(*ranged, 1125, 300)), r.Content)
+				assert.Nil(t, r.ReadObservation)
+			},
+		},
+		{
+			name: "a read to the end of the file keeps its head and tail", in: read, doc: toEnd, contentLine: 100,
+			maxOutput: 40_000,
+			check: func(t *testing.T, r ToolResult) {
+				assert.LessOrEqual(t, len(r.Content), shownOutputTokens*4)
+				assert.True(t, strings.HasPrefix(r.Content, "L100: line 100\n"))
+				assert.Regexp(t, omittedLines, r.Content)
+				assert.True(t, strings.HasSuffix(r.Content, "\nL399: line 399\n"+agentenv.ShortenedFooter(*toEnd, 1125, 300)), r.Content)
+				assert.Nil(t, r.ReadObservation)
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := ToolResult{Content: tc.in, ReadObservation: obs, Descriptor: tc.doc, ContentLine: 1}
-			shapeToolResult(&r, tc.action, tc.tokens, tc.maxOutput)
+			r := ToolResult{Content: tc.in, ReadObservation: obs, Descriptor: tc.doc, ContentLine: max(tc.contentLine, 1)}
+			shapeToolResult(&r, tc.maxOutput)
 			tc.check(t, r)
 		})
 	}

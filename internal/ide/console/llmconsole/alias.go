@@ -35,7 +35,7 @@ import (
 // unset (an unset alias other than `default`, `search` and `authorizer`
 // resolves to `default`). Completion offers them even when unset.
 var reservedAliasNames = []string{
-	llmapi.DefaultModel, "query", "compact", "dream", "policy", llmrouter.SearchAlias, llmrouter.AuthorizerAlias,
+	llmapi.DefaultModel, "query", "compact", "dream", llmrouter.SearchAlias, llmrouter.AuthorizerAlias,
 }
 
 type aliasHandler struct {

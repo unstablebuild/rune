@@ -112,20 +112,6 @@ func MemoryTools(
 	}
 }
 
-// TurnTools returns the tools that work with the agent loop's turn
-// mechanisms: the document tools read the documents agent.Config.Documents
-// keeps, pin and mark_subtask feed the turn policy, and policy lets the
-// acting model write it. The policy tool is left out for
-// agent.PolicyAuthorSide and agent.PolicyAuthorOff.
-func TurnTools(author agent.PolicyAuthor) []agent.Tool {
-	tools := []agent.Tool{newPin(), newMarkSubtask()}
-	tools = append(tools, DocumentTools()...)
-	if author != agent.PolicyAuthorSide && author != agent.PolicyAuthorOff {
-		tools = append(tools, newPolicy())
-	}
-	return tools
-}
-
 // HistoryTools names the tools that read what earlier work left: the ones
 // MemoryTools and ConversationTools return.
 var HistoryTools = []string{

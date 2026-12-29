@@ -82,7 +82,7 @@ type AgentConfig struct {
 	// out.
 	Progress agent.ProgressUpdater
 	// Documents keeps the results of tool calls as documents, which the
-	// turn tools read. Nil leaves the turn tools out.
+	// document tools read. Nil leaves the document tools out.
 	Documents agentenv.Store
 }
 
@@ -120,7 +120,7 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 		tools = append(tools, agentools.NewTaskTools(taskstore.New(), cfg.Progress)...)
 	}
 	if cfg.Documents != nil {
-		tools = append(tools, agentools.TurnTools(agent.PolicyAuthorOff)...)
+		tools = append(tools, agentools.DocumentTools()...)
 		tools = append(tools, agentools.ChangeTools(h.FS, cfg.Cwd, h.LSP, tracker)...)
 	}
 	registry := agent.NewRegistry(tools...)
@@ -144,7 +144,6 @@ func (h Host) NewAgent(cfg AgentConfig) Built {
 			SessionKey:          cfg.SessionKey,
 			Prompter:            cfg.Prompter,
 			Documents:           cfg.Documents,
-			PolicyAuthor:        agent.PolicyAuthorOff,
 		})
 	return Built{Agent: ag, Registry: registry, Skills: skillRegistry}
 }

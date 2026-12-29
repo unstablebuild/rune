@@ -395,7 +395,6 @@ func (s *GoroutineSpawner) Run(
 			d.WorkspaceURI = original.WorkspaceURI
 			d.SubAgent = original.SubAgent
 			d.ApprovedPlan = original.ApprovedPlan
-			d.TurnState = original.TurnState
 			d.Overrides = original.Overrides
 			d.ForkOf = req.ForkOf
 			d.Peer = req.Peer
