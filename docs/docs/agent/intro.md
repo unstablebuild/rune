@@ -320,10 +320,10 @@ by you, and are deleted along with their conversation.
 ### Private chats
 
 Run `agent --private` from the command prompt to start a chat without memory
-recall, history search or `talk_to_agent`. Other chats can't search it or
-consult it with `@`. Rune Agent writes no Markdown transcript and skips the
-chat in `agent dream` and `agent retro`. Its sub-agents, forks and archived
-copies are private too.
+recall, history search, `talk_to_agent` or `wait_agent`. Other chats can't
+search it or consult it with `@`. Rune Agent writes no Markdown transcript
+and skips the chat in `agent dream` and `agent retro`. Its sub-agents, forks
+and archived copies are private too.
 
 A private chat stays private when you reopen it. It is saved like your other
 chats, so you can still open it with `agent <id>` and see it in

@@ -57,9 +57,9 @@ func (t *listPeersTool) Definition() llmapi.Tool {
 				"it started that run, or ran, while you do. For each peer it gives its ID, the " +
 				"description it was given, whether it is running or finished, and its full " +
 				"prompt, so you can tell who else works on the task and on what part.\n\n" +
-				"Call " + agent.TalkToAgentToolName + " with a peer's ID to consult a copy of " +
-				"it, or with the ID of the agent that started you to consult a copy of the " +
-				"conversation you came from.",
+				"Call " + agent.TalkToAgentToolName + " with a peer's or parent's ID to consult a copy " +
+				"now. Use " + agent.WaitAgentToolName + " to wait for a peer to finish first. " +
+				"Don't wait on your parent: it is waiting for you.",
 			Parameters: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},

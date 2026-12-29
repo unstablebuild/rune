@@ -77,7 +77,8 @@ const attachmentPartV1Prefix = "Rune attachment v1: "
 // conversationAttachmentFormat is the body of an '@' agent attachment,
 // with its dialogue's ID as its argument.
 const conversationAttachmentFormat = "Rune Agent chat %[1]s. " +
-	"To talk to its agent, call talk_to_agent with conversation %[1]q."
+	"To talk to its agent, call talk_to_agent with conversation %[1]q. " +
+	"To wait for its current turn first, call wait_agent with conversation %[1]q."
 
 // modelAttachmentFormat is the body of an '@' model attachment, with the
 // model as its argument.
@@ -430,14 +431,12 @@ func (p *toolCallPreviewer) openChat(preview browserapi.Window, id string) {
 	}
 }
 
-// openInChatLink is the target of the link with which the preview of a
-// talk_to_agent call opens the chat of the agent it talked with.
+// openInChatLink opens the other agent's chat from a conversation preview.
 const openInChatLink = "#open-in-chat"
 
-// previewChat returns the chat that the preview of the tool call details
-// opens: the one of the agent a talk_to_agent call talked with, or "".
+// previewChat returns the other agent's chat, or "" if there is none.
 func previewChat(details dialoguetui.ToolCallDetails) string {
-	if details.Name != agent.TalkToAgentToolName {
+	if details.Name != agent.TalkToAgentToolName && details.Name != agent.WaitAgentToolName {
 		return ""
 	}
 	return agentools.TalkedTo(details.Args, details.Output)

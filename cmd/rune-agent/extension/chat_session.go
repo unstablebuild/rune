@@ -98,7 +98,10 @@ type chatSession struct {
 	// its views.
 	previews []*chatView
 	busy     bool
-	queue    []dialoguetui.SubmitMessage
+	// releaseTurn wakes peers waiting for this turn. A hold is busy but
+	// has no turn to wait for.
+	releaseTurn func(error)
+	queue       []dialoguetui.SubmitMessage
 	// replaced counts the transcripts replaced. It changes holding
 	// both pubMu and mu.
 	replaced int
@@ -276,9 +279,25 @@ func (s *chatSession) submit(msg dialoguetui.SubmitMessage) error {
 		return nil
 	}
 	s.busy = true
+	s.trackTurnLocked(true)
 	s.mu.Unlock()
 	s.startLocked(msg)
 	return nil
+}
+
+func (s *chatSession) trackTurnLocked(start bool) {
+	if s.releaseTurn != nil {
+		// A forced close need not wait for the backend or its final save.
+		var err error
+		if s.ended {
+			err = errChatClosed
+		}
+		s.releaseTurn(err)
+		s.releaseTurn = nil
+	}
+	if start && !s.private {
+		s.releaseTurn, _ = s.h.turns.start("", s.id)
+	}
 }
 
 // hold makes the session busy with work that is not a turn, as a
@@ -355,7 +374,9 @@ func (s *chatSession) TakeLast() (dialoguetui.SubmitMessage, bool) {
 func (s *chatSession) turnEnded() {
 	s.pubMu.Lock()
 	s.mu.Lock()
-	if len(s.queue) > 0 && !s.ended {
+	next := len(s.queue) > 0 && !s.ended
+	s.trackTurnLocked(next)
+	if next {
 		msg := s.queue[0]
 		s.queue = s.queue[1:]
 		s.mu.Unlock()
@@ -630,6 +651,7 @@ func (s *chatSession) end(reason string) {
 		return
 	}
 	s.ended = true
+	s.trackTurnLocked(false)
 	s.mu.Unlock()
 	s.finish(reason)
 }

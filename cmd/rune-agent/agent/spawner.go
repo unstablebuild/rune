@@ -112,6 +112,9 @@ type RunRequest struct {
 // of the agent of another dialogue, or with a new agent of another model.
 const TalkToAgentToolName = "talk_to_agent"
 
+// WaitAgentToolName names the tool that consults a dialogue after its current turn.
+const WaitAgentToolName = "wait_agent"
+
 // PeerAgent is a sub-agent that runs beside another for the same parent.
 type PeerAgent struct {
 	DialogueID string

@@ -301,32 +301,53 @@ Talk to the agent @rolling-fox and together agree on a name for the new command
 @claude/claude-opus-5-6 what do you think about this approach?
 ```
 
-Your chat's own agent does not take part: the conversation runs between
-a copy of your chat's agent and the other agent.
+### Waiting for a handoff
 
-- **Your chat's copy** is made when `talk_to_agent` runs, with your chat's
-  model and all its tools except `talk_to_agent`. It sends each message
+Use the same `@` mention to wait for another chat before continuing:
+
+```
+Wait for @rolling-fox to finish, ask what changed, then update the docs.
+```
+
+`wait_agent` pauses your turn until the other agent finishes its current
+turn. If `@rolling-fox` is waiting for `@lucky-elk`, your agent waits for
+`@rolling-fox` to get the reply and finish its own work. A follow-up queued
+in that chat doesn't extend the wait. There's no timeout. Interrupting your
+turn stops the wait without interrupting the other agent. A wait that
+would create a cycle returns an error.
+
+After waiting, your agent talks to a fresh copy that knows the completed
+turn, even if it talked to that chat before. If no turn is running in this
+workspace session, `wait_agent` acts like `talk_to_agent` straight away,
+including continuing an earlier copy. Use `talk_to_agent` to invite a model.
+
+### How the conversation works
+
+Both tools run the conversation between a copy of your chat's agent and
+the other agent.
+
+- **Your chat's copy** has your chat's model and all its tools except
+  `talk_to_agent` and `wait_agent`. It sends each message
   and waits for the reply. It pushes back where it disagrees, does any
   work the conversation calls for, and ends it with `end_conversation`.
-  Its summary of what was decided and done becomes the result of
-  `talk_to_agent`.
+  Its summary of what was decided and done becomes the tool's result.
 - **The other agent** answers each message with the final message of its
   turn. Any prompt it raises shows in your chat. It never gets
-  `talk_to_agent` or `list_peers`, so it never starts conversations of its
-  own. Who it is depends on what you named, as the next sections tell.
+  `talk_to_agent`, `wait_agent` or `list_peers`, so it never starts
+  conversations of its own.
 
 The conversation ends after ten replies from the other agent if your
 chat's copy has not ended it by then.
 
-**In your chat**, a `talk_to_agent` row shows the conversation,
+**In your chat**, a `talk_to_agent` or `wait_agent` row shows the conversation,
 "Conversation with rolling-fox". Under it, one row per turn alternates
 between the two agents, with that turn's tool calls nested under it and
 its message as its output. The last row is the summary, which names the
 dialogues of both sides. These rows show only while the conversation
 runs and the chat stays open. Reopening the chat that started it shows
-the summary as the result of `talk_to_agent`.
+the summary as the tool's result.
 
-Click the `talk_to_agent` row to see its arguments and result. Its
+Click the tool row to see its arguments and result. Its
 **Open in chat** link opens the chat of the other agent beside yours:
 the chat you named, not its copy, or the chat of the agent you invited,
 once the conversation ends.
@@ -425,15 +446,16 @@ gives the peer's ID, the description its parent gave it, whether it is
 running or finished, and its full prompt. So a sub-agent can see who else
 works on the task, and on what part.
 
-The sub-agent then calls `talk_to_agent` with a peer's ID, as a chat's
-agent does with a chat's. It can also give its parent's ID, to consult a
-copy of the conversation that started it. An ID that names no dialogue
-returns an error that points the sub-agent to `list_peers`.
+The sub-agent can call `talk_to_agent` with a peer's ID, or `wait_agent`
+to wait for that peer to finish first. It can consult its parent with
+`talk_to_agent` but can't wait for it: its parent is already waiting for
+the sub-agent. An ID that names no dialogue returns an error that points
+the sub-agent to `list_peers`.
 
 A sub-agent with tool rules, such as a skill with `allowed-tools`, gets
-`list_peers` and `talk_to_agent` only if its rules allow them. The agents
-of a conversation carry the sub-agent's tool rules too. Copies of
-sub-agents' dialogues are not listed, as sub-agents' dialogues are not.
+`list_peers`, `talk_to_agent` and `wait_agent` only if its rules allow them.
+The agents of a conversation carry the sub-agent's tool rules too. Copies
+of sub-agents' dialogues are not listed, as sub-agents' dialogues are not.
 
 ## Claude Code compatibility
 

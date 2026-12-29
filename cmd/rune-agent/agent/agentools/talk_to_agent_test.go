@@ -68,6 +68,7 @@ type fakePeers struct {
 	conv            *fakePeerConversation
 	err             error
 	from, to, model string
+	wait            bool
 }
 
 func (p *fakePeers) Open(_ context.Context, from, to string) (PeerConversation, error) {
@@ -76,6 +77,11 @@ func (p *fakePeers) Open(_ context.Context, from, to string) (PeerConversation, 
 		return nil, p.err
 	}
 	return p.conv, nil
+}
+
+func (p *fakePeers) WaitAndOpen(ctx context.Context, from, to string) (PeerConversation, error) {
+	p.wait = true
+	return p.Open(ctx, from, to)
 }
 
 func (p *fakePeers) Invite(_ context.Context, from, model string) (PeerConversation, error) {
@@ -281,6 +287,29 @@ func TestTalkToAgent(t *testing.T) {
 	}
 }
 
+func TestWaitAgent(t *testing.T) {
+	peer := &fakePeerConversation{turns: [][]agent.Event{peerReply("finished")}}
+	peers := &fakePeers{conv: peer}
+	spawner := &fakeForkSpawner{turns: []forkTurn{{end: `{"summary":"ready to proceed"}`}}}
+	tool := NewWaitAgent(spawner, make(chan agent.ChildEvent, 64), peers)
+	assert.Equal(t, agent.WaitAgentToolName, tool.Definition().Function.Name)
+	ctx := talkContext(t.Context())
+	for _, args := range []string{`{"message":"hello"}`, `{"conversation":"rolling-fox"}`,
+		`{"model":"acme/m1","message":"hello"}`} {
+		assert.True(t, tool.Execute(ctx, args).IsError)
+	}
+	assert.False(t, peers.wait)
+	assert.Empty(t, peers.model)
+	res := tool.Execute(ctx, `{"conversation":"rolling-fox","message":"What changed?"}`)
+	require.False(t, res.IsError, res.Content)
+	assert.True(t, peers.wait)
+	assert.Equal(t, "quiet-owl", peers.from)
+	assert.Equal(t, "rolling-fox", peers.to)
+	assert.Equal(t, []string{"What changed?"}, peer.sent)
+	assert.Contains(t, res.Content, "ready to proceed")
+	assert.True(t, peer.closed)
+}
+
 func TestTalkToAgentForkRequests(t *testing.T) {
 	peer := &fakePeerConversation{turns: [][]agent.Event{peerReply("r1"), peerReply("r2")}}
 	spawner := &fakeForkSpawner{turns: []forkTurn{{text: "m2"}, {end: `{"summary":"done"}`}}}
@@ -306,6 +335,7 @@ func TestTalkToAgentForkRequests(t *testing.T) {
 		assert.Equal(t, "agent:rolling-fox", req.Sender)
 		assert.Equal(t, "keep", req.Cleanup)
 		assert.False(t, req.Tools.AllowsTool(agent.TalkToAgentToolName), "the copy opens no conversation of its own")
+		assert.False(t, req.Tools.AllowsTool(agent.WaitAgentToolName))
 		assert.False(t, req.Tools.AllowsTool(ListPeersToolName))
 		assert.True(t, req.Tools.AllowsTool("bash"), "the copy keeps the caller's other tools")
 		require.Len(t, req.ExtraTools, 1)

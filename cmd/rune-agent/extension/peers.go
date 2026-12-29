@@ -27,6 +27,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
@@ -73,6 +74,103 @@ type peerHost struct {
 	spawner peerSpawner
 }
 
+// peerTurns tracks only live, shared turns. Waits name a particular turn,
+// not the dialogue, so a queued follow-up cannot prolong a wait.
+type peerTurns struct {
+	mu     sync.Mutex
+	active map[string]*peerTurn
+}
+
+type peerTurn struct {
+	done   chan struct{}
+	err    error // published by closing done
+	copies sync.WaitGroup
+	// Parallel tool calls can wait for the same turn independently.
+	waits map[*peerTurn]int
+}
+
+func (ts *peerTurns) start(parent, id string) (finish func(error), waitForCopies func()) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.active == nil {
+		ts.active = make(map[string]*peerTurn)
+	}
+	t := &peerTurn{done: make(chan struct{}), waits: make(map[*peerTurn]int)}
+	// A spawned agent's parent already waits for it, even without wait_agent.
+	p := ts.active[parent]
+	if p != nil {
+		p.waits[t]++
+	}
+	ts.active[id] = t
+	return func(err error) {
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		if ts.active[id] == t {
+			delete(ts.active, id)
+		}
+		if p != nil {
+			delete(p.waits, t)
+		}
+		t.err = err
+		close(t.done)
+	}, t.copies.Wait
+}
+
+func (t *peerTurn) dependsOn(other *peerTurn, seen map[*peerTurn]bool) bool {
+	if t == other {
+		return true
+	}
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	for next := range t.waits {
+		if next.dependsOn(other, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// wait returns nil for an idle dialogue. Otherwise the caller must release
+// the source once its copy has inherited the dialogue and documents.
+func (ts *peerTurns) wait(ctx context.Context, from, to string) (release func(), err error) {
+	ts.mu.Lock()
+	caller, target := ts.active[from], ts.active[to]
+	if target == nil {
+		ts.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	if caller != nil {
+		if target.dependsOn(caller, make(map[*peerTurn]bool)) {
+			ts.mu.Unlock()
+			return nil, fmt.Errorf("waiting for %s would create a wait cycle", to)
+		}
+		caller.waits[target]++
+		defer func() {
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
+			caller.waits[target]--
+			if caller.waits[target] == 0 {
+				delete(caller.waits, target)
+			}
+		}()
+	}
+	// finish removes the turn under this same lock before cleanup can wait.
+	target.copies.Add(1)
+	ts.mu.Unlock()
+	select {
+	case <-target.done:
+		err = target.err
+	case <-ctx.Done():
+	}
+	if err = cmp.Or(ctx.Err(), err); err != nil {
+		target.copies.Done()
+		return nil, err
+	}
+	return target.copies.Done, nil
+}
+
 // peerTargetError returns why the agent of the dialogue from cannot
 // consult the agent of the dialogue d, or nil when it can: d must not be
 // from. An archived dialogue, such as one the conversation index of a
@@ -96,6 +194,23 @@ func archivedDialogue(id string) bool {
 // such a copy, unless archived: an archive stays as it is. A sub-agent
 // naming no stored dialogue is pointed to the peers it can consult.
 func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerConversation, error) {
+	return p.open(ctx, from, to, nil)
+}
+
+func (p *peerHost) WaitAndOpen(ctx context.Context, from, to string) (agentools.PeerConversation, error) {
+	// A first turn might not have stored its dialogue yet.
+	release, err := p.h.turns.wait(ctx, from, to)
+	if err != nil {
+		return nil, err
+	}
+	peer, err := p.open(ctx, from, to, release)
+	if err != nil && release != nil {
+		release()
+	}
+	return peer, err
+}
+
+func (p *peerHost) open(ctx context.Context, from, to string, release func()) (agentools.PeerConversation, error) {
 	shared := dialoguemanager.SharedStore(p.h.dialogueStore)
 	d, err := shared.Get(ctx, to)
 	if errors.Is(err, storageapi.ErrNotFound) {
@@ -115,7 +230,11 @@ func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerCon
 	if archivedDialogue(to) {
 		c.compactRatio = archivedCompactRatio
 	}
-	if d.ForkOf != "" && d.Peer == from && !archivedDialogue(to) {
+	if release != nil {
+		// A previous copy would not know the turn that just finished.
+		c.release = release
+		c.system, c.history = agentools.ForkConversation(d.Messages)
+	} else if d.ForkOf != "" && d.Peer == from && !archivedDialogue(to) {
 		c.copyID = d.ID
 	} else {
 		if c.copyID, err = p.copyFor(ctx, to, from); err != nil {
@@ -275,6 +394,8 @@ type peerConversation struct {
 	// system and history seed the copy the first Send makes.
 	system  string
 	history []llmapi.Message
+	// release lets a temporary source dialogue be deleted once copied.
+	release func()
 	// shared is what the next Send gives the copy.
 	shared grant
 }
@@ -300,6 +421,7 @@ func (c *peerConversation) Share(from string, ids []string) { c.shared = grant{f
 // Send implements agentools.PeerConversation. The copy runs as a turn of
 // the caller, whose cancellation ends it and whose chat shows its prompts.
 func (c *peerConversation) Send(ctx context.Context, text string) (iterator.Iterator[agent.Event], error) {
+	defer c.releaseSource()
 	tools := agentools.NoPeers
 	if c.consultOnly {
 		tools = consultTools
@@ -341,8 +463,15 @@ func (c *peerConversation) ConsultOnly() bool {
 	return c.consultOnly
 }
 
-// Close implements agentools.PeerConversation.
-func (c *peerConversation) Close() {}
+func (c *peerConversation) releaseSource() {
+	if c.release != nil {
+		c.release()
+		c.release = nil
+	}
+}
+
+// Close also releases the source if the call ended before the first Send.
+func (c *peerConversation) Close() { c.releaseSource() }
 
 // invitedConversation is a conversation of the agent of the dialogue from
 // with an agent invited in the chat id.

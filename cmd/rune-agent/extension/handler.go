@@ -824,6 +824,7 @@ type aiEditorHandler struct {
 	// openChats maps the dialogue ID of a running chat to its
 	// *chatSession, or to struct{} while it starts.
 	openChats sync.Map
+	turns     peerTurns
 	// lastCursor and lastChatID mirror the caret position and the chat
 	// that last had focus. Workspace commands run once the prompt owns
 	// the caret and from outside any chat tab, so both have to be read
@@ -1998,10 +1999,10 @@ func (h *aiEditorHandler) startChat(
 		s.private = true
 		store, label = dialoguemanager.PrivateStore(store), d.ID+" (private)"
 		settings.noMemory = true
-		denied := slices.Concat(agentools.HistoryTools, []string{agent.TalkToAgentToolName, agentools.ListPeersToolName})
-		if policy, err = toolpolicy.Parse(nil, denied); err != nil {
+		if policy, err = toolpolicy.Parse(nil, agentools.HistoryTools); err != nil {
 			return nil, fmt.Errorf("private chat: %w", err)
 		}
+		policy = toolpolicy.Intersect(policy, agentools.NoPeers)
 	}
 
 	// Create per-session spawner for sub-agent support.
@@ -2104,7 +2105,10 @@ func (h *aiEditorHandler) startChat(
 	allTools = append(allTools, skillTool) // overrides nil-spawner skill tool from baseTools
 	// Peer invitations write a transcript and conversations create shared copies.
 	if !d.Private {
-		allTools = append(allTools, agentools.NewTalkToAgent(spawner, childEvents, &peerHost{h: h, spawner: spawner}))
+		spawner.TrackTurn = h.turns.start
+		peers := &peerHost{h: h, spawner: spawner}
+		allTools = append(allTools, agentools.NewTalkToAgent(spawner, childEvents, peers),
+			agentools.NewWaitAgent(spawner, childEvents, peers))
 	}
 	allTools = append(allTools, taskTools...)
 	s.webBrowser = h.webBrowser(d.ID)
@@ -2927,7 +2931,7 @@ func reportTurnOutcome(tab *tabStatusReporter, outcome turnOutcome, reason, repl
 // spawnsSubAgent reports whether the tool named name may run a
 // sub-agent whose events arrive as agent.ChildEvents of its call.
 func spawnsSubAgent(name string) bool {
-	return name == "agent" || name == "skill" || name == agent.TalkToAgentToolName
+	return name == "agent" || name == "skill" || name == agent.TalkToAgentToolName || name == agent.WaitAgentToolName
 }
 
 func outcomeAndReasonForFinishReason(reason llmapi.FinishReason) (turnOutcome, string) {
@@ -3180,7 +3184,7 @@ func createAgentCompletions(
 					)
 				}
 				// The chat's model comes with the effort of its alias.
-				skillCtx := agent.WithCurrentModel(req.ctx, ag.ModelEntry())
+				skillCtx := agent.WithCurrentModel(agent.WithDialogueID(req.ctx, id), ag.ModelEntry())
 				handle, skillErr := spawner.Run(skillCtx, agent.RunRequest{
 					Label:             skill.Name,
 					Skill:             skill.Name,

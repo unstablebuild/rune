@@ -72,6 +72,10 @@ type GoroutineSpawner struct {
 	// GenerateDialogueID, when non-nil, replaces the default
 	// petname generator for child dialogue IDs. Intended for testing.
 	GenerateDialogueID func(ctx context.Context, agentID string) string
+	// TrackTurn registers the parent's dependency before the child can call
+	// tools. After finish wakes waiters, waitForCopies protects a temporary
+	// dialogue from deletion until they have copied it.
+	TrackTurn func(parent, child string) (finish func(error), waitForCopies func())
 }
 
 // childRun is a run of a sub-agent.
@@ -443,20 +447,31 @@ func (s *GoroutineSpawner) Run(
 	if len(req.ToolCallResults) > 0 {
 		runOpts = append(runOpts, WithToolCallResults(req.ToolCallResults))
 	}
-	inner := ag.Run(runCtx, dialogueID, req.Message, runOpts...)
 	end := func() {}
 	if req.DialogueID == "" && !fork {
 		end = s.record(ctx, dialogueID, req)
 	}
+	var waitForCopies func()
+	if s.TrackTurn != nil {
+		var finish func(error)
+		finish, waitForCopies = s.TrackTurn(DialogueIDFromContext(ctx), dialogueID)
+		recordEnd := end
+		end = sync.OnceFunc(func() {
+			recordEnd()
+			finish(nil)
+		})
+	}
+	inner := ag.Run(runCtx, dialogueID, req.Message, runOpts...)
 	it := &spawnerIterator{
-		inner:      inner,
-		cancel:     cancel,
-		end:        end,
-		store:      s.store,
-		dialogueID: dialogueID,
-		cleanup:    req.Cleanup,
-		hooks:      s.hookRunner,
-		workspace:  s.workspace,
+		inner:         inner,
+		cancel:        cancel,
+		end:           end,
+		waitForCopies: waitForCopies,
+		store:         s.store,
+		dialogueID:    dialogueID,
+		cleanup:       req.Cleanup,
+		hooks:         s.hookRunner,
+		workspace:     s.workspace,
 	}
 
 	return RunHandle{
@@ -496,12 +511,13 @@ type spawnerIterator struct {
 	inner  iterator.Iterator[Event]
 	cancel context.CancelFunc
 	// end ends the run's record once its events end.
-	end        func()
-	store      dialoguemanager.Store
-	dialogueID string
-	cleanup    string
-	hooks      *hooks.Runner
-	workspace  workspaceapi.URI
+	end           func()
+	waitForCopies func()
+	store         dialoguemanager.Store
+	dialogueID    string
+	cleanup       string
+	hooks         *hooks.Runner
+	workspace     workspaceapi.URI
 }
 
 func (s *spawnerIterator) Next(ctx context.Context) (Event, bool) {
@@ -529,6 +545,9 @@ func (s *spawnerIterator) Close() error {
 		Reason:        "subagent",
 	})
 	if s.cleanup == "delete" {
+		if s.waitForCopies != nil {
+			s.waitForCopies()
+		}
 		delCtx, delCancel := context.WithTimeout(
 			context.Background(), 10*time.Second,
 		)

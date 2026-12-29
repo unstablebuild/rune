@@ -25,16 +25,20 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/unstablebuild/rune-go-sdk/api/llmapi"
+	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"unstable.build/rune/cmd/rune-agent/agent"
 	"unstable.build/rune/cmd/rune-agent/agent/agentools"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
+	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/cmd/rune-agent/llm/llmtest"
+	"unstable.build/rune/internal/debug"
 )
 
 const (
@@ -75,6 +79,7 @@ func newTestPeerHost(t *testing.T, h *aiEditorHandler, chatID string) *peerHost 
 		chatID, "default", h.cwd, allowPrompter{},
 	)
 	spawner.SetRegistry(agent.NewRegistry(peerTestTools...))
+	spawner.TrackTurn = h.turns.start
 	return &peerHost{h: h, spawner: spawner}
 }
 
@@ -109,6 +114,106 @@ func inviteContext(ctx context.Context) context.Context {
 		{Role: llmapi.RoleUser, Content: "Which name?"},
 		{Role: llmapi.RoleAssistant, ToolCalls: []llmapi.ToolCall{{ID: "call-1",
 			Function: llmapi.FunctionCall{Name: agent.TalkToAgentToolName}}}},
+	})
+}
+
+func TestPeerTurns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var turns peerTurns
+		endParent, _ := turns.start("", "parent")
+		endChild, _ := turns.start("parent", "child")
+		endPeer, copied := turns.start("", "peer")
+		wait := func(ctx context.Context) <-chan error {
+			result := make(chan error, 1)
+			go debug.CapturePanicReport(func() {
+				release, err := turns.wait(ctx, "child", "peer")
+				assert.Equal(t, err == nil, release != nil)
+				if release != nil {
+					release()
+				}
+				result <- err
+			})
+			return result
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		first, second := wait(ctx), wait(t.Context())
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-first, context.Canceled)
+		synctest.Wait()
+		assert.Empty(t, second, "canceling one wait leaves the other waiting")
+		_, err := turns.wait(t.Context(), "peer", "parent")
+		require.ErrorContains(t, err, "cycle", "parent waits for child, child waits for peer")
+		_, err = turns.wait(t.Context(), "peer", "peer")
+		require.ErrorContains(t, err, "cycle")
+		endPeer(nil)
+		endNext, _ := turns.start("", "peer")
+		require.NoError(t, <-second, "a later turn does not prolong a wait")
+		copied()
+		endNext(nil)
+		endChild(nil)
+		endParent(nil)
+		assert.Empty(t, turns.active)
+	})
+}
+
+func TestWaitAndOpenClosedChat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPeerTestHandler(t, llmtest.New(sessionTestModels))
+		seedChat(t, h, peerToID, "old history")
+		s, _ := openBareChat(t, h, peerToID)
+		require.NoError(t, s.submit(dialoguetui.SubmitMessage{Text: "work"}))
+		host := newTestPeerHost(t, h, peerFromID)
+		result := make(chan error, 1)
+		go debug.CapturePanicReport(func() {
+			peer, err := host.WaitAndOpen(t.Context(), peerFromID, peerToID)
+			if peer != nil {
+				peer.Close()
+			}
+			result <- err
+		})
+		synctest.Wait()
+		s.end(sessionEndChatClose)
+		require.ErrorIs(t, <-result, errChatClosed, "the last checkpoint is not a finished turn")
+	})
+}
+
+func TestWaitAndOpenBeforeSubAgentDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := llmtest.New(sessionTestModels,
+			llmtest.Response{Chunks: []string{"Tests passed."}}, llmtest.Response{Chunks: []string{"All green."}})
+		h := newPeerTestHandler(t, svc)
+		host := newTestPeerHost(t, h, peerFromID)
+		ctx := agent.WithCurrentModel(t.Context(), sessionTestModels[0])
+		child, err := host.spawner.Run(ctx, agent.RunRequest{Message: "Test it.", Cleanup: "delete"})
+		require.NoError(t, err)
+		var peer agentools.PeerConversation
+		var openErr error
+		go debug.CapturePanicReport(func() {
+			peer, openErr = host.WaitAndOpen(ctx, peerFromID, child.DialogueID)
+		})
+		synctest.Wait()
+		for {
+			if _, ok := child.Events.Next(ctx); !ok {
+				break
+			}
+		}
+		synctest.Wait()
+		require.NoError(t, openErr)
+		require.NotNil(t, peer)
+		defer peer.Close()
+		closed := make(chan error, 1)
+		go debug.CapturePanicReport(func() { closed <- child.Events.Close() })
+		synctest.Wait()
+		_, err = h.dialogueStore.Get(ctx, child.DialogueID)
+		assert.NoError(t, err, "the first Send still needs the original's metadata and documents")
+		events, err := peer.Send(ctx, "How did it go?")
+		require.NoError(t, err)
+		require.NoError(t, <-closed, "cleanup should not wait for inference on the copy")
+		_, err = h.dialogueStore.Get(ctx, child.DialogueID)
+		assert.ErrorIs(t, err, storageapi.ErrNotFound)
+		assert.Equal(t, "All green.", drainTurn(t, events))
+		assert.Contains(t, svc.Requests()[1].Request.Messages, llmapi.Message{Role: llmapi.RoleAssistant, Content: "Tests passed."})
 	})
 }
 
@@ -282,10 +387,15 @@ func TestPeerHostOpenResumes(t *testing.T) {
 			for _, d := range tt.existing {
 				require.NoError(t, h.dialogueStore.Create(t.Context(), d))
 			}
-			conv, err := newTestPeerHost(t, h, peerFromID).Open(t.Context(), peerFromID, tt.to)
-			require.NoError(t, err)
-			defer conv.Close()
-			assert.Equal(t, tt.want, conv.Dialogue())
+			host := newTestPeerHost(t, h, peerFromID)
+			for _, open := range []func(context.Context, string, string) (agentools.PeerConversation, error){
+				host.Open, host.WaitAndOpen,
+			} {
+				conv, err := open(t.Context(), peerFromID, tt.to)
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, conv.Dialogue())
+				conv.Close()
+			}
 		})
 	}
 }

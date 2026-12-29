@@ -420,6 +420,13 @@ func TestToolCallPreviewMarkdown(t *testing.T) {
 				"## Arguments\n\n" + block("json", "{\n  \"conversation\": \"rolling-fox\"\n}") + waiting,
 		},
 		{
+			name: "waiting for an agent opens its chat before the handoff",
+			details: dialoguetui.ToolCallDetails{Name: agent.WaitAgentToolName,
+				Summary: "Conversation with rolling-fox", Args: `{"conversation":"rolling-fox"}`},
+			want: "# wait_agent\n\n[Open in chat](#open-in-chat)\n\n" + block("text", "Conversation with rolling-fox") +
+				"## Arguments\n\n" + block("json", "{\n  \"conversation\": \"rolling-fox\"\n}") + waiting,
+		},
+		{
 			name: "inviting an agent opens its chat once it is known",
 			details: dialoguetui.ToolCallDetails{Name: agent.TalkToAgentToolName, Args: `{"model":"acme/m2"}`,
 				Output: "Conversation with lucky-elk ended after 1 rounds.", Done: true},

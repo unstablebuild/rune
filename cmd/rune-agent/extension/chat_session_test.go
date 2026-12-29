@@ -517,8 +517,17 @@ func TestChatCloseOfDetachedChatClearsItsStatus(t *testing.T) {
 		return len(reports) > 0 && reports[len(reports)-1].State == browserapi.TabWorking
 	}, 5*time.Second, 10*time.Millisecond, "the chat no tab shows is listed as working")
 
+	h.turns.mu.Lock()
+	turn := h.turns.active[sessionTestID]
+	h.turns.mu.Unlock()
+	require.NotNil(t, turn, "a detached chat still has a turn to wait for")
 	require.NoError(t, h.HandleCommand(t.Context(), textapi.Command{Name: commandClose, Args: []string{sessionTestID}}))
 	awaitClosed(t, s)
+	select {
+	case <-turn.done:
+	default:
+		t.Fatal("closing a chat must release waiters even if its backend never returns")
+	}
 
 	reports := wm.tabReports(s.uri)
 	require.NotEmpty(t, reports)

@@ -273,6 +273,88 @@ func TestTalkToAgentBetweenChats(t *testing.T) {
 	}
 }
 
+func TestWaitAgentCascadesBetweenChats(t *testing.T) {
+	const owl, fox, elk = "owl-agent", "fox-agent", "elk-agent"
+	const width, height = 80, 30
+	router := newAgentRouter(sessionTestModels, owl, fox, elk)
+	wait := func(id string) llmtest.Response {
+		return llmtest.Response{FinishReason: llmapi.FinishReasonToolCall, ToolCalls: []llmapi.ToolCall{{
+			ID: "wait", Type: llmapi.ToolTypeFunction,
+			Function: llmapi.FunctionCall{Name: agent.WaitAgentToolName,
+				Arguments: `{"conversation":"` + id + `","message":"What changed?"}`},
+		}}}
+	}
+	end := llmtest.Response{FinishReason: llmapi.FinishReasonToolCall, ToolCalls: []llmapi.ToolCall{{
+		ID: "end", Type: llmapi.ToolTypeFunction,
+		Function: llmapi.FunctionCall{Name: "end_conversation", Arguments: `{"summary":"Handed off."}`},
+	}}}
+	router.script(elk, llmtest.Response{Chunks: []string{"Built the API."}}, llmtest.Response{Chunks: []string{"API ready."}})
+	router.script(fox, wait("lucky-elk"), end, llmtest.Response{Chunks: []string{"Tested the API."}},
+		llmtest.Response{Chunks: []string{"Tests passed."}})
+	router.script(owl, wait(peerToID), end, llmtest.Response{Chunks: []string{"Wrote the docs."}})
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	router.agents[elk].BeforeCompletion = func() { <-gate }
+	h := newPeerTestHandler(t, router)
+	seedChat(t, h, "lucky-elk", elk)
+	seedChat(t, h, peerToID, fox)
+	seedChat(t, h, peerFromID, owl)
+	require.NoError(t, h.dialogueStore.Create(t.Context(), dialoguemanager.Dialogue{
+		ID: "old-copy", ForkOf: peerToID, Peer: peerFromID, WorkspaceURI: h.cwd.String(),
+		Messages: []llmapi.Message{{Role: llmapi.RoleSystem, Content: fox}},
+	}))
+	elkChat := openChat(t, h, "lucky-elk", width, height)
+	foxChat := openChat(t, h, peerToID, width, height)
+	owlChat := openChat(t, h, peerFromID, width, height)
+	typeInto(t, elkChat, "build<enter>")
+	typeInto(t, foxChat, "test after elk<enter>")
+	awaitScreen(t, foxChat, width, height, "wait_agent Conversation with lucky-elk")
+	typeInto(t, owlChat, "wait for @rolli")
+	awaitScreen(t, owlChat, width, height, peerToID)
+	typeInto(t, owlChat, "<enter><enter>")
+	require.Eventually(t, func() bool {
+		h.turns.mu.Lock()
+		defer h.turns.mu.Unlock()
+		a, b, c := h.turns.active[peerFromID], h.turns.active[peerToID], h.turns.active["lucky-elk"]
+		return a != nil && b != nil && c != nil && a.waits[b] == 1 && b.waits[c] == 1
+	}, 5*time.Second, time.Millisecond)
+	assert.Len(t, router.requests(owl), 1)
+	assert.Len(t, router.requests(fox), 1)
+	release()
+	awaitScreen(t, owlChat, width, height, "Wrote the docs.", "rolling-fox Tests passed.")
+	require.Len(t, router.requests(owl), 3)
+	first := router.requests(owl)[0].Request
+	assert.Contains(t, requestTools(first), agent.WaitAgentToolName)
+	assert.Contains(t, modelText(first.Messages[len(first.Messages)-1]), `call wait_agent with conversation "rolling-fox"`)
+	for marker, want := range map[string]string{elk: "Built the API.", fox: "Tested the API."} {
+		reqs := router.requests(marker)
+		copyReq := reqs[len(reqs)-1].Request
+		assert.True(t, slices.ContainsFunc(copyReq.Messages, func(m llmapi.Message) bool {
+			return m.Role == llmapi.RoleAssistant && m.Content == want
+		}), "the copy of %s must see the completed turn", marker)
+		assert.NotContains(t, requestTools(copyReq), agent.WaitAgentToolName)
+	}
+	result, ok := findToolResult(router.requests(owl)[2].Request.Messages, "wait")
+	require.True(t, ok)
+	assert.Contains(t, result, "Handed off.")
+}
+
+func TestWaitAgentSlashSkillCannotWaitOnItsParent(t *testing.T) {
+	c := newSkillChat(t, newSkillDir(t))
+	c.llm.script(scoutAgent, llmtest.Response{
+		ToolCalls: []llmapi.ToolCall{toolCall("wait", agent.WaitAgentToolName,
+			`{"conversation":"`+skillChatID+`","message":"Ready?"}`)},
+		FinishReason: llmapi.FinishReasonToolCall,
+	}, llmtest.Response{Chunks: []string{"Continuing without waiting."}})
+	c.send("/scout check the parent")
+	require.Eventually(t, func() bool { return len(c.llm.requests(scoutAgent)) == 2 },
+		5*time.Second, 10*time.Millisecond, "the parent already waits for the slash-command skill")
+	result, ok := findToolResult(c.llm.requests(scoutAgent)[1].Request.Messages, "wait")
+	require.True(t, ok)
+	assert.Contains(t, result, "cycle")
+}
+
 func TestTalkToAgentBetweenSubAgents(t *testing.T) {
 	const owl, alpha, beta = "owl-agent", "alpha-agent", "beta-agent"
 	const width, height = 80, 30
@@ -343,6 +425,7 @@ func TestTalkToAgentBetweenSubAgents(t *testing.T) {
 	require.Len(t, betaRequests, 2)
 	assert.Contains(t, requestTools(alphaRequests[0].Request), agentools.ListPeersToolName)
 	assert.Contains(t, requestTools(alphaRequests[0].Request), agent.TalkToAgentToolName)
+	assert.Contains(t, requestTools(alphaRequests[0].Request), agent.WaitAgentToolName)
 	peers, ok := findToolResult(alphaRequests[1].Request.Messages, "peers-1")
 	require.True(t, ok)
 	assert.Contains(t, peers, "You were started by quiet-owl.")
@@ -1130,6 +1213,7 @@ func TestPrivateChatSharesNothingWithOtherWork(t *testing.T) {
 		for _, tool := range req.Tools {
 			assert.NotContains(t, agentools.HistoryTools, tool.Function.Name)
 			assert.NotEqual(t, agent.TalkToAgentToolName, tool.Function.Name)
+			assert.NotEqual(t, agent.WaitAgentToolName, tool.Function.Name)
 		}
 		assert.NotContains(t, fmt.Sprintf("%+v", req.Messages), lesson)
 		for _, name := range agentools.HistoryTools {
