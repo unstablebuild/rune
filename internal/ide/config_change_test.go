@@ -563,6 +563,11 @@ func drawHUDStyle(s hudStyle) drawnHUDStyle {
 	d.hudStyle = s
 	d.hudStyle.browser = browser.Style{}
 	d.pendingTab.OnError = nil // The reporting closure is not part of the appearance.
+	if kage := d.pendingTabReveal.kage; kage != nil {
+		appearance := *kage
+		appearance.onError = nil
+		d.pendingTabReveal.kage = &appearance
+	}
 	return d
 }
 

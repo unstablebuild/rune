@@ -150,6 +150,43 @@ func TestDefaultConfigShowsTheLogoWithItsIntro(t *testing.T) {
 	assert.True(t, intro)
 }
 
+func TestPendingTabRevealDefaults(t *testing.T) {
+	for _, tt := range []struct {
+		file, overlay, waiting, reveal string
+	}{
+		{"defaults.yaml", "", "warp", ""},
+		{"theme.yaml", "animations:\n  pending_tab:\n    shader: water\n", "water", ""},
+		{"config.star", `config["animations"]["pending_tab"]["reveal"]["shader"] = "custom.kage"`, "warp", "custom.kage"},
+	} {
+		t.Run(tt.file, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tt.file)
+			if tt.overlay != "" {
+				require.NoError(t, os.WriteFile(path, []byte(tt.overlay), 0o644))
+			}
+			cfg, err := ide.Config(path, ide.StarlarkDefaultConfig(defaultStarlarkConfig, true, false))
+			require.NoError(t, err)
+			animations, err := cfg.GetConfig("animations")
+			require.NoError(t, err)
+			pending, err := animations.GetConfig("pending_tab")
+			require.NoError(t, err)
+			shader, err := pending.GetString("shader")
+			require.NoError(t, err)
+			assert.Equal(t, tt.waiting, shader)
+			reveal, err := pending.GetConfig("reveal")
+			require.NoError(t, err)
+			shader, err = reveal.GetString("shader")
+			require.NoError(t, err)
+			assert.Equal(t, tt.reveal, shader)
+			duration, err := reveal.GetString("duration")
+			require.NoError(t, err)
+			assert.Equal(t, "400ms", duration)
+			fps, err := reveal.GetInt("fps")
+			require.NoError(t, err)
+			assert.Equal(t, 60, fps)
+		})
+	}
+}
+
 func TestWallpaperImageOverridesTheDefaultSection(t *testing.T) {
 	section := func(path string) map[string]any {
 		return map[string]any{"path": path, "width": "60%", "height": "60%", "fit": "contain"}

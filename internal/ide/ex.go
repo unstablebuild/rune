@@ -58,8 +58,10 @@ import (
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
 	fileexplorercomp "unstable.build/rune/internal/component/fileexplorer"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/component/notifications"
+	"unstable.build/rune/internal/component/shader"
 	"unstable.build/rune/internal/debug"
 	thandler "unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
@@ -4157,11 +4159,23 @@ func (e *ex) loadingCardStyle() loadingCardStyle {
 // setPendingTabEffect plays effect over the tabs that wait for their
 // extension, as it plays over the loading card, after the same delay: none
 // without a Shader or a Kage.
-func (e *ex) setPendingTabEffect(effect thandler.TabEffect) {
+func (e *ex) setPendingTabEffect(effect thandler.TabEffect, reveal pendingTabRevealConfig) {
 	pending := text.PendingTabEffect{Delay: loadingCardDelay}
 	if effect.Shader != "" || effect.Kage != nil {
 		pending.Play = func(root tui.Component) browser.ComponentCloser {
 			return playEffect(effect, root, e.defAttr, e)
+		}
+	}
+	if reveal.kage != nil {
+		pending.Reveal = func(from, live tui.Component, width, height int) browser.TabReveal {
+			// The pending texture is valid only until the next device draw.
+			buf := cell.NewBufferWriter(gshader.ContextWithReplay(context.Background()), width, height)
+			from.Draw(buf)
+			kept := shader.Snapshot{Cells: buf.RawCells(), Images: buf.Images()}.Copied(e.defAttr)
+			previous := gshader.Cells(&gshader.Snapshot{Cells: kept.Cells, Images: kept.Images}, term.NewImageID())
+			return gshader.New(resizedElsewhere{live}, reveal.kage.shader(previous), gshader.Config{
+				FPS: reveal.fps, Duration: reveal.duration, Interrupter: e, OnError: reveal.kage.onError,
+			})
 		}
 	}
 	e.comp.PendingTabs().SetEffect(pending)
@@ -4189,7 +4203,7 @@ func (e *ex) restyle(s hudStyle) {
 	e.commandPromptCfg.separator = s.commandPromptSeparator
 	e.commandPromptCfg.shader = s.commandPromptShader
 	e.loading.cfg = s.loadingDiffview
-	e.setPendingTabEffect(s.pendingTab)
+	e.setPendingTabEffect(s.pendingTab, s.pendingTabReveal)
 	if e.emulatorConfig.BellSound != nil {
 		e.emulatorConfig.BellSound.Store(new(s.bellSound))
 	}

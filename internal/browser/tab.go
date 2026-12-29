@@ -29,6 +29,13 @@ import (
 
 var _ component.Scrollable = (*Tab)(nil)
 
+// TabReveal draws the tab's live content until Done. The tab owns the
+// animation, but the animation must not close the tab's handler.
+type TabReveal interface {
+	ComponentCloser
+	Done() bool
+}
+
 // Tab is a structure that represents a tab in a Browser.Component.
 // It satisfies browser.Handler interface so it can be used
 // with browser.Browser API. See browser.Component.NewTab for more details.
@@ -41,6 +48,7 @@ type Tab struct {
 	uri         workspaceapi.URI
 	closer      io.Closer
 	handler     browserapi.Handler
+	reveal      TabReveal
 	free        bool
 	win         Window
 	subscribers []TabSubscriber
@@ -62,6 +70,9 @@ type Tab struct {
 
 // Resize satisfies tui.Component
 func (b *Tab) Resize(width, height int) {
+	if b.width != width || b.height != height {
+		b.stopReveal()
+	}
 	b.width, b.height = width, height
 	b.handler.Resize(width, height)
 }
@@ -72,14 +83,41 @@ func (b *Tab) ContentSize() (width, height int) {
 	return b.width, b.height
 }
 
+// Reveal plays a over the current handler without changing its identity or
+// taking input away from it. Passing nil ends the animation immediately.
+func (b *Tab) Reveal(a TabReveal) {
+	b.stopReveal()
+	if a != nil {
+		a.Resize(b.width, b.height)
+		b.reveal = a
+	}
+}
+
+func (b *Tab) stopReveal() {
+	if b.reveal != nil {
+		_ = b.reveal.Close()
+		b.reveal = nil
+	}
+}
+
 // Draw satisfies tui.Component
 func (b *Tab) Draw(w term.Writer) {
+	if a := b.reveal; a != nil {
+		a.Draw(w)
+		if a.Done() {
+			b.stopReveal()
+		}
+		return
+	}
 	b.handler.Draw(w)
 }
 
 // Handle satisfies tui.Handler. A key event acknowledges the tab's
 // status, as the user is attending to it.
 func (b *Tab) Handle(ev term.Event) (exit, handled bool) {
+	if ev.Type == term.EventKey || ev.Type == term.EventMouse {
+		b.stopReveal()
+	}
 	if ev.Type == term.EventKey {
 		b.AckStatus()
 	}
@@ -102,6 +140,7 @@ func (b *Tab) Selection() (string, bool) {
 
 // Close satisfies browser.Handler.
 func (b *Tab) Close() error {
+	b.stopReveal()
 	err1 := b.handler.Close()
 	if b.closer != nil {
 		err2 := b.closer.Close()
@@ -163,6 +202,7 @@ func (b *Tab) Closer() io.Closer {
 // they owned. The tab's URI, window association, name and
 // attributes are preserved.
 func (b *Tab) SetHandler(newHandler browserapi.Handler, newCloser io.Closer) error {
+	b.stopReveal()
 	oldHandler := b.handler
 	oldCloser := b.closer
 	b.handler = newHandler
@@ -271,6 +311,7 @@ func (b *Tab) setWindow(prev *Tab, win Window) {
 }
 
 func (b *Tab) setFree() {
+	b.stopReveal()
 	b.free = true
 	b.win = nil
 	for _, sub := range b.subscribers {

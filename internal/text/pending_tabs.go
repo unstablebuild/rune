@@ -27,6 +27,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/component/gshader"
 	"unstable.build/rune/internal/debug"
 )
 
@@ -40,6 +41,9 @@ type PendingTabEffect struct {
 	// its place, when it fails to open, and when the effect changes. Nil
 	// plays none.
 	Play func(root tui.Component) browser.ComponentCloser
+	// Reveal optionally transitions from a visible waiting animation to live
+	// content. It must capture from before returning, as replacement closes it.
+	Reveal func(from, live tui.Component, width, height int) browser.TabReveal
 	// Delay is how long a tab waits before the effect starts, so that a
 	// tab that opens quickly doesn't flash it. The spinner of a tab that
 	// waits redraws it, which starts the effect once it is due.
@@ -62,7 +66,8 @@ type pendingHandler struct {
 	opened time.Time
 	now    func() time.Time
 	// anim plays effect, nil until it starts and once it stops.
-	anim browser.ComponentCloser
+	anim   browser.ComponentCloser
+	played bool
 	// done is closed once the tab no longer waits, which stops its
 	// loading spinner.
 	done     chan struct{}
@@ -123,6 +128,7 @@ func (h *pendingHandler) startEffect() {
 }
 
 func (h *pendingHandler) stopEffect() {
+	h.played = false
 	if h.anim != nil {
 		_ = h.anim.Close()
 		h.anim = nil
@@ -137,6 +143,9 @@ func (h *pendingHandler) Close() error {
 }
 
 func (h *pendingHandler) Resize(width, height int) {
+	if width != h.width || height != h.height {
+		h.played = false
+	}
 	h.width, h.height = width, height
 	h.message.Resize(width, height)
 	if h.anim != nil {
@@ -152,6 +161,7 @@ func (h *pendingHandler) Draw(w term.Writer) {
 	h.startEffect()
 	if h.anim != nil {
 		h.anim.Draw(w)
+		_, h.played = gshader.DeviceFromContext(w.Context())
 		return
 	}
 	h.message.Draw(w)
@@ -255,12 +265,17 @@ func (p *PendingTabs) Replace(
 		return false
 	}
 	width, height := placeholder.Dimensions()
+	var reveal browser.TabReveal
+	if _, visible := t.Window(); visible && placeholder.played && placeholder.effect.Reveal != nil {
+		reveal = placeholder.effect.Reveal(placeholder.anim, h, width, height)
+	}
 	// the only thing SetHandler can fail on is closing the placeholder,
 	// which never fails
 	_ = t.SetHandler(h, nil)
 	if width > 0 && height > 0 {
 		h.Resize(width, height)
 	}
+	t.Reveal(reveal)
 	return true
 }
 

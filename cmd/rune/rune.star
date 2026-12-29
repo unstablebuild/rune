@@ -319,16 +319,26 @@ config = {
                 "direction":  "left_to_right",
             },
         },
-        # While a tab waits for its extension the GUI shows the message
-        # under clear water. A terminal shines over the text instead.
-        # Set "shader" to water, a cell effect from active_content_tab
+        # While a tab waits for its extension the GUI flies through stars.
+        # A terminal shines over the text instead. Set "shader" to warp,
+        # water, a cell effect from active_content_tab
         # below, or the path of a .kage file. See "While a tab waits for
         # its extension" in the Animations guide.
         "pending_tab": {
             "enabled": True,
-            "shader":  "shine" if tui else "water",
+            "shader":  "shine" if tui else "warp",
             "fps":     15 if tui else 30,
-            "loop":    "1600ms" if tui else "24s",
+            "loop":    "1600ms" if tui else "4s",
+            # GUI only, after the waiting animation played. An empty shader
+            # pairs arrival with warp only. Set it explicitly for other
+            # effects, or set reveal to False for an instant switch.
+            "reveal": {
+                "enabled":  True,
+                "shader":   "",
+                #"shader":  "arrival",  # or the path of a .kage file
+                "duration": "400ms",
+                "fps":      60,
+            },
             "shine": {
                 "color":      "#ffffff",
                 "intensity":  0.6,

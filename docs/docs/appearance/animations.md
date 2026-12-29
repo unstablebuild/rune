@@ -181,27 +181,49 @@ tab, for example when it restores a chat before Rune Agent starts. The message
 appears immediately. The animation starts after 200 ms and stops when the tab
 opens or shows an error. Set `pending_tab` to `false` to keep just the message.
 
-In the GUI, the built-in `water` shader shows the message under clear water.
-Light catches the ripples as waves reflect off the edges of the tab's window.
-Run `shaderrun water` to preview one 24-second loop over the whole screen.
-To slow down the waves in waiting tabs, increase `loop`:
+In the GUI, `warp` sends stars streaming past the message in a 4-second loop
+at 30 fps. When the tab opens, `arrival` turns the streaks into points of light
+that resolve into the new text over 400 ms at 60 fps. Run `shaderrun warp`
+to preview both phases over the whole workspace.
+
+You can use the tab right away. Typing or using the mouse ends the reveal.
+Rune skips it if the waiting animation never played, so a tab that opens
+within 200 ms gets neither effect.
+
+Set `reveal: false` to keep the stars but switch straight to the tab. Like
+`pending_tab`, `reveal` also accepts `enabled: false`. An empty or omitted
+`reveal.shader` pairs `arrival` with `warp` only. If you choose a different
+waiting effect, set `reveal.shader` to `arrival` or a [Kage shader](#kage-shaders)
+path to opt in. Set `duration` and `fps` inside `reveal` to change its timing
+independently of the loop.
+
+For example, to show the message under clear water and then play `arrival`:
 
 ```yaml tab
 animations:
   pending_tab:
     shader: water
-    loop: 36s
+    loop: 24s
     fps: 30
+    reveal:
+      shader: arrival
+      duration: 400ms
+      fps: 60
 ```
 
 ```python tab
-config["animations"]["pending_tab"]["loop"] = "36s"
+pending = config["animations"]["pending_tab"]
+pending["shader"] = "water"
+pending["loop"] = "24s"
+pending["fps"] = 30
+pending["reveal"] = {"shader": "arrival", "duration": "400ms", "fps": 60}
 ```
 
-A terminal plays `shine` over the text instead, at 15 fps in a 1600 ms loop.
+Run `shaderrun water` to preview one 24-second loop over the whole screen.
+A terminal plays `shine` over the text at 15 fps in a 1600 ms loop, without a reveal.
 You can also set `shader` to any of the [working tab effects](#over-working-tabs)
 (`blaze`, `burn`, `inferno`, `pulse` or `shine`) or the path of a
-[Kage shader](#kage-shaders). `water` falls back to `shine` where it
+[Kage shader](#kage-shaders). `warp` and `water` fall back to `shine` where they
 cannot run, and a custom shader to `pulse`. Set `fallback` to another cell
 effect or `false` for none.
 
@@ -356,7 +378,7 @@ A Kage shader is a `.kage` file written in
 [Kage](https://ebitengine.org/en/documents/shader.html), the Go-like shading
 language of Ebitengine, which draws Rune's window. Give its path as the
 `shader` of `loading_workspace`, `open_workspace`, `loading_diffview`,
-`pending_tab`, `command_prompt`, `active_content_tab` or
+`pending_tab`, `pending_tab.reveal`, `command_prompt`, `active_content_tab` or
 `active_workspace_tab`, or as one of
 the screensaver's `shaders`. `$VARS` and `~` in the path are expanded. The section that sets it
 can also set:
@@ -365,7 +387,7 @@ can also set:
 | --- | --- |
 | `uniforms` | Values for the uniforms the shader declares: a number for a `float` or an `int`, a list of numbers for a vector, a matrix or an array, and a color, such as `"blue"` or `"#D34728"`, for a `vec4`. Colors follow the theme. |
 | `images` | The paths of PNGs for the inputs that the animation leaves to you, which the shader reads at their own size, as a [wallpaper shader](./wallpaper.md#use-images-in-a-shader) reads its images. |
-| `fallback` | The cell shader to play in a terminal or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, the command prompt to its radar sweep and the screensaver to none. Tabs and the review card take the [working tab effects](#over-working-tabs), defaulting to `pulse` for a file and `shine` for `water`. |
+| `fallback` | The cell shader to play in a terminal or when the shader fails, by name, or `false` for none. Loading and opening a workspace fall back to their default animations, the command prompt to its radar sweep and the screensaver to none. Tabs and the review card take the [working tab effects](#over-working-tabs), defaulting to `pulse` for a file and `shine` for `warp` and `water`. The pending tab's reveal is GUI only, with no fallback. |
 
 ```yaml tab
 animations:
@@ -411,6 +433,7 @@ at `srcPos`. The inputs that follow them are the `images` you set:
 | `open_workspace` | The workspace that opened, as it changes. | The screen it takes over, as loading left it. | From `imageSrc2`. |
 | `loading_diffview` | The card, as its `frames` play. | | From `imageSrc1`. |
 | `pending_tab` | The window of the tab, with what it waits for. | | From `imageSrc1`. |
+| `pending_tab.reveal` | The loaded tab, as it changes. | The last visible frame of the waiting tab. | From `imageSrc2`. |
 | `command_prompt` | The command prompt, as it changes. | | From `imageSrc1`. |
 | `active_content_tab`, `active_workspace_tab` | The tab and the cells around it, as they change. | | From `imageSrc1`. |
 | Screensaver | The screen, as it changes. | | From `imageSrc1`. |
@@ -430,8 +453,8 @@ you declare only if you use them:
 | `Foreground` | `vec4` | The theme's foreground color. |
 | `Tab` | `vec4` | Over a working tab, where the tab lies in what the shader plays over, in pixels from its top-left corner: the tab's left, top, right and bottom edges. The cells its `outset` adds lie around it. |
 
-When an open shader's run ends, Rune shows the workspace as it is, so end
-on `imageSrc0` for the reveal not to jump. A screensaver plays a pass of
+For `open_workspace` and `pending_tab.reveal`, start on `imageSrc1` and end
+on `imageSrc0` so the reveal doesn't jump. A screensaver plays a pass of
 `duration` at a time through its `time_shader`, which sets `Progress`, so a
 pass that ends where it starts loops seamlessly, as does a loop over the
 command prompt or tabs. This shader dissolves the screen a workspace takes

@@ -6638,8 +6638,11 @@ func TestConfigShaderFiles(t *testing.T) {
 			name:      "the other animations",
 			workspace: map[string]any{},
 			animations: map[string]any{
-				"loading_diffview":  map[string]any{"shader": "/etc/diffview.kage"},
-				"pending_tab":       map[string]any{"shader": "/etc/pending.kage"},
+				"loading_diffview": map[string]any{"shader": "/etc/diffview.kage"},
+				"pending_tab": map[string]any{
+					"shader": "/etc/pending.kage",
+					"reveal": map[string]any{"shader": "/etc/reveal.kage"},
+				},
 				"loading_workspace": map[string]any{"shader": "/etc/loading.kage"},
 				"open_workspace":    map[string]any{"shader": "burn"},
 				"command_prompt":    map[string]any{"shader": "/etc/prompt.kage"},
@@ -6654,6 +6657,7 @@ func TestConfigShaderFiles(t *testing.T) {
 				{key: []string{"animations", "loading_workspace", "shader"}, path: "/etc/loading.kage"},
 				{key: []string{"animations", "command_prompt", "shader"}, path: "/etc/prompt.kage"},
 				{key: []string{"animations", "cursor", "shader"}, path: "/etc/cursor.kage"},
+				{key: []string{"animations", "pending_tab", "reveal", "shader"}, path: "/etc/reveal.kage"},
 				{key: []string{"animations", "screensaver", "shaders"}, path: "/etc/tide.kage"},
 				{key: []string{"animations", "screensaver", "shaders"}, path: "/etc/storm.kage"},
 			},

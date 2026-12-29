@@ -759,6 +759,29 @@ func TestShaderRunnerKageScreensaver(t *testing.T) {
 	}
 }
 
+func TestShaderRunnerPreviewsWarpAndArrival(t *testing.T) {
+	r := newKageRunner(t, &filled{ch: 'a'}, loadingShaderConfig{}, openShaderConfig{})
+	r.Resize(4, 2)
+	cmd := textapi.Command{Name: "shaderrun"}
+	it, _, err := r.Complete(t.Context(), cmd)
+	require.NoError(t, err)
+	names, err := iterator.ToSlice(t.Context(), it)
+	require.NoError(t, err)
+	assert.Contains(t, names, "warp")
+	cmd.Args = []string{"warp"}
+	require.NoError(t, r.HandleCommand(t.Context(), cmd))
+	dev := &gshadertest.Device{}
+	r.Draw(&gshadertest.Writer{Ctx: dev.Context(t.Context())})
+	require.Len(t, dev.Calls, 1)
+	assert.Equal(t, "warp.kage", dev.Calls[0].Node.(gshader.RunNode).Program.Name())
+	sh := warpPreview(4400*time.Millisecond, 60)
+	last := sh.Shade(239, 264, gshader.Source())
+	first := sh.Shade(240, 264, gshader.Source()).(gshader.RunNode)
+	assert.Equal(t, "arrival.kage", first.Program.Name())
+	assert.Equal(t, float32(0), first.Uniforms[gshader.UniformFrame])
+	assert.Equal(t, []gshader.Node{gshader.Source(), last}, first.Inputs)
+}
+
 func TestShaderRunnerPreviewsWater(t *testing.T) {
 	r := newKageRunner(t, &filled{ch: 'a'}, loadingShaderConfig{}, openShaderConfig{})
 	r.Resize(4, 2)

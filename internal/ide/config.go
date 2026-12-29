@@ -1646,6 +1646,10 @@ func (c ideConfig) animationsBool(key string) bool {
 	if !ok {
 		return true
 	}
+	return c.animationEnabled(v, "animations."+key)
+}
+
+func (c ideConfig) animationEnabled(v any, path string) bool {
 	switch tp := v.(type) {
 	case bool:
 		return tp
@@ -1656,13 +1660,13 @@ func (c ideConfig) animationsBool(key string) bool {
 		}
 		b, ok := enabled.(bool)
 		if !ok {
-			c.errors["animations."+key+".enabled"] = fmt.Errorf(
+			c.errors[path+".enabled"] = fmt.Errorf(
 				"expected bool, got %T", enabled)
 			return true
 		}
 		return b
 	default:
-		c.errors["animations."+key] = fmt.Errorf(
+		c.errors[path] = fmt.Errorf(
 			"expected bool or dict, got %T", v)
 		return true
 	}
@@ -1702,6 +1706,8 @@ const (
 	loadingWorkspaceInputs = 1
 	// openWorkspaceInputs are the workspace and the screen it takes over.
 	openWorkspaceInputs = 2
+	// pendingTabRevealInputs are the loaded tab and its last pending frame.
+	pendingTabRevealInputs = 2
 	// screensaverInputs is the screen.
 	screensaverInputs = 1
 	// activeTabInputs is the label of a tab.
@@ -2053,6 +2059,18 @@ func (s activeTabShader) kageShader() (gshader.Shader, func(error)) {
 	return s.kage.shader(), s.kage.onError
 }
 
+func builtinTabShader(key string, name any) (*gshader.Program, time.Duration) {
+	if key == animPendingTab {
+		switch name {
+		case waterShaderName:
+			return kageshader.WaterProgram(), waterShaderLoop
+		case warpShaderName:
+			return kageshader.WarpProgram(), warpShaderLoop
+		}
+	}
+	return nil, shaderloop.DefaultLoop
+}
+
 // animationsActiveTabShader reads the looping effect of a tab or loading
 // card. An unknown shader records a soft error and falls back to pulse.
 func (c ideConfig) animationsActiveTabShader(key string) activeTabShader {
@@ -2066,8 +2084,8 @@ func (c ideConfig) animationsActiveTabShader(key string) activeTabShader {
 	section, path := config.MapConfig(d), "animations."+key
 	fallback := defaultActiveTabShader
 	var spec animationShaderSpec
-	if key == animPendingTab && d["shader"] == waterShaderName {
-		spec = c.animationKage(section, path, activeTabInputs, shaderloop.Names(), kageshader.WaterProgram())
+	if program, _ := builtinTabShader(key, d["shader"]); program != nil {
+		spec = c.animationKage(section, path, activeTabInputs, shaderloop.Names(), program)
 		fallback = "shine"
 	} else {
 		spec, ok = c.animationShader(section, path, activeTabInputs, shaderloop.Names())
@@ -2121,6 +2139,51 @@ func (c ideConfig) pendingTab() handler.TabEffect {
 	return c.activeTabEffect(animPendingTab)
 }
 
+type pendingTabRevealConfig struct {
+	kage     *kageAnimation
+	duration time.Duration
+	fps      int
+}
+
+// An empty reveal shader pairs arrival with warp alone, so a theme that
+// overrides only the waiting effect does not inherit an unrelated reveal.
+func (c ideConfig) pendingTabReveal() pendingTabRevealConfig {
+	const path = "animations.pending_tab.reveal"
+	d, ok := c.animationsDict(animPendingTab)
+	if !ok || !c.animationsBool(animPendingTab) {
+		return pendingTabRevealConfig{}
+	}
+	v, set := d["reveal"]
+	if set && !c.animationEnabled(v, path) {
+		return pendingTabRevealConfig{}
+	}
+	reveal, ok := v.(map[string]any)
+	if !ok {
+		reveal = map[string]any{}
+	}
+	section := config.MapConfig(reveal)
+	var spec animationShaderSpec
+	switch reveal["shader"] {
+	case nil, "":
+		if d["shader"] != warpShaderName {
+			return pendingTabRevealConfig{}
+		}
+		fallthrough
+	case "arrival":
+		spec = c.animationKage(section, path, pendingTabRevealInputs, nil, kageshader.ArrivalProgram())
+	default:
+		spec, ok = c.animationShader(section, path, pendingTabRevealInputs, nil)
+		if !ok {
+			return pendingTabRevealConfig{}
+		}
+	}
+	return pendingTabRevealConfig{
+		kage:     spec.kage,
+		duration: c.positiveAnimationDuration(section, path, "duration", arrivalDuration),
+		fps:      c.animationFPS(section, path, arrivalFPS),
+	}
+}
+
 // animationFrames returns the frames of the ASCII animation that
 // animations.<key>.frames sets, def unless it does: a string of
 // characters, a frame each, or a list of frames, of a line or more each.
@@ -2158,17 +2221,21 @@ func (c ideConfig) animationsActiveTabFPS(key string) int {
 	if !ok {
 		return shaderloop.DefaultFPS
 	}
-	fps, err := config.MapConfig(d).GetInt("fps")
+	return c.animationFPS(config.MapConfig(d), "animations."+key, shaderloop.DefaultFPS)
+}
+
+func (c ideConfig) animationFPS(section config.Config, path string, def int) int {
+	fps, err := section.GetInt("fps")
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["animations."+key+".fps"] = err
+			c.errors[path+".fps"] = err
 		}
-		return shaderloop.DefaultFPS
+		return def
 	}
 	if fps <= 0 {
-		c.errors["animations."+key+".fps"] = fmt.Errorf(
+		c.errors[path+".fps"] = fmt.Errorf(
 			"expected a positive integer, got %d", fps)
-		return shaderloop.DefaultFPS
+		return def
 	}
 	return fps
 }
@@ -2205,28 +2272,29 @@ func (c ideConfig) animationsLoop(key string) time.Duration {
 	if !ok {
 		return shaderloop.DefaultLoop
 	}
-	def := shaderloop.DefaultLoop
-	if key == animPendingTab && d["shader"] == waterShaderName {
-		def = waterShaderLoop
-	}
-	s, err := config.MapConfig(d).GetString("loop")
+	_, def := builtinTabShader(key, d["shader"])
+	return c.positiveAnimationDuration(config.MapConfig(d), "animations."+key, "loop", def)
+}
+
+func (c ideConfig) positiveAnimationDuration(section config.Config, path, key string, def time.Duration) time.Duration {
+	s, err := section.GetString(key)
 	if err != nil {
 		if err != config.ErrNotFound {
-			c.errors["animations."+key+".loop"] = err
+			c.errors[path+"."+key] = err
 		}
 		return def
 	}
-	loop, err := time.ParseDuration(s)
+	dur, err := time.ParseDuration(s)
 	if err != nil {
-		c.errors["animations."+key+".loop"] = err
+		c.errors[path+"."+key] = err
 		return def
 	}
-	if loop <= 0 {
-		c.errors["animations."+key+".loop"] = fmt.Errorf(
+	if dur <= 0 {
+		c.errors[path+"."+key] = fmt.Errorf(
 			"expected a positive duration, got %s", s)
 		return def
 	}
-	return loop
+	return dur
 }
 
 // animationsActiveTabParams returns the tuning of each effect under
@@ -2711,6 +2779,7 @@ func (c ideConfig) hudStyle() hudStyle {
 		commandPromptShader:    c.commandPromptShaderCfg(),
 		loadingDiffview:        c.loadingDiffview(),
 		pendingTab:             c.pendingTab(),
+		pendingTabReveal:       c.pendingTabReveal(),
 		commandOverlay:         c.commandOverlayConfig(),
 		statusBar:              c.statusBarStyle(),
 		bellSound:              c.terminalBellSound(),
@@ -6160,6 +6229,12 @@ func (c ideConfig) shaderFiles() []shaderFile {
 			continue
 		}
 		add([]string{"animations", key, "shader"}, name)
+	}
+	if d, ok := c.animationsDict(animPendingTab); ok {
+		reveal, _ := d["reveal"].(map[string]any)
+		if name, ok := reveal["shader"].(string); ok && name != "" {
+			add([]string{"animations", animPendingTab, "reveal", "shader"}, name)
+		}
 	}
 	if d, ok := c.animationsDict("screensaver"); ok {
 		shaders, ok := d["shaders"].([]any)

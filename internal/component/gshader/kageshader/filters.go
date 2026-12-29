@@ -34,17 +34,30 @@ var (
 	shineKage []byte
 	//go:embed water.kage
 	waterKage []byte
+	//go:embed warp.kage
+	warpKage []byte
+	//go:embed arrival.kage
+	arrivalKage []byte
 
 	desaturateProgram = program("desaturate.kage", desaturateKage)
 	vignetteProgram   = program("vignette.kage", vignetteKage)
 	scanlinesProgram  = program("scanlines.kage", scanlinesKage)
 	shineProgram      = program("shine.kage", shineKage)
 	waterProgram      = program("water.kage", waterKage)
+	warpProgram       = program("warp.kage", warpKage)
+	arrivalProgram    = program("arrival.kage", arrivalKage)
 )
 
 // WaterProgram refracts imageSrc0 through one loop of clear water. Its
 // walls are the edges of the input, not the edges of the screen.
 func WaterProgram() *gshader.Program { return waterProgram }
+
+// WarpProgram loops a star field behind the pending pane in imageSrc0.
+func WarpProgram() *gshader.Program { return warpProgram }
+
+// ArrivalProgram reveals the live pane in imageSrc0 from the last rendered
+// frame of the pending pane in imageSrc1. Both images must cover the pane.
+func ArrivalProgram() *gshader.Program { return arrivalProgram }
 
 // DesaturateParams are the parameters of Desaturate.
 type DesaturateParams struct {

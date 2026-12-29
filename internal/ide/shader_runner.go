@@ -58,6 +58,10 @@ const (
 	introShaderName = "intro"
 	waterShaderName = "water"
 	waterShaderLoop = 24 * time.Second
+	warpShaderName  = "warp"
+	warpShaderLoop  = 4 * time.Second
+	arrivalDuration = 400 * time.Millisecond
+	arrivalFPS      = 60
 )
 
 type initShaderConfig struct {
@@ -469,9 +473,12 @@ func (r *shaderRunner) HandleCommand(ctx context.Context, cmd textapi.Command) (
 		return
 	}
 
-	d := defaultShaderDuration
-	if cmd.Args[0] == waterShaderName {
+	d, fps := defaultShaderDuration, defaultShaderFPS
+	switch cmd.Args[0] {
+	case waterShaderName:
 		d = waterShaderLoop
+	case warpShaderName:
+		d, fps = warpShaderLoop+arrivalDuration, arrivalFPS
 	}
 	if len(cmd.Args) > 1 {
 		d, err = time.ParseDuration(cmd.Args[1])
@@ -481,7 +488,6 @@ func (r *shaderRunner) HandleCommand(ctx context.Context, cmd textapi.Command) (
 		}
 	}
 
-	fps := defaultShaderFPS
 	if len(cmd.Args) > 2 {
 		fps, err = strconv.Atoi(cmd.Args[2])
 		if err != nil {
@@ -494,22 +500,25 @@ func (r *shaderRunner) HandleCommand(ctx context.Context, cmd textapi.Command) (
 	if err != nil {
 		return err
 	}
-	var program *gshader.Program
+	var gpu gshader.Shader
 	switch {
+	case cmd.Args[0] == warpShaderName:
+		gpu = warpPreview(d, fps)
 	case cmd.Args[0] == waterShaderName:
-		program = kageshader.WaterProgram()
+		gpu = gshader.FromProgram(kageshader.WaterProgram(), nil)
 	case isFile:
-		program, err = shaderProgramFile(path)
+		program, err := shaderProgramFile(path)
 		if err != nil {
 			return err
 		}
+		gpu = gshader.FromProgram(program, nil)
 	}
-	if program != nil {
+	if gpu != nil {
 		var onError func(error)
 		if notify := r.notifyError; notify != nil {
 			onError = func(err error) { notify(fmt.Errorf("shaderrun %s: %w", cmd.Args[0], err)) }
 		}
-		r.runKage(gshader.FromProgram(program, nil), onError, fps, d, nil)
+		r.runKage(gpu, onError, fps, d, nil)
 		return nil
 	}
 
@@ -527,13 +536,24 @@ func (r *shaderRunner) Complete(ctx context.Context, cmd textapi.Command) (
 	iterator.Iterator[string], string, error,
 ) {
 	if len(cmd.Args) <= 1 {
-		names := append(namedShaderNames(), waterShaderName)
+		names := append(namedShaderNames(), waterShaderName, warpShaderName)
 		if r.initShaderCfg.plays() {
 			names = append([]string{introShaderName}, names...)
 		}
 		return iterator.FromSlice(names), "", nil
 	}
 	return iterator.Empty[string](), "", nil
+}
+
+// Preview both phases without needing a slow extension. The last warp frame
+// is reproducible here because the preview's sky has no live message.
+func warpPreview(d time.Duration, fps int) gshader.Shader {
+	warp := gshader.Generator(kageshader.WarpProgram(), nil, gshader.Solid(term.ColorDefault))
+	total := max(2, int(d.Seconds()*float64(fps)))
+	split := max(1, total-max(1, int(arrivalDuration.Seconds()*float64(fps))))
+	last := warp.Shade(split-1, split, gshader.Source())
+	arrival := gshader.FromProgramOver(kageshader.ArrivalProgram(), nil, last)
+	return gshader.Cut(gshader.CutParams{ChangeAtPerc: float64(split) / float64(total)}, warp, arrival)
 }
 
 // namedShaderNames returns the names accepted by buildNamedShader, in

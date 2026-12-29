@@ -68,6 +68,8 @@ import (
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/notifications"
@@ -5503,6 +5505,61 @@ func TestExFocusBackgroundFollowsTheTheme(t *testing.T) {
 	assert.Zero(t, screen, "the config's focus background replaces the theme's")
 	screen, _ = cells(configBg)
 	assert.NotZero(t, screen, "the config's focus background colours the focus window")
+}
+
+func TestExPendingTabReveal(t *testing.T) {
+	b := newExForTesting(t, texttest.NopEditor())
+	defer b.Close()
+	b.Resize(60, 12)
+	cfg := ideConfig{cfg: map[string]any{"animations": map[string]any{
+		"pending_tab": map[string]any{"shader": "warp"},
+	}}, errors: map[string]error{}}
+	b.ex.restyle(cfg.hudStyle())
+	require.Empty(t, cfg.errors)
+	uri, err := workspaceapi.ParseURI("fake://host/chat")
+	require.NoError(t, err)
+	tab := b.comp.PendingTabs().Open(uri, 'x', "chat")
+	win, err := b.comp.Focus()
+	require.NoError(t, err)
+	require.NoError(t, win.SetContent(tab))
+	d := &gshadertest.Device{CellSize: image.Pt(4, 8)}
+	d.Color.R, d.Color.A = 71, 255
+	draw := func() *cell.BufferWriter {
+		w, h := tab.ContentSize()
+		buf := cell.NewBufferWriter(d.Context(t.Context()), w, h)
+		tab.Draw(buf)
+		return buf
+	}
+	time.Sleep(loadingCardDelay)
+	waiting := draw()
+	require.Len(t, waiting.Images(), 1)
+	require.Equal(t, "warp.kage", d.Calls[0].Node.(gshader.RunNode).Program.Name())
+	loaded := browsertest.NewTestHandler()
+	closes := 0
+	loaded.CloseCallback = func() error { closes++; return nil }
+	require.True(t, b.comp.PendingTabs().Replace(uri, loaded))
+	require.Same(t, loaded, tab.Handler())
+	require.False(t, b.comp.PendingTabs().Contains(uri))
+	// The pending device texture may be recycled before the first reveal draw.
+	gshadertest.Pixels(t, waiting.Images()[0].Src).Pix[0] = 0
+	for _, ch := range "AB" {
+		loaded.Ch = ch
+		buf := draw()
+		require.Len(t, buf.Images(), 1)
+		call := d.Calls[len(d.Calls)-1]
+		run := call.Node.(gshader.RunNode)
+		require.Equal(t, "arrival.kage", run.Program.Name())
+		require.Len(t, run.Inputs, 2)
+		assert.Equal(t, gshader.Source(), run.Inputs[0])
+		assert.Equal(t, ch, call.Src.Cells[0][0].Ch)
+		from := run.Inputs[1].(gshader.CellsNode).Snapshot
+		require.Len(t, from.Images, 1)
+		assert.Equal(t, byte(71), gshadertest.Pixels(t, from.Images[0].Src).Pix[0])
+	}
+	tab.Handle(term.Event{Type: term.EventKey, Ch: 'x'})
+	assert.Equal(t, 'C', loaded.Ch)
+	assert.Empty(t, draw().Images(), "typing dismisses the reveal")
+	assert.Zero(t, closes, "the reveal borrows the live handler")
 }
 
 func TestExPendingTabEffect(t *testing.T) {

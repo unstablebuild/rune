@@ -20,7 +20,8 @@ alpha; see [shaders](shaders.md) for premultiplication and image-slot states.
 | `loading_workspace` | Live image 0, `duration`, then holds `Progress=1` | End on a calm hold. Disabling loading also disables opening. |
 | `open_workspace` | New workspace 0, previous screen as loading left it 1, `duration` | Start at 1's image, finish exactly on 0's image. No last-frame jump. |
 | `loading_diffview` | Live card 0, frame included, `loop`, `fps`, `frames` (ASCII, one or more lines) | Keep the message legible. Run `diffview` on a slow or huge diff; it shows after a moment. Off in `rune_gui` unless you turn it on. |
-| `pending_tab` | Live window content 0, `loop`, `fps`. GUI: `water` (24 s, 30 fps). Terminal: `shine`. | Keep the message legible. Starts after 200 ms waiting for an extension. Off in `rune_gui` by default. `shaderrun water` previews it over the whole screen. |
+| `pending_tab` | Live window content 0, `loop`, `fps`. GUI: `warp` (4 s, 30 fps). Terminal: `shine`. | Keep the message legible. Starts after 200 ms waiting for an extension. Off in `rune_gui` by default. `water` is also available; use `loop: 24s` to match `shaderrun water`. |
+| `pending_tab.reveal` | Live loaded tab 0, last visible waiting frame 1, `duration` (400 ms), `fps` (60). | GUI only, after the waiting animation played. Empty shader selects `arrival` for `warp` only. Set `shader: arrival` or a `.kage` path to opt in with other effects, or `reveal: false` to skip. |
 | `command_prompt` | Live prompt 0, frame included, `loop` | Keep help, results and typing legible. Clip to the actual frame. |
 | `active_content_tab`, `active_workspace_tab` | Working tab and neighbouring cells 0, `loop`, `fps`, `outset` | Trigger a working program, not just a selected tab. Test both rows. |
 | `screensaver` | Live GUI 0, `shaders`, `duration`, `idle_timeout`, `fps`, `time_shader` | Different from empty-window wallpaper. Leave the user in control of their idle policy. |
@@ -30,7 +31,7 @@ Except for the cursor, declare only what you use: `Resolution`, `CellSize`
 (`vec2` pixels), `Foreground`, `Background` (`vec4`), `Frame`, `Total`,
 `Progress` (`float`, progress normally 0 to just below 1). Additional PNGs
 go under `images` from `imageSrc1` through `imageSrc3`, starting at 2 for
-`open_workspace`. Sample extra images in their own pixels as in
+`open_workspace` and `pending_tab.reveal`. Sample extra images in their own pixels as in
 [wallpaper](wallpaper.md). Put custom values under `uniforms`. Check the
 merged config for values and image slots inherited from earlier shaders.
 

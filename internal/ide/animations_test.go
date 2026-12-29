@@ -885,6 +885,10 @@ func TestAnimationsPendingTab(t *testing.T) {
 			shader: "shine", fps: 8, loop: 2 * time.Second,
 		},
 		{
+			name: "warp", src: `config = {"animations": {"pending_tab": {"shader": "warp"}}}`,
+			shader: "shine", kage: true, fps: 30, loop: 4 * time.Second,
+		},
+		{
 			name: "water", src: `config = {"animations": {"pending_tab": {"shader": "water"}}}`,
 			shader: "shine", kage: true, fps: shaderloop.DefaultFPS, loop: waterShaderLoop,
 		},
@@ -931,19 +935,21 @@ func TestAnimationsPendingTab(t *testing.T) {
 			assert.ElementsMatch(t, tt.errors, slices.Collect(maps.Keys(c.errors)))
 		})
 	}
-	t.Run("water reads only the pending window", func(t *testing.T) {
-		c := newAnimConfig(t, `config = {"animations": {"pending_tab": {
-			"shader": "water", "fallback": "pulse",
-		}}}`)
-		got := c.pendingTab()
-		require.Empty(t, c.errors)
-		assert.Equal(t, "pulse", got.Shader)
-		require.NotNil(t, got.Kage)
-		run := got.Kage.Shade(0, 240, gshader.Source()).(gshader.RunNode)
-		assert.Equal(t, "water.kage", run.Program.Name())
-		assert.Equal(t, []gshader.Node{gshader.Source()}, run.Inputs)
-		assert.Empty(t, c.shaderFiles(), "the built-in shader needs no external file")
-	})
+	for _, name := range []string{"water", "warp"} {
+		t.Run(name+" reads only the pending window", func(t *testing.T) {
+			c := newAnimConfig(t, fmt.Sprintf(`config = {"animations": {"pending_tab": {
+				"shader": %q, "fallback": "pulse",
+			}}}`, name))
+			got := c.pendingTab()
+			require.Empty(t, c.errors)
+			assert.Equal(t, "pulse", got.Shader)
+			require.NotNil(t, got.Kage)
+			run := got.Kage.Shade(0, 240, gshader.Source()).(gshader.RunNode)
+			assert.Equal(t, name+".kage", run.Program.Name())
+			assert.Equal(t, []gshader.Node{gshader.Source()}, run.Inputs)
+			assert.Empty(t, c.shaderFiles(), "the built-in shader needs no external file")
+		})
+	}
 	t.Run("the settings of each shader", func(t *testing.T) {
 		c := newAnimConfig(t, `config = {"animations": {"pending_tab": {
 			"shader": "shine", "shine": {"intensity": 0.6, "direction": "left_to_right"},
@@ -953,6 +959,60 @@ func TestAnimationsPendingTab(t *testing.T) {
 		assert.Equal(t, glslshader.DirectionLeftToRight, got.Params.Shine.Direction)
 		assert.Empty(t, c.errors)
 	})
+}
+
+func TestAnimationsPendingTabReveal(t *testing.T) {
+	const path = "animations.pending_tab.reveal"
+	for _, tt := range []struct {
+		name, pending string
+		duration      time.Duration
+		fps           int
+		errors        []string
+	}{
+		{name: "off", pending: `False`},
+		{name: "disabled parent", pending: `{"enabled": False, "shader": "warp", "reveal": {"shader": "arrival"}}`},
+		{name: "instant", pending: `{"shader": "warp", "reveal": False}`},
+		{name: "disabled reveal", pending: `{"shader": "warp", "reveal": {"enabled": False}}`},
+		{name: "water", pending: `{"shader": "water"}`},
+		{name: "cell effect", pending: `{"shader": "shine", "reveal": {"shader": ""}}`},
+		{name: "custom effect", pending: `{"shader": "testdata/animation_reveal.kage"}`},
+		{
+			name: "warp", pending: `{"shader": "warp"}`,
+			duration: 400 * time.Millisecond, fps: 60,
+		},
+		{
+			name: "explicit arrival", pending: `{"shader": "water", "reveal": {
+				"shader": "arrival", "duration": "1s", "fps": 24,
+			}}`,
+			duration: time.Second, fps: 24,
+		},
+		{
+			name: "invalid timing", pending: `{"shader": "warp", "reveal": {"duration": "0s", "fps": -1}}`,
+			duration: 400 * time.Millisecond, fps: 60, errors: []string{path + ".duration", path + ".fps"},
+		},
+		{
+			name: "no cell reveal", pending: `{"shader": "warp", "reveal": {"shader": "shine"}}`,
+			errors: []string{path + ".shader"},
+		},
+		{
+			name: "invalid section", pending: `{"shader": "warp", "reveal": 42}`,
+			duration: 400 * time.Millisecond, fps: 60, errors: []string{path},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newAnimConfig(t, fmt.Sprintf(`config = {"animations": {"pending_tab": %s}}`, tt.pending))
+			got := c.pendingTabReveal()
+			assert.ElementsMatch(t, tt.errors, slices.Collect(maps.Keys(c.errors)))
+			if tt.duration == 0 {
+				assert.Nil(t, got.kage)
+				return
+			}
+			require.NotNil(t, got.kage)
+			assert.Equal(t, "arrival.kage", got.kage.program.Name())
+			assert.Equal(t, tt.duration, got.duration)
+			assert.Equal(t, tt.fps, got.fps)
+		})
+	}
 }
 
 func TestAnimationsScreensaver(t *testing.T) {
@@ -1244,6 +1304,20 @@ func TestAnimationsKageShaders(t *testing.T) {
 			assert.ElementsMatch(t, tc.wantErrs, slices.Collect(maps.Keys(c.errors)))
 		})
 	}
+
+	t.Run("a pending tab reveal reserves both frames", func(t *testing.T) {
+		c := newAnimConfig(t, fmt.Sprintf(`config = {"animations": {"pending_tab": {
+			"shader": "water", "reveal": {
+				"shader": %q, "uniforms": {"Softness": 0.25},
+				"images": {"imageSrc1": %q, "imageSrc2": %q},
+			},
+		}}}`, reveal, picture, picture))
+		got := c.pendingTabReveal()
+		assert.Equal(t, revealed(kage{
+			uniforms: gshader.Uniforms{"Softness": float32(0.25)}, images: []int{3},
+		}), describe(animationShaderSpec{kage: got.kage}))
+		assert.ElementsMatch(t, []string{"animations.pending_tab.reveal.images.imageSrc1"}, slices.Collect(maps.Keys(c.errors)))
+	})
 
 	t.Run("the screensaver takes them by path or in sections", func(t *testing.T) {
 		c := newAnimConfig(t, fmt.Sprintf(`config = {"animations": {"screensaver": {"shaders": [

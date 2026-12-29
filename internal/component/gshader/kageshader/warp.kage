@@ -1,0 +1,102 @@
+// Copyright (C) 2017-2026 The Rune Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at
+// your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//kage:unit pixels
+
+package main
+
+var Progress float
+var Resolution, CellSize vec2
+var Background vec4
+
+const tau = 6.28318530718
+
+func random3(p vec2) vec3 {
+	h := fract(p.xyx*vec3(0.1031,0.1030,0.0973))
+	h += dot(h,h.yxz+33.33)
+	return fract((h.xxy+h.yzz)*h.zyx)
+}
+
+func spectrum(t float) vec3 {
+	return mix(mix(vec3(0.24,0.51,1), vec3(0.76,0.91,1), smoothstep(0,0.64,t)),
+		vec3(1,0.56,0.28), smoothstep(0.75,0.98,t))
+}
+
+// Each star stays on one ray. Integer turns per run close the loop;
+// replacing the star only after it flies past the camera hides the reset.
+func stream(angle, radius, extent, layer, px, t float) vec3 {
+	count := 105+47*layer
+	lane := angle*count+layer*0.363
+	id := vec2(mod(floor(lane),count),layer)
+	seed := random3(id+1.6)
+	turns := 2+floor(3*seed.x)
+	time := t*turns+seed.y
+	rnd := random3(id+vec2(13.71,7.53)*mod(floor(time),turns))
+	z := 1-fract(time)
+	head := extent*0.78*(1/z-1)
+	span := radius*tau/count
+	x := (fract(lane)-0.25-0.50*rnd.x)*span
+	y := radius-head
+
+	// The shutter leaves a narrow, tapering trail behind a hotter head.
+	flux := seed.z*seed.z
+	width := px*(0.46+0.58*flux+0.38*radius/extent)
+	trail := 1+head*(0.022+0.080*rnd.y*turns)*(0.5+0.5*flux)
+	if y < -trail || y > 6*width {
+		return vec3(0)
+	}
+	along := 1+min(0,y)/trail
+	w := width*(0.68+0.32*along)
+	d := vec2(x,max(0,y))/w
+	core := exp(-dot(d,d))*along*along
+	flare := exp(-0.15*dot(d,d))*along*along
+	tip := exp(-dot(vec2(x,y),vec2(x,y))/(width*width))
+	light := spectrum(rnd.z)*(core+0.16*flare)+vec3(0.53*tip)
+	return light*(0.20+0.95*flux)*smoothstep(0,4*width,span)*
+		(1-smoothstep(0.17,0.25,abs(x)/max(0.01,span)))
+}
+
+// Distant suns drift much more slowly than the foreground streaks.
+func deep(p vec2, spacing, t, px float) vec3 {
+	s := spacing*(0.85+0.45*t)
+	q := p/s
+	rnd := random3(floor(q)+spacing)
+	d := (fract(q)-0.16-0.68*rnd.xy)*s/px
+	fade := smoothstep(0,0.28,t)*(1-smoothstep(0.72,1,t))
+	return spectrum(rnd.x)*fade*(0.08+0.34*rnd.z*rnd.z)*exp(-dot(d,d))
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	base := imageSrc0At(srcPos)
+	p := dstPos.xy-imageDstOrigin()-0.5*Resolution
+	r := length(p)
+	extent := max(1,0.5*length(Resolution))
+	px := clamp(CellSize.y/22,0.82,2.4)
+	t := fract(Progress)
+	angle := atan2(p.y,p.x+0.0001)/tau
+	light := deep(p,27*px,t,px)+deep(p,38*px,fract(t+0.5),px)
+	for i := 0; i < 7; i++ {
+		light += stream(angle,r,extent,float(i),px,t)
+	}
+	// Leave breathing room for the label, and never move or light its ink.
+	bg := Background.rgb/max(Background.a,0.0001)
+	ink := base.rgb-base.a*bg
+	space := smoothstep(0.025,0.24,r/extent)
+	label := smoothstep(0.6,2.1,abs(p.y)/max(1,CellSize.y))
+	light *= (0.08+0.92*space*label)*(1-smoothstep(0.0004,0.018,dot(ink,ink)))
+	day := smoothstep(0.32,0.78,dot(bg,vec3(0.21,0.72,0.07)))
+	return vec4(mix(base.rgb,vec3(base.a*(1-day)),(1-0.65*day)*(1-exp(-1.5*light))),base.a)
+}

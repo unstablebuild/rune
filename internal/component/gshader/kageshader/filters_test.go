@@ -17,8 +17,10 @@
 package kageshader_test
 
 import (
+	"bytes"
 	"image"
 	"image/color"
+	"image/draw"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,6 +40,96 @@ var filters = []struct {
 	{name: "scanlines", sh: kageshader.Scanlines(kageshader.ScanlinesParams{Strength: 0.25, Spacing: 3, Speed: 2})},
 	{name: "shine", sh: kageshader.Shine(kageshader.DefaultShineParams())},
 	{name: "water", sh: gshader.FromProgram(kageshader.WaterProgram(), nil)},
+	{name: "warp", sh: gshader.FromProgram(kageshader.WarpProgram(), nil)},
+}
+
+func TestWarpLeavesInkStill(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	sh := gshader.FromProgram(kageshader.WarpProgram(), nil)
+	black, white := color.RGBA{A: 255}, color.RGBA{255, 255, 255, 255}
+	for _, tc := range []struct {
+		name   string
+		bg, fg color.RGBA
+	}{
+		{"dark", black, white},
+		{"light", white, black},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := shaderdevicetest.New(t)
+			h.Theme.Background, h.Theme.Foreground = tc.bg, tc.fg
+			cells := make([][]term.Cell, 40)
+			for y := range cells {
+				cells[y] = make([]term.Cell, 36)
+				cells[y][12].Bg = term.NewRGBColor(int32(tc.fg.R), int32(tc.fg.G), int32(tc.fg.B))
+			}
+			a, err := h.RenderOver(sh, 0, 120, cells)
+			require.NoError(t, err)
+			b, err := h.RenderOver(sh, 1, 120, cells)
+			require.NoError(t, err)
+			ink := h.PixelSize.Pixels(image.Rect(12, 0, 13, len(cells)))
+			var moving int
+			for y := range a.Rect.Dy() {
+				for x := range a.Rect.Dx() {
+					first, next := a.RGBAAt(x, y), b.RGBAAt(x, y)
+					if image.Pt(x, y).In(ink) {
+						assertNear(t, tc.fg, first)
+						assertNear(t, tc.fg, next)
+					} else if max(first.B, next.B)-min(first.B, next.B) > 8 {
+						moving++
+					}
+				}
+			}
+			assert.Positive(t, moving)
+			assert.Less(t, moving, a.Rect.Dx()*a.Rect.Dy()/4)
+		})
+	}
+}
+
+func TestArrival(t *testing.T) {
+	h := shaderdevicetest.New(t)
+	h.PixelSize.Width, h.PixelSize.Height = 10.5, 19.5
+	size := image.Pt(25, 9)
+	bounds := h.PixelSize.Pixels(image.Rectangle{Max: size})
+	live := image.NewRGBA(bounds)
+	bg := color.RGBA{12, 24, 35, 185}
+	fg := color.RGBA{222, 147, 84, 240}
+	draw.Draw(live, bounds, image.NewUniform(bg), image.Point{}, draw.Src)
+	center := func(x, y int) image.Point {
+		r := h.PixelSize.Pixels(image.Rect(x, y, x+1, y+1))
+		return r.Min.Add(r.Max).Div(2)
+	}
+	middle, corner, light := center(12, 4), center(0, 0), center(24, 8)
+	panel := h.PixelSize.Pixels(image.Rect(20, 6, 25, 9))
+	draw.Draw(live, panel, image.White, image.Point{}, draw.Src)
+	for _, p := range []image.Point{middle, corner, light} {
+		// An off-centre stroke makes the point distinguishable from the glyph.
+		stroke := image.Rect(-4, -5, -2, 6).Add(p)
+		draw.Draw(live, stroke, image.NewUniform(fg), image.Point{}, draw.Src)
+	}
+	warp := gshader.Generator(kageshader.WarpProgram(), nil, gshader.Solid(term.ColorBlack))
+	frozen, err := h.Render(warp, 53, 120, size)
+	require.NoError(t, err)
+	sh := gshader.Generator(kageshader.ArrivalProgram(), nil,
+		gshader.Picture(live, term.NewImageID(), 1, term.ImageFitFill),
+		gshader.Picture(frozen, term.NewImageID(), 1, term.ImageFitFill))
+	frame := func(n int) *image.RGBA {
+		img, err := h.Render(sh, n, 24, size)
+		require.NoError(t, err)
+		return img
+	}
+	first, points, wave, end := frame(0), frame(7), frame(15), frame(23)
+	if !shaderdevicetest.GPU() {
+		return
+	}
+	assert.True(t, bytes.Equal(frozen.Pix, first.Pix), "must start exactly on the pending frame")
+	assert.True(t, bytes.Equal(live.Pix, end.Pix), "must finish on the unmodified pane")
+	assert.Greater(t, points.RGBAAt(middle.X, middle.Y).B, uint8(90))
+	assertNear(t, fg, wave.RGBAAt(middle.X-3, middle.Y))
+	assert.Greater(t, wave.RGBAAt(corner.X, corner.Y).B, uint8(90))
+	assert.InDelta(t, bg.A, wave.RGBAAt(corner.X, corner.Y-7).A, 2, "no opaque box behind a star")
+	assertNear(t, bg, wave.RGBAAt(corner.X+11, corner.Y))
+	point := wave.RGBAAt(light.X, light.Y)
+	assert.Less(t, min(point.R, point.G, point.B), uint8(220), "a point on a white panel")
 }
 
 func TestWaterGlintsMoveAcrossOpenWater(t *testing.T) {

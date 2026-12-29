@@ -1,0 +1,114 @@
+// Copyright (C) 2017-2026 The Rune Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at
+// your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+//kage:unit pixels
+
+package main
+
+var Progress float
+var Resolution, CellSize vec2
+var Background vec4
+
+// Subpixel braking would judder with nearest-neighbour sampling.
+func pending(p vec2) vec4 {
+	f := fract(p-0.5)
+	p -= f
+	return mix(mix(imageSrc1At(p),imageSrc1At(p+vec2(1,0)),f.x),
+		mix(imageSrc1At(p+vec2(0,1)),imageSrc1At(p+1),f.x),f.y)
+}
+
+func brake(src, p vec2, t float) vec4 {
+	u := min(t/0.43,1)
+	off := p*(0.15*(1-(1-u)*(1-u)*(1-u)))
+	c := pending(src-off)
+	// Light just ahead belongs to the same streak except at its leading
+	// edge. Subtracting it lets the tail catch up without a warp clock.
+	ahead := pending(src-off+p*0.024)
+	bg := Background.rgb/max(Background.a,0.0001)
+	delta := abs(ahead.rgb-bg*ahead.a)*smoothstep(0,0.33,t)
+	d := c.rgb-bg*c.a
+	return vec4(c.rgb-sign(d)*min(abs(d),delta),c.a)
+}
+
+// Use a local reference, not the theme background: a selection, gutter
+// or empty coloured panel shouldn't seed a rectangular array of stars.
+func ink(center, size vec2) (vec4, vec4) {
+	// A single corner can land on a tall ascender or a descender.
+	a := imageSrc0At(center-size*0.39)
+	b := imageSrc0At(center+size*0.39)
+	c := imageSrc0At(center+size*vec2(0.39,-0.39))
+	bg := clamp(c,min(a,b),max(a,b))
+	fg := bg
+	best := 0.0
+	for y := -1; y <= 1; y++ {
+		for x := -1; x <= 1; x++ {
+			sample := imageSrc0At(center+size*vec2(float(x)*0.28,float(y)*0.22))
+			d := sample-bg
+			if dot(d,d) > best {
+				fg = sample
+				best = dot(d,d)
+			}
+		}
+	}
+	return bg,fg
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	if Progress <= 0 {
+		return imageSrc1At(srcPos)
+	}
+	live := imageSrc0At(srcPos)
+	if Progress >= 0.95 {
+		return live
+	}
+	p := dstPos.xy-imageDstOrigin()
+	size := max(CellSize,vec2(1))
+	id := floor(p/size)
+	center := (id+0.5)*size
+	h := fract(id.xyx*vec3(0.1031,0.1030,0.0973))
+	h += dot(h,h.yxz+33.33)
+	rnd := fract((h.xxy+h.yzz)*h.zyx)
+	r := length(2*center-Resolution)/max(1,length(Resolution))
+	t := Progress-0.36*r-0.076*rnd.x
+	if t >= 0.51 {
+		return live
+	}
+	bg,fg := ink(srcPos+center-p,size)
+	base := bg
+	if Progress < 0.47 {
+		// Clear the old message before the center cells start to resolve.
+		clearAt := mix(0.22,0.47,smoothstep(0.7,2.5,abs(p.y-0.5*Resolution.y)/size.y))
+		base = mix(brake(srcPos,p-0.5*Resolution,Progress),bg,smoothstep(0.04,clearAt,Progress))
+	}
+	contrast := smoothstep(0.055,0.43,length(fg-bg))
+	peak := smoothstep(0.035,0.25,t)*(1-smoothstep(0.27,0.47,t))
+	d := (p-center)/max(0.78,0.105*size.x)
+	d2 := dot(d,d)
+	core := exp(-d2/(0.76+0.84*rnd.y))
+	wing := d+vec2(d.y,d.x)*(rnd.z-0.5)*0.46
+	halo := exp(-0.17*dot(wing,wing))*(1-smoothstep(0.32,0.5,abs(p.x-center.x)/size.x))
+	spectrum := mix(vec3(0.29,0.61,1),vec3(1,0.54,0.23),smoothstep(0.56,0.9,rnd.z))
+	tint := mix(spectrum,fg.rgb/max(0.04,max(fg.r,max(fg.g,fg.b))),0.7)
+	day := smoothstep(0.44,0.84,dot(bg.rgb,vec3(0.21,0.72,0.07))/max(0.0001,bg.a))
+	light := tint*(0.53*halo+core)+0.62*core
+	shade := (1-0.64*tint)*(0.57*halo+0.35*core)
+	a := mix(base.a,max(base.a,fg.a),min(1,core+0.53*halo))
+	star := clamp(base.rgb+a*mix(light,-shade,day),vec3(0),vec3(a))
+	base = mix(base,vec4(star,a),peak*contrast)
+	// Uncover the glyph from its center without resampling the live pixels.
+	edge := length((p-center)/size)
+	return mix(base,live,smoothstep(0.24,0.40,t-0.15*edge))
+}

@@ -51,6 +51,7 @@ import (
 	"unstable.build/rune/internal/browser/browsertest"
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/component/asciiart"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/extension/extutil"
 	"unstable.build/rune/internal/handler/command"
@@ -2891,6 +2892,48 @@ func TestComponentPendingTabs(t *testing.T) {
 		assert.Same(t, tab, c.PendingTabs().Open(uri, 'Q', "again"),
 			"a second placeholder must not be created for an open URI")
 	})
+
+	for _, tc := range []struct {
+		name                             string
+		delay                            time.Duration
+		terminal, hidden, failed, reveal bool
+	}{
+		{name: "after a visible wait", reveal: true},
+		{name: "a fast open", delay: time.Hour},
+		{name: "a terminal", terminal: true},
+		{name: "a hidden wait", hidden: true},
+		{name: "retry after error", failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newComponent(t)
+			shown := false
+			c.PendingTabs().SetEffect(text.PendingTabEffect{
+				Delay: tc.delay,
+				Play:  browser.NopCloser,
+				Reveal: func(from, live tui.Component, width, height int) browser.TabReveal {
+					shown = true
+					return nil
+				},
+			})
+			tab := c.PendingTabs().Open(uri, 'P', "pending")
+			if !tc.hidden {
+				win, err := c.Focus()
+				require.NoError(t, err)
+				require.NoError(t, win.SetContent(tab))
+			}
+			tab.Resize(48, 9)
+			ctx := t.Context()
+			if !tc.terminal {
+				ctx = (&gshadertest.Device{}).Context(ctx)
+			}
+			tab.Draw(cell.NewBufferWriter(ctx, 48, 9))
+			if tc.failed {
+				require.True(t, c.PendingTabs().Fail(uri, errors.New("failed to open")))
+			}
+			require.True(t, c.PendingTabs().Replace(uri, browsertest.NewTestHandler()))
+			assert.Equal(t, tc.reveal, shown)
+		})
+	}
 
 	t.Run("the opened content takes the placeholder's place", func(t *testing.T) {
 		c, ticks := newComponent(t)
