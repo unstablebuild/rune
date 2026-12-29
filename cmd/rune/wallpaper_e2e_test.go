@@ -32,163 +32,301 @@ import (
 
 func init() { runTests = shaderdevicetest.Main }
 
-func TestRuneFogStaysBehindTheKnot(t *testing.T) {
+func TestRuneWallpaperCentersTheKnotAndNameTogether(t *testing.T) {
 	shaderdevicetest.RequireGPU(t)
 	h := shaderdevicetest.New(t)
-	size := image.Pt(200, 75)
-	plain, err := h.Render(logoShader(false), 0, 1, size)
-	require.NoError(t, err)
-	fog, err := h.Render(logoShader(true), 0, 1, size)
-	require.NoError(t, err)
-
-	// Start at full coverage: a translucent pixel on the silhouette
-	// should show the mist behind it, but the knot itself should not.
-	x, y := plain.Bounds().Dx()/2, 0
-	for y < plain.Bounds().Dy()/2 && plain.RGBAAt(x, y).A != 255 {
-		y++
-	}
-	require.Less(t, y, plain.Bounds().Dy()/2)
-	for ; plain.RGBAAt(x, y).A == 255; y++ {
-		require.Equal(t, plain.RGBAAt(x, y), fog.RGBAAt(x, y))
-	}
-
-	// Only the soft haze should be visible above the crown as it appears.
-	peak := func(fog bool, frame int) uint8 {
-		pixels, err := h.Render(logoShader(fog), frame, 101, size)
+	for _, size := range []image.Point{image.Pt(200, 75), image.Pt(42, 48), image.Pt(200, 12)} {
+		pixels, err := h.Render(logoShader(true), 0, 1, size)
 		require.NoError(t, err)
-		var alpha uint8
-		for row := 0; row < pixels.Bounds().Dy()/4; row++ {
-			alpha = max(alpha, pixels.RGBAAt(x, row).A)
-		}
-		return alpha
-	}
-	require.Zero(t, peak(false, 10))
-	require.Zero(t, peak(false, 100))
-	require.Less(t, peak(true, 10), peak(true, 100))
-}
-
-func TestRuneIntroWispsConvergeFromThreeSides(t *testing.T) {
-	shaderdevicetest.RequireGPU(t)
-	h := shaderdevicetest.New(t)
-	for _, tc := range []struct {
-		fog   bool
-		frame int
-	}{
-		{true, 12},
-		{false, 12},
-		{true, 100},
-	} {
-		pixels, err := h.Render(logoShader(tc.fog), tc.frame, 101, image.Pt(200, 75))
-		require.NoError(t, err)
-		// Look for bright cores outside the mark without pinning the trails to exact paths.
 		w, h := pixels.Bounds().Dx(), pixels.Bounds().Dy()
-		for _, region := range []image.Rectangle{
-			image.Rect(w/3, 0, 2*w/3, 29*h/100),
-			image.Rect(0, h/3, w/3, h),
-			image.Rect(2*w/3, h/3, w, h),
-		} {
-			var peak uint8
-			for y := region.Min.Y; y < region.Max.Y; y++ {
-				for x := region.Min.X; x < region.Max.X; x++ {
-					peak = max(peak, pixels.RGBAAt(x, y).A)
+		var glyphs []image.Rectangle
+		for x := 0; x < w; x++ {
+			for y := 0; y < h; y++ {
+				// Even the brightest stars are translucent.
+				if pixels.RGBAAt(x, y).A < 224 {
+					continue
 				}
+				if len(glyphs) == 0 || glyphs[len(glyphs)-1].Max.X < x {
+					glyphs = append(glyphs, image.Rectangle{})
+				}
+				last := &glyphs[len(glyphs)-1]
+				*last = last.Union(image.Rect(x, y, x+1, y+1))
 			}
-			require.Equal(t, tc.fog && tc.frame == 12, peak > 160, "region %v, frame %d, fog=%t, peak=%d", region, tc.frame, tc.fog, peak)
+		}
+		require.Len(t, glyphs, 5, "knot and four letters in %v: %v", size, glyphs)
+		knot := glyphs[0]
+		bounds := knot.Union(glyphs[4])
+		assert.InDelta(t, wordmarkScale, max(float64(bounds.Dx())/float64(w), float64(bounds.Dy())/float64(h)), 0.01)
+		assert.InDelta(t, knot.Min.X, w-glyphs[4].Max.X, 1)
+		assert.InDelta(t, knot.Min.Y, h-knot.Max.Y, 1)
+		assert.InDelta(t, 1.07*float64(knot.Dy()), knot.Dx(), 2, "the knot keeps its proportions")
+		for _, letter := range glyphs[1:] {
+			assert.Less(t, letter.Dy(), knot.Dy())
+			assert.InDelta(t, glyphs[1].Max.Y, letter.Max.Y, 3, "shared baseline")
 		}
 	}
 }
 
-func TestRuneIntroDrawsOnlyWhereTheCometsHavePassed(t *testing.T) {
+func TestRuneIntroOrbitSolidifiesAsTheStarRevealsTheName(t *testing.T) {
 	shaderdevicetest.RequireGPU(t)
 	h := shaderdevicetest.New(t)
-	sh := logoShader(false) // Isolate the ink from the mist and incoming lights.
+	sh := logoShader(true)
 	render := func(frame int) *image.RGBA {
 		pixels, err := h.Render(sh, frame, 101, image.Pt(200, 75))
 		require.NoError(t, err)
 		return pixels
 	}
-	before, drawing, after := render(12), render(32), render(70)
-	var painted, untouched int
-	for i := 3; i < len(after.Pix); i += 4 {
-		if after.Pix[i] != 255 {
-			continue
+	first, orbit, escape, still := render(4), render(67), render(77), render(100)
+	w, height := still.Bounds().Dx(), still.Bounds().Dy()
+	// Use the opaque pixels of the final artwork as a mask to exclude the sky.
+	coverage := func(frame *image.RGBA, from, to int) float64 {
+		var ink, alpha int
+		for y := 0; y < height; y++ {
+			for x := from; x < to; x++ {
+				if still.RGBAAt(x, y).A == 255 {
+					ink++
+					alpha += int(frame.RGBAAt(x, y).A)
+				}
+			}
 		}
-		if before.Pix[i] != 0 {
-			t.Fatal("the knot is visible before the first comet arrives")
-		}
-		switch drawing.Pix[i] {
-		case 255:
-			painted++
-		case 0:
-			untouched++
-		}
+		require.Positive(t, ink)
+		return float64(alpha) / float64(255*ink)
 	}
-	require.Positive(t, painted, "the comets leave solid strokes")
-	require.Greater(t, untouched, painted, "the rest of the knot is still transparent")
+	gap := w * 2 / 5
+	// The first arc heads down the right side. The left loop hasn't been traced yet.
+	assert.Less(t, coverage(first, 0, w*29/100), 0.005)
+	assert.Greater(t, coverage(first, 0, gap), 0.01, "the star is already drawing the knot")
+	early, middle, late := coverage(render(20), 0, gap), coverage(render(40), 0, gap), coverage(render(55), 0, gap)
+	assert.Less(t, early, 0.15, "the first lap leaves mostly empty sky")
+	assert.Greater(t, middle, early+0.07)
+	assert.Less(t, middle, 0.40, "the orbit is still building halfway through the laps")
+	assert.Greater(t, late, middle+0.15)
+	assert.Less(t, late, 0.80, "the final laps finish filling the knot")
+	assert.Greater(t, coverage(orbit, 0, gap), 0.97, "the orbit fills the entire knot before launch")
+	assert.Less(t, coverage(orbit, gap, w), 0.02, "the name waits for the star to escape")
+	assert.Greater(t, coverage(escape, 0, gap), 0.97, "only the material changes during the sweep")
+	assert.Greater(t, coverage(escape, gap, w/2), 0.8, "R appears first")
+	assert.Less(t, coverage(escape, w*3/5, w), 0.3, "the last letters are still hidden")
 }
 
-func TestRuneIntroSplitsOnlyTheMovingLight(t *testing.T) {
+func TestRuneIntroTrailHasSoftEdgesUntilRelease(t *testing.T) {
 	shaderdevicetest.RequireGPU(t)
 	h := shaderdevicetest.New(t)
-	// A neutral palette isolates the color fringes from the band's gradient.
-	h.Theme.Resolve = func(term.Color) color.RGBA { return color.RGBA{128, 128, 128, 255} }
-	sh := logoShader(false)
-	fringes := func(frame int) (int, int) {
+	sh := logoShader(true)
+	size := image.Pt(200, 75)
+	still, err := h.Render(sh, 0, 1, size)
+	require.NoError(t, err)
+	for _, frame := range []int{55, 67, 72} {
+		trail, err := h.Render(sh, frame, 101, size)
+		require.NoError(t, err)
+		// Sample across the finished knot's edges, not the moving bright core.
+		var inside, outside int
+		for y := 0; y < still.Bounds().Dy(); y++ {
+			for x := 2; x < still.Bounds().Dx()*2/5; x++ {
+				if still.RGBAAt(x, y).A == 255 && still.RGBAAt(x-2, y).A < 32 {
+					inside += int(trail.RGBAAt(x, y).R)
+					outside += int(trail.RGBAAt(x-2, y).R)
+				}
+			}
+		}
+		assert.Greater(t, outside, inside/2, "the wake shouldn't stop at the ribbon edge at frame %d", frame)
+	}
+}
+
+func TestRuneIntroCometLeadsTheTrailBeforeThePaletteAppears(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	h := shaderdevicetest.New(t)
+	sh := logoShader(true)
+	render := func(frame int) *image.RGBA {
 		pixels, err := h.Render(sh, frame, 101, image.Pt(200, 75))
 		require.NoError(t, err)
-		var red, blue int
-		for i := 0; i < len(pixels.Pix); i += 4 {
-			d := int(pixels.Pix[i]) - int(pixels.Pix[i+2])
-			red, blue = max(red, d), max(blue, -d)
-		}
-		return red, blue
+		return pixels
 	}
-	red, blue := fringes(30)
-	require.Greater(t, min(red, blue), 8)
-	red, blue = fringes(100)
-	require.LessOrEqual(t, max(red, blue), 1)
+	orbit, still := render(67), render(100)
+	// The sky and the hot trail must not pick up the knot's palette until release.
+	h.Theme.Resolve = func(term.Color) color.RGBA { return color.RGBA{R: 255, B: 255, A: 255} }
+	h.Device.Invalidate()
+	assert.True(t, bytes.Equal(orbit.Pix, render(67).Pix))
+	assert.False(t, bytes.Equal(still.Pix, render(100).Pix))
+
+	// A tiny white point against an equally bright trail gets lost at speed.
+	var core, total, brightness int
+	for y := 0; y < still.Bounds().Dy(); y++ {
+		for x := 0; x < still.Bounds().Dx()*2/5; x++ {
+			if still.RGBAAt(x, y).A != 255 {
+				continue
+			}
+			c := orbit.RGBAAt(x, y)
+			if min(c.R, c.G, c.B) > 225 {
+				core++
+			}
+			brightness += int(c.G)
+			total++
+		}
+	}
+	assert.Greater(t, core, 18)
+	assert.Less(t, brightness, 125*total)
 }
 
-func TestRuneFogIsDiffuseAndAsymmetric(t *testing.T) {
+func TestRuneIntroStarAcceleratesAroundTheKnot(t *testing.T) {
 	shaderdevicetest.RequireGPU(t)
 	h := shaderdevicetest.New(t)
-	fog, err := h.Render(logoShader(true), 0, 1, image.Pt(200, 75))
-	require.NoError(t, err)
-
-	// Sample clear of the knot so its silhouette can't affect the comparison.
-	width, height := fog.Bounds().Dx(), fog.Bounds().Dy()
-	var across, nearby, samples int
-	for y := height / 4; y < 3*height/4; y += 4 {
-		for x := width / 9; x < width/5; x += 4 {
-			left, right := fog.RGBAAt(x, y).A, fog.RGBAAt(width-1-x, y).A
-			across += int(max(left, right) - min(left, right))
-			for _, col := range []int{x, width - 1 - x} {
-				a, b := fog.RGBAAt(col, y).A, fog.RGBAAt(col, y+1).A
-				nearby += int(max(a, b) - min(a, b))
+	sh := logoShader(true)
+	// Track successive visits of the white-hot core to the crown of the knot.
+	var visits []int
+	inside := false
+	for frame := 10; frame < 146; frame++ {
+		pixels, err := h.Render(sh, frame, 201, image.Pt(160, 40))
+		require.NoError(t, err)
+		w, h := pixels.Bounds().Dx(), pixels.Bounds().Dy()
+		bright := false
+		for y := h * 35 / 100; y < h*45/100; y++ {
+			for x := w * 29 / 100; x < w*36/100; x++ {
+				c := pixels.RGBAAt(x, y)
+				if min(c.R, c.G, c.B) > 225 {
+					bright = true
+				}
 			}
-			samples++
+		}
+		if bright && !inside {
+			visits = append(visits, frame)
+		}
+		inside = bright
+	}
+	require.Len(t, visits, 7, "crown passes at %v", visits)
+	assert.Less(t, visits[6]-visits[4], visits[2]-visits[0])
+}
+
+func TestRuneIntroCometExitsOnTheMiddleTangent(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	h := shaderdevicetest.New(t)
+	sh := logoShader(true)
+	// The right-facing tangent is horizontal at C(0) = (0, -28.52).
+	lastX := 0
+	for frame := 73; frame <= 81; frame++ {
+		pixels, err := h.Render(sh, frame, 101, image.Pt(200, 75))
+		require.NoError(t, err)
+		w, height := pixels.Bounds().Dx(), pixels.Bounds().Dy()
+		unit := wordmarkScale * float64(w) / 756.166
+		wantY := height/2 + int((15.5-28.52*0.994)*unit)
+		// The core is the rightmost white light, ahead of the lettering.
+		var head image.Point
+		for y := 0; y < height; y++ {
+			for x := w - 1; x > head.X; x-- {
+				c := pixels.RGBAAt(x, y)
+				if min(c.R, c.G, c.B) > 245 {
+					head = image.Pt(x, y)
+					break
+				}
+			}
+		}
+		if frame == 73 {
+			assert.InDelta(t, w/2-int(275*unit), head.X, 8, "leave from the middle arc")
+		}
+		assert.InDelta(t, wantY, head.Y, 3, "frame %d", frame)
+		assert.Greater(t, head.X, lastX, "frame %d", frame)
+		lastX = head.X
+	}
+}
+
+func TestRuneIntroBrightStarsTwinkleThenSettle(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	h := shaderdevicetest.New(t)
+	sh := logoShader(true)
+	var frames []*image.RGBA
+	for frame := 40; frame <= 100; frame += 4 {
+		pixels, err := h.Render(sh, frame, 101, image.Pt(200, 75))
+		require.NoError(t, err)
+		frames = append(frames, pixels)
+	}
+	still := frames[len(frames)-1]
+	// Above the orbit, look for repeated pulses at the final star positions.
+	end := still.PixOffset(0, still.Bounds().Dy()/5)
+	assert.True(t, bytes.Equal(still.Pix[:end], frames[len(frames)-2].Pix[:end]))
+	blinking := 0
+	for y := 0; y < still.Bounds().Dy()/5; y++ {
+		for x := 0; x < still.Bounds().Dx(); x++ {
+			if still.RGBAAt(x, y).A < 80 {
+				continue
+			}
+			peaks, dim := 0, false
+			for _, frame := range frames {
+				v := frame.RGBAAt(x, y).A
+				if v < 70 {
+					dim = true
+				} else if dim && v > 120 {
+					peaks++
+					dim = false
+				}
+			}
+			if peaks >= 2 {
+				blinking++
+			}
 		}
 	}
-	require.Greater(t, across, 4*samples, "opposite sides should differ by more than dithering")
-	require.Less(t, nearby, 3*samples, "nearby opacity should vary by less than 1.5 levels on average")
+	assert.Positive(t, blinking)
+}
+
+func TestRuneStarfieldIsFixedAndFadesTowardTheBottom(t *testing.T) {
+	shaderdevicetest.RequireGPU(t)
+	h := shaderdevicetest.New(t)
+	size := image.Pt(200, 75)
+	pixels, err := h.Render(logoShader(true), 0, 1, size)
+	require.NoError(t, err)
+	h.Device.Invalidate() // Compare independent renders, not a cache hit.
+	other, err := h.Render(logoShader(true), 0, 1, size)
+	require.NoError(t, err)
+	w, height := pixels.Bounds().Dx(), pixels.Bounds().Dy()
+	// Compare only the sky, clear of the wordmark.
+	end := pixels.PixOffset(0, height/3)
+	assert.True(t, bytes.Equal(pixels.Pix[:end], other.Pix[:end]))
+	var top, bottom, lit int
+	for y := 0; y < height/10; y++ {
+		for x := 0; x < w; x++ {
+			a := pixels.RGBAAt(x, y).A
+			top += int(a)
+			bottom += int(pixels.RGBAAt(x, height-1-y).A)
+			if a > 0 {
+				lit++
+			}
+		}
+	}
+	assert.Greater(t, lit, 100, "small stars fill the sky")
+	assert.Less(t, lit, w*height/200, "most of the sky stays clear")
+	assert.Greater(t, top, 3*bottom)
+
+	// Small stars have short glints, not long vertical flare streaks.
+	longest := 0
+	for x := 0; x < w; x++ {
+		run := 0
+		for y := 0; y < height/3; y++ {
+			if pixels.RGBAAt(x, y).A < 20 {
+				run = 0
+				continue
+			}
+			run++
+			longest = max(longest, run)
+		}
+	}
+	assert.Less(t, longest, 16)
 }
 
 func TestRuneIntroSettlesOnTheStillWallpaper(t *testing.T) {
 	shaderdevicetest.RequireGPU(t)
 	h := shaderdevicetest.New(t)
-	for _, fog := range []bool{false, true} {
-		sh := logoShader(fog)
+	for _, wordmark := range []bool{false, true} {
+		sh := logoShader(wordmark)
 		render := func(frame, total int) []byte {
 			pixels, err := h.Render(sh, frame, total, image.Pt(80, 24))
 			require.NoError(t, err)
 			return pixels.Pix
 		}
 		first, middle, last := render(0, 60), render(30, 60), render(59, 60)
-		require.Equal(t, make([]byte, len(first)), first, "start on the bare window (fog=%t)", fog)
-		require.False(t, bytes.Equal(first, middle), "the logo appears during the intro (fog=%t)", fog)
-		require.False(t, bytes.Equal(middle, last), "the reveal completes (fog=%t)", fog)
-		require.True(t, bytes.Equal(last, render(0, 1)), "the still matches the final frame (fog=%t)", fog)
-		if !fog {
+		require.Equal(t, make([]byte, len(first)), first, "start on the bare window (wordmark=%t)", wordmark)
+		require.False(t, bytes.Equal(first, middle), "the logo appears during the intro (wordmark=%t)", wordmark)
+		require.False(t, bytes.Equal(middle, last), "the reveal completes (wordmark=%t)", wordmark)
+		require.True(t, bytes.Equal(last, render(0, 1)), "the still matches the final frame (wordmark=%t)", wordmark)
+		if !wordmark {
 			for frame := 42; frame < 59; frame++ {
 				require.True(t, bytes.Equal(render(frame, 60), last), "the knot stays still after the reveal (frame %d)", frame)
 			}
@@ -211,7 +349,7 @@ func TestRuneMarkTakesTheColorsOfTheTheme(t *testing.T) {
 		// The tips of the curve, in the units of the artwork's square,
 		// each in the color its band shades from.
 		width, height := float64(pixels.Bounds().Dx()), float64(pixels.Bounds().Dy())
-		unit := logoScale * min(width/206.166, height/192.577)
+		unit := knotScale * min(width/206.166, height/192.577)
 		sample := func(x, y float64) color.RGBA {
 			return pixels.RGBAAt(int(width/2+x*0.994*unit), int(height/2+(y*0.994+11)*unit))
 		}

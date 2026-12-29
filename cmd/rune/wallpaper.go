@@ -34,9 +34,10 @@ var wallpaperKage []byte
 
 var wallpaperProgram = gshader.MustProgram("wallpaper.kage", wallpaperKage)
 
-// logoScale is the share of the window's height the mark spans, or of its
-// width in a window too narrow for that.
-const logoScale = 0.384
+const (
+	wordmarkScale = 0.48
+	knotScale     = 0.384
+)
 
 // runeArt is Rune's name, drawn where there are no graphics.
 var runeArt = strings.Join([]string{
@@ -47,20 +48,20 @@ var runeArt = strings.Join([]string{
 	`|_| \_\\___/|_| \_|_____|`,
 }, "\n")
 
-// makeRuneLogo returns the Rune logo of the GUI: the mark, drawn in the
-// colors of the live theme, with its intro.
+// makeRuneLogo keeps just the colored knot when a window supplies its own background.
 func makeRuneLogo() ide.Logo {
-	makeWindow := func(fog bool) func() browser.ComponentCloser {
-		key := term.NewImageID()
+	makeWindow := func(wordmark bool) func() browser.ComponentCloser {
+		// Equal-sized windows can share the rendered texture for this style.
+		key, shader := term.NewImageID(), logoShader(wordmark)
 		return func() browser.ComponentCloser {
-			return &runeWallpaper{key: key, fog: fog}
+			return &runeWallpaper{key: key, shader: shader, backdrop: wordmark}
 		}
 	}
 	return ide.Logo{
 		Wallpaper:       browser.Wallpaper{NewComponent: makeWindow(true)},
 		NewOnBackground: makeWindow(false),
 		ShaderFPS:       60,
-		ShaderDuration:  3200 * time.Millisecond,
+		ShaderDuration:  2286 * time.Millisecond,
 	}
 }
 
@@ -80,29 +81,28 @@ func newRuneArt() tui.Component {
 	})
 }
 
-func logoShader(fog bool) gshader.Shader {
+func logoShader(wordmark bool) gshader.Shader {
 	u := gshader.Uniforms{
-		"LogoScale": float32(logoScale),
+		"LogoScale": float32(knotScale),
 		"Yellow":    term.ColorYellow,
 		"Red":       term.ColorRed,
 		"Green":     term.ColorGreen,
 	}
-	if fog {
-		u["Fog"] = float32(1)
+	if wordmark {
+		u["Wordmark"] = float32(1)
+		u["LogoScale"] = float32(wordmarkScale)
 	}
 	return gshader.Generator(wallpaperProgram, u)
 }
 
-// runeWallpaper draws the mark where the GPU can, restarting it with each
-// intro, and Rune's name elsewhere. Windows of the same size and
-// background style share one rendering.
 type runeWallpaper struct {
-	key    term.ImageID
-	fog    bool
-	start  time.Time
-	child  *gshader.Component
-	width  int
-	height int
+	key      term.ImageID
+	shader   gshader.Shader
+	backdrop bool
+	start    time.Time
+	child    *gshader.Component
+	width    int
+	height   int
 }
 
 func (w *runeWallpaper) Resize(width, height int) {
@@ -116,9 +116,9 @@ func (w *runeWallpaper) Draw(writer term.Writer) {
 	cfg := ide.WallpaperIntroFromContext(writer.Context())
 	if w.child == nil || !cfg.Start.Equal(w.start) {
 		_ = w.Close()
-		cfg.Key, cfg.Layer, cfg.Backdrop = w.key, term.ImageLayerBelowText, w.fog
+		cfg.Key, cfg.Layer, cfg.Backdrop = w.key, term.ImageLayerBelowText, w.backdrop
 		cfg.Fallback = newRuneArt()
-		w.child = gshader.New(nil, logoShader(w.fog), cfg)
+		w.child = gshader.New(nil, w.shader, cfg)
 		w.start = cfg.Start
 		w.child.Resize(w.width, w.height)
 	}

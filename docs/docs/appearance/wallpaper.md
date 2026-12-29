@@ -53,17 +53,20 @@ images, to lay them out, recolor them or animate them (see
 
 ## The built-in logo
 
-In the GUI, three bands in your theme's yellow, red and green weave together
-to form the Rune knot against a faint mist. To show just the knot on a solid
-background, set `workspace.wallpaper_background_attr.bg`
-to a color such as `"#000000"`. In the terminal, Rune displays its name in
-ASCII art.
+In the GUI, the Rune knot sits to the left of the word “Rune” against a
+fixed starry sky. The knot uses your theme's yellow, red and green.
+
+To show just the knot on a solid background, set
+`workspace.wallpaper_background_attr.bg` to a color such as `"#000000"`.
+In the terminal, Rune displays its name in ASCII art.
 
 ### The intro
 
-When Rune starts, three comets curl through the mist and draw the knot,
-leaving a band of color behind each one. The mist settles around the finished
-logo. Set `animations.intro` to `false` to skip the intro at startup.
+When Rune starts, a star races around the Rune knot. Its trail lingers
+as it picks up speed, then settles into the colored bands as the star
+shoots across the sky and reveals the name.
+
+Set `animations.intro` to `false` to skip the intro at startup.
 You can replay it at any time with `shaderrun intro`.
 
 ```yaml tab

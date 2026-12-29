@@ -99,8 +99,8 @@ func TestRuneLogoHasItsIntro(t *testing.T) {
 	logo := makeRuneLogo()
 	assert.NotNil(t, logo.Wallpaper.NewComponent)
 	assert.NotNil(t, logo.NewOnBackground)
-	assert.Positive(t, logo.ShaderFPS)
-	assert.Positive(t, logo.ShaderDuration)
+	assert.Equal(t, 60, logo.ShaderFPS)
+	assert.InDelta(t, 3.2/1.4, logo.ShaderDuration.Seconds(), 0.001)
 }
 
 func TestRuneWallpaperIsRunesNameWithoutAShaderDevice(t *testing.T) {
@@ -118,11 +118,8 @@ func TestRuneWallpaperIsRunesNameWithoutAShaderDevice(t *testing.T) {
 	}
 }
 
-func TestRuneWallpaperReusesRenderingAcrossWindowsAndThemes(t *testing.T) {
-	wallpaper := makeRuneLogo().Wallpaper
-	a, b := wallpaper.NewComponent(), wallpaper.NewComponent()
-	defer a.Close()
-	defer b.Close()
+func TestRuneWallpaperSharesRenderingsAcrossEqualSizedWindows(t *testing.T) {
+	logo := makeRuneLogo()
 	device := &gshadertest.Device{}
 	draw := func(w browser.ComponentCloser) term.Image {
 		buf := cell.NewBufferWriter(device.Context(t.Context()), 80, 24)
@@ -130,15 +127,20 @@ func TestRuneWallpaperReusesRenderingAcrossWindowsAndThemes(t *testing.T) {
 		require.Len(t, buf.Images(), 1)
 		return buf.Images()[0]
 	}
-	a.Resize(80, 24)
-	b.Resize(80, 24)
-	first := draw(a)
-	for range 3 {
-		left, right := draw(a), draw(b)
-		assert.Equal(t, first.ID, left.ID)
-		assert.Equal(t, left.ID, right.ID)
-		assert.Equal(t, first.Version, left.Version)
-		assert.Equal(t, left.Version, right.Version)
+	for _, newWindow := range []func() browser.ComponentCloser{
+		logo.Wallpaper.NewComponent, logo.NewOnBackground,
+	} {
+		a, b := newWindow(), newWindow()
+		defer a.Close()
+		defer b.Close()
+		a.Resize(80, 24)
+		b.Resize(80, 24)
+		first := draw(a)
+		for _, w := range []browser.ComponentCloser{b, a, b} {
+			got := draw(w)
+			assert.Equal(t, first.ID, got.ID)
+			assert.Equal(t, first.Version, got.Version)
+		}
 	}
 }
 
@@ -162,8 +164,8 @@ func TestRuneWallpaperDrawsTheMarkInThePaletteOfTheLiveTheme(t *testing.T) {
 
 func TestRuneWallpaperCompiles(t *testing.T) {
 	h := shaderdevicetest.New(t)
-	for _, fog := range []bool{false, true} {
-		_, err := h.Render(logoShader(fog), 0, 1, image.Pt(80, 24))
+	for _, wordmark := range []bool{false, true} {
+		_, err := h.Render(logoShader(wordmark), 0, 1, image.Pt(80, 24))
 		require.NoError(t, err)
 	}
 }
@@ -189,11 +191,11 @@ func TestRuneWallpaperCoversThePaneAcrossResizes(t *testing.T) {
 		w.Draw(buf)
 		require.Len(t, buf.Images(), 1)
 		pane := image.Rectangle{Max: size}.Inset(-tc.frame)
-		require.Equal(t, pane, buf.Images()[0].Bounds(), "the fog reaches the frame")
+		require.Equal(t, pane, buf.Images()[0].Bounds(), "the starfield reaches the frame")
 		require.Equal(t, term.ImageLayerBelowText, buf.Images()[0].Layer)
 		node := device.Calls[len(device.Calls)-1].Node.(gshader.RunNode)
-		require.Equal(t, float32(logoScale), node.Uniforms["LogoScale"])
-		require.Equal(t, float32(1), node.Uniforms["Fog"])
+		require.Equal(t, float32(wordmarkScale), node.Uniforms["LogoScale"])
+		require.Equal(t, float32(1), node.Uniforms["Wordmark"])
 	}
 }
 
@@ -210,7 +212,9 @@ func TestRuneWallpaperDrawsTheMarkAloneOnAConfiguredBackground(t *testing.T) {
 	b.Draw(buf)
 
 	require.Len(t, device.Calls, 1)
-	assert.NotContains(t, device.Calls[0].Node.(gshader.RunNode).Uniforms, "Fog")
+	u := device.Calls[0].Node.(gshader.RunNode).Uniforms
+	assert.NotContains(t, u, "Wordmark")
+	assert.Equal(t, float32(knotScale), u["LogoScale"])
 	require.Len(t, buf.Images(), 1)
 	under := buf.Images()[0].Visible()
 	for y := under.Min.Y; y < under.Max.Y; y++ {

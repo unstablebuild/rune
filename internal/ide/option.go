@@ -268,7 +268,7 @@ func WithWorkspaceOpenCompleter(scheme string, c command.Completer) Option {
 // the intro that animates it in at startup.
 type Logo struct {
 	Wallpaper browser.Wallpaper
-	// NewOnBackground draws the logo without its glow when the wallpaper
+	// NewOnBackground supplies the standalone mark when the wallpaper
 	// background color is explicit. Nil keeps Wallpaper.NewComponent.
 	NewOnBackground func() browser.ComponentCloser
 	// A positive ShaderDuration enables the wallpaper's intro. Its playback
