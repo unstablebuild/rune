@@ -473,57 +473,6 @@ func TestPeerConversationAnswersInACopy(t *testing.T) {
 	}
 }
 
-func TestPeerConversationShowsRowInRunningChat(t *testing.T) {
-	const width, height = 80, 20
-	tests := []struct {
-		name string
-		// open opens the chat consulted in a tab first.
-		open bool
-	}{
-		{name: "a running chat shows it", open: true},
-		{name: "a chat not running does not start"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			h := newPeerTestHandler(t, llmtest.New(sessionTestModels))
-			seedChat(t, h, peerToID, "fox")
-			var c *chat
-			if tt.open {
-				c = openChat(t, h, peerToID, width, height)
-			}
-			conv, err := newTestPeerHost(t, h, peerFromID).Open(t.Context(), peerFromID, peerToID)
-			require.NoError(t, err)
-			defer conv.Close()
-
-			conv.Show(t.Context(), agent.ChildEvent{Event: agent.Event{
-				Type: agent.EventToolCall, ToolCallID: "call-1:peer", ToolName: agent.TalkToAgentToolName,
-				ToolSummary: "Conversation with quiet-owl",
-			}})
-			conv.Show(t.Context(), agent.ChildEvent{ParentToolCallID: "call-1:peer", Event: agent.Event{
-				Type: agent.EventToolCall, ToolCallID: "call-1:peer:turn:1", ToolName: peerToID, ToolSummary: "replying",
-			}})
-			s, running := h.runningChat(peerToID)
-			if !tt.open {
-				assert.False(t, running, "showing the conversation does not start the chat")
-				return
-			}
-			require.True(t, running)
-			awaitScreen(t, c, width, height, "talk_to_agent Conversation with quiet-owl", "rolling-fox replying")
-			later := openChat(t, h, peerToID, width, height)
-			awaitScreen(t, later, width, height, "talk_to_agent Conversation with quiet-owl", "rolling-fox replying")
-
-			events, _ := s.log.snapshot()
-			var detached []string
-			for _, ev := range events {
-				if ev.Message != nil && ev.Message.Detached {
-					detached = append(detached, ev.Message.ToolCallID)
-				}
-			}
-			assert.Equal(t, []string{"call-1:peer"}, detached, "the chat's turns do not end the conversation's row")
-		})
-	}
-}
-
 func TestPeerHostInvite(t *testing.T) {
 	tests := []struct {
 		name  string

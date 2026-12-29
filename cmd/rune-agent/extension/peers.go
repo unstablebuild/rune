@@ -35,7 +35,6 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/agentools"
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
-	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguetui"
 	"unstable.build/rune/cmd/rune-agent/llm/llmarg"
 	"unstable.build/rune/internal/llm"
 )
@@ -133,7 +132,6 @@ func (p *peerHost) Open(ctx context.Context, from, to string) (agentools.PeerCon
 	c.model, c.effort = p.settings(ctx, d)
 	ws, ok := d.Workspace()
 	c.consultOnly = !ok || !ws.Equal(p.h.cwd)
-	c.chat, _ = p.h.runningChat(to)
 	return c, nil
 }
 
@@ -277,8 +275,6 @@ type peerConversation struct {
 	// system and history seed the copy the first Send makes.
 	system  string
 	history []llmapi.Message
-	// chat is the session of to, when it ran as the conversation opened.
-	chat *chatSession
 	// shared is what the next Send gives the copy.
 	shared grant
 }
@@ -345,30 +341,6 @@ func (c *peerConversation) ConsultOnly() bool {
 	return c.consultOnly
 }
 
-// Show implements agentools.PeerConversation in the views of the chat of
-// to, and in its log for the views that open later. It does not block.
-func (c *peerConversation) Show(_ context.Context, cev agent.ChildEvent) {
-	if c.chat == nil {
-		return
-	}
-	var msg dialoguetui.MessageEvent
-	switch cev.Event.Type {
-	case agent.EventToolCall, agent.EventToolRunning, agent.EventToolResult:
-		msg = childToolMessage(cev.ParentToolCallID, cev.Event)
-		msg.Detached = cev.ParentToolCallID == "" && cev.Event.Type == agent.EventToolCall
-	case agent.EventToolsDropped:
-		msg = dialoguetui.MessageEvent{
-			Type:               dialoguetui.MessageEventToolsDropped,
-			DroppedToolCallIDs: cev.Event.DroppedToolCallIDs,
-		}
-	case agent.EventDone:
-		msg = childResultMessage(cev)
-	default:
-		return
-	}
-	c.chat.publish(messageEvent(msg))
-}
-
 // Close implements agentools.PeerConversation.
 func (c *peerConversation) Close() {}
 
@@ -429,10 +401,6 @@ func (c *invitedConversation) Dialogue() string {
 func (c *invitedConversation) ConsultOnly() bool {
 	return false
 }
-
-// Show implements agentools.PeerConversation. The invited agent's chat is
-// new, so it shows nothing.
-func (c *invitedConversation) Show(context.Context, agent.ChildEvent) {}
 
 // Close implements agentools.PeerConversation.
 func (c *invitedConversation) Close() {}

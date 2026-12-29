@@ -98,7 +98,6 @@ type toolNode struct {
 	startTime     time.Time       // when the tool call started (for live elapsed display); zero while queued
 	duration      time.Duration   // final execution duration (set on completion)
 	childTurn     *Turn           // non-nil for sub-agent tool calls with children
-	detached      bool            // true for a call that outlives the turns that end meanwhile
 	images        []*markdown.Component
 }
 
@@ -798,9 +797,6 @@ func (t *Turn) SetCollapseMode(mode collapseMode) {
 // must not render as successful.
 func (t *Turn) completeRunning() {
 	for id, tn := range t.tools {
-		if tn.detached {
-			continue
-		}
 		if tn.childTurn != nil {
 			tn.childTurn.completeRunning()
 		}
@@ -812,9 +808,7 @@ func (t *Turn) completeRunning() {
 			t.CompleteToolCall(id, tn.name, tn.args, tn.summary, "canceled", true)
 		}
 	}
-	if !t.hasRunningTools() {
-		t.stopAnimation()
-	}
+	t.stopAnimation()
 }
 
 // Close releases resources associated with this Turn, including

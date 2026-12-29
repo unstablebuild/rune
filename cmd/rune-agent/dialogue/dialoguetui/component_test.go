@@ -966,9 +966,6 @@ func TestComponentApplyEvent(t *testing.T) {
 			ev:      MessageEvent{Type: MessageEventUserMessage, Text: "is **this** it", Markdown: true},
 			applied: true, shown: "is this it",
 		},
-		{name: "detached tool call", ev: MessageEvent{
-			Type: MessageEventToolCall, ToolCallID: "c1", ToolName: "talk_to_agent", Detached: true,
-		}, applied: true, shown: "talk_to_agent"},
 		{
 			name:    "memory recall progress",
 			ev:      MessageEvent{Type: MessageEventMemoryRecallProgress, Text: "ranking", ToolStartTime: time.Now()},
@@ -1061,31 +1058,6 @@ func TestComponentToolCallBreaksTextStream(t *testing.T) {
 				comp.AddReceiveMessageChunk("World")
 			},
 			Expected: "Hello                \n                     \n✓ read_file          \noutput               \nWorld                \n                     \n                     \n ┌──────────────┐    \n │              │    \n └──────────────┘    \n                     ",
-		},
-	}
-	comptest.TestComponent(t, comp, w, tests)
-}
-
-func TestComponentDetachedToolCall(t *testing.T) {
-	comp := NewComponent(ComponentConfig{})
-	comp.Resize(20, 10)
-
-	w := term.NewStringWriter(21, 11)
-	tests := []comptest.TestCase{
-		{
-			Action: func() {
-				comp.AddReceiveMessageChunk("Hello ")
-				comp.AddDetachedToolCall("peer", "talk_to_agent", "", "")
-				comp.AddToolCall("c1", "read_file", "", "")
-				comp.AddReceiveMessageBreak()
-			},
-			Expected: "Hello                \n                     \n⚙ talk_to_agent      \n✗ read_file          \ncanceled             \n                     \n                     \n ┌──────────────┐    \n │              │    \n └──────────────┘    \n                     ",
-		},
-		{
-			Action: func() {
-				comp.CompleteToolCall("peer", "talk_to_agent", "", "", "agreed", false)
-			},
-			Expected: "Hello                \n                     \n✓ talk_to_agent      \nagreed               \n✗ read_file          \ncanceled             \n                     \n ┌──────────────┐    \n │              │    \n └──────────────┘    \n                     ",
 		},
 	}
 	comptest.TestComponent(t, comp, w, tests)

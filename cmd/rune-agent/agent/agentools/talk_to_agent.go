@@ -51,8 +51,9 @@ type Peers interface {
 
 // PeerConversation is a conversation with another agent: a copy of the agent of a
 // dialogue, which answers in a dialogue of its own and leaves the original's history
-// as it is, or an invited agent. A copy of a dialogue of this workspace has the tools
-// of its chats; one of another workspace only consults: it answers from what its
+// as it is, or an invited agent. The original's chat shows nothing of it, since its
+// agent never learns of it. A copy of a dialogue of this workspace has the tools of
+// its chats; one of another workspace only consults: it answers from what its
 // conversation knows, without the tools that read or change the workspace. A
 // conversation continues the copy an earlier one with the same agent made; otherwise
 // the first Send makes the copy, from the dialogue's conversation as it is then.
@@ -65,10 +66,6 @@ type PeerConversation interface {
 	Dialogue() string
 	// ConsultOnly reports whether the other agent only consults.
 	ConsultOnly() bool
-	// Show shows ev in the chat of the dialogue, when it runs, nested under the tool
-	// call ev.ParentToolCallID or, without one, as a tool call that the end of the
-	// chat's turns does not cancel. It returns once ev is shown, or once ctx is done.
-	Show(ctx context.Context, ev agent.ChildEvent)
 	// Close ends the conversation. The other agent's dialogue is kept.
 	Close()
 }
@@ -322,12 +319,10 @@ func (t *talkToAgentTool) Execute(ctx context.Context, arguments string) agent.T
 	}
 	to := cmp.Or(args.Conversation, peer.Dialogue())
 	c := &conversation{
-		tool: t, peer: peer, from: from, to: to, start: time.Now(),
+		tool: t, peer: peer, from: from, to: to,
 		intro: fmt.Sprintf(copyIntroFormat, to),
-		views: []conversationView{
-			{chat: childChannel(t.childEvents), root: callID},
-			{chat: peer, root: callID + ":peer"},
-		},
+		chat:  childChannel(t.childEvents),
+		root:  callID,
 	}
 	if args.Model != "" {
 		c.intro = fmt.Sprintf(inviteIntroFormat, to, args.Model)
@@ -335,15 +330,6 @@ func (t *talkToAgentTool) Execute(ctx context.Context, arguments string) agent.T
 	if peer.ConsultOnly() {
 		c.caveat = fmt.Sprintf(adviseOnlyFormat, to)
 	}
-	argsJSON, _ := json.Marshal(talkToAgentArgs{Conversation: from, Message: args.Message})
-	peer.Show(ctx, agent.ChildEvent{Event: agent.Event{
-		Type:          agent.EventToolCall,
-		ToolCallID:    c.peerView().root,
-		ToolName:      agent.TalkToAgentToolName,
-		ToolArgs:      string(argsJSON),
-		ToolSummary:   conversationSummary(from),
-		ToolStartTime: c.start,
-	}})
 	c.shared = args.Documents
 	return c.run(ctx, args.Message)
 }
@@ -361,39 +347,27 @@ func sharedNote(ids []string) string {
 
 // conversation is a conversation a talk_to_agent call holds between a copy
 // of the agent of the dialogue from and the agent of the dialogue to: a
-// copy of it, or the agent invited in it. The caller's chat shows it, as
-// does the chat of to while it runs.
+// copy of it, or the agent invited in it. The caller's chat shows it.
 type conversation struct {
 	tool     *talkToAgentTool
 	peer     PeerConversation
 	from, to string
-	start    time.Time
 	// intro tells the copy of the caller who it talks with, and caveat,
 	// when not empty, what the other agent cannot do.
 	intro, caveat string
-	// views are the caller's chat, then the peer's.
-	views []conversationView
+	// chat shows the rows of the conversation nested under the tool call
+	// root.
+	chat childChannel
+	root string
 	// rows counts the speaker turns shown.
 	rows int
 	// shared are the documents the other agent was given.
 	shared []string
 }
 
-// chatView shows the events of the rows of a conversation in a chat.
-type chatView interface {
-	Show(ctx context.Context, ev agent.ChildEvent)
-}
-
-// conversationView shows a conversation in a chat as the rows nested
-// under the tool call root.
-type conversationView struct {
-	chat chatView
-	root string
-}
-
 // row returns the ID of the row of the speaker turn n.
-func (v conversationView) row(n int) string {
-	return fmt.Sprintf("%s:turn:%d", v.root, n)
+func (c *conversation) row(n int) string {
+	return fmt.Sprintf("%s:turn:%d", c.root, n)
 }
 
 // childChannel shows the rows in the chat of the agent that runs the tool,
@@ -405,10 +379,6 @@ func (c childChannel) Show(ctx context.Context, ev agent.ChildEvent) {
 	case c <- ev:
 	case <-ctx.Done():
 	}
-}
-
-func (c *conversation) peerView() conversationView {
-	return c.views[1]
 }
 
 func (c *conversation) run(ctx context.Context, message string) agent.ToolResult {
@@ -457,15 +427,12 @@ func (c *conversation) run(ctx context.Context, message string) agent.ToolResult
 		}
 		if summary, ended := end.result(); ended {
 			peerID := c.peer.Dialogue()
-			other, self := "a copy of "+c.to+", in dialogue "+peerID, "a copy of this chat, in dialogue "+peerID
+			other := "a copy of " + c.to + ", in dialogue " + peerID
 			if peerID == c.to {
-				other, self = c.to+", in its own dialogue", "this chat"
+				other = c.to + ", in its own dialogue"
 			}
-			return c.finish(ctx,
-				agent.ToolResult{Content: fmt.Sprintf(endedFormat, c.to, round, summary,
-					"your copy, in dialogue "+forkID, other)},
-				fmt.Sprintf(endedFormat, c.from, round, summary, self,
-					"a copy of "+c.from+", in dialogue "+forkID))
+			return c.finish(ctx, agent.ToolResult{Content: fmt.Sprintf(endedFormat, c.to, round, summary,
+				"your copy, in dialogue "+forkID, other)})
 		}
 		if strings.TrimSpace(next) == "" {
 			return c.fail(ctx, fmt.Sprintf("the copy of %s ended its turn without a message or %s",
@@ -486,31 +453,15 @@ func (c *conversation) fail(ctx context.Context, reason, lastReply string) agent
 	if lastReply != "" {
 		content += fmt.Sprintf("\n\nIts last reply:\n\n%s", lastReply)
 	}
-	return c.finish(ctx, agent.ToolResult{Content: content, IsError: true}, fmt.Sprintf(failedFormat, c.from, reason))
+	return c.finish(ctx, agent.ToolResult{Content: content, IsError: true})
 }
 
-// finish completes the conversation's rows: the caller's with the result
-// tr it returns, and the peer's with peerOutput. The peer's row is not the
-// result of a tool of its chat, so it is completed even once ctx is done.
-func (c *conversation) finish(ctx context.Context, tr agent.ToolResult, peerOutput string) agent.ToolResult {
+// finish completes the conversation's rows with the result tr it returns.
+func (c *conversation) finish(ctx context.Context, tr agent.ToolResult) agent.ToolResult {
 	if !tr.IsError {
 		tr.Content += "\n\n" + sharedNote(c.shared)
 	}
-	forwardResult(ctx, c.tool.childEvents, c.views[0].root, tr)
-	peerCtx := context.WithoutCancel(ctx)
-	root := c.peerView().root
-	c.peer.Show(peerCtx, agent.ChildEvent{ParentToolCallID: root, Event: agent.Event{
-		Type: agent.EventDone, Text: peerOutput, IsError: tr.IsError,
-	}})
-	c.peer.Show(peerCtx, agent.ChildEvent{Event: agent.Event{
-		Type:         agent.EventToolResult,
-		ToolCallID:   root,
-		ToolName:     agent.TalkToAgentToolName,
-		ToolSummary:  conversationSummary(c.from),
-		ToolOutput:   peerOutput,
-		IsError:      tr.IsError,
-		ToolDuration: time.Since(c.start),
-	}})
+	forwardResult(ctx, c.tool.childEvents, c.root, tr)
 	return tr
 }
 
@@ -534,7 +485,7 @@ func (c *conversation) relayRow(
 		ToolSummary:   "replying",
 		ToolStartTime: start,
 	})
-	reply, err := relayTurn(ctx, events, c.views, n)
+	reply, err := relayTurn(ctx, events, c.chat, c.row(n))
 	output := reply
 	switch _, ended := end.result(); {
 	case err != nil:
@@ -554,20 +505,18 @@ func (c *conversation) relayRow(
 	return reply, err
 }
 
-// showRow shows ev, the call or result of the row n, in every chat.
+// showRow shows ev, the call or result of the row n.
 func (c *conversation) showRow(ctx context.Context, n int, ev agent.Event) {
-	for _, v := range c.views {
-		ev.ToolCallID = v.row(n)
-		v.chat.Show(ctx, agent.ChildEvent{ParentToolCallID: v.root, Event: ev})
-	}
+	ev.ToolCallID = c.row(n)
+	c.chat.Show(ctx, agent.ChildEvent{ParentToolCallID: c.root, Event: ev})
 }
 
-// relayTurn shows the tool calls of a turn in every view, nested under the
-// row n, and returns the turn's final message: its text since the last
+// relayTurn shows the tool calls of a turn in chat, nested under the row
+// row, and returns the turn's final message: its text since the last
 // request. An error the turn reports is returned, as is one the iterator
 // ends with.
 func relayTurn(
-	ctx context.Context, events iterator.Iterator[agent.Event], views []conversationView, n int,
+	ctx context.Context, events iterator.Iterator[agent.Event], chat childChannel, row string,
 ) (string, error) {
 	defer events.Close() //nolint:errcheck
 	var reply strings.Builder
@@ -587,9 +536,7 @@ func relayTurn(
 				turnErr = ev.Error
 			}
 		case agent.EventToolCall, agent.EventToolRunning, agent.EventToolResult, agent.EventToolsDropped:
-			for _, v := range views {
-				v.chat.Show(ctx, agent.ChildEvent{ParentToolCallID: v.row(n), Event: ev})
-			}
+			chat.Show(ctx, agent.ChildEvent{ParentToolCallID: row, Event: ev})
 		}
 	}
 	if err := ctx.Err(); err != nil {

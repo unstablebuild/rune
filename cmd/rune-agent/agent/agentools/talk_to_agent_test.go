@@ -31,15 +31,13 @@ import (
 )
 
 // fakePeerConversation answers each message with the next of turns, or
-// fails with sendErr, and records what its chat is shown. With an id, it
-// is an invited agent's.
+// fails with sendErr. With an id, it is an invited agent's.
 type fakePeerConversation struct {
 	turns       [][]agent.Event
 	sendErr     error
 	id          string
 	consultOnly bool
 	sent        []string
-	shown       []agent.ChildEvent
 	closed      bool
 }
 
@@ -63,10 +61,6 @@ func (c *fakePeerConversation) Dialogue() string {
 }
 
 func (c *fakePeerConversation) ConsultOnly() bool { return c.consultOnly }
-
-func (c *fakePeerConversation) Show(_ context.Context, ev agent.ChildEvent) {
-	c.shown = append(c.shown, ev)
-}
 
 func (c *fakePeerConversation) Close() { c.closed = true }
 
@@ -160,7 +154,6 @@ func TestTalkToAgent(t *testing.T) {
 		fork      []forkTurn
 		wantErr   bool
 		want      []string
-		wantPeer  []string
 		wantSent  []string
 		wantForks int
 	}{
@@ -173,11 +166,6 @@ func TestTalkToAgent(t *testing.T) {
 					"It was carried by your copy, in dialogue sub-agent-fork, " +
 					"and a copy of rolling-fox, in dialogue sub-agent-copy.",
 			},
-			wantPeer: []string{
-				"Conversation with quiet-owl ended after 1 rounds.\n\nagreed on owl\n\n" +
-					"It was carried by a copy of this chat, in dialogue sub-agent-copy, " +
-					"and a copy of quiet-owl, in dialogue sub-agent-fork.",
-			},
 			wantSent:  []string{"hello"},
 			wantForks: 1,
 		},
@@ -189,9 +177,6 @@ func TestTalkToAgent(t *testing.T) {
 				"It was carried by your copy, in dialogue sub-agent-fork, " +
 					"and rolling-fox, in its own dialogue.",
 			},
-			wantPeer: []string{
-				"It was carried by this chat, and a copy of quiet-owl, in dialogue sub-agent-fork.",
-			},
 			wantSent:  []string{"hello"},
 			wantForks: 1,
 		},
@@ -200,7 +185,6 @@ func TestTalkToAgent(t *testing.T) {
 			peer:      &fakePeerConversation{turns: [][]agent.Event{peerReply("r1"), peerReply("r2")}},
 			fork:      []forkTurn{{text: "m2"}, {end: `{"summary":"done"}`}},
 			want:      []string{"ended after 2 rounds.", "done"},
-			wantPeer:  []string{"ended after 2 rounds.", "done"},
 			wantSent:  []string{"hello", "m2"},
 			wantForks: 2,
 		},
@@ -210,7 +194,6 @@ func TestTalkToAgent(t *testing.T) {
 			fork:      []forkTurn{{text: "more"}},
 			wantErr:   true,
 			want:      []string{"did not end after 10 rounds", "Its last reply:\n\nagain"},
-			wantPeer:  []string{"The conversation with quiet-owl failed: it did not end after 10 rounds."},
 			wantForks: maxConversationRounds,
 		},
 		{
@@ -218,7 +201,6 @@ func TestTalkToAgent(t *testing.T) {
 			peer:     &fakePeerConversation{sendErr: errors.New("rolling-fox closed")},
 			wantErr:  true,
 			want:     []string{"The conversation with rolling-fox failed: rolling-fox closed."},
-			wantPeer: []string{"The conversation with quiet-owl failed: rolling-fox closed."},
 			wantSent: []string{"hello"},
 		},
 		{
@@ -255,7 +237,7 @@ func TestTalkToAgent(t *testing.T) {
 			want:    []string{"error: rolling-fox is this chat"},
 		},
 		{
-			name: "cancellation ends both chats' rows",
+			name: "cancellation ends it",
 			ctx: func() context.Context {
 				ctx, cancel := context.WithCancel(context.Background())
 				cancel()
@@ -264,7 +246,6 @@ func TestTalkToAgent(t *testing.T) {
 			peer:     &fakePeerConversation{turns: [][]agent.Event{peerReply("r1")}},
 			wantErr:  true,
 			want:     []string{"the conversation was cancelled"},
-			wantPeer: []string{"the conversation was cancelled"},
 			wantSent: []string{"hello"},
 		},
 	}
@@ -295,23 +276,6 @@ func TestTalkToAgent(t *testing.T) {
 			assert.True(t, tt.peer.closed)
 			if tt.wantSent != nil {
 				assert.Equal(t, tt.wantSent, tt.peer.sent)
-			}
-			require.NotEmpty(t, tt.peer.shown)
-			first, last := tt.peer.shown[0], tt.peer.shown[len(tt.peer.shown)-1]
-			assert.Equal(t, agent.ChildEvent{Event: agent.Event{
-				Type:          agent.EventToolCall,
-				ToolCallID:    "call-1:peer",
-				ToolName:      agent.TalkToAgentToolName,
-				ToolArgs:      `{"conversation":"quiet-owl","message":"hello"}`,
-				ToolSummary:   "Conversation with quiet-owl",
-				ToolStartTime: first.Event.ToolStartTime,
-			}}, first, "the peer's chat shows a row of its own")
-			assert.Equal(t, agent.EventToolResult, last.Event.Type, "the peer's row is completed")
-			assert.Equal(t, "call-1:peer", last.Event.ToolCallID)
-			assert.Empty(t, last.ParentToolCallID)
-			assert.Equal(t, tt.wantErr, last.Event.IsError)
-			for _, w := range tt.wantPeer {
-				assert.Contains(t, last.Event.ToolOutput, w)
 			}
 		})
 	}
@@ -496,7 +460,7 @@ func shownRowOf(cev agent.ChildEvent) shownRow {
 	return shownRow{cev.ParentToolCallID, ev.Type, ev.ToolCallID, ev.ToolName, output}
 }
 
-func TestTalkToAgentShowsBothChats(t *testing.T) {
+func TestTalkToAgentShowsTheConversation(t *testing.T) {
 	peer := &fakePeerConversation{turns: [][]agent.Event{{
 		{Type: agent.EventInferenceStart},
 		{Type: agent.EventText, Text: "let me look"},
@@ -531,27 +495,6 @@ func TestTalkToAgentShowsBothChats(t *testing.T) {
 		{"call-1", agent.EventToolResult, "call-1:turn:2", "quiet-owl", "Ended the conversation."},
 		{"call-1", agent.EventDone, "", "", res.Content},
 	}, caller)
-
-	var got []shownRow
-	for _, cev := range peer.shown {
-		got = append(got, shownRowOf(cev))
-	}
-	peerOutput := got[len(got)-1].output
-	assert.Contains(t, peerOutput, "Conversation with quiet-owl ended after 1 rounds.")
-	assert.Equal(t, []shownRow{
-		{"", agent.EventToolCall, "call-1:peer", agent.TalkToAgentToolName, ""},
-		{"call-1:peer", agent.EventToolCall, "call-1:peer:turn:1", "rolling-fox", ""},
-		{"call-1:peer:turn:1", agent.EventToolCall, "b1", "bash", ""},
-		{"call-1:peer:turn:1", agent.EventToolRunning, "b1", "bash", ""},
-		{"call-1:peer:turn:1", agent.EventToolResult, "b1", "bash", "ok"},
-		{"call-1:peer", agent.EventToolResult, "call-1:peer:turn:1", "rolling-fox", "r1"},
-		{"call-1:peer", agent.EventToolCall, "call-1:peer:turn:2", "quiet-owl", ""},
-		{"call-1:peer:turn:2", agent.EventToolCall, "end-1", endConversationToolName, ""},
-		{"call-1:peer:turn:2", agent.EventToolResult, "end-1", endConversationToolName, "The conversation ended."},
-		{"call-1:peer", agent.EventToolResult, "call-1:peer:turn:2", "quiet-owl", "Ended the conversation."},
-		{"call-1:peer", agent.EventDone, "", "", peerOutput},
-		{"", agent.EventToolResult, "call-1:peer", agent.TalkToAgentToolName, peerOutput},
-	}, got)
 }
 
 func TestForkConversation(t *testing.T) {

@@ -89,7 +89,6 @@ type MessageEvent struct {
 	ToolStartTime      time.Time           // MessageEventToolCall / MessageEventToolRunning: when the tool call started; zero when ToolQueued
 	ToolDuration       time.Duration       // MessageEventToolResult: how long the tool took
 	ParentToolCallID   string              // if set, this is a child event nested under this parent tool call
-	Detached           bool                // MessageEventToolCall without ParentToolCallID: the call runs apart from the chat's turns, whose end does not cancel it
 	DroppedToolCallIDs []string            // MessageEventToolsDropped: tool call IDs removed from history
 	Memories           []MemoryRecallEntry // MessageEventMemoryRecall: recalled memories
 	MemoryDuration     time.Duration       // MessageEventMemoryRecall: how long recall took

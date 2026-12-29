@@ -115,8 +115,8 @@ func TestTalkToAgentBetweenChats(t *testing.T) {
 	const width, height = 80, 30
 	tests := []struct {
 		name string
-		// foxShown opens rolling-fox in a tab first, which shows the
-		// conversation live. Otherwise rolling-fox does not start.
+		// foxShown opens rolling-fox in a tab first. Otherwise
+		// rolling-fox does not start.
 		foxShown bool
 	}{
 		{name: "rolling-fox in a tab", foxShown: true},
@@ -188,10 +188,10 @@ func TestTalkToAgentBetweenChats(t *testing.T) {
 				"talk_to_agent Conversation with rolling-fox", "rolling-fox How about owl?",
 				"quiet-owl Owl it is, agreed?", "rolling-fox Agreed.", "end_conversation")
 			if tt.foxShown {
-				screen := awaitScreen(t, foxChat, width, height,
-					"talk_to_agent Conversation with quiet-owl", "rolling-fox How about owl?",
-					"quiet-owl Owl it is, agreed?", "rolling-fox Agreed.", "We agreed on owl.")
-				assert.NotContains(t, screen, "agent-message", "the model's wrapping is not shown")
+				screen := drawChat(foxChat, width, height)
+				for _, shown := range []string{"Conversation with quiet-owl", "How about owl?", "We agreed on owl."} {
+					assert.NotContains(t, screen, shown, "rolling-fox's tab shows nothing its agent does not know")
+				}
 			} else {
 				_, running := h.runningChat(peerToID)
 				assert.False(t, running, "rolling-fox does not start")

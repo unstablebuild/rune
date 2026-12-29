@@ -370,10 +370,10 @@ and reopens with them. Naming
 a copy, as in `@rolling-fox-with-quiet-owl`, continues it when it was made for your
 chat. Otherwise the copy itself is copied.
 
-When the other chat is open in this workspace, its tab shows the
-conversation's rows too, under "Conversation with quiet-owl". The other
-chat runs no part of it, so neither interrupting nor closing it affects
-the conversation.
+The other chat's tab shows nothing of the conversation, even while it is
+open, since its agent never learns of it: open the copy to read the
+exchange. The other chat runs no part of it, so neither interrupting nor
+closing it affects the conversation.
 
 Any chat, copy or sub-agent's dialogue can be consulted, but not the chats
 of [ACP agents](../learn/acp.md).

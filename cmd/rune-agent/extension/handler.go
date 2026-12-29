@@ -2856,17 +2856,6 @@ func childToolMessage(parentID string, ev agent.Event) dialoguetui.MessageEvent 
 	return msg
 }
 
-// childResultMessage returns the chat event that shows the result of the
-// sub-agent whose final event is cev, under the tool call that ran it.
-func childResultMessage(cev agent.ChildEvent) dialoguetui.MessageEvent {
-	return dialoguetui.MessageEvent{
-		Type:             dialoguetui.MessageEventChildResult,
-		ParentToolCallID: cev.ParentToolCallID,
-		ToolOutput:       cev.Event.Text,
-		IsError:          cev.Event.IsError,
-	}
-}
-
 func firstModel(svc llmapi.Service) string {
 	it := svc.Models()
 	defer func() { _ = it.Close() }()
@@ -3093,7 +3082,12 @@ func createAgentCompletions(
 						}
 						continue
 					case agent.EventDone:
-						msg = childResultMessage(cev)
+						msg = dialoguetui.MessageEvent{
+							Type:             dialoguetui.MessageEventChildResult,
+							ParentToolCallID: cev.ParentToolCallID,
+							ToolOutput:       cev.Event.Text,
+							IsError:          cev.Event.IsError,
+						}
 					default:
 						continue
 					}

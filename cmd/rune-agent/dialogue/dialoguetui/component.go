@@ -1836,23 +1836,6 @@ func (c *Component) AddToolCall(id, name, args, summary string) {
 	c.moveTrailingToBack()
 }
 
-// AddDetachedToolCall adds a tool call that runs apart from the chat's
-// turns, such as a conversation another chat's agent holds with a copy of
-// this one, as a turn of its own. The end of a turn does not cancel it,
-// and the tool calls that follow it go to the next turn.
-func (c *Component) AddDetachedToolCall(id, name, args, summary string) {
-	maxOff, scrolled := c.scrollState()
-	defer c.restoreScroll(maxOff, scrolled)
-	c.breakReasoning()
-	c.breakReceiveMessage()
-	c.currentTurn, c.turnNode = nil, nil
-	c.ensureCurrentTurn()
-	c.currentTurn.AddToolCall(id, name, args, summary)
-	c.currentTurn.tools[id].detached = true
-	c.currentTurn, c.turnNode = nil, nil
-	c.moveTrailingToBack()
-}
-
 // CompleteToolCall replaces the running tool indicator with a completed
 // header (✓ or ✗) and truncated output, in the newest turn holding id. If
 // no turn holds it (e.g. when replaying stored messages), a new entry is
@@ -1964,15 +1947,10 @@ func (c *Component) callTurn(parentID, id string) *Turn {
 // SetToolStartTime sets the start time for a tool call, used for live
 // elapsed display in collapsed mode.
 func (c *Component) SetToolStartTime(id string, t time.Time) {
-	turn := c.currentTurn
-	if turn == nil {
-		// A detached call is a turn of its own, which is never current.
-		turn = c.toolTurn(id)
-	}
-	if turn == nil {
+	if c.currentTurn == nil {
 		return
 	}
-	turn.SetToolStartTime(id, t)
+	c.currentTurn.SetToolStartTime(id, t)
 }
 
 // SetToolDuration sets the final execution duration for a completed
@@ -2384,12 +2362,9 @@ func (c *Component) ApplyEvent(ev MessageEvent) bool {
 		if IsTaskTool(ev.ToolName) {
 			break
 		}
-		switch {
-		case ev.ParentToolCallID != "":
+		if ev.ParentToolCallID != "" {
 			c.AddChildToolCall(ev.ParentToolCallID, ev.ToolCallID, ev.ToolName, ev.ToolArgs, ev.ToolSummary)
-		case ev.Detached:
-			c.AddDetachedToolCall(ev.ToolCallID, ev.ToolName, ev.ToolArgs, ev.ToolSummary)
-		default:
+		} else {
 			c.AddToolCall(ev.ToolCallID, ev.ToolName, ev.ToolArgs, ev.ToolSummary)
 		}
 		if !ev.ToolStartTime.IsZero() {
