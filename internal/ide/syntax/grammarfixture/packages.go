@@ -52,7 +52,7 @@ type Packages struct {
 func NewPackages(t testing.TB, versions map[string][]string) *Packages {
 	t.Helper()
 	dataDir := t.TempDir()
-	uri, err := workspaceapi.ParseURI("file://" + dataDir)
+	uri, err := workspaceapi.FileURI(dataDir)
 	require.NoError(t, err)
 	scheme, err := workspace.NewFileScheme(context.Background(), config.NopConfig(), uri)
 	require.NoError(t, err)

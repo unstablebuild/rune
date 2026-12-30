@@ -44,9 +44,6 @@ import (
 )
 
 const (
-	// ParserFilename is the filename of the parser shared object.
-	ParserFilename = "tree-sitter.so"
-
 	// HighlightsFilename is the name given to the highlights query file
 	HighlightsFilename = "highlights.scm"
 

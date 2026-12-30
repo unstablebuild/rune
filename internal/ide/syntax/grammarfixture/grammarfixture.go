@@ -31,9 +31,9 @@ import (
 // the host platform, skipping the test when the platform has no fixture.
 //
 // The darwin fixture is a universal binary at the root of langDir; the
-// Linux ones live in a GOOS_GOARCH subdirectory. The parser is always
-// named treesitter.ParserFilename because the production loader matches on
-// that base name.
+// Linux and Windows ones live in a GOOS_GOARCH subdirectory. The parser is
+// always named treesitter.ParserFilename because the production loader
+// matches on that base name.
 func ParserPath(t testing.TB, langDir string) string {
 	t.Helper()
 	p := Parser(langDir)

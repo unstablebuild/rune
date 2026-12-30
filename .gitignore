@@ -2,6 +2,8 @@
 *.exe
 *.dll
 *.dylib
+# Tree-sitter parser fixtures built for Windows.
+!internal/ide/syntax/syntaxtest/*/windows_*/tree-sitter.dll
 
 # GUI benchmark battery outputs are machine-specific and keyed by git
 # SHA; keep the results directory but not its per-run contents.
