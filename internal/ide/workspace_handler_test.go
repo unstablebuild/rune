@@ -35,6 +35,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1934,6 +1935,78 @@ func TestWorkspaceTabManagerDropsClosedWorkspaceStatus(t *testing.T) {
 			_, ok := m.status.Status(w.uri, uri)
 			assert.False(t, ok)
 		})
+	}
+}
+
+func TestBuildWorkspaceSetsTabManagerUnderLocker(t *testing.T) {
+	m := newTestWorkspaceManagerHandlerWithDir(t,
+		defaultConfigWithWrap(false), t.TempDir(), nopShutdownShaderConfig())
+	t.Cleanup(func() { _ = m.Close() })
+	m.quiesce()
+	uri, err := workspaceapi.ParseURI("memory:///tabs")
+	require.NoError(t, err)
+	m.mu.Lock()
+	cwd, err := m.createWorkspaceScheme(uri)
+	m.mu.Unlock()
+	require.NoError(t, err)
+
+	// The event loop is busy while the workspace builds: a terminal of
+	// the workspace naming its tab is applied under the locker, so the
+	// build must wait for it before it sets the tab manager.
+	m.mu.Lock()
+	type result struct {
+		built *builtWorkspace
+		err   error
+	}
+	done := make(chan result, 1)
+	go debug.CapturePanicReport(func() {
+		built, err := m.buildWorkspaceAsync(context.Background(), uri, cwd,
+			&pendingWorkspace{uri: uri, cancelCtx: func() {}})
+		done <- result{built, err}
+	})
+	// waiting reports whether the build itself, not a call it makes, is
+	// blocked taking a mutex.
+	waiting := func() bool {
+		buf := make([]byte, 1<<20)
+		var caller bool
+		for _, line := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n") {
+			if strings.HasPrefix(line, "\t") {
+				continue
+			}
+			if caller && strings.Contains(line, ".(*workspaceManagerHandler).buildWorkspaceAsync(") {
+				return true
+			}
+			caller = strings.HasPrefix(line, "sync.(*Mutex).Lock(")
+		}
+		return false
+	}
+	var waited, finished bool
+	for deadline := time.Now().Add(30 * time.Second); !waited && !finished && time.Now().Before(deadline); {
+		select {
+		case <-done:
+			finished = true
+		case <-time.After(time.Millisecond):
+			waited = waiting()
+		}
+	}
+	m.mu.Unlock()
+	require.False(t, finished, "the build set the tab manager while the event loop held the locker")
+	require.True(t, waited, "the build never waited for the locker")
+
+	res := <-done
+	require.NoError(t, res.err)
+	tm, ok := res.built.ex.tabAliases.TabManager.(*workspaceTabManager)
+	require.True(t, ok)
+	m.mu.Lock()
+	assert.NotNil(t, tm.tm)
+	assert.NotNil(t, tm.workspace)
+	m.mu.Unlock()
+	m.discardBuiltWorkspace(res.built)
+	m.mu.Lock()
+	detached, released := m.workspace.ReleaseWorkspace(uri)
+	m.mu.Unlock()
+	if released {
+		require.NoError(t, detached.Close())
 	}
 }
 

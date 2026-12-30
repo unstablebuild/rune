@@ -2700,7 +2700,6 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		return nil, fmt.Errorf("install cursor history: %w", err)
 	}
 	ex.cursorHistory = cursorHistoryCloser
-	tm.tm = ex.Browser()
 	searchIndexCloser := h.openSearchIndex(cfg, ex, uri, cwd, indexDelay())
 	regexIndex := h.openRegexIndex(cfg, ex, uri, cwd, indexDelay())
 	h.subscribeSearchRegex(ex, uri, regexIndex, wsParser, apibrowser)
@@ -2721,7 +2720,11 @@ func (h *workspaceManagerHandler) buildWorkspaceAsync(
 		configOverlay:       configOverlay,
 		extensionConfig:     extension.NewLiveConfig(cfg.cfg),
 	}
-	tm.workspace = wh
+	// A terminal of the workspace can already be naming its tab: the
+	// event loop applies that under the IDE locker.
+	h.mu.Lock()
+	tm.tm, tm.workspace = ex.Browser(), wh
+	h.mu.Unlock()
 
 	wsExec := workspaceshell.NewExecutor(cwd)
 	trackedCwd := &trackedWorkspace{Workspace: cwd, exec: wsExec}
