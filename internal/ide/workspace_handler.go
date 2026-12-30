@@ -62,6 +62,7 @@ import (
 	"unstable.build/rune/internal/cell"
 	"unstable.build/rune/internal/codesearch"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/ansiart"
 	"unstable.build/rune/internal/component/imageuri"
 	"unstable.build/rune/internal/component/markdown"
 	"unstable.build/rune/internal/component/notifications"
@@ -236,6 +237,9 @@ type workspaceManagerHandler struct {
 	lastSession             idehistory.Session
 	reopenPending           bool
 	sessionReopenDisabled   bool
+	// wallpaperScripts is the one every config read shares; workspacereload
+	// runs its scripts again.
+	wallpaperScripts *ansiart.Scripts
 	// extensionStartDelay is how long an installed workspace waits before
 	// it starts its extensions; nil starts them at once.
 	extensionStartDelay     func() time.Duration
@@ -846,6 +850,7 @@ func (h *workspaceManagerHandler) init(
 	h.scheduleNextTick = cfg.scheduleNextTick
 	h.configPath = cfg.configPath
 	h.reloadConfig = reloadConfig
+	h.wallpaperScripts = cfg.wallpaperScripts
 	h.workspaceConfigFilename = workspaceConfigFilename
 	h.tabsClickCallback = tabsClickCallback
 	h.workspace = manager
@@ -4165,6 +4170,11 @@ func (h *workspaceManagerHandler) applyHUD(hud *HUD) (applied bool, signalled in
 }
 
 func (h *workspaceManagerHandler) commandReloadWorkspace(args ...string) error {
+	if h.wallpaperScripts != nil {
+		// A script may draw something else now, such as a file it reads
+		// that was edited.
+		h.wallpaperScripts.Refresh()
+	}
 	i := h.focus
 	workspaceURI, _, err := h.closeWorkspace()
 	if err != nil {
